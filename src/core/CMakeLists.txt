@@ -7,7 +7,7 @@ else()
   set(INFERNIX_CUFILE_SOURCE cufile_io.cpp)
 endif()
 
-add_library(infernix_core STATIC
+add_library(infernix_core ${INFERNIX_LIB_TYPE}
   ${INFERNIX_READ_ONLY_FILE_SOURCE}
   ${INFERNIX_CUFILE_SOURCE}
   arena.cu

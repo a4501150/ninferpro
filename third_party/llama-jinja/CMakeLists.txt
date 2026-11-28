@@ -1,4 +1,4 @@
-add_library(infernix_jinja STATIC
+add_library(infernix_jinja ${INFERNIX_LIB_TYPE}
   jinja/json.cpp
   jinja/lexer.cpp
   jinja/parser.cpp

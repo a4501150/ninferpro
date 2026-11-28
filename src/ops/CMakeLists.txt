@@ -1,7 +1,10 @@
 # Compile policy is owned here; each semantic family explicitly contributes sources.
-add_library(infernix_ops STATIC)
+add_library(infernix_ops ${INFERNIX_LIB_TYPE})
 infernix_internal_includes(infernix_ops)
 infernix_cuda_archive(infernix_ops)
+if(INFERNIX_USE_SHARED_LIBS)
+  set_target_properties(infernix_ops PROPERTIES JOB_POOL_LINK infernix_heavy_link)
+endif()
 target_link_libraries(infernix_ops PUBLIC infernix_core PRIVATE infernix_nvfp4_non_rdc)
 
 # Warp-specialized SM120 NVFP4 kernels use setmaxnreg to transfer registers from

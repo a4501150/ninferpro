@@ -6,7 +6,7 @@ set(_infernix_media_sources decode/decode.cpp)
 if(WIN32)
   list(APPEND _infernix_media_sources decode/png_decode.cpp)
 endif()
-add_library(infernix_media_decode STATIC
+add_library(infernix_media_decode ${INFERNIX_LIB_TYPE}
   ${_infernix_media_sources}
 )
 infernix_internal_includes(infernix_media_decode)

@@ -8,7 +8,7 @@ infernix_add_test(infernix_ngram_archive_test SOURCES
 # Fast-path selection rules: where each path applies and which configurations qualify it.
 infernix_add_test(infernix_qwen3_5_fast_paths_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_fast_paths.cpp"
-  LIBRARIES infernix_engine infernix::json)
+  LIBRARIES infernix_engine infernix_model_runtime infernix::json)
 
 # idle-wide-prefill planning rules: the idle width ladder and the flexible-tap step limit.
 infernix_add_test(infernix_qwen3_5_idle_prefill_test
@@ -25,7 +25,7 @@ infernix_add_test(infernix_qwen3_5_mtp_draft_policy_test SOURCES
 
 infernix_add_test(infernix_ngram_graph_planning_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ngram_graph_planning.cpp"
-  LIBRARIES infernix_engine infernix_core infernix::json)
+  LIBRARIES infernix_engine infernix_model_runtime infernix_core infernix::json)
 add_test(NAME infernix_ngram_graph_planning_real
   COMMAND infernix_ngram_graph_planning_test --real)
 set_tests_properties(infernix_ngram_graph_planning_real PROPERTIES SKIP_RETURN_CODE 77)
@@ -48,23 +48,23 @@ infernix_add_test(infernix_qwen3_5_loading_test
 infernix_add_test(infernix_qwen3_5_frontend_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_frontend.cpp"
   NEEDS_SOURCE_DIR
-  LIBRARIES infernix_engine infernix_core infernix::json)
+  LIBRARIES infernix_engine infernix_model_runtime infernix_core infernix::json)
 
 infernix_add_test(infernix_qwen3_5_runtime_mechanisms_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_runtime_mechanisms.cpp"
-  LIBRARIES infernix_engine infernix_core infernix::json)
+  LIBRARIES infernix_engine infernix_model_runtime infernix_core infernix::json)
 
 infernix_add_test(infernix_qwen3_5_state_image_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_state_image.cpp"
-  LIBRARIES infernix_engine infernix_core)
+  LIBRARIES infernix_engine infernix_model_runtime infernix_core)
 
 infernix_add_test(infernix_qwen3_5_state_image_layout_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_state_image_layout.cpp"
-  LIBRARIES infernix_engine infernix_core)
+  LIBRARIES infernix_engine infernix_model_runtime infernix_core)
 
 infernix_add_test(infernix_qwen3_5_context_store_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_context_store.cpp"
-  LIBRARIES infernix_engine infernix_core)
+  LIBRARIES infernix_engine infernix_model_runtime infernix_core)
 
 infernix_add_test(infernix_qwen3_5_native_transactions_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_native_transactions.cpp"
@@ -160,11 +160,11 @@ infernix_add_test(infernix_qwen3_5_dflash_real_test
 
 infernix_add_test(infernix_tool_call_parser_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../../test_tool_call_parser.cpp"
-  LIBRARIES infernix_engine infernix::json)
+  LIBRARIES infernix_engine infernix_model_runtime infernix::json)
 
 infernix_add_test(infernix_qwen3_5_visual_scatter_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_visual_scatter.cpp"
-  LIBRARIES infernix_engine infernix_core)
+  LIBRARIES infernix_engine infernix_model_runtime infernix_core)
 
 add_test(NAME infernix_qwen3_5_agent_continuation_real_test
   COMMAND infernix_qwen3_5_prefix_real_test)
@@ -208,7 +208,7 @@ add_test(NAME infernix_qwen3_5_tool_schema_oracle_test
 
 infernix_add_test(infernix_qwen3_5_text_qk_norm_rope_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_text_qk_norm_rope.cpp"
-  LIBRARIES infernix_engine infernix_core infernix::json)
+  LIBRARIES infernix_engine infernix_model_runtime infernix_core infernix::json)
 
 set_tests_properties(
   infernix_qwen3_5_text_qk_norm_rope_test

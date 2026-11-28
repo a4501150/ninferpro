@@ -6,7 +6,7 @@
 # model-independent orchestration a family composes is the expert placement runtime
 # (expert_placement_runtime), the startup resolution (expert_placement_startup) and the host
 # RAM ledger and VRAM sizing (memory_plan); the families' hooks carry what stays with them.
-add_library(infernix_offload STATIC
+add_library(infernix_offload ${INFERNIX_LIB_TYPE}
   "${CMAKE_CURRENT_LIST_DIR}/expert_cache.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/expert_placement.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/expert_placement_runtime.cpp"

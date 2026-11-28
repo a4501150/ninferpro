@@ -10,14 +10,17 @@ Product commands and prerequisites are in the
 
 The root `CMakeLists.txt` owns language/toolchain constraints, build options and top-level
 composition. Architecture selection and validation happen before `project()` detects CUDA.
-The default configuration is Release. Ninja links and archives share the single-slot
-`infernix_link` pool; compilation uses the build command's parallelism.
+The default configuration is Release. Under Ninja, static builds serialize links through the
+single-slot `infernix_link` pool; shared builds (`INFERNIX_SHARED_LIBS`) allow up to four
+concurrent light links in `infernix_link` while serializing `infernix_ops` and
+`infernix_model_runtime` in `infernix_heavy_link`. Compilation uses the build command's parallelism.
 
 | Cache option | Default | Scope |
 |---|---|---|
 | `INFERNIX_BUILD_APPS` | ON | CLI, HTTP server and perplexity evaluator |
 | `BUILD_TESTING` | OFF | C++ tests and registered Python interoperability tests |
 | `INFERNIX_BUILD_BENCHMARKS` | OFF | Op, model, Engine and context-cost benchmarks |
+| `INFERNIX_SHARED_LIBS` | AUTO | `AUTO` builds internal and vendored libraries as shared `.so` objects under `build/lib/` on Unix when tests or benchmarks are enabled (`CMAKE_POSITION_INDEPENDENT_CODE ON`, `CMAKE_LINK_DEPENDS_NO_SHARED ON`), and static archives for `release` and Windows; `ON`/`OFF` overrides (`ON` is unsupported on Windows) |
 
 Apps or tests enable the internal product support components: media acquisition, prompt input,
 logging and serving. This is one derived condition, not a separate user option. FFmpeg belongs
@@ -125,12 +128,14 @@ dispatch remain in C++; CMake only selects translation units.
 ## CUDA compilation boundaries
 
 `infernix_core` and `infernix_ops` enable separable compilation (RDC) and resolve device symbols in
-the static archive build. Keep this device-link boundary explicit.
+their library build (whether static archive or shared object). Keep this device-link boundary
+explicit.
 
-`infernix_nvfp4_non_rdc` disables separable compilation and device-symbol resolution. It contains
+`infernix_nvfp4_non_rdc` always remains a private static archive with separable compilation and
+device-symbol resolution disabled. It contains
 the warp-specialized Linear, LinearSwiGLU and causal-attention NVFP4 sources that depend on
 `setmaxnreg` register transfer. Their owning family manifests register these sources into the
-non-RDC target; host launchers connect them to the normal Ops. All three CUDA archive targets
+non-RDC target; host launchers connect them to the normal Ops. All three CUDA library targets
 retain `-lineinfo`.
 
 Source-list maintenance must preserve language, architecture, RDC mode, device-link ownership

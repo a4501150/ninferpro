@@ -1,4 +1,4 @@
-add_library(infernix_media_acquire STATIC
+add_library(infernix_media_acquire ${INFERNIX_LIB_TYPE}
   media_acquire/acquire.cpp
 )
 infernix_internal_includes(infernix_media_acquire)
@@ -7,20 +7,20 @@ if(WIN32)
   target_link_libraries(infernix_media_acquire PRIVATE ws2_32)
 endif()
 
-add_library(infernix_product_prompt_input STATIC
+add_library(infernix_product_prompt_input ${INFERNIX_LIB_TYPE}
   prompt_input/prompt_input.cpp
 )
 infernix_internal_includes(infernix_product_prompt_input)
 target_link_libraries(infernix_product_prompt_input PRIVATE infernix_media_acquire infernix::json)
 
 # --config FILE for infernix and infernix-serve: a TOML file's options as command-line arguments.
-add_library(infernix_product_config STATIC
+add_library(infernix_product_config ${INFERNIX_LIB_TYPE}
   config/config_file.cpp
 )
 infernix_internal_includes(infernix_product_config)
 target_link_libraries(infernix_product_config PRIVATE infernix::toml)
 
-add_library(infernix_product_logging STATIC
+add_library(infernix_product_logging ${INFERNIX_LIB_TYPE}
   logging/logging.cpp
   logging/pretty_format.cpp
   logging/engine_diagnostics.cpp

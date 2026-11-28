@@ -1,4 +1,4 @@
-add_library(infernix_serve STATIC
+add_library(infernix_serve ${INFERNIX_LIB_TYPE}
   http_transport.cpp
   request_validation.cpp
   openai_chat_request.cpp

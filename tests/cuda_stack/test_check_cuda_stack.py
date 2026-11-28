@@ -49,6 +49,15 @@ def main() -> int:
         tool.stable_name(templated)
     plain = "_Z6kernelPf"
     assert tool.stable_name(plain) == plain, "names without internal linkage stay as they are"
+    merged = tool.merge_resource_usage([
+        {"k_a": {"stack": 16, "local": 0}, "k_shared": {"stack": 8, "local": 64}},
+        {"k_b": {"stack": 0, "local": 32}, "k_shared": {"stack": 24, "local": 16}},
+    ])
+    assert merged == {
+        "k_a": {"stack": 16, "local": 0},
+        "k_b": {"stack": 0, "local": 32},
+        "k_shared": {"stack": 24, "local": 64},
+    }, f"unexpected merge result: {merged}"
     print("check_cuda_stack checks passed")
     return 0
 

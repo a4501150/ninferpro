@@ -12,7 +12,7 @@ infernix_add_test(infernix_prefix_cache_index_test
 
 infernix_add_test(infernix_hybrid_cache_defaults_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_hybrid_cache_defaults.cpp"
-  LIBRARIES infernix_engine infernix_core infernix::json)
+  LIBRARIES infernix_engine infernix_model_runtime infernix_core infernix::json)
 
 infernix_add_test(infernix_kv_capacity_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_kv_capacity.cpp"
@@ -46,6 +46,6 @@ add_test(NAME infernix_json_schema_oracle_test
 
 infernix_add_test(infernix_engine_options_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_engine_options.cpp"
-  LIBRARIES infernix_engine infernix_core infernix_runtime_support)
+  LIBRARIES infernix_engine infernix_model_runtime infernix_core infernix_runtime_support)
 
 set_tests_properties(infernix_engine_options_test PROPERTIES SKIP_RETURN_CODE 77)

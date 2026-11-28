@@ -8,8 +8,8 @@ by their mangled names, so a renamed or re-templated kernel is a new entry. Name
 linkage (anonymous namespaces, file statics) carry a per-file id that changes with the file and the
 headers it includes; keys replace it with the file's name.
 
-    python tools/cuda_stack/check_cuda_stack.py check BINARY [--allowlist FILE] [--cuobjdump EXE]
-    python tools/cuda_stack/check_cuda_stack.py update BINARY [--allowlist FILE] [--cuobjdump EXE]
+    python tools/cuda_stack/check_cuda_stack.py check BINARY [BINARY ...] [--allowlist FILE] [--cuobjdump EXE]
+    python tools/cuda_stack/check_cuda_stack.py update BINARY [BINARY ...] [--allowlist FILE] [--cuobjdump EXE]
 """
 
 from __future__ import annotations
@@ -118,14 +118,26 @@ def check(kernels: dict[str, dict[str, int]], allowed: dict[str, dict[str, int]]
     return failures
 
 
+def merge_resource_usage(tables: list[dict[str, dict[str, int]]]) -> dict[str, dict[str, int]]:
+    """Merges per-binary kernel usage tables, taking the largest stack/local per kernel."""
+    merged: dict[str, dict[str, int]] = {}
+    for table in tables:
+        for name, used in table.items():
+            entry = merged.setdefault(name, {"stack": 0, "local": 0})
+            for key in ("stack", "local"):
+                entry[key] = max(entry[key], used.get(key, 0))
+    return merged
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("command", choices=("check", "update"))
-    parser.add_argument("binary", type=Path, help="an executable or library holding the kernels")
+    parser.add_argument("binaries", metavar="BINARY", nargs="+", type=Path,
+                        help="one or more executables or libraries holding the kernels")
     parser.add_argument("--allowlist", type=Path, default=DEFAULT_ALLOWLIST)
     parser.add_argument("--cuobjdump", default=shutil.which("cuobjdump") or "cuobjdump")
     args = parser.parse_args()
-    kernels = resource_usage(args.binary, args.cuobjdump)
+    kernels = merge_resource_usage([resource_usage(binary, args.cuobjdump) for binary in args.binaries])
     if args.command == "update":
         listed = {name: used for name, used in sorted(kernels.items()) if used["stack"] or used["local"]}
         args.allowlist.write_text(format_allowlist(listed), encoding="utf-8")
@@ -138,7 +150,7 @@ def main() -> int:
     print(f"{len(kernels)} kernels checked, {len(failures)} over their allowed stack or local memory")
     if failures:
         print("A spill or local array grew: fix it, or after review run "
-              "`python tools/cuda_stack/check_cuda_stack.py update BINARY`.", file=sys.stderr)
+              "`python tools/cuda_stack/check_cuda_stack.py update BINARY [BINARY ...]`.", file=sys.stderr)
     return 1 if failures else 0
 
 

@@ -1,9 +1,12 @@
 # Immutable loading and mutable execution have separate compile owners.
-add_library(infernix_model_loading STATIC registry.cpp)
+add_library(infernix_model_loading ${INFERNIX_LIB_TYPE} registry.cpp)
 infernix_internal_includes(infernix_model_loading)
 target_link_libraries(infernix_model_loading PUBLIC infernix_artifact infernix_text infernix_ops)
 
-add_library(infernix_model_runtime STATIC registry_engine.cpp)
+add_library(infernix_model_runtime ${INFERNIX_LIB_TYPE} registry_engine.cpp)
+if(INFERNIX_USE_SHARED_LIBS)
+  set_target_properties(infernix_model_runtime PROPERTIES JOB_POOL_LINK infernix_heavy_link)
+endif()
 infernix_internal_includes(infernix_model_runtime)
 target_link_libraries(infernix_model_runtime
   PUBLIC infernix_model_loading infernix_ops infernix_runtime_support

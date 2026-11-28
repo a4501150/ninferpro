@@ -1,4 +1,4 @@
-add_library(infernix_xgrammar STATIC
+add_library(infernix_xgrammar ${INFERNIX_LIB_TYPE}
   cpp/compiled_grammar.cc
   cpp/config.cc
   cpp/converter_ext/cohere.cc

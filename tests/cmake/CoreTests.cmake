@@ -105,9 +105,15 @@ add_test(NAME infernix_cuda_stack_tool_test
 # Register spills and local arrays: no kernel of the server may use more per-thread stack or local
 # memory than tools/cuda_stack/cuda_stack_allowlist.json records.
 if(TARGET infernix-serve)
+  if(INFERNIX_USE_SHARED_LIBS)
+    set(_infernix_cuda_stack_binaries $<TARGET_FILE:infernix_ops> $<TARGET_FILE:infernix_core>)
+  else()
+    set(_infernix_cuda_stack_binaries $<TARGET_FILE:infernix-serve>)
+  endif()
   add_test(NAME infernix_cuda_stack_check
     COMMAND ${Python3_EXECUTABLE} -B ${PROJECT_SOURCE_DIR}/tools/cuda_stack/check_cuda_stack.py check
-            $<TARGET_FILE:infernix-serve> --cuobjdump "${CUDAToolkit_BIN_DIR}/cuobjdump${CMAKE_EXECUTABLE_SUFFIX}")
+            ${_infernix_cuda_stack_binaries}
+            --cuobjdump "${CUDAToolkit_BIN_DIR}/cuobjdump${CMAKE_EXECUTABLE_SUFFIX}")
 endif()
 
 add_test(NAME infernix_chat_templates_test

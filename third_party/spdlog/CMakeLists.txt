@@ -1,4 +1,4 @@
-add_library(infernix_third_party_spdlog STATIC
+add_library(infernix_third_party_spdlog ${INFERNIX_LIB_TYPE}
   src/async.cpp
   src/bundled_fmtlib_format.cpp
   src/cfg.cpp

@@ -2,7 +2,7 @@
 # arithmetic is qwen3_8-flash-next-design.md §17.2's).
 # A plain C++ archive: the CPU expert engine needs no CUDA, and its canonical arithmetic must be
 # compiled without floating-point contraction or fast-math on every compiler.
-add_library(infernix_offloaded_moe_cpu STATIC
+add_library(infernix_offloaded_moe_cpu ${INFERNIX_LIB_TYPE}
   "${CMAKE_CURRENT_LIST_DIR}/cpu/w4a4_expert.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/cpu/w4a16_expert.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/cpu/ggml_expert.cpp"

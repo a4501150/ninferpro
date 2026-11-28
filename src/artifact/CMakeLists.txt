@@ -1,4 +1,4 @@
-add_library(infernix_artifact STATIC
+add_library(infernix_artifact ${INFERNIX_LIB_TYPE}
   schema.cpp
   formats.cpp
   layouts.cpp

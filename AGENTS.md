@@ -338,7 +338,9 @@ The machine: Ubuntu 26.04, kernel 7.0, one RTX PRO 6000 Blackwell (SM120, 96 GB)
 (T710) holding the models.
 
 - Builds: one `build/` directory, configured with the `dev` preset (the optimized release build
-  plus tests and benchmarks), holds the production server and the tests. Export
+  plus tests and benchmarks; on Linux `INFERNIX_SHARED_LIBS=AUTO` links shared internal libraries
+  under `build/lib/` with `CMAKE_LINK_DEPENDS_NO_SHARED=ON`, while `release` stays static), holds
+  the production server and the tests. Export
   `CPATH=/usr/local/cuda-13.4/include` for the plain C++ test targets. Build only what the task
   needs (`--target infernix-serve`, or the affected tests). Wrap builds as
   `flock ~/.cache/ninferpro/build.lock systemd-run --user --scope -p MemoryMax=48G cmake --build

@@ -7,15 +7,10 @@ infernix_add_test(infernix_artifact_materialization_test
   LIBRARIES infernix_artifact)
 
 if(NOT WIN32)
-target_link_options(infernix_artifact_materialization_test PRIVATE
-  "LINKER:--wrap=cudaMalloc"
-  "LINKER:--wrap=cudaMallocHost"
-  "LINKER:--wrap=cudaFree"
-  "LINKER:--wrap=cudaFreeHost"
-  "LINKER:--wrap=cudaEventCreateWithFlags"
-  "LINKER:--wrap=cudaEventRecord"
-  "LINKER:--wrap=cudaMemcpyAsync"
-  "LINKER:--wrap=cudaStreamSynchronize")
+  # Export the test's CUDA runtime interposers so calls from both shared and static
+  # infernix_artifact/infernix_core bind to them and forward via dlsym(RTLD_NEXT, ...).
+  set_target_properties(infernix_artifact_materialization_test PROPERTIES ENABLE_EXPORTS ON)
+  target_link_libraries(infernix_artifact_materialization_test PRIVATE ${CMAKE_DL_LIBS})
 endif()
 
 add_test(NAME infernix_artifact_writer_interop_test

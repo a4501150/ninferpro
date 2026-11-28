@@ -24,7 +24,7 @@ infernix_add_test(infernix_glm5_next_draft_length_test
 infernix_add_test(infernix_glm5_next_tool_calls_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_tool_calls.cpp"
   NEEDS_SOURCE_DIR
-  LIBRARIES infernix_model_runtime)
+  LIBRARIES infernix_model_runtime infernix_grammar)
 
 # The load plan on the real artifact (INFERNIX_GLM_ARTIFACT, INFERNIX_GLM_DRAFT): every binding and
 # the parsed config, without reading the weights.
