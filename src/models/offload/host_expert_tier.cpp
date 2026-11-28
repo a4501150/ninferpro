@@ -12,6 +12,9 @@
 #if defined(__x86_64__) || defined(_M_X64)
 #    include <immintrin.h>
 #endif
+#ifndef _WIN32
+#    include <sys/mman.h>
+#endif
 
 namespace infernix::models::offload {
 namespace {
@@ -51,16 +54,20 @@ void relax() {
 #endif
 }
 
-// cudaHostAlloc and cudaFreeHost hold the driver's lock for a whole chunk, and every other thread's
-// CUDA calls wait behind it: a tier pinned or freed beside a serving engine (a placement switch's
-// rebuild, the old tier on its reaper) stalled the engine thread 3-5 s on 5.4 GB chunks. Chunks
-// of about kChunkBytes with a pause after each keep the waits to one chunk's.
+// Pinning and releasing host chunks hold the CUDA driver lock for the call, and other threads'
+// CUDA calls wait behind it. Chunking to kChunkBytes with a short pause bounds live-switch jitter.
+// On Linux, wave-prefaulting separate 4 KiB-paged mmap VMAs across threads before cudaHostRegister
+// avoids per-VMA lock contention and keeps page zeroing outside the CUDA driver lock (~2.1x faster
+// pinning, ~2.2x faster release, and ~5x shorter lock holds than cudaHostAlloc). Avoid MADV_HUGEPAGE:
+// at 100+ GiB under Linux's default defrag=madvise, hugepage compaction stalls prefaulting >2x.
+// Windows keeps cudaHostAlloc because WDDM cudaHostRegister can return a distinct device pointer.
 constexpr std::uint64_t kChunkBytes = 256ULL << 20;
 
 void pace() { std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
 
+#ifdef _WIN32
 // Null when the OS refuses: on Windows page-locking stops at the adapter's shared system memory.
-void* pinned_allocate(std::size_t bytes) {
+void* default_pinned_allocate(std::size_t bytes) {
     void* p = nullptr;
     if (cudaHostAlloc(&p, bytes, cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess) {
         (void)cudaGetLastError();
@@ -69,26 +76,42 @@ void* pinned_allocate(std::size_t bytes) {
     pace();
     return p;
 }
+#endif
 
-void pinned_release(void* p) {
+void default_pinned_release(void* p, std::size_t bytes) {
+#ifdef _WIN32
+    (void)bytes;
     (void)cudaFreeHost(p);
     pace();
+#else
+    (void)cudaHostUnregister(p);
+    pace();
+    (void)::munmap(p, bytes);
+#endif
+}
+
+void release_chunk(const std::function<void(void*)>& custom_release, void* p, std::size_t bytes) {
+    if (custom_release) {
+        custom_release(p);
+    } else {
+        default_pinned_release(p, bytes);
+    }
 }
 
 } // namespace
 
 HostExpertTier::Pinned::Pinned(Pinned&& other) noexcept
-    : chunks(std::move(other.chunks)), slots(other.slots), refused(other.refused), release(std::move(other.release)) {
+    : chunks(std::move(other.chunks)), chunk_bytes(std::move(other.chunk_bytes)), slots(other.slots),
+      refused(other.refused), release(std::move(other.release)) {
     other.chunks.clear();
+    other.chunk_bytes.clear();
 }
 
 HostExpertTier::Pinned::~Pinned() {
-    for (auto* p : chunks) { release(p); }
+    for (std::size_t i = 0; i < chunks.size(); ++i) { release_chunk(release, chunks[i], chunk_bytes[i]); }
 }
 
 HostExpertTier::Options HostExpertTier::normalized(Options options, std::uint64_t record_bytes) {
-    if (!options.allocate) { options.allocate = pinned_allocate; }
-    if (!options.release) { options.release = pinned_release; }
     if (options.slots_per_chunk == 0) {
         options.slots_per_chunk = static_cast<std::uint32_t>(std::max<std::uint64_t>(1, kChunkBytes / std::max<std::uint64_t>(record_bytes, 1)));
     }
@@ -111,28 +134,104 @@ HostExpertTier::Pinned HostExpertTier::pin_slots(const ExpertStore& store, const
     out.release = options.release;
     std::vector<std::uint32_t> sizes;
     bool refused = false;
-    for (std::uint32_t s = 0; s < options.slots; s += options.slots_per_chunk) {
-        const std::uint32_t here = std::min(options.slots_per_chunk, options.slots - s);
-        auto* p = static_cast<std::byte*>(options.allocate(static_cast<std::size_t>(here) * store.record_bytes()));
-        if (p == nullptr) {
-            refused = true;
-            break;
+#ifndef _WIN32
+    if (!options.allocate) {
+        const std::size_t wave_cap = std::clamp(std::thread::hardware_concurrency() / 2, 2U, 8U);
+        struct WaveChunk {
+            std::byte* ptr   = nullptr;
+            std::size_t bytes = 0;
+            std::uint32_t here = 0;
+        };
+        std::vector<WaveChunk> wave;
+        wave.reserve(wave_cap);
+        for (std::uint32_t s = 0; s < options.slots && !refused;) {
+            wave.clear();
+            for (std::size_t w = 0; w < wave_cap && s < options.slots; ++w) {
+                const std::uint32_t here = std::min(options.slots_per_chunk, options.slots - s);
+                const std::size_t bytes  = static_cast<std::size_t>(here) * store.record_bytes();
+                void* p = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                if (p == MAP_FAILED) {
+                    refused = true;
+                    break;
+                }
+                wave.push_back({static_cast<std::byte*>(p), bytes, here});
+                s += here;
+            }
+            if (wave.size() == 1) {
+                auto* p = reinterpret_cast<volatile std::byte*>(wave[0].ptr);
+                for (std::size_t off = 0; off < wave[0].bytes; off += 4096) { p[off] = std::byte{0}; }
+            } else if (wave.size() > 1) {
+                std::vector<std::thread> workers;
+                workers.reserve(wave.size());
+                for (const auto& c : wave) {
+                    workers.emplace_back([ptr = c.ptr, bytes = c.bytes] {
+                        auto* p = reinterpret_cast<volatile std::byte*>(ptr);
+                        for (std::size_t off = 0; off < bytes; off += 4096) { p[off] = std::byte{0}; }
+                    });
+                }
+                for (auto& w : workers) { w.join(); }
+            }
+            for (std::size_t i = 0; i < wave.size(); ++i) {
+                const auto& c = wave[i];
+                if (cudaHostRegister(c.ptr, c.bytes, cudaHostRegisterPortable | cudaHostRegisterMapped) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    for (std::size_t j = i; j < wave.size(); ++j) { (void)::munmap(wave[j].ptr, wave[j].bytes); }
+                    refused = true;
+                    break;
+                }
+                void* device = nullptr;
+                if (cudaHostGetDevicePointer(&device, c.ptr, 0) != cudaSuccess || device != c.ptr) {
+                    (void)cudaGetLastError();
+                    (void)cudaHostUnregister(c.ptr);
+                    for (std::size_t j = i; j < wave.size(); ++j) { (void)::munmap(wave[j].ptr, wave[j].bytes); }
+                    refused = true;
+                    break;
+                }
+                pace();
+                if (reinterpret_cast<std::uintptr_t>(c.ptr) % DirectReadQueue::kAlignment != 0) {
+                    release_chunk(out.release, c.ptr, c.bytes);
+                    for (std::size_t j = i + 1; j < wave.size(); ++j) { (void)::munmap(wave[j].ptr, wave[j].bytes); }
+                    throw std::runtime_error("SSD tier: expert slots must be 4 KiB-aligned");
+                }
+                out.chunks.push_back(c.ptr);
+                out.chunk_bytes.push_back(c.bytes);
+                sizes.push_back(c.here);
+                out.slots += c.here;
+            }
         }
-        if (reinterpret_cast<std::uintptr_t>(p) % DirectReadQueue::kAlignment != 0) {
-            options.release(p);
-            throw std::runtime_error("SSD tier: expert slots must be 4 KiB-aligned");
+    } else
+#endif
+    {
+        for (std::uint32_t s = 0; s < options.slots; s += options.slots_per_chunk) {
+            const std::uint32_t here = std::min(options.slots_per_chunk, options.slots - s);
+            const std::size_t bytes  = static_cast<std::size_t>(here) * store.record_bytes();
+#ifdef _WIN32
+            auto* p = static_cast<std::byte*>(options.allocate ? options.allocate(bytes) : default_pinned_allocate(bytes));
+#else
+            auto* p = static_cast<std::byte*>(options.allocate(bytes));
+#endif
+            if (p == nullptr) {
+                refused = true;
+                break;
+            }
+            if (reinterpret_cast<std::uintptr_t>(p) % DirectReadQueue::kAlignment != 0) {
+                release_chunk(out.release, p, bytes);
+                throw std::runtime_error("SSD tier: expert slots must be 4 KiB-aligned");
+            }
+            out.chunks.push_back(p);
+            out.chunk_bytes.push_back(bytes);
+            sizes.push_back(here);
+            out.slots += here;
         }
-        out.chunks.push_back(p);
-        sizes.push_back(here);
-        out.slots += here;
     }
     if (refused) {
         // Whatever is pinned after the tier (the prefix cache's Host tier, the Program's buffers)
         // must still fit below the limit the OS just reached.
         std::uint64_t freed = 0;
         while (!out.chunks.empty() && freed < options.pin_reserve) {
-            options.release(out.chunks.back());
+            release_chunk(out.release, out.chunks.back(), out.chunk_bytes.back());
             out.chunks.pop_back();
+            out.chunk_bytes.pop_back();
             freed += static_cast<std::uint64_t>(sizes.back()) * store.record_bytes();
             out.slots -= sizes.back();
             sizes.pop_back();

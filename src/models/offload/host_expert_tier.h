@@ -274,6 +274,7 @@ private:
     // destruction.
     struct Pinned {
         std::vector<std::byte*> chunks;
+        std::vector<std::size_t> chunk_bytes;
         std::uint32_t slots   = 0;
         std::uint32_t refused = 0; // slots the OS refused to pin
         std::function<void(void*)> release;
