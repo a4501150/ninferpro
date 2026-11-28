@@ -92,8 +92,8 @@ int q8_a16_conformance() {
         if (shape.n == 9216 && shape.k == 2048) {
             for (int t : {12, 13, 14}) calls.push_back({t});
         }
-        if ((shape.n == 324 || shape.n == 320) && shape.k == 10240 || (shape.n == 10240 && shape.k == 320) ||
-            (shape.n == 12800 && shape.k == 2560)) {
+        if (((shape.n == 324 || shape.n == 320) && shape.k == 10240) ||
+            (shape.n == 10240 && shape.k == 320) || (shape.n == 12800 && shape.k == 2560)) {
             // The column-invariant route (the MMA tiles at every T).
             for (int t : {1, 3, 8, 9, 64, 65, 97, 129, 1025}) {
                 calls.push_back({t, CallForm::Policy, infernix::ops::LinearPolicy::A16ColumnInvariant});

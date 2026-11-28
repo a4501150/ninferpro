@@ -491,7 +491,6 @@ Tensor Forward::mixer(std::uint32_t layer, const ForwardBatch& batch, const Tens
 }
 
 void Forward::layer_mixer(std::uint32_t layer, const ForwardBatch& batch, Tensor& residual, Tensor& xm, Tensor& inject) {
-    const cudaStream_t s = device_.stream;
     const auto& block    = parameters_.layers[layer];
     wait_layer(batch, layer);
     try {

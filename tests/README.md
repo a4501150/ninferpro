@@ -11,8 +11,9 @@ ownership contracts are defined in [Engine architecture](../docs/maintainer/engi
   materialization and Python-writer/C++-reader interoperability;
 - `convert/` — source interpretation, Qwen logical mapping, recipe overrides/sharing, optional
   components, resources, proposals and numerical conversion methods;
-- `models/qwen3_5/` — config/binding, frontend, state/context stores, workspace, MTP alignment and
-  opt-in real Engine integration;
+- `models/qwen3_5/`, `models/qwen4_exp/`, `models/glm5_next/` — per-family config/binding, frontend,
+  state/context stores, offload tier, prefix cache, workspace, speculative alignment and opt-in real
+  Engine integration;
 - `ops/` — semantic Op qualification with independent mathematical or state-transition oracles;
   Linear and fused Linear suites are separated by their supported weight/activation paths;
 - `runtime/` — scheduler fairness, cache resource policy, capacity and context-cost calculations;
@@ -23,8 +24,8 @@ ownership contracts are defined in [Engine architecture](../docs/maintainer/engi
   consumer.
 
 Tests are grouped by observable risk, not by mirroring every source file or class.
-`CMakeLists.txt` includes explicit registrations from `cmake/`, `artifact/`, `models/qwen3_5/`
-and `ops/`. Registration helpers live in `cmake/InfernixTests.cmake`; included manifests keep
+`CMakeLists.txt` includes explicit registrations from `cmake/`, `artifact/`, `models/qwen3_5/`,
+`models/qwen4_exp/`, `models/glm5_next/`, and `ops/`. Registration helpers live in `cmake/InfernixTests.cmake`; included manifests keep
 executables and CTest working directories under `build/tests/`.
 `ops/op_tester.h` and `ops/op_check.h` own only reusable device/guard and comparison mechanics.
 Concrete numerical criteria remain named by the semantic Op suite; there are no cross-Op tolerance
@@ -248,11 +249,11 @@ which replays the same prompt through the independent FP64 reference; run it aft
 (the reference needs the host RAM the engine held):
 
 ```bash
-INFERNIX_QWEN4_ARTIFACT=$HOME/models/infernix/Qwen3.8-Flash-Next-ModelOpt-NVFP4-Infernix.infernix \
+INFERNIX_QWEN4_ARTIFACT=<path/to/modelopt-nvfp4.infernix> \
 INFERNIX_QWEN4_NGRAM=$HOME/models/infernix/Qwen3.8-Flash-Next-BF16.ngram \
   ctest --test-dir build -R infernix_qwen4_exp_vision_oracle_real_test --output-on-failure
 .venv-convert/bin/python -m tools.flash_next.vision_oracle \
-  --model ~/models/Qwen3.8-Flash-Next-ModelOpt-NVFP4-bf16PLE \
+  --model <path/to/modelopt-checkpoint-with-bf16-ple> \
   --dump build/tests/vision_oracle_dump
 ```
 

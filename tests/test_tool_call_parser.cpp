@@ -227,7 +227,7 @@ int test_parameter_delimiters_in_values() {
 
     // A closer the grammar cannot continue from is text the value quotes: the call is kept whole,
     // whether the quote is followed by a sibling parameter or ends the call.
-    for (const std::string command :
+    for (const std::string& command :
          {std::string("echo '</parameter>'"), std::string("echo '</parameter>' && ls\n</param>")}) {
         for (const bool sibling : {false, true}) {
             const std::string text =
@@ -1287,7 +1287,7 @@ int test_duplicate_parameter_keeps_last_value() {
 int test_invalid_utf8_parameter_value() {
     const auto contract = contract_for("configure", Json{{"value", Json{{"type", "string"}}}});
     int failures        = 0;
-    for (const std::string value : {std::string("ab\xC3"), std::string("a\xFF" "b"),
+    for (const std::string& value : {std::string("ab\xC3"), std::string("a\xFF" "b"),
                                     std::string("\xE2\x82")}) {
         try {
             const auto parsed =

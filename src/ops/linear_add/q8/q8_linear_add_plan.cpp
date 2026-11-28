@@ -82,38 +82,6 @@ static_assert(routes_are_closed(kK4096Routes) && routes_are_closed(kK6144Routes)
                   routes_are_closed(kN5120Routes),
               "Q8 LinearAdd routes must be exact, contiguous, and closed");
 
-std::int32_t schedule_rows(Q8LinearAddScheduleId schedule) {
-    switch (schedule) {
-    case Q8LinearAddScheduleId::DecodeR16:
-    case Q8LinearAddScheduleId::MediumSplitK:
-        break;
-    case Q8LinearAddScheduleId::SimtR8C4:
-        return 8;
-    case Q8LinearAddScheduleId::MmaR32C64:
-    case Q8LinearAddScheduleId::MmaR32C80:
-    case Q8LinearAddScheduleId::MmaR32C96:
-    case Q8LinearAddScheduleId::MmaR32C128:
-        return 32;
-    case Q8LinearAddScheduleId::MmaR48C64:
-    case Q8LinearAddScheduleId::MmaR48C96:
-    case Q8LinearAddScheduleId::MmaR48C112:
-    case Q8LinearAddScheduleId::MmaR48C128:
-        return 48;
-    case Q8LinearAddScheduleId::MmaR64C96:
-    case Q8LinearAddScheduleId::MmaR64C112:
-    case Q8LinearAddScheduleId::MmaR64C128:
-        return 64;
-    case Q8LinearAddScheduleId::MmaR128C64:
-    case Q8LinearAddScheduleId::MmaR128C80:
-        return 128;
-    case Q8LinearAddScheduleId::SplitKMmaExactT:
-    case Q8LinearAddScheduleId::SplitKMmaCapacity:
-    case Q8LinearAddScheduleId::GroupedSplitK:
-        break;
-    }
-    throw std::logic_error("q8 linear_add: exact-T schedule has no row tile");
-}
-
 std::int32_t schedule_cols(Q8LinearAddScheduleId schedule);
 
 std::int32_t schedule_cols(Q8LinearAddScheduleId schedule) {

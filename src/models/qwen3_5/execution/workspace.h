@@ -217,7 +217,7 @@ struct DFlashContextRoots {
 
 template <class Allocator>
 DFlashContextRoots dflash_context(Allocator& allocator, const TextConfig& target,
-                                  const DraftConfig& config, std::int32_t tokens) {
+                                  const DraftConfig& /*config*/, std::int32_t tokens) {
     return {
         matrix(allocator, DType::BF16, dimension(target.hidden_size), tokens),
         matrix(allocator, DType::BF16, dimension(target.hidden_size), tokens),
@@ -231,7 +231,7 @@ struct DFlashContextLayerRoots {
 };
 
 template <class Allocator>
-DFlashContextLayerRoots dflash_context_layer(Allocator& allocator, const TextConfig& target,
+DFlashContextLayerRoots dflash_context_layer(Allocator& allocator, const TextConfig& /*target*/,
                                              const DraftConfig& config, std::int32_t tokens) {
     return {
         matrix(allocator, DType::BF16, dimension(config.attention.key_width()), tokens),

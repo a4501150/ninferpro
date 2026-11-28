@@ -768,7 +768,6 @@ void HybridPrefixCache::clear() noexcept {
         if (image.valid() && states_->valid(image)) { (void)states_->release(image); }
         image = {};
     }
-    index_.reset();
     try {
         index_.emplace(config_, *this);
     } catch (...) { std::terminate(); }

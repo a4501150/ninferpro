@@ -27,8 +27,7 @@ void check(bool ok, const std::string& message) {
 // The GPT-2 byte-to-unicode alphabet the ByteLevel pre-tokenizer and decoder use: visible
 // ASCII/latin bytes map to themselves, the rest to consecutive codepoints from 256.
 std::string byte_encoder_byte(unsigned char byte) {
-    const bool visible = (byte >= 33 && byte <= 126) || (byte >= 161 && byte <= 172) ||
-                         (byte >= 174 && byte <= 255);
+    const bool visible = (byte >= 33 && byte <= 126) || (byte >= 161 && byte <= 172) || (byte >= 174);
     if (visible && byte < 0x80) { return std::string(1, static_cast<char>(byte)); }
     // A visible high byte maps to its own codepoint; an invisible one to consecutive
     // codepoints from 256 upward, exactly as the ByteLevel alphabet defines them.
@@ -54,12 +53,6 @@ std::string byte_encoder_byte(unsigned char byte) {
         out.push_back(static_cast<char>(0x80 | (codepoint & 0x3F)));
     }
     return out;
-}
-
-std::vector<int> byte_vocab_ids() {
-    std::vector<int> ids(256);
-    for (int byte = 0; byte < 256; ++byte) { ids[byte] = byte; }
-    return ids;
 }
 
 struct Fixture {

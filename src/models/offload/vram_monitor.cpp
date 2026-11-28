@@ -32,7 +32,9 @@ VramMonitor::~VramMonitor() {
 void VramMonitor::run() {
     // The source reads device free memory through the runtime, which needs the device current.
     if (cudaSetDevice(device_) != cudaSuccess) { return; }
+#ifdef _WIN32
     void* budget_event = source_.change_event();
+#endif
     for (;;) {
 #ifdef _WIN32
         if (budget_event != nullptr) {

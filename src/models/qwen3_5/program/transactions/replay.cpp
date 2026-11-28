@@ -217,7 +217,6 @@ ReplayProgress ProgramImpl::advance_replay(SequenceHandle handle,
             if (!workspace_plan.vision || !request.base->vision_control_plan) {
                 throw std::logic_error("Vision replay has no prepared resource plan");
             }
-            request.replay.reset();
             request.replay.emplace();
             auto& replay  = *request.replay;
             replay.prompt = replay_prompt(*request.base, sequence);

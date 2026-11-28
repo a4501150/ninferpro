@@ -93,12 +93,6 @@ std::string reply(const infernix::GenerationResult& result) {
     return result.reasoning + (result.reasoning.empty() ? "" : " | ") + result.content;
 }
 
-std::string joined(const Tokens& tokens) {
-    std::string out;
-    for (const auto t : tokens) { out += (out.empty() ? "" : " ") + std::to_string(t); }
-    return out;
-}
-
 } // namespace
 
 int main() {

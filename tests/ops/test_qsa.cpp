@@ -145,9 +145,9 @@ std::uint16_t to_bf16(double v) {
 }
 
 double from_fp16(std::uint16_t bits) {
-    __half h;
-    std::memcpy(&h, &bits, sizeof(bits));
-    return static_cast<double>(__half2float(h));
+    __half_raw raw;
+    raw.x = bits;
+    return static_cast<double>(__half2float(__half(raw)));
 }
 
 std::uint16_t to_fp16(float v) {

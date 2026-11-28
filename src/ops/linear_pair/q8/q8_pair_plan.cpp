@@ -241,6 +241,8 @@ std::int32_t schedule_cols(Q8PairScheduleId schedule) {
         return 256;
     case Q8PairScheduleId::DualSplitKMmaExactT:
         throw std::logic_error("q8 pair exact-T schedule has runtime column tile");
+    default:
+        throw std::logic_error("q8 pair: unsupported schedule");
     }
     throw std::logic_error("q8 pair: unknown schedule");
 }

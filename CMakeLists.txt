@@ -98,6 +98,15 @@ endif()
 include(cmake/Dependencies.cmake)
 include(cmake/InfernixTargets.cmake)
 
+if(NOT MSVC)
+  # Apply warnings to project C++ sources only (after vendored third_party targets are declared,
+  # and keeping CUDA device compilation flags untouched).
+  add_compile_options(
+    $<$<COMPILE_LANGUAGE:CXX>:-Wall>
+    $<$<COMPILE_LANGUAGE:CXX>:-Wextra>
+    $<$<COMPILE_LANGUAGE:CXX>:-Wno-missing-field-initializers>)
+endif()
+
 # --- Subdirectories ----------------------------------------------------------
 add_subdirectory(src)
 if(INFERNIX_BUILD_APPS)

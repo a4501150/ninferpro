@@ -18,8 +18,7 @@
 // merged token count) and greedy.txt (the Engine's first greedy token ids). Compare with the FP64
 // reference (positions exact, greedy token 1 exact) through tools/flash_next/vision_oracle.py:
 //
-//   .venv-convert/bin/python tools/flash_next/vision_oracle.py \
-//       --model ~/.cache/.../snapshots/HASH --dump OUT_DIR
+//   .venv-convert/bin/python tools/flash_next/vision_oracle.py --model ~/.cache/.../snapshots/HASH --dump OUT_DIR
 //
 // The FP64 reference run needs the host RAM the engine holds; run it after the test exits.
 

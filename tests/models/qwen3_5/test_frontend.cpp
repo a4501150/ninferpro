@@ -2445,8 +2445,7 @@ int test_reasoning_close_requires_boundary(const Frontend& frontend) {
               "a close candidate at a round boundary was not held for its following byte");
 
     const auto quoted_tail = fixture_tokens("'; then hidden\n");
-    const auto tail_decision =
-        session.preview_model(quoted_tail, 64, infernix::FinishReason::OutputLimit);
+    (void)session.preview_model(quoted_tail, 64, infernix::FinishReason::OutputLimit);
     const auto tail_output = session.commit_preview();
     failures += check(channel_text(tail_output, infernix::OutputChannel::Reasoning) ==
                               "</think>'; then hidden\n" &&
@@ -2467,7 +2466,7 @@ int test_reasoning_close_requires_boundary(const Frontend& frontend) {
     std::vector<infernix::TokenId> close = {kFixtureThinkCloseToken};
     const auto answer                  = fixture_tokens("\n\nreal answer");
     close.insert(close.end(), answer.begin(), answer.end());
-    const auto close_decision = session.preview_model(close, 64, infernix::FinishReason::OutputLimit);
+    (void)session.preview_model(close, 64, infernix::FinishReason::OutputLimit);
     const auto close_output   = session.commit_preview();
     failures +=
         check(channel_text(close_output, infernix::OutputChannel::Reasoning).empty() &&

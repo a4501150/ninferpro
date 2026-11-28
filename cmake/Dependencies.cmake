@@ -38,10 +38,10 @@ endif()
 
 # Repository-pinned header dependencies. No configure-time downloads.
 add_library(infernix::json INTERFACE IMPORTED GLOBAL)
-target_include_directories(infernix::json INTERFACE
+target_include_directories(infernix::json SYSTEM INTERFACE
   ${PROJECT_SOURCE_DIR}/third_party)
 add_library(infernix::toml INTERFACE IMPORTED GLOBAL)
-target_include_directories(infernix::toml INTERFACE
+target_include_directories(infernix::toml SYSTEM INTERFACE
   ${PROJECT_SOURCE_DIR}/third_party/tomlplusplus)
 
 # Source base for the custom-template frontend; consumers will link it explicitly.
@@ -76,7 +76,7 @@ if(INFERNIX_BUILD_PRODUCT_SUPPORT)
     set(INFERNIX_CURL_TARGET PkgConfig::LIBCURL)
   endif()
   add_library(infernix::httplib INTERFACE IMPORTED GLOBAL)
-  target_include_directories(infernix::httplib INTERFACE
+  target_include_directories(infernix::httplib SYSTEM INTERFACE
     ${PROJECT_SOURCE_DIR}/third_party/cpp-httplib)
   add_subdirectory(third_party/spdlog)
 endif()

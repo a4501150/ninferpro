@@ -537,7 +537,6 @@ void ProgramImpl::prefix_publish(Lane& lane, std::uint32_t frontier) {
     if (!prefix_ || !lane.prefix.reuse) { return; }
     // Only blocks prefill computed are published: decode's KV differs (route by width).
     frontier = std::min(frontier, lane.prompt_tokens);
-    pc::PrefixCacheIndex& cache = prefix_->index();
     const std::uint32_t blocks  = frontier / kBlock;
     while (lane.prefix.path.size() < blocks) {
         const auto b = static_cast<std::uint32_t>(lane.prefix.path.size());
@@ -697,7 +696,7 @@ void ProgramImpl::prefix_prompt_end_capture(Lane& lane, std::uint32_t index) {
 
 // Finish or a consistent abort: the remaining blocks and write-through. No endpoint: this family
 // publishes only prefill-computed state.
-void ProgramImpl::prefix_finish(Lane& lane, std::uint32_t index) {
+void ProgramImpl::prefix_finish(Lane& lane, std::uint32_t /*index*/) {
     if (!prefix_ || !lane.prefix.reuse) { return; }
     prefix_publish(lane, lane.state_tokens);
     prefix_->write_blocks(lane.prefix.path, device_.stream);

@@ -818,7 +818,7 @@ std::uint32_t ExpertPlacementRuntime::finish_tier_fill() {
 
 bool ExpertPlacementRuntime::request_placement(const ExpertPlacementRequest& request, std::string* error) {
     std::unique_lock<std::mutex> lock(placement_mutex_);
-    if (!residency_ || residency_->frames() == 0 && request.frame_target == 0) {
+    if (!residency_ || (residency_->frames() == 0 && request.frame_target == 0)) {
         if (error != nullptr) { *error = "this engine runs without the expert cache"; }
         return false;
     }

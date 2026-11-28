@@ -57,7 +57,7 @@ void choice_masks() {
         std::vector<std::uint32_t> words(session->mask_words());
         require(session->masks({}, words) == 0, "choice reached a dead end");
         for (unsigned token = 0; token < words.size() * 32; ++token) {
-            bool expected = token == eos && language.contains(prefix);
+            bool expected = token == static_cast<unsigned>(eos) && language.contains(prefix);
             if (token < vocabulary.size() && !vocabulary[token].empty()) {
                 const auto next = prefix + vocabulary[token];
                 expected        = std::any_of(language.begin(), language.end(),

@@ -164,18 +164,6 @@ bool is_param_open_at(std::string_view text, std::size_t pos, std::size_t& tag_e
     return false;
 }
 
-bool is_param_close_at(std::string_view text, std::size_t pos, std::size_t& tag_len) {
-    if (starts_with_at(text, pos, "</parameter>")) {
-        tag_len = 12;
-        return true;
-    }
-    if (starts_with_at(text, pos, "</param>")) {
-        tag_len = 8;
-        return true;
-    }
-    return false;
-}
-
 static constexpr std::string_view kToolMarkers[] = {
     "<tool_call>",
     "<function_calls>",

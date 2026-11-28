@@ -139,18 +139,6 @@ Diff diff_f32(const float* a, const float* b, std::size_t count) {
     return out;
 }
 
-Diff diff_i32(const std::int32_t* a, const std::int32_t* b, std::size_t count) {
-    Diff out;
-    for (std::size_t i = 0; i < count; ++i) {
-        if (a[i] == b[i]) { continue; }
-        if (out.equal) { out.where = "element " + std::to_string(i); }
-        out.equal = false;
-        ++out.differing;
-        out.max_abs = std::max(out.max_abs, std::abs(double(a[i]) - double(b[i])));
-    }
-    return out;
-}
-
 void record(const std::string& op, const std::string& detail, const Diff& d) {
     std::printf("%-46s %-30s %s differing=%zu max_abs=%.3e max_ulp=%.0f%s\n", op.c_str(), detail.c_str(),
                 d.equal ? "byte-equal" : "DIFFERS  ", d.differing, d.max_abs, d.max_ulp,
@@ -559,7 +547,6 @@ void section_gdn_conv_decomposition() {
     const auto compare_planes = [&](const std::array<std::vector<std::uint16_t>, 3>& got,
                                     const std::array<std::vector<std::uint16_t>, 3>& ref,
                                     const std::string& detail) {
-        const std::int32_t rows[3] = {kRows0, kRows1, kRows2};
         for (int p = 0; p < 3; ++p) {
             record("causal_conv1d_silu_split", detail + " plane " + std::to_string(p),
                    diff_bf16(got[p].data(), ref[p].data(), got[p].size()));

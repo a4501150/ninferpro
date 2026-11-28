@@ -194,9 +194,9 @@ int main() {
                           mtp_ngram.speculative.ngram_draft_tokens == 15,
                       "MTP and ngram widths were not kept separate");
     for (const std::string backend : {"mtp", "dflash", "dflash2"}) {
-        const int neural_limit = backend == "mtp" ? 7 : 15;
-        for (int neural = 1; neural <= neural_limit; ++neural) {
-            for (int lookup = 1; lookup <= 63; ++lookup) {
+        const std::uint32_t neural_limit = backend == "mtp" ? 7U : 15U;
+        for (std::uint32_t neural = 1; neural <= neural_limit; ++neural) {
+            for (std::uint32_t lookup = 1; lookup <= 63U; ++lookup) {
                 const auto options =
                     parse({"infernix-serve", "model.ninfer", "--spec", backend, "--draft-tokens",
                            std::to_string(neural), "--ngram-draft-tokens", std::to_string(lookup)});

@@ -117,6 +117,8 @@ TestCacheLayout test_cache_layout(KvCacheStorage storage) {
     case KvCacheStorage::Fp8KeyNvfp4Value:
         return {{DType::FP8_E4M3FN, kHeadDim, DType::FP16, kFp8QuantGroups},
                 {DType::U8, kNvfp4CodeBytes, DType::U8, kNvfp4QuantGroups}};
+    default:
+        break;
     }
     throw std::invalid_argument("unsupported test KV storage");
 }
@@ -229,6 +231,7 @@ std::size_t kv_input_index(const Geometry& geometry, std::int32_t head, std::int
 
 std::size_t cache_index(const Geometry& geometry, std::int32_t padded_context, std::int32_t head,
                         std::int32_t position, std::int32_t d) {
+    (void)geometry;
     return static_cast<std::size_t>(d) +
            static_cast<std::size_t>(kHeadDim) *
                (static_cast<std::size_t>(position) +
@@ -238,6 +241,7 @@ std::size_t cache_index(const Geometry& geometry, std::int32_t padded_context, s
 std::size_t logical_plane_index(std::int32_t leading_extent, const Geometry& geometry,
                                 std::int32_t padded_context, std::int32_t head,
                                 std::int32_t position, std::int32_t leading) {
+    (void)geometry;
     return static_cast<std::size_t>(leading) +
            static_cast<std::size_t>(leading_extent) *
                (static_cast<std::size_t>(position) +
@@ -469,8 +473,6 @@ float f16_bits_to_f32(std::uint16_t bits) {
     }
     return negative ? -magnitude : magnitude;
 }
-
-float round_to_f16(float value) { return f16_bits_to_f32(f32_to_f16_bits(value)); }
 
 std::vector<std::uint16_t> to_f16_bits(const std::vector<float>& values) {
     std::vector<std::uint16_t> bits(values.size());
@@ -1837,6 +1839,8 @@ const char* cache_name(KvCacheStorage storage) {
         return "nvfp4-g16";
     case KvCacheStorage::Fp8KeyNvfp4Value:
         return "k8v4";
+    default:
+        break;
     }
     return "unknown";
 }

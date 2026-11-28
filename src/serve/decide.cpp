@@ -476,6 +476,8 @@ RequestJson decide_answer(const DecideQuestion& question, std::span<const float>
         answer["confidence"]    = std::clamp(1.0 - std::sqrt(variance) / half_range, 0.0, 1.0);
         break;
     }
+    default:
+        throw std::logic_error("decide_answer requires a discrete-option question kind");
     }
     answer["answer_mass"] = decide_answer_mass(logprobs);
     return answer;

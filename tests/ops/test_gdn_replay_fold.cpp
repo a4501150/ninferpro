@@ -58,10 +58,6 @@ void* offset_pointer(void* pointer, std::size_t bytes) {
     return static_cast<void*>(static_cast<std::byte*>(pointer) + bytes);
 }
 
-const void* offset_pointer(const void* pointer, std::size_t bytes) {
-    return static_cast<const void*>(static_cast<const std::byte*>(pointer) + bytes);
-}
-
 struct FoldProfile {
     std::int32_t layers;
     std::int32_t value_heads;

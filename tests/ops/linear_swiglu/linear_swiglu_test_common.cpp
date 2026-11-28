@@ -397,7 +397,7 @@ int run_profile(std::string_view label, const Profile& profile,
         case ActivationCompute::A8Residual: return ops::LinearPolicy::AllowA8Residual;
         case ActivationCompute::A8: return ops::LinearPolicy::AllowA8;
         case ActivationCompute::A16ColumnInvariant: return ops::LinearPolicy::A16ColumnInvariant;
-        case ActivationCompute::A16: break;
+        default: break;
         }
         return ops::LinearPolicy::A16Only;
     }();

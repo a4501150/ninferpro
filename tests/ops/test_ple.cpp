@@ -35,13 +35,6 @@ namespace {
 
 int g_failures = 0;
 
-void expect(bool ok, const std::string& what) {
-    if (!ok) {
-        std::fprintf(stderr, "FAIL: %s\n", what.c_str());
-        ++g_failures;
-    }
-}
-
 // FP8 E4M3FN: 1 sign, 4 exponent (bias 7), 3 mantissa bits; exponent 0 is subnormal; S.1111.111 is
 // NaN (no infinities).
 double decode_e4m3(std::uint8_t code) {

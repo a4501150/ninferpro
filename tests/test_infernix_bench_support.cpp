@@ -208,7 +208,7 @@ int test_cli_contract() {
         failures += expect(gated.speculative.draft_min_p && *gated.speculative.draft_min_p == std::stof(p),
                            "--spec-min-p keeps its probability");
     }
-    for (const auto arguments : std::vector<std::vector<std::string>>{
+    for (const auto& arguments : std::vector<std::vector<std::string>>{
              {"--spec", "mtp", "--draft-tokens", "3", "--spec-min-p", "-0.1"},
              {"--spec", "mtp", "--draft-tokens", "3", "--spec-min-p", "1.5"},
              {"--spec", "mtp", "--draft-tokens", "3", "--spec-min-p", "half"},
@@ -227,7 +227,7 @@ int test_cli_contract() {
     failures += expect(parse_for_test({"infernix_bench", "--weights", "model.ninfer", "--ngram-draft-tokens", "15"})
                                .speculative.ngram_draft_tokens == 15,
                        "ngram drafts without a neural drafter parse");
-    for (const auto arguments : std::vector<std::vector<std::string>>{
+    for (const auto& arguments : std::vector<std::vector<std::string>>{
              {"--spec", "mtp", "--ngram-draft-tokens", "64"},
              {"--spec", "mtp", "--ngram-draft-tokens", "-1"},
              {"--spec", "mtp", "--ngram-draft-tokens", "1.5"},

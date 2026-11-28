@@ -122,7 +122,7 @@ void contracts(infernix::text::GrammarCompiler& compiler) {
     check(!accepts(compiler, schema, R"({"description":"first","second":{"description":"first"}})"),
           "literal data was aliased in schema cache");
     auto length = Constraint::json_schema(R"({"type":"string","minLength":1,"maxLength":1})");
-    for (const std::string value :
+    for (const std::string& value :
          std::vector<std::string>{"你", "😀", "\n", "\t", std::string(1, '\0'), "\"", "\\"})
         check(accepts(compiler, length, Json(value).dump()),
               "JSON character length/encoding mismatch");

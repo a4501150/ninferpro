@@ -566,8 +566,8 @@ int test_response_output_history_round_trip() {
 
     Json input = Json::array(
         {Json{{"type", "message"}, {"role", "user"}, {"content", "Inspect both files"}}});
-    for (const Json& item : built.output_items) { input.push_back(item); }
-    for (const Json& item : built.output_items) {
+    for (const auto& item : built.output_items) { input.push_back(Json(item)); }
+    for (const auto& item : built.output_items) {
         if (item.at("type") == "function_call") {
             input.push_back(Json{{"type", "function_call_output"},
                                  {"call_id", item.at("call_id")},
@@ -1085,7 +1085,7 @@ int test_explicit_rejections() {
                       }) == "unknown_parameter",
                       "unknown request parameter is rejected");
 
-    for (const Json invalid : {Json("trace"), Json::array(), Json(7)}) {
+    for (const Json& invalid : {Json("trace"), Json::array(), Json(7)}) {
         value                    = base;
         value["client_metadata"] = invalid;
         failures += check(api_code([&] {

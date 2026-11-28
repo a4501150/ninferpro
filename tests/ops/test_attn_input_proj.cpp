@@ -266,10 +266,9 @@ int verify_direct_output_sampled(std::string_view label, const GuardedBf16Tensor
 }
 
 int run_bf16_target_case(DeviceWeight& parent, std::int32_t tokens, bool replay = false) {
-    constexpr std::int32_t kHidden     = 5120;
-    constexpr std::int32_t kQRows      = 6144;
-    constexpr std::int32_t kKvRows     = 1024;
-    constexpr std::int32_t kParentRows = 14336;
+    constexpr std::int32_t kHidden = 5120;
+    constexpr std::int32_t kQRows  = 6144;
+    constexpr std::int32_t kKvRows = 1024;
     std::vector<float> activation      = make_bf16_activation(kHidden, tokens, 317U + tokens);
     std::vector<std::uint16_t> activation_bits = bf16_bits(activation);
     DeviceBuffer device_activation             = to_device(activation_bits);

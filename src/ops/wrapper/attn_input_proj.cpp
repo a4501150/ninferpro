@@ -206,11 +206,7 @@ std::size_t attn_input_proj_workspace_capacity_bytes(QType parent_qtype, std::in
         (void)detail::q8_attn_input_resolve_plan(
             {input_rows, 4096, 512, parent_rows, input_rows, max_tokens});
         return 0;
-    case QType::Q4_G64_FP16:
-    case QType::Q5_G64_FP16:
-    case QType::Q6_G64_FP16:
-    case QType::FP32:
-    case QType::INT32:
+    default:
         break;
     }
     throw std::invalid_argument("attn_input_proj workspace: unsupported parent qtype");

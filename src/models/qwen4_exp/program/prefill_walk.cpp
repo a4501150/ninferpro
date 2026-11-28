@@ -55,7 +55,7 @@ std::size_t ProgramImpl::walk_bytes(std::uint32_t tokens, std::size_t chunks) co
 // with the area when the held one has none for the span (another lane's chunk-major calls lent
 // it). Another prefilling lane waits while the span runs (context_blocks), so two long prompts
 // walk span by span instead of both re-streaming every expert per call.
-std::size_t ProgramImpl::walk_span_end(const Lane& lane, std::uint32_t index) {
+std::size_t ProgramImpl::walk_span_end(const Lane& lane, std::uint32_t /*index*/) {
     const std::size_t first = lane.next_call;
     if (!expert_stream_ || residency_->frames() == 0 || walk_.active) { return first; }
     std::size_t end     = first;

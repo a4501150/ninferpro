@@ -165,10 +165,9 @@ MatchResult PrefixCacheIndex::match(std::span<const TokenId> tokens,
     }
     MatchResult result;
     if (prompt_tokens < 2) { return result; }
-    const std::uint32_t max_frontier = prompt_tokens - 1U;
     // A block-aligned prompt's own end anchors on its last full block's node: walking only
-    // max_frontier's blocks never reaches it, and its prompt-end snapshot is never considered.
-    const std::uint32_t max_blocks   = prompt_tokens / kBlockTokens;
+    // (prompt_tokens - 1)'s blocks never reaches it, and its prompt-end snapshot is never considered.
+    const std::uint32_t max_blocks = prompt_tokens / kBlockTokens;
 
     std::vector<std::uint32_t> host_only;
     std::vector<std::uint32_t> disk_only;

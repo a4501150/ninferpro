@@ -1106,7 +1106,7 @@ int test_constrained_decoding() {
 // Every remainder class of the Base64 codec, plus multi-byte UTF-8 and control bytes.
 int test_hidden_reasoning_signature() {
     int failures = 0;
-    for (const std::string reasoning :
+    for (const std::string& reasoning :
          {std::string(), std::string("a"), std::string("ab"), std::string("abc"),
           std::string("abcd"),
           std::string("na\xC3\xAFve \xE2\x80\x94 \xE6\x80\x9D\xE8\x80\x83\n\t\"quoted\"") +
