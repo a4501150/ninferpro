@@ -119,7 +119,7 @@ engine for maximum single-GPU performance. It implements
 use the same architecture, binding and execution path. It also implements `Qwen4ExpForCausalLM`
 (Qwen3.8-Flash-Next, model family `qwen4_exp`), whose routed experts are offloaded to host memory or
 the SSD, and GLM-5.3-Flash (model family `glm5_next`, status in its design document's §1)
-on the same offload tier. The implementation targets `sm_120a`. Infernix tunes on an RTX 5090 (32 GB, Windows); this
+on the same offload tier. The implementation targets `sm_120a`. Upstream Infernix tuned on an RTX 5090 (32 GB, Windows); this
 repository runs and tunes on one RTX PRO 6000 Blackwell (96 GB, PCIe Gen5 x16) under Linux, where every
 expert fits in VRAM and placement decides how much to give back to other programs. Changes must keep
 the smaller-card path working even though it is not measured here.
@@ -169,7 +169,7 @@ Keep these ownership boundaries visible when selecting a design:
   headers, never `extern __device__` or cross-TU device calls). Default target is `120a-real`
   (cubin-only, no redundant `compute_120a` PTX).
 
-Qwen3.8-Flash-Next is the model served today, and the structure must stay easy to extend to other
+GLM-5.3-Flash (default) and Qwen3.8-Flash-Next are the models served today, and the structure must stay easy to extend to other
 models at zero runtime cost. A new model family gets its own directory under `src/models/<family>/`,
 started by copying the closest existing family and then specialized: its own mathematics, binding,
 Program, kernels and tuning. Duplicated code between families is acceptable and preferred over

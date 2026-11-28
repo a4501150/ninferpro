@@ -61,8 +61,9 @@ benches bypass that guard. A device synchronize that happens to follow the copy 
 ## Build
 
 `CMakeLists.txt` includes explicit registrations from `ops/`, `inference/`, `decode_quality/`,
-`context_cost/` and `models/qwen3_5/`. All executables remain under `build/bench/`; the Op registration helper
-lives in `cmake/InfernixBenchmarks.cmake`.
+`context_cost/`, `models/qwen3_5/`, `models/qwen4_exp/`, and `models/glm5_next/` (plus the live
+serving benchmarks under `t3/`). All executables remain under `build/bench/`; the Op registration
+helper lives in `cmake/InfernixBenchmarks.cmake`.
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DINFERNIX_BUILD_BENCHMARKS=ON

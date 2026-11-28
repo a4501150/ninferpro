@@ -1,15 +1,16 @@
 # ninferpro
 
-A C++/CUDA inference engine for Qwen3.8-Flash-Next on one large Blackwell GPU, with control over
-where each routed expert lives: VRAM, RAM or SSD. It is derived from
+A C++/CUDA inference engine for GLM-5.3-Flash and Qwen3.8-Flash-Next on one large Blackwell GPU,
+with control over where each routed expert lives: VRAM, RAM or SSD. It is derived from
 [Infernix](https://github.com/Wallawalla47/Infernix), which grew out of
 [NInfer](https://github.com/Neroued/ninfer); see [Credits](#credits).
 
-It runs on one RTX PRO 6000 Blackwell (96 GB, SM120, PCIe Gen5 x16) under Linux. On this card the
-whole model fits in VRAM, and the engine can give part of that memory back to other programs (a game,
-another model) at runtime, without a restart.
+It runs on one RTX PRO 6000 Blackwell (96 GB, SM120, PCIe Gen5 x16) under Linux. On this card
+expert placement controls how much VRAM and RAM stay reserved for the engine versus given back to
+other programs (a game, another model) at runtime, without a restart.
 
-The binaries keep their Infernix names (`infernix-serve`, `infernix`, `infernix-perplexity`).
+The binaries keep their Infernix names (`infernix-serve`, `infernix-monitor`, `infernix`,
+`infernix-perplexity`).
 
 ## What it adds to Infernix
 
@@ -86,27 +87,40 @@ cmake --build build -j8 --target infernix-serve   # just the server
 cmake --build build -j8                           # everything, tests and benchmarks included
 ```
 
-One `build/` directory holds the server, the tests (`build/tests/`) and the benchmarks; the `dev`
-preset is the optimized `release` build plus those targets. The server is
-`build/apps/infernix-serve`. A parallel nvcc build can need a lot of host memory; cap it on smaller
-machines.
+One `build/` directory holds the server, manager, tests (`build/tests/`), and benchmarks; the `dev`
+preset is the optimized `release` build plus those targets, using shared internal libraries under
+`build/lib/` on Linux (`INFERNIX_SHARED_LIBS=AUTO`, while `release` stays static), non-RDC CUDA
+compilation, and cubin-only `sm_120a` output (`CMAKE_CUDA_ARCHITECTURES=120a-real`). The server is
+`build/apps/infernix-serve` and the manager is `build/apps/infernix-monitor`. A parallel nvcc build
+can need a lot of host memory; cap it on smaller machines.
 
 ## Models
 
 Convert Hugging Face checkpoints with the Python 3.11 converter (see
-[weight conversion](docs/weight-conversion.md) and the
-[Flash-Next guide](docs/qwen3_8-flash-next.md)). The artifacts used above:
+[weight conversion](docs/weight-conversion.md), the [Flash-Next guide](docs/qwen3_8-flash-next.md),
+and the [GLM-5.3-Flash design](docs/maintainer/glm5_3-flash-design.md)):
 
 ```bash
-python -m tools.convert --model <orcarouter checkpoint> \
+# GLM-5.3-Flash NVFP4 (default profile) + DFlash2 drafter
+python -m tools.convert --model <orcarouter GLM-5.3-Flash NVFP4 checkpoint> \
+  --recipe glm5_3_flash_nvfp4_orcarouter --components text,vision --device cpu \
+  --name GLM-5.3-Flash-Uncensored-NVFP4-Infernix \
+  --out GLM-5.3-Flash-Uncensored-NVFP4-Infernix.infernix
+python -m tools.convert --model <orcarouter GLM-5.3-Flash NVFP4 checkpoint> \
+  --source dflash2=<GLM-5.3-Flash DFlash2 checkpoint> \
+  --components dflash2 --recipe glm5_3_flash_dflash2 --device cpu \
+  --name GLM-5.3-Flash-DFlash2-Infernix --out GLM-5.3-Flash-DFlash2-Infernix.infernix
+
+# Qwen3.8-Flash-Next NVFP4 (recipe C) + BF16 n-gram volume + DFlash2 drafter
+python -m tools.convert --model <orcarouter Qwen3.8-Flash-Next NVFP4 checkpoint> \
   --recipe qwen3_8_flash_next_nvfp4_orcarouter --components text,vision,mtp --proposal \
   --device cpu --name Qwen3.8-Flash-Next-Uncensored-NVFP4-Infernix \
   --resource chat_template.jinja=tools/chat_templates/qwen3_8.jinja \
   --out Qwen3.8-Flash-Next-Uncensored-NVFP4-Infernix.infernix \
   --ngram-out Qwen3.8-Flash-Next-Uncensored-NVFP4-Infernix.ngram
-python -m tools.flash_next.ngram_bf16 --model <orcarouter checkpoint> \
+python -m tools.flash_next.ngram_bf16 --model <orcarouter Qwen3.8-Flash-Next NVFP4 checkpoint> \
   --out Qwen3.8-Flash-Next-BF16.ngram
-python -m tools.convert --model <orcarouter checkpoint> \
+python -m tools.convert --model <orcarouter Qwen3.8-Flash-Next NVFP4 checkpoint> \
   --source dflash2=<incoai/Qwen3.8-Flash-Next-DFlash2 checkpoint> \
   --components dflash2 --recipe qwen3_8_flash_next_dflash2 --device cpu \
   --name Qwen3.8-Flash-Next-DFlash2-Infernix --out Qwen3.8-Flash-Next-DFlash2-Infernix.infernix
