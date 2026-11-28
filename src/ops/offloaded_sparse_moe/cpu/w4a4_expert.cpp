@@ -447,8 +447,9 @@ void swiglu_bf16_n(CpuIsa isa, const std::uint16_t* g, const std::uint16_t* u, i
 // element: the ordered compares blend the same clamps the scalar ternaries evaluate, and a NaN
 // operand fails every compare and stays itself.
 #if defined(INFERNIX_MOE_X86)
-INFERNIX_TARGET("avx2")
+namespace {
 
+INFERNIX_TARGET("avx2,fma")
 int swiglu_clamped_avx2(const std::uint16_t* g, const std::uint16_t* u, int n, std::uint16_t* h,
                         float limit) {
     const __m256 lim = _mm256_set1_ps(limit), neg = _mm256_set1_ps(-limit);
@@ -467,6 +468,8 @@ int swiglu_clamped_avx2(const std::uint16_t* g, const std::uint16_t* u, int n, s
     }
     return i;
 }
+
+} // namespace
 #endif
 
 void swiglu_bf16_clamped_n(CpuIsa isa, const std::uint16_t* g, const std::uint16_t* u, int n,
