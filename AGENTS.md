@@ -13,13 +13,12 @@ commit from Infernix commit `accbd1e3` ([Wallawalla47/Infernix](https://github.c
 - `main` is the only long-lived branch and the one production builds from. Feature work goes on
   short `feat/*` or `fix/*` branches (worktrees under `~/src/ninferpro-wt/` when parallel). Before
   it lands, squash the branch into one commit per independent change (usually one): the subject
-  says what changed, the body lists what it includes and names any upstream commit it ports. It
-  then lands on `main` by fast-forward and is pushed to `origin`. A small self-contained change
-  may be committed on `main` directly. Never rewrite `main` once pushed; a commit hash a doc or
-  comment cites must stay reachable.
-- There is no shared history with Infernix. To take an upstream change, diff it against `accbd1e3`
-  (or the upstream commit last ported, recorded in the commit message) and port it as its own
-  commit. A port recorded before 2026-11-02 cites a pre-rewrite hash; find its commit by subject. Drop a local change when upstream ships an equivalent.
+  says what changed and the body lists what it includes. It then lands on `main` by fast-forward
+  and is pushed to `origin`. A small self-contained change may be committed on `main` directly.
+  Never rewrite `main` once pushed; a commit hash a doc or comment cites must stay reachable.
+- ninferpro is now a standalone project and no longer syncs with upstream Infernix. Keep `LICENSE`
+  and `NOTICE` provenance intact, and optimize or simplify architecture and build policies directly
+  for this repository.
 - What this repository adds to Infernix:
   - three-tier expert placement for Qwen3.8-Flash-Next: every routed expert lives in exactly one of
     VRAM, RAM or SSD (`--experts vram=N%,ram=M%[,ssd=K%]` or counts; `--expert-placement FILE`),
@@ -165,6 +164,10 @@ Keep these ownership boundaries visible when selecting a design:
   speculative backend (`mtp_*` is an Op family name). Model code uses an Op's public contract,
   never `ops/kernel/`, `ops/launcher/` or `ops/common/` (a family's `shapes/` files instantiate the
   linear launch templates); tests and benchmarks never include `ops/kernel/` or `ops/launcher/`.
+- CUDA separable compilation (RDC) is banned (`CUDA_SEPARABLE_COMPILATION OFF` everywhere). Every
+  `.cu` translation unit must be self-contained (share device helpers and small tables in `.cuh`
+  headers, never `extern __device__` or cross-TU device calls). Default target is `120a-real`
+  (cubin-only, no redundant `compute_120a` PTX).
 
 Qwen3.8-Flash-Next is the model served today, and the structure must stay easy to extend to other
 models at zero runtime cost. A new model family gets its own directory under `src/models/<family>/`,

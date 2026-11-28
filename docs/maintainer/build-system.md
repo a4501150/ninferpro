@@ -1,7 +1,9 @@
 # Build system
 
 ninferpro builds from its source tree with CMake 3.28+ and C++/CUDA 20.
-The supported architecture is `sm_120a`; CUDA 13.4 is the validated development toolkit.
+The supported architecture is `sm_120a` (`CMAKE_CUDA_ARCHITECTURES=120a-real` by default for
+cubin-only fatbins; pass `120a` explicitly if embedded PTX is needed); CUDA 13.4 is the validated
+development toolkit.
 Product commands and prerequisites are in the
 [README](../../README.md#build); test and measurement workflows live in
 [tests](../../tests/README.md) and [benchmarks](../../bench/README.md).
@@ -72,7 +74,7 @@ package export or configure-time dependency download.
 `cmake/Dependencies.cmake` discovers system CUDA, Threads, FFmpeg and conditional curl, and
 exposes the repository-pinned JSON/HTTP headers and conditional spdlog library. External include
 requirements follow their consuming targets. `cmake/InfernixTargets.cmake` provides private
-project includes and the two CUDA archive policies.
+project includes and the non-RDC CUDA archive policy.
 
 `src/CMakeLists.txt` explicitly enters the component directories. Each component's
 `CMakeLists.txt` owns its targets, dependency visibility and compile properties:
@@ -83,7 +85,7 @@ project includes and the two CUDA archive policies.
 | `artifact/` | `infernix_artifact` |
 | `text/` | `infernix_text`, including bundled utf8proc C source |
 | `media/` | `infernix_media_decode` |
-| `ops/` | `infernix_ops`, `infernix_nvfp4_non_rdc` |
+| `ops/` | `infernix_ops` |
 | `models/` | `infernix_model_loading`, `infernix_model_runtime`, `infernix_offload` |
 | `runtime/` | `infernix_runtime_support`, `infernix_engine` and its `infernix::engine` alias |
 | `product/` | media acquisition, prompt input and logging libraries |
@@ -107,8 +109,8 @@ with `CMAKE_CURRENT_LIST_DIR`; `include()` does not change `CMAKE_CURRENT_SOURCE
   launch templates, the general fallback and the dispatch. The tuned shape instantiations are
   family-owned: each family's one `shapes/sources.cmake` manifest lists every dtype's shape
   filenames and `<dtype>_shapes.cpp` extern tables — the `shapes/<dtype>/` directories hold only
-  the translation units — and compiles them into `infernix_ops` (the templates and RDC
-  live there); the format's dispatch declares the family tables and scans them.
+  the translation units — and compiles them into `infernix_ops` (the launch templates live there);
+  the format's dispatch declares the family tables and scans them.
 - Models separate loading, instance, options, execution and Program source lists per family while
   retaining the distinct immutable-loading and mutable-runtime targets; the shared Qwen frontend
   (`qwen_common`) joins those same two targets, and the shared expert-offload tier (`offload/`)
@@ -127,20 +129,23 @@ dispatch remain in C++; CMake only selects translation units.
 
 ## CUDA compilation boundaries
 
-`infernix_core` and `infernix_ops` enable separable compilation (RDC) and resolve device symbols in
-their library build (whether static archive or shared object). Keep this device-link boundary
-explicit.
+CUDA separable compilation (RDC) is banned across the repository: `infernix_cuda_archive` sets
+`CUDA_SEPARABLE_COMPILATION OFF` and `CUDA_RESOLVE_DEVICE_SYMBOLS OFF` on both `infernix_core` and
+`infernix_ops`, and both retain `-lineinfo`.
 
-`infernix_nvfp4_non_rdc` always remains a private static archive with separable compilation and
-device-symbol resolution disabled. It contains
-the warp-specialized Linear, LinearSwiGLU and causal-attention NVFP4 sources that depend on
-`setmaxnreg` register transfer. Their owning family manifests register these sources into the
-non-RDC target; host launchers connect them to the normal Ops. All three CUDA library targets
-retain `-lineinfo`.
+- Every `.cu` translation unit must be self-contained: share device helpers via
+  `__device__ __forceinline__` and small read-only tables via TU-local `static __device__`
+  definitions in `.cuh` headers (never `extern __device__` or cross-TU device calls).
+- Keeping RDC disabled eliminates the single-threaded `nvcc -dlink` bottleneck and `__nv_relfatbin`
+  bloat, allows `ptxas` full whole-kernel register allocation, and preserves `setmaxnreg` register
+  transfers for warp-specialized SM120a kernels directly inside `infernix_ops`.
+- Default `CMAKE_CUDA_ARCHITECTURES=120a-real` emits `sm_120a` cubins without redundant
+  `compute_120a` PTX (architecture-specific `120a` PTX cannot forward-JIT to another SM); pass
+  `-DCMAKE_CUDA_ARCHITECTURES=120a` when embedded PTX is needed for inspection.
 
-Source-list maintenance must preserve language, architecture, RDC mode, device-link ownership
-and numerical compiler options. Splitting a manifest does not reduce kernel instantiation work
-or justify combining shape translation units or enabling unity builds.
+Source-list maintenance must preserve language, architecture, non-RDC compilation and numerical
+compiler options. Splitting a manifest does not reduce kernel instantiation work or justify
+combining shape translation units or enabling unity builds.
 
 ## Consumers and verification
 

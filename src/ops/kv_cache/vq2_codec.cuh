@@ -41,10 +41,12 @@ inline constexpr std::int8_t kKVCacheVq2Codebook[kKVCacheVq2Patterns * 8] = {
 #include "ops/kv_cache/vq2_codebook.inc"
 };
 
-// Device copy of kKVCacheVq2Codebook (defined once in vq2_codebook.cu); kernels stage it into
-// shared memory. Only relocatable device code (the Op library) can reference it.
-#ifdef __CUDACC_RDC__
-extern __device__ std::int8_t g_kv_cache_vq2_codebook[kKVCacheVq2Patterns * 8];
+// Device copy of kKVCacheVq2Codebook in global memory; kernels stage it into shared memory via
+// 16-byte loads / cp.async. Keeping it TU-local avoids CUDA separable compilation (RDC).
+#ifdef __CUDACC__
+static __device__ __align__(16) std::int8_t g_kv_cache_vq2_codebook[kKVCacheVq2Patterns * 8] = {
+#include "ops/kv_cache/vq2_codebook.inc"
+};
 #endif
 
 // Spreads four mask bits to four bytes of 0x00/0xff.

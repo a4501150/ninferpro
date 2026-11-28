@@ -756,6 +756,42 @@ bool tiled_rows_route(QType format, int columns) {
     return columns > kMmaMaxColumns || (columns == 1 && (format == QType::GGML_Q6_K || format == QType::GGML_IQ4_XS));
 }
 
+// Dispatches rows_kernel across the four warp-split lane counts for either linear or tiled addressing.
+template <QType F, bool OutF32, bool Tiled>
+void launch_rows_lanes(int lanes, dim3 grid, RowsGroup g, int row_bytes, int slices, const Columns& in, int columns,
+                       cudaStream_t stream) {
+    const auto launch = [&]<int LN>() {
+        if (columns > kColumns && columns <= 2 * kColumns) {
+            CUDA_CHECK(pdl::launch_consumer({grid, dim3(kThreads), 0, stream},
+                                            rows_kernel<F, OutF32, LN, 2 * kColumns, Tiled>, g, row_bytes, slices,
+                                            in.encoded, in.emax, columns));
+        } else {
+            CUDA_CHECK(pdl::launch_consumer({grid, dim3(kThreads), 0, stream},
+                                            rows_kernel<F, OutF32, LN, kColumns, Tiled>, g, row_bytes, slices,
+                                            in.encoded, in.emax, columns));
+        }
+    };
+    switch (lanes) {
+    case 4:  launch.template operator()<4>();  return;
+    case 8:  launch.template operator()<8>();  return;
+    case 16: launch.template operator()<16>(); return;
+    case 32: launch.template operator()<32>(); return;
+    default: throw std::logic_error("ggml_linear: lanes");
+    }
+}
+
+// Dispatches an ordered pair (f0 < f1) among the four mixed-launch formats.
+template <typename Fn>
+bool dispatch_ggml_pair(QType f0, QType f1, Fn&& fn) {
+    if (f0 == QType::GGML_Q4_K && f1 == QType::GGML_Q5_K)   { fn.template operator()<QType::GGML_Q4_K, QType::GGML_Q5_K>();   return true; }
+    if (f0 == QType::GGML_Q4_K && f1 == QType::GGML_Q6_K)   { fn.template operator()<QType::GGML_Q4_K, QType::GGML_Q6_K>();   return true; }
+    if (f0 == QType::GGML_Q4_K && f1 == QType::GGML_IQ4_XS) { fn.template operator()<QType::GGML_Q4_K, QType::GGML_IQ4_XS>(); return true; }
+    if (f0 == QType::GGML_Q5_K && f1 == QType::GGML_Q6_K)   { fn.template operator()<QType::GGML_Q5_K, QType::GGML_Q6_K>();   return true; }
+    if (f0 == QType::GGML_Q5_K && f1 == QType::GGML_IQ4_XS) { fn.template operator()<QType::GGML_Q5_K, QType::GGML_IQ4_XS>(); return true; }
+    if (f0 == QType::GGML_Q6_K && f1 == QType::GGML_IQ4_XS) { fn.template operator()<QType::GGML_Q6_K, QType::GGML_IQ4_XS>(); return true; }
+    return false;
+}
+
 // rows_kernel over a tiled group (launch_narrow_format's rows route, Tiled addressing).
 template <QType F, bool OutF32>
 void launch_rows_tiled(RowsGroup g, int k, const Columns& in, int columns, cudaStream_t stream) {
@@ -765,27 +801,7 @@ void launch_rows_tiled(RowsGroup g, int k, const Columns& in, int columns, cudaS
     const int per_cta   = kWarps * (32 / lanes);
     g.first[0]          = 0;
     for (int i = 0; i < g.count; ++i) { g.first[i + 1] = g.first[i] + (g.rows[i] + per_cta - 1) / per_cta; }
-    const dim3 grid(g.first[g.count]);
-#define INFERNIX_GGML_TILED_LANES(LN)                                                                                  \
-    case LN:                                                                                                           \
-        if (columns > kColumns && columns <= 2 * kColumns) {                                                           \
-            CUDA_CHECK(pdl::launch_consumer({grid, dim3(kThreads), 0, stream},                                         \
-                                            rows_kernel<F, OutF32, LN, 2 * kColumns, true>, g, row_bytes, slices,       \
-                                            in.encoded, in.emax, columns));                                             \
-        } else {                                                                                                       \
-            CUDA_CHECK(pdl::launch_consumer({grid, dim3(kThreads), 0, stream}, rows_kernel<F, OutF32, LN, kColumns, true>, \
-                                            g, row_bytes, slices, in.encoded, in.emax, columns));                       \
-        }                                                                                                              \
-        break;
-    switch (lanes) {
-        INFERNIX_GGML_TILED_LANES(4)
-        INFERNIX_GGML_TILED_LANES(8)
-        INFERNIX_GGML_TILED_LANES(16)
-        INFERNIX_GGML_TILED_LANES(32)
-    default:
-        throw std::logic_error("ggml_linear: lanes");
-    }
-#undef INFERNIX_GGML_TILED_LANES
+    launch_rows_lanes<F, OutF32, true>(lanes, dim3(g.first[g.count]), g, row_bytes, slices, in, columns, stream);
     check_launch("rows tiled");
 }
 
@@ -829,19 +845,7 @@ void launch_tiled_mixed_pair(const RowsGroup& g, int k, const Columns& in, int c
 }
 
 bool launch_tiled_mixed(QType f0, QType f1, const RowsGroup& g, int k, const Columns& in, int columns, cudaStream_t stream) {
-#define INFERNIX_GGML_TILED_PAIR(A, B)                                                                                 \
-    if (f0 == QType::A && f1 == QType::B) {                                                                            \
-        launch_tiled_mixed_pair<QType::A, QType::B>(g, k, in, columns, stream);                                        \
-        return true;                                                                                                   \
-    }
-    INFERNIX_GGML_TILED_PAIR(GGML_Q4_K, GGML_Q5_K)
-    INFERNIX_GGML_TILED_PAIR(GGML_Q4_K, GGML_Q6_K)
-    INFERNIX_GGML_TILED_PAIR(GGML_Q4_K, GGML_IQ4_XS)
-    INFERNIX_GGML_TILED_PAIR(GGML_Q5_K, GGML_Q6_K)
-    INFERNIX_GGML_TILED_PAIR(GGML_Q5_K, GGML_IQ4_XS)
-    INFERNIX_GGML_TILED_PAIR(GGML_Q6_K, GGML_IQ4_XS)
-#undef INFERNIX_GGML_TILED_PAIR
-    return false;
+    return dispatch_ggml_pair(f0, f1, [&]<QType A, QType B>() { launch_tiled_mixed_pair<A, B>(g, k, in, columns, stream); });
 }
 
 
@@ -865,26 +869,7 @@ void launch_narrow_format(RowsGroup g, int k, const Columns& in, int columns, cu
     }
     // Up to kColumns columns in one pass; 5-8 (an MTP verification round) in one pass of eight, so
     // the weights are read once.
-#define INFERNIX_GGML_LANES(LN)                                                                                        \
-    case LN:                                                                                                           \
-        if (columns > kColumns && columns <= 2 * kColumns) {                                                           \
-            CUDA_CHECK(pdl::launch_consumer({grid, dim3(kThreads), 0, stream},                                         \
-                                            rows_kernel<F, OutF32, LN, 2 * kColumns>, g, row_bytes, slices,             \
-                                            in.encoded, in.emax, columns));                                      \
-        } else {                                                                                                       \
-            CUDA_CHECK(pdl::launch_consumer({grid, dim3(kThreads), 0, stream}, rows_kernel<F, OutF32, LN, kColumns>,    \
-                                            g, row_bytes, slices, in.encoded, in.emax, columns));                \
-        }                                                                                                              \
-        break;
-    switch (lanes) {
-        INFERNIX_GGML_LANES(4)
-        INFERNIX_GGML_LANES(8)
-        INFERNIX_GGML_LANES(16)
-        INFERNIX_GGML_LANES(32)
-    default:
-        throw std::logic_error("ggml_linear: lanes");
-    }
-#undef INFERNIX_GGML_LANES
+    launch_rows_lanes<F, OutF32, false>(lanes, grid, g, row_bytes, slices, in, columns, stream);
     check_launch("rows");
 }
 
@@ -905,95 +890,72 @@ void launch_mixed_pair(RowsGroup g, int k, const Columns& in, int columns, cudaS
 }
 
 bool launch_mixed(QType f0, QType f1, const RowsGroup& g, int k, const Columns& in, int columns, cudaStream_t stream) {
-#define INFERNIX_GGML_PAIR(A, B)                                                                                       \
-    if (f0 == QType::A && f1 == QType::B) {                                                                            \
-        launch_mixed_pair<QType::A, QType::B>(g, k, in, columns, stream);                                              \
-        return true;                                                                                                   \
-    }
-    INFERNIX_GGML_PAIR(GGML_Q4_K, GGML_Q5_K)
-    INFERNIX_GGML_PAIR(GGML_Q4_K, GGML_Q6_K)
-    INFERNIX_GGML_PAIR(GGML_Q4_K, GGML_IQ4_XS)
-    INFERNIX_GGML_PAIR(GGML_Q5_K, GGML_Q6_K)
-    INFERNIX_GGML_PAIR(GGML_Q5_K, GGML_IQ4_XS)
-    INFERNIX_GGML_PAIR(GGML_Q6_K, GGML_IQ4_XS)
-#undef INFERNIX_GGML_PAIR
-    return false;
+    return dispatch_ggml_pair(f0, f1, [&]<QType A, QType B>() { launch_mixed_pair<A, B>(g, k, in, columns, stream); });
 }
 
-#define INFERNIX_GGML_FORMATS(X)                                                                                       \
-    X(QType::GGML_Q2_0)                                                                                                \
-    X(QType::GGML_Q4_K)                                                                                                \
-    X(QType::GGML_Q5_K)                                                                                                \
-    X(QType::GGML_Q6_K)                                                                                                \
-    X(QType::GGML_IQ2_S)                                                                                               \
-    X(QType::GGML_IQ3_XXS)                                                                                             \
-    X(QType::GGML_IQ3_S)                                                                                               \
-    X(QType::GGML_IQ4_XS)                                                                                              \
-    X(QType::GGML_IQ4_NL)
+template <typename Fn>
+void dispatch_ggml_format(QType format, Fn&& fn) {
+    switch (format) {
+    case QType::GGML_Q2_0:    fn.template operator()<QType::GGML_Q2_0>();    return;
+    case QType::GGML_Q4_K:    fn.template operator()<QType::GGML_Q4_K>();    return;
+    case QType::GGML_Q5_K:    fn.template operator()<QType::GGML_Q5_K>();    return;
+    case QType::GGML_Q6_K:    fn.template operator()<QType::GGML_Q6_K>();    return;
+    case QType::GGML_IQ2_S:   fn.template operator()<QType::GGML_IQ2_S>();   return;
+    case QType::GGML_IQ3_XXS: fn.template operator()<QType::GGML_IQ3_XXS>(); return;
+    case QType::GGML_IQ3_S:   fn.template operator()<QType::GGML_IQ3_S>();   return;
+    case QType::GGML_IQ4_XS:  fn.template operator()<QType::GGML_IQ4_XS>();  return;
+    case QType::GGML_IQ4_NL:  fn.template operator()<QType::GGML_IQ4_NL>();  return;
+    default:
+        throw std::invalid_argument("ggml_linear: segment format is not a ggml block format");
+    }
+}
 
 template <bool OutF32>
 void launch_tiles(const GgmlSegment& s, int k, const Columns& in, int columns, void* out, int n,
                   const std::uint8_t* plane, cudaStream_t stream) {
-#define INFERNIX_GGML_TILES(Q)                                                                                         \
-    case Q:                                                                                                            \
-        if (s.layout == GgmlLayout::Tiles16) {                                                                         \
-            if constexpr (kTiledFormat<Q>) {                                                                           \
-                launch_tile_format<Q, OutF32, true>(s, k, in, columns, out, n, plane, stream);                         \
-                break;                                                                                                 \
-            }                                                                                                          \
-            throw std::logic_error("ggml_linear: a tiled segment's format has no tiled kernels");                      \
-        }                                                                                                              \
-        launch_tile_format<Q, OutF32, false>(s, k, in, columns, out, n, plane, stream);                                \
-        break;
-    switch (s.format) {
-        INFERNIX_GGML_FORMATS(INFERNIX_GGML_TILES)
-    default:
-        throw std::invalid_argument("ggml_linear: segment format is not a ggml block format");
-    }
-#undef INFERNIX_GGML_TILES
+    dispatch_ggml_format(s.format, [&]<QType Q>() {
+        if (s.layout == GgmlLayout::Tiles16) {
+            if constexpr (kTiledFormat<Q>) {
+                launch_tile_format<Q, OutF32, true>(s, k, in, columns, out, n, plane, stream);
+                return;
+            }
+            throw std::logic_error("ggml_linear: a tiled segment's format has no tiled kernels");
+        }
+        launch_tile_format<Q, OutF32, false>(s, k, in, columns, out, n, plane, stream);
+    });
 }
 
 template <bool OutF32>
 void launch_narrow(QType format, GgmlLayout layout, const RowsGroup& g, int k, const Columns& in, int columns,
                    cudaStream_t stream) {
-#define INFERNIX_GGML_NARROW(Q)                                                                                        \
-    case Q:                                                                                                            \
-        if (layout == GgmlLayout::Tiles16) {                                                                           \
-            launch_tiled_format<Q, OutF32>(g, k, in, columns, stream);                                                 \
-        } else {                                                                                                       \
-            launch_narrow_format<Q, OutF32>(g, k, in, columns, stream);                                                \
-        }                                                                                                              \
-        break;
-    switch (format) {
-        INFERNIX_GGML_FORMATS(INFERNIX_GGML_NARROW)
-    default:
-        throw std::invalid_argument("ggml_linear: segment format is not a ggml block format");
-    }
-#undef INFERNIX_GGML_NARROW
+    dispatch_ggml_format(format, [&]<QType Q>() {
+        if (layout == GgmlLayout::Tiles16) {
+            launch_tiled_format<Q, OutF32>(g, k, in, columns, stream);
+        } else {
+            launch_narrow_format<Q, OutF32>(g, k, in, columns, stream);
+        }
+    });
+}
+
+template <QType Q, bool Tiled>
+void launch_plane_format(const GgmlSegment& s, int row_bytes, dim3 grid, std::uint8_t* plane, cudaStream_t stream) {
+    plane_kernel<Q, Tiled><<<grid, ggml::tile::kThreads, 0, stream>>>(s.data, s.rows, row_bytes, plane);
 }
 
 void decode_plane(const GgmlSegment& s, int k, std::uint8_t* plane, cudaStream_t stream) {
     const int slices = k / 32;
     const dim3 grid((s.rows + ggml::tile::kTileRows - 1) / ggml::tile::kTileRows, slices / ggml::tile::kStageSlices);
-#define INFERNIX_GGML_PLANE(Q)                                                                                         \
-    case Q: {                                                                                                          \
-        const int row_bytes = static_cast<int>(k / ggml_block_elems(Q) * ggml_block_bytes(Q));                         \
-        if (s.layout == GgmlLayout::Tiles16) {                                                                         \
-            if constexpr (kTiledFormat<Q>) {                                                                           \
-                plane_kernel<Q, true><<<grid, ggml::tile::kThreads, 0, stream>>>(s.data, s.rows, row_bytes, plane);   \
-                break;                                                                                                 \
-            }                                                                                                          \
-            throw std::logic_error("ggml_linear: a tiled segment's format has no tiled kernels");                      \
-        }                                                                                                              \
-        plane_kernel<Q, false><<<grid, ggml::tile::kThreads, 0, stream>>>(s.data, s.rows, row_bytes, plane);          \
-        break;                                                                                                         \
-    }
-    switch (s.format) {
-        INFERNIX_GGML_FORMATS(INFERNIX_GGML_PLANE)
-    default:
-        throw std::invalid_argument("ggml_linear: segment format is not a ggml block format");
-    }
-#undef INFERNIX_GGML_PLANE
+    dispatch_ggml_format(s.format, [&]<QType Q>() {
+        const int row_bytes = static_cast<int>(k / ggml_block_elems(Q) * ggml_block_bytes(Q));
+        if (s.layout == GgmlLayout::Tiles16) {
+            if constexpr (kTiledFormat<Q>) {
+                launch_plane_format<Q, true>(s, row_bytes, grid, plane, stream);
+                return;
+            }
+            throw std::logic_error("ggml_linear: a tiled segment's format has no tiled kernels");
+        }
+        launch_plane_format<Q, false>(s, row_bytes, grid, plane, stream);
+    });
     check_launch("plane");
 }
 
@@ -1046,18 +1008,10 @@ void launch_bf16_scaling(const GgmlSegment& s, const Bf16Input& in, int columns,
 template <bool OutF32>
 void launch_bf16(const GgmlSegment& s, const Bf16Input& in, int columns, void* out, int n, const std::uint8_t* plane,
                  cudaStream_t stream) {
-#define INFERNIX_GGML_BF16(Q)                                                                                          \
-    case Q:                                                                                                            \
-        launch_bf16_scaling<ggml::bf16::kScaling<Q>, OutF32>(s, in, columns, out, n, plane, stream);                   \
-        break;
-    switch (s.format) {
-        INFERNIX_GGML_FORMATS(INFERNIX_GGML_BF16)
-    default:
-        throw std::invalid_argument("ggml_linear: segment format is not a ggml block format");
-    }
-#undef INFERNIX_GGML_BF16
+    dispatch_ggml_format(s.format, [&]<QType Q>() {
+        launch_bf16_scaling<ggml::bf16::kScaling<Q>, OutF32>(s, in, columns, out, n, plane, stream);
+    });
 }
-#undef INFERNIX_GGML_FORMATS
 
 // Bytes of a decoded plane of `rows` rows of K = 32 slices.
 std::size_t plane_bytes(int rows, int slices) {

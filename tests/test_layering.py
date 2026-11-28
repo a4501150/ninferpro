@@ -184,3 +184,27 @@ def test_converter_families_are_independent():
             if other is not None and other != family:
                 bad.append(f"tools/convert/{stem}.py imports {name}")
     assert not bad, "a converter family imports another family:\n" + "\n".join(bad)
+
+
+def test_cuda_rdc_is_banned():
+    cmake_files = [ROOT / "CMakeLists.txt",
+                   *(p for d in ("cmake", "src", "apps", "tests", "bench", "tools")
+                     for p in (ROOT / d).rglob("*")
+                     if p.name == "CMakeLists.txt" or p.suffix == ".cmake")]
+    rdc_cmake = re.compile(
+        r"CUDA_SEPARABLE_COMPILATION\s+(?:ON|TRUE|1)\b|(?:-rdc|--relocatable-device-code)=true\b",
+        re.IGNORECASE,
+    )
+    bad = []
+    for p in sorted(set(cmake_files)):
+        for lineno, line in enumerate(p.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+            code = line.split("#", 1)[0]
+            if rdc_cmake.search(code):
+                bad.append(f"{rel(p)}:{lineno}: {code.strip()}")
+    extern_device = re.compile(r"\bextern\s+__device__\b")
+    for p in sources("src", "include"):
+        code = strip_cpp(p.read_text(encoding="utf-8", errors="replace"))
+        for lineno, line in enumerate(code.splitlines(), 1):
+            if extern_device.search(line):
+                bad.append(f"{rel(p)}:{lineno}: {line.strip()}")
+    assert not bad, "CUDA separable compilation (RDC) is banned:\n" + "\n".join(bad)

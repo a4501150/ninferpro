@@ -5,15 +5,7 @@ infernix_cuda_archive(infernix_ops)
 if(INFERNIX_USE_SHARED_LIBS)
   set_target_properties(infernix_ops PROPERTIES JOB_POOL_LINK infernix_heavy_link)
 endif()
-target_link_libraries(infernix_ops PUBLIC infernix_core PRIVATE infernix_nvfp4_non_rdc)
-
-# Warp-specialized SM120 NVFP4 kernels use setmaxnreg to transfer registers from
-# producer to consumer warpgroups. RDC makes ptxas discard that contract. These
-# self-contained kernels therefore use a non-RDC archive and host launchers.
-add_library(infernix_nvfp4_non_rdc STATIC)
-infernix_internal_includes(infernix_nvfp4_non_rdc)
-infernix_cuda_non_rdc_archive(infernix_nvfp4_non_rdc)
-target_link_libraries(infernix_nvfp4_non_rdc PRIVATE infernix_core infernix_cuda_runtime CUDA::cuda_driver)
+target_link_libraries(infernix_ops PUBLIC infernix_core)
 
 include(basic_sources.cmake)
 include("${CMAKE_CURRENT_LIST_DIR}/attn_input_proj/sources.cmake")

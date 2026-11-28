@@ -16,9 +16,9 @@ target_include_directories(infernix_model_runtime PRIVATE
 target_include_directories(infernix_model_runtime SYSTEM PRIVATE
   ${PROJECT_SOURCE_DIR}/third_party/xgrammar/3rdparty/picojson)
 
-# The families' tuned linear shapes compile into infernix_ops (the launch templates and RDC
-# live there); each family owns and lists its own shape files, and shapes.cpp registers every
-# family's tables with the linear dispatch.
+# The families' tuned linear shapes compile into infernix_ops (the launch templates live there);
+# each family owns and lists its own shape files, and shapes.cpp registers every family's tables
+# with the linear dispatch.
 include(qwen3_5/shapes/sources.cmake)
 include(qwen4_exp/shapes/sources.cmake)
 target_sources(infernix_ops PRIVATE "${CMAKE_CURRENT_LIST_DIR}/shapes.cpp")

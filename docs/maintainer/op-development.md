@@ -379,10 +379,11 @@ Enforce the boundary in code and build ownership:
 
 The owning family registers its implementation in `src/ops/<family>/sources.cmake`; Linear
 delegates to one explicit manifest per numeric format. A family manifest includes its wrappers
-even when they live in the horizontal `wrapper/` directory. Ordinary sources contribute to
-`infernix_ops`; the three NVFP4 sources requiring non-RDC compilation contribute to
-`infernix_nvfp4_non_rdc` from their owning manifests. Shape files retain their `.cpp` or `.cu`
-language and separate translation units. See [Build system](build-system.md) for the target policy.
+even when they live in the horizontal `wrapper/` directory. All Op sources compile into
+`infernix_ops` with CUDA separable compilation (RDC) disabled; every `.cu` translation unit must be
+self-contained (share device helpers and small read-only tables via `.cuh` headers, never cross-TU
+`extern __device__` symbols). Shape files retain their `.cpp` or `.cu` language and separate
+translation units. See [Build system](build-system.md) for the target policy.
 
 ## 6. Qualification
 
