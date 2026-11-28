@@ -10,6 +10,12 @@
 
 namespace infernix::ops::detail {
 
+// Columns of one ParallelQueries CTA, and the most window splits of a row: the sink and recent
+// tiles of one CTA's columns (at most 64 + 768 + 16 keys, 28 tiles of 32) spread over that many
+// CTAs.
+inline constexpr int kVqParallelTile    = 16;
+inline constexpr int kVqMaxWindowSplits = 8;
+
 // Read view of a vector-quantized cache (Vq2, Q4KeyVq2Value) with its exact recent-key window.
 // Window planes are indexed by sequence state slot (window_slots[b], or 0 for a single view).
 struct VqKvCacheView {

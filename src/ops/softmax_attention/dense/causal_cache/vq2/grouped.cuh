@@ -77,12 +77,6 @@ inline constexpr std::uint32_t vq_kv_grouped_smem_bytes() {
            Br * QKNt * 4;
 }
 
-// Columns of one ParallelQueries CTA, and the most window splits of a row: the sink and recent
-// tiles of one CTA's columns (at most 64 + 768 + 16 keys, 28 tiles of 32) spread over that many
-// CTAs.
-inline constexpr int kVqParallelTile   = 16;
-inline constexpr int kVqMaxWindowSplits = 8;
-
 // Warps of a grouped CTA of TokenTile columns.
 template <int TokenTile>
 inline constexpr int kVqGroupedWarps = TokenTile > 8 ? 16 : 8;
