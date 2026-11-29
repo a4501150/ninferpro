@@ -55,36 +55,40 @@ using GgmlDefault = moe::Nvfp4Geometry<moe::kHidden, moe::kIntermediate>;
 template <QType F>
 inline constexpr bool kGgmlSums = ggml::fast::kMin<F> || ggml::fast::kMinHalf<F>;
 
-// One CTA per column. With kSums, x_sums[t][H / 16] receives the X sums of every 16 elements.
-// With kCoalesced (narrow 4096-wide K-quant calls), limbs and sums are written in block-coalesced
-// order so 16 block lanes read two contiguous cache lines instead of sixteen.
-template <class G, bool kSums, bool kCoalesced = false>
-__global__ void __launch_bounds__(kThreads)
-    ggml_encode_x_kernel(const bf16* __restrict__ x, std::uint8_t* __restrict__ x_limbs, std::int32_t* __restrict__ x_emax,
-                         std::int32_t* __restrict__ x_sums) {
+template <class G, bool kSums, bool kCoalesced = false, bool kFused = false>
+__device__ __forceinline__ void ggml_encode_x_body(int t, const bf16* __restrict__ x,
+                                                   std::uint8_t* __restrict__ x_limbs,
+                                                   std::int32_t* __restrict__ x_emax,
+                                                   std::int32_t* __restrict__ x_sums,
+                                                   unsigned (&warp_key)[kWarps], int& column_emax) {
     using D = GgmlDims<G>;
     static_assert(!kSums || (D::kHidden / 4) % kThreads == 0, "every warp encodes whole 16-element runs");
     static_assert(!kCoalesced || D::kXSlices == 128, "coalesced layout assumes 16 256-element blocks");
-    __shared__ unsigned warp_key[kWarps];
-    __shared__ int column_emax;
-    const int t = blockIdx.x;
+    const auto barrier = [] {
+        if constexpr (kFused) {
+            asm volatile("bar.sync 1, %0;" ::"n"(kThreads) : "memory");
+        } else {
+            __syncthreads();
+        }
+    };
+    const int tid = static_cast<int>(threadIdx.x);
     const auto* v = reinterpret_cast<const std::uint16_t*>(x) + static_cast<std::size_t>(t) * D::kHidden;
     unsigned key = 0;
-    for (int j = threadIdx.x; j < D::kHidden; j += blockDim.x) { key = max(key, static_cast<unsigned>(v[j] & 0x7FFFU)); }
+    for (int j = tid; j < D::kHidden; j += kThreads) { key = max(key, static_cast<unsigned>(v[j] & 0x7FFFU)); }
     key = __reduce_max_sync(0xFFFFFFFFU, key);
-    if (threadIdx.x % 32 == 0) { warp_key[threadIdx.x / 32] = key; }
-    __syncthreads();
-    if (threadIdx.x == 0) {
+    if (tid % 32 == 0) { warp_key[tid / 32] = key; }
+    barrier();
+    if (tid == 0) {
         unsigned m = 0;
         for (int w = 0; w < kWarps; ++w) { m = max(m, warp_key[w]); }
         column_emax = m >= 0x7F80U ? canon::kA16NonFinite : max(static_cast<int>(m >> 7), 1);
         x_emax[t]   = column_emax;
     }
-    __syncthreads();
+    barrier();
     const int e = column_emax;
     auto* column = reinterpret_cast<std::int32_t*>(x_limbs + static_cast<std::size_t>(t) * D::kXRowBytes);
     const auto value = [&](int j) { return e == canon::kA16NonFinite ? 0 : canon::a16_value(v[j], e); };
-    for (int g = threadIdx.x; g < D::kHidden / 4; g += blockDim.x) {
+    for (int g = tid; g < D::kHidden / 4; g += kThreads) {
         int sum;
         if constexpr (kCoalesced) {
             sum = ggml::fast::store_group_coalesced(column, g, value(4 * g), value(4 * g + 1), value(4 * g + 2),
@@ -109,6 +113,19 @@ __global__ void __launch_bounds__(kThreads)
             }
         }
     }
+}
+
+// One CTA per column. With kSums, x_sums[t][H / 16] receives the X sums of every 16 elements.
+// With kCoalesced (narrow 4096-wide K-quant calls), limbs and sums are written in block-coalesced
+// order so 16 block lanes read two contiguous cache lines instead of sixteen.
+template <class G, bool kSums, bool kCoalesced = false>
+__global__ void __launch_bounds__(kThreads)
+    ggml_encode_x_kernel(const bf16* __restrict__ x, std::uint8_t* __restrict__ x_limbs, std::int32_t* __restrict__ x_emax,
+                         std::int32_t* __restrict__ x_sums) {
+    __shared__ unsigned warp_key[kWarps];
+    __shared__ int column_emax;
+    ggml_encode_x_body<G, kSums, kCoalesced, false>(static_cast<int>(blockIdx.x), x, x_limbs, x_emax, x_sums, warp_key,
+                                                    column_emax);
 }
 
 __device__ __forceinline__ void ggml_shfl_add(ggml::I128& r, int offset) {

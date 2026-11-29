@@ -2,6 +2,7 @@
 
 #include "core/weight.h"
 #include "core/tensor.h"
+#include "ops/linear/common/row_parts.h"
 #include <cuda_runtime.h>
 
 namespace infernix::ops::detail {
@@ -28,7 +29,10 @@ void launch_q8_a16_mma_r64x32_t64_k128_a1(const Tensor&, const Weight&, Tensor&,
 void launch_q8_a16_mma_r64_t8_k128(const Tensor&, const Weight&, Tensor&, cudaStream_t);
 
 void launch_q8_a16_simt_r4_t4_w2_g16_s2(const Tensor&, const Weight&, Tensor&, cudaStream_t);
+void launch_q8_a16_sliced_r16_t8_w8_s1(const Tensor&, const Weight&, Tensor&, cudaStream_t);
+void launch_q8_a16_sliced_r16_t8_w8_s1_rows(const Tensor&, const Weight&, const LinearBf16RowParts&, cudaStream_t);
 void launch_q8_a16_sliced_r16_t16_w8_s2(const Tensor&, const Weight&, Tensor&, cudaStream_t);
+void launch_q8_a16_sliced_r16_t16_w8_s2_rows(const Tensor&, const Weight&, const LinearBf16RowParts&, cudaStream_t);
 void launch_q8_a16_sliced_r16_t16_w4_s2(const Tensor&, const Weight&, Tensor&, cudaStream_t);
 void launch_q8_a16_sliced_r16_t32_w4_s2(const Tensor&, const Weight&, Tensor&, cudaStream_t);
 } // namespace infernix::ops::detail

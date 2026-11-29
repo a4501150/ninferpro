@@ -64,8 +64,22 @@ bool q8_column_invariant_supported(std::int32_t n, std::int32_t k) noexcept {
 }
 
 void q8_dispatch(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
-                  LinearRoutes routes, cudaStream_t stream) {
+                 LinearRoutes routes, cudaStream_t stream) {
     select_q8_launch(w.n, w.k, x.ne[1], policy, routes)(x, w, out, stream);
+}
+
+bool q8_dispatch_rows(const Tensor& x, const Weight& w, const LinearBf16RowParts& targets,
+                      LinearPolicy policy, LinearRoutes routes, cudaStream_t stream) {
+    const Q8Launch fn = select_q8_launch(w.n, w.k, x.ne[1], policy, routes);
+    if (fn == launch_q8_a16_sliced_r16_t8_w8_s1) {
+        launch_q8_a16_sliced_r16_t8_w8_s1_rows(x, w, targets, stream);
+        return true;
+    }
+    if (fn == launch_q8_a16_sliced_r16_t16_w8_s2) {
+        launch_q8_a16_sliced_r16_t16_w8_s2_rows(x, w, targets, stream);
+        return true;
+    }
+    return false;
 }
 
 } // namespace infernix::ops::detail

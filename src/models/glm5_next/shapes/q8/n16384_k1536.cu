@@ -18,7 +18,7 @@ void sliced(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t str
 // 2 % tolerance to T = 128 and 5 % beyond; T <= 8 from one column-invariant class):
 // T = 1 16.4 us (91% of the DRAM floor), T = 1024 230 us, T = 4096 899 us.
 Q8Launch select_q8_n16384_k1536(std::int32_t tokens) {
-    if (tokens <= 8) return sliced<Q8A16SlicedKMmaSchedule<8, 8, 1, 1, Q8ScaleAccess::Shared, Cache::ca, Cache::cg, Q8ActivationStage::PaddedZero>>;
+    if (tokens <= 8) return launch_q8_a16_sliced_r16_t8_w8_s1;
     if (tokens <= 16) return sliced<Q8A16SlicedKMmaSchedule<16, 8, 1, 1, Q8ScaleAccess::Shared, Cache::ca, Cache::cg, Q8ActivationStage::PaddedZero>>;
     if (tokens <= 24) return sliced<Q8A16SlicedKMmaSchedule<24, 4, 2, 1, Q8ScaleAccess::Shared, Cache::ca, Cache::cg, Q8ActivationStage::PaddedZero>>;
     if (tokens <= 32) return launch_q8_a16_sliced_r16_t32_w4_s2;

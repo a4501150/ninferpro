@@ -133,8 +133,10 @@ void ProgramImpl::create_experts(execution::ForwardExperts& experts, std::uint64
     // Decode and verification calls hand part of their host-memory misses to the CPU team, which
     // computes them from the records in place while the link stages the rest.
     const std::int32_t cpu_share  = c_.ggml_experts ? options_.cpu_ggml_link_share256 : options_.cpu_link_share256;
-    const std::int32_t wide_share = c_.ggml_experts ? 0 : options_.cpu_wide_link_share256;
-    const std::int32_t wide_from  = c_.ggml_experts ? 0 : options_.cpu_wide_link_share_from;
+    const std::int32_t wide_share =
+        c_.ggml_experts ? options_.cpu_ggml_wide_link_share256 : options_.cpu_wide_link_share256;
+    const std::int32_t wide_from =
+        c_.ggml_experts ? options_.cpu_ggml_wide_link_share_from : options_.cpu_wide_link_share_from;
     if (options_.cpu_expert_workers > 0 && options_.cpu_expert_jobs > 0) {
         std::vector<ops::offloaded_moe::CpuMissService::Layer> layers;
         for (const auto& bank : banks) {

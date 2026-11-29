@@ -2237,9 +2237,10 @@ __global__ void __launch_bounds__(kThreads)
 }
 
 // route_dispatch_kernel followed by the CPU plan (and fetch plan when fetch-served) in CTA 0;
-// when H > 0 (NVFP4 A16 bank), CTAs 1 .. columns run encode_x_acts_kernel in parallel and CTA 0
-// clears job_ctas, so the encoding, fetch fast-skip and host start finish in one kernel launch.
-template <int H, int I, bool kNoaux>
+// when H > 0, CTAs 1 .. columns run x encoding in parallel (encode_x_acts for NVFP4, or
+// ggml_encode_x_body when kGgml) and for NVFP4 CTA 0 clears job_ctas, so encoding, fetch fast-skip
+// and host start finish in one kernel launch.
+template <int H, int I, bool kNoaux, bool kGgml = false, bool kGgmlSums = false, bool kGgmlCoalesced = false>
 __global__ void __launch_bounds__(kDispatchThreads)
     route_dispatch_plan_kernel(const float* __restrict__ logits, const float* __restrict__ bias,
                                float routed_scale, int experts, int columns, int top_k,
@@ -2249,36 +2250,48 @@ __global__ void __launch_bounds__(kDispatchThreads)
                                const bf16* __restrict__ x, int max_jobs, int hidden,
                                std::int32_t* __restrict__ cpu_flags, CpuCall* __restrict__ call,
                                FetchCall* __restrict__ fetch_call, A16Act* __restrict__ acts,
-                               std::int32_t* __restrict__ emax, std::uint32_t* __restrict__ job_ctas) {
+                               std::int32_t* __restrict__ emax, std::uint32_t* __restrict__ job_ctas,
+                               std::uint8_t* __restrict__ x_limbs) {
     __shared__ std::int32_t count[kDispatchThreads];
     __shared__ std::int32_t cursor[kDispatchThreads];
     __shared__ std::int32_t routed[kDispatchThreads];
     __shared__ std::int32_t warp_totals[2][kDispatchThreads / 32];
     __shared__ int ssd_unserved;
     constexpr int kEncodeThreads = H > 0 ? H / 16 : 32;
-    __shared__ unsigned keys[kEncodeThreads / 32];
+    __shared__ unsigned keys[kGgml ? kWarps : (kEncodeThreads / 32)];
+    __shared__ int ggml_column_emax;
     pdl::enter(); // launched as a programmatic dependent of the router projection
     const int i = threadIdx.x, warp = i / 32, lane = i % 32;
     if constexpr (H > 0) {
         if (blockIdx.x > 0) {
-            if (i >= kEncodeThreads) { return; }
-            const int t     = static_cast<int>(blockIdx.x) - 1, b = i;
-            const auto* src = reinterpret_cast<const uint4*>(reinterpret_cast<const std::uint16_t*>(x) +
-                                                             static_cast<std::size_t>(t) * H + 16 * b);
-            const uint4 v0 = src[0], v1 = src[1];
-            const unsigned words[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
-            const unsigned m        = __reduce_max_sync(0xFFFFFFFFU, a16_block_key(words));
-            if (lane == 0) { keys[warp] = m; }
-            asm volatile("bar.sync 1, %0;" ::"n"(kEncodeThreads) : "memory");
-            unsigned k = 0;
+            if constexpr (kGgml) {
+                if (i >= kThreads) { return; }
+                ggml_encode_x_body<moe::Nvfp4Geometry<H, I>, kGgmlSums, kGgmlCoalesced, true>(
+                    static_cast<int>(blockIdx.x) - 1, x, x_limbs, emax, reinterpret_cast<std::int32_t*>(acts), keys,
+                    ggml_column_emax);
+                return;
+            } else {
+                if (i >= kEncodeThreads) { return; }
+                const int t     = static_cast<int>(blockIdx.x) - 1, b = i;
+                const auto* src = reinterpret_cast<const uint4*>(reinterpret_cast<const std::uint16_t*>(x) +
+                                                                 static_cast<std::size_t>(t) * H + 16 * b);
+                const uint4 v0 = src[0], v1 = src[1];
+                const unsigned words[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+                const unsigned m        = __reduce_max_sync(0xFFFFFFFFU, a16_block_key(words));
+                if (lane == 0) { keys[warp] = m; }
+                asm volatile("bar.sync 1, %0;" ::"n"(kEncodeThreads) : "memory");
+                unsigned k = 0;
 #pragma unroll
-            for (int w = 0; w < kEncodeThreads / 32; ++w) { k = max(k, keys[w]); }
-            const int e = a16_column_exponent(k);
-            acts[static_cast<std::size_t>(t) * kEncodeThreads + b] = a16_encode_block(words, e);
-            if (b == 0) { emax[t] = e; }
-            return;
+                for (int w = 0; w < kEncodeThreads / 32; ++w) { k = max(k, keys[w]); }
+                const int e = a16_column_exponent(k);
+                acts[static_cast<std::size_t>(t) * kEncodeThreads + b] = a16_encode_block(words, e);
+                if (b == 0) { emax[t] = e; }
+                return;
+            }
         }
-        for (int j = i; j < max_jobs; j += kDispatchThreads) { job_ctas[j] = 0U; }
+        if constexpr (!kGgml) {
+            for (int j = i; j < max_jobs; j += kDispatchThreads) { job_ctas[j] = 0U; }
+        }
     }
     count[i] = 0;
     if (warp < columns) {
@@ -2800,10 +2813,75 @@ bool a4_residual_all_jobs(std::int64_t columns, const MoeExpertSource& source) {
 // fused route's width whose source stages nothing and serves no miss: its fused kernel is the
 // encoding) and non-default all-jobs wide fast paths.
 bool cpu_plan_encodes_x(const Tensor& x, const MoeExpertSource& source) {
-    return source.activation == moe::ExpertActivation::kA16 && !ggml_bank(source) &&
-           x.ne[0] == source.geometry.hidden && reinterpret_cast<std::uintptr_t>(x.data) % 16 == 0 &&
-           moe::registered_geometry(source.geometry.hidden, source.geometry.intermediate,
-                                    source.geometry.swiglu_limit) != nullptr;
+    if (source.activation != moe::ExpertActivation::kA16 || x.ne[0] != source.geometry.hidden ||
+        moe::registered_geometry(source.geometry.hidden, source.geometry.intermediate, source.geometry.swiglu_limit) ==
+            nullptr) {
+        return false;
+    }
+    if (!ggml_bank(source)) { return reinterpret_cast<std::uintptr_t>(x.data) % 16 == 0; }
+    const QType gu  = source.ggml.gate_up_format;
+    const bool sums = gu == QType::GGML_Q4_K || gu == QType::GGML_Q2_K;
+    return x.ne[1] <= moe::kMaxColumns &&
+           !(source.geometry.hidden == moe::kDefaultGeometry.hidden && sums);
+}
+
+template <bool kNoaux>
+void launch_route_dispatch_plan(const float* logits, const float* bias, float routed_scale, int experts, int columns,
+                                int top_k, MoeRouting& routing, MoeDispatch& dispatch, std::int32_t* route_log,
+                                const Tensor& x, const MoeExpertSource& source, std::int32_t max_jobs,
+                                void* workspace, const Tensor& outputs, std::int32_t* cpu_flags, CpuCall* cpu_call,
+                                FetchCall* fetch_call, cudaStream_t stream) {
+    if (!cpu_plan_encodes_x(x, source)) {
+        CUDA_CHECK(pdl::launch_consumer(
+            {dim3(1), dim3(kDispatchThreads), 0, stream}, route_dispatch_plan_kernel<0, 0, kNoaux>, logits, bias,
+            routed_scale, experts, columns, top_k, static_cast<std::int32_t*>(routing.ids.data),
+            static_cast<float*>(routing.weights.data), static_cast<float*>(routing.shared_gate.data), dispatch,
+            route_log, source, static_cast<const bf16*>(x.data), static_cast<int>(max_jobs),
+            static_cast<int>(source.geometry.hidden), cpu_flags, cpu_call, fetch_call, nullptr, nullptr, nullptr,
+            nullptr));
+        return;
+    }
+    const auto layout =
+        moe::wide::carve_experts_workspace(workspace, max_jobs, outputs.ne[1], x.ne[1], source.activation,
+                                           source.wide_a16, source.geometry);
+    if (!ggml_bank(source)) {
+        with_geometry(source.geometry, [&](auto geometry) {
+            constexpr int H = decltype(geometry)::kHidden, I = decltype(geometry)::kIntermediate;
+            CUDA_CHECK(pdl::launch_consumer(
+                {dim3(1 + columns), dim3(kDispatchThreads), 0, stream}, route_dispatch_plan_kernel<H, I, kNoaux>,
+                logits, bias, routed_scale, experts, columns, top_k, static_cast<std::int32_t*>(routing.ids.data),
+                static_cast<float*>(routing.weights.data), static_cast<float*>(routing.shared_gate.data), dispatch,
+                route_log, source, static_cast<const bf16*>(x.data), static_cast<int>(max_jobs),
+                static_cast<int>(source.geometry.hidden), cpu_flags, cpu_call, fetch_call,
+                reinterpret_cast<A16Act*>(layout.x_acts), layout.x_acts_emax, layout.job_ctas, nullptr));
+        });
+        return;
+    }
+    const QType gu         = source.ggml.gate_up_format;
+    const bool sums        = gu == QType::GGML_Q4_K || gu == QType::GGML_Q2_K;
+    const bool fast_kquant = gu == QType::GGML_Q3_K || gu == QType::GGML_Q2_K || gu == QType::GGML_Q4_K;
+    const auto launch_ggml = [&](auto geometry, auto with_sums, auto with_coalesced) {
+        constexpr int H = decltype(geometry)::kHidden, I = decltype(geometry)::kIntermediate;
+        CUDA_CHECK(pdl::launch_consumer(
+            {dim3(1 + columns), dim3(kDispatchThreads), 0, stream},
+            route_dispatch_plan_kernel<H, I, kNoaux, true, decltype(with_sums)::value, decltype(with_coalesced)::value>,
+            logits, bias, routed_scale, experts, columns, top_k, static_cast<std::int32_t*>(routing.ids.data),
+            static_cast<float*>(routing.weights.data), static_cast<float*>(routing.shared_gate.data), dispatch,
+            route_log, source, static_cast<const bf16*>(x.data), static_cast<int>(max_jobs),
+            static_cast<int>(source.geometry.hidden), cpu_flags, cpu_call, fetch_call,
+            reinterpret_cast<A16Act*>(layout.x_acts), layout.x_emax, nullptr, layout.x_limbs));
+    };
+    with_geometry(source.geometry, [&](auto geometry) {
+        if constexpr (std::is_same_v<decltype(geometry), GgmlDefault>) {
+            launch_ggml(geometry, std::false_type{}, std::false_type{});
+        } else if (sums && fast_kquant) {
+            launch_ggml(geometry, std::true_type{}, std::true_type{});
+        } else if (fast_kquant) {
+            launch_ggml(geometry, std::false_type{}, std::true_type{});
+        } else {
+            launch_ggml(geometry, std::false_type{}, std::false_type{});
+        }
+    });
 }
 
 bool needs_prepare(const Tensor& x, const MoeExpertSource& source, std::int32_t top_k) {
@@ -2910,34 +2988,9 @@ MoeRoutePlan moe_route_dispatch_plan(const Tensor& logits, std::int32_t top_k, M
     FetchCall* fetch_call   = fetch_served(source) && source.staging_slots > 0 && max_jobs <= offloaded_moe::kMaxFetch
                                   ? fetch_call_of(workspace, x, source, max_jobs, outputs.ne[1])
                                   : nullptr;
-    if (cpu_plan_encodes_x(x, source)) {
-        const auto layout =
-            moe::wide::carve_experts_workspace(workspace, max_jobs, outputs.ne[1], x.ne[1],
-                                               source.activation, source.wide_a16, source.geometry);
-        with_geometry(source.geometry, [&](auto geometry) {
-            constexpr int H = decltype(geometry)::kHidden, I = decltype(geometry)::kIntermediate;
-            CUDA_CHECK(pdl::launch_consumer(
-                {dim3(1 + columns), dim3(kDispatchThreads), 0, stream},
-                route_dispatch_plan_kernel<H, I, false>, static_cast<const float*>(logits.data),
-                nullptr, 0.0F, experts, columns, static_cast<int>(top_k),
-                static_cast<std::int32_t*>(routing.ids.data),
-                static_cast<float*>(routing.weights.data),
-                static_cast<float*>(routing.shared_gate.data), dispatch, route_log, source,
-                static_cast<const bf16*>(x.data), static_cast<int>(max_jobs),
-                static_cast<int>(source.geometry.hidden), cpu_flags, cpu_call, fetch_call,
-                reinterpret_cast<A16Act*>(layout.x_acts), layout.x_acts_emax, layout.job_ctas));
-        });
-    } else {
-        CUDA_CHECK(pdl::launch_consumer(
-            {dim3(1), dim3(kDispatchThreads), 0, stream}, route_dispatch_plan_kernel<0, 0, false>,
-            static_cast<const float*>(logits.data), nullptr, 0.0F, experts, columns,
-            static_cast<int>(top_k), static_cast<std::int32_t*>(routing.ids.data),
-            static_cast<float*>(routing.weights.data),
-            static_cast<float*>(routing.shared_gate.data), dispatch, route_log, source,
-            static_cast<const bf16*>(x.data), static_cast<int>(max_jobs),
-            static_cast<int>(source.geometry.hidden), cpu_flags, cpu_call, fetch_call, nullptr,
-            nullptr, nullptr));
-    }
+    launch_route_dispatch_plan<false>(static_cast<const float*>(logits.data), nullptr, 0.0F, experts, columns,
+                                      static_cast<int>(top_k), routing, dispatch, route_log, x, source, max_jobs,
+                                      workspace, outputs, cpu_flags, cpu_call, fetch_call, stream);
     return MoeRoutePlan::Cpu;
 }
 
@@ -2989,35 +3042,10 @@ MoeRoutePlan moe_route_dispatch_plan_noaux_tc(const Tensor& logits, const Tensor
     FetchCall* fetch_call   = fetch_served(source) && source.staging_slots > 0 && max_jobs <= offloaded_moe::kMaxFetch
                                   ? fetch_call_of(workspace, x, source, max_jobs, outputs.ne[1])
                                   : nullptr;
-    if (cpu_plan_encodes_x(x, source)) {
-        const auto layout =
-            moe::wide::carve_experts_workspace(workspace, max_jobs, outputs.ne[1], x.ne[1],
-                                               source.activation, source.wide_a16, source.geometry);
-        with_geometry(source.geometry, [&](auto geometry) {
-            constexpr int H = decltype(geometry)::kHidden, I = decltype(geometry)::kIntermediate;
-            CUDA_CHECK(pdl::launch_consumer(
-                {dim3(1 + columns), dim3(kDispatchThreads), 0, stream},
-                route_dispatch_plan_kernel<H, I, true>, static_cast<const float*>(logits.data),
-                static_cast<const float*>(bias.data), routed_scale, experts, columns,
-                static_cast<int>(top_k), static_cast<std::int32_t*>(routing.ids.data),
-                static_cast<float*>(routing.weights.data),
-                static_cast<float*>(routing.shared_gate.data), dispatch, route_log, source,
-                static_cast<const bf16*>(x.data), static_cast<int>(max_jobs),
-                static_cast<int>(source.geometry.hidden), cpu_flags, cpu_call, fetch_call,
-                reinterpret_cast<A16Act*>(layout.x_acts), layout.x_acts_emax, layout.job_ctas));
-        });
-    } else {
-        CUDA_CHECK(pdl::launch_consumer(
-            {dim3(1), dim3(kDispatchThreads), 0, stream}, route_dispatch_plan_kernel<0, 0, true>,
-            static_cast<const float*>(logits.data), static_cast<const float*>(bias.data),
-            routed_scale, experts, columns, static_cast<int>(top_k),
-            static_cast<std::int32_t*>(routing.ids.data),
-            static_cast<float*>(routing.weights.data),
-            static_cast<float*>(routing.shared_gate.data), dispatch, route_log, source,
-            static_cast<const bf16*>(x.data), static_cast<int>(max_jobs),
-            static_cast<int>(source.geometry.hidden), cpu_flags, cpu_call, fetch_call, nullptr,
-            nullptr, nullptr));
-    }
+    launch_route_dispatch_plan<true>(static_cast<const float*>(logits.data), static_cast<const float*>(bias.data),
+                                     routed_scale, experts, columns, static_cast<int>(top_k), routing, dispatch,
+                                     route_log, x, source, max_jobs, workspace, outputs, cpu_flags, cpu_call,
+                                     fetch_call, stream);
     return MoeRoutePlan::Cpu;
 }
 

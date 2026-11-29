@@ -69,24 +69,25 @@ Both configurations stay under the 95 % VRAM cap (92,993 MiB). KV is allocated f
 the full context at startup (6.36 GiB INT8 at 4 × 262,144 with the prefix cache on; 1.59 GiB at
 one lane).
 
-Measured on the 2026-11-28 build for NVFP4 decode and T1 (and 2026-11-27 for GSQ-Q4, prefill and
-perplexity: LRFU-Blend shared offload cache policy with adaptive decode admissions, fused
-route/dispatch/plan with inline `encode_x_acts` and fast-skip `fetch_plan`, online DFlash2
+Measured on the 2026-11-28 build for decode and T1 (and 2026-11-27 for prefill and perplexity:
+LRFU-Blend shared offload cache policy with adaptive decode admissions, fused route/dispatch/plan
+with inline `encode_x_acts` / `ggml_encode_x` and fast-skip `fetch_plan`, online DFlash2
 `RoundCostModel`, 3-term `expert-a4-residual` and `ggml-bf16-prefill` wide prefill, 16-warp
-`64h × 16t` sparse MLA prefill, double-buffered `mhc`, direct `linear_rows` and composed
-`linear_group` BF16 skinny GEMVs with 2-inst unpack, hoisted/double-buffered 4-column narrow W4A16
-rows, L2 warming scaled to device L2 size, `MmaR128T128` Q8 dense prefill, and 14-worker / 16-job
-miss splits; `infernix_glm5_next_engine_bench` 512 tokens, median and range of four sets after
-warm-up; `infernix_bench` INT8 KV chunk 4,096; `infernix-perplexity` quick corpus, context 8192,
-stride 4096, INT8 KV, 252,823 positions):
+`64h × 16t` sparse MLA prefill, double-buffered `mhc`, direct `linear_rows` for BF16 skinny GEMVs
+(2-inst unpack) and shared Q8 sliced-K decode routes plus composed `linear_group`, hoisted/double-buffered
+4-column narrow W4A16 rows, L2 warming scaled to device L2 size, `MmaR128T128` Q8 dense prefill, and
+14-worker / 16-job per-width miss splits (`128/120` NVFP4, `128/104` GGUF);
+`infernix_glm5_next_engine_bench` 512 tokens, median and range of four sets after warm-up;
+`infernix_bench` INT8 KV chunk 4,096; `infernix-perplexity` quick corpus, context 8192, stride 4096,
+INT8 KV, 252,823 positions):
 
 | Measurement | NVFP4, `vram=40%,ram=60%` (4,838 / 7,258 / 0) | GSQ-Q4, `vram=59%,ram=41%` (7,098 / 4,998 / 0) |
 |---|---|---|
-| Decode, 1 request, plain | 44.0 (43.0-44.7) tok/s | 69.1 (65.6-69.3) tok/s |
-| Decode, 1 request, DFlash2 `auto` (greedy) | 56.8 (54.1-61.4) tok/s | 97.7 (84.3-100.7) tok/s |
-| Decode, 1 request, DFlash2 `auto` (T = 1.0) | 57.9 (51.8-58.5) tok/s | 96.4 (87.4-97.0) tok/s |
-| Decode, 4 requests, plain (aggregate) | 76.8 (75.5-78.6) tok/s | 147.8 (144.3-150.5) tok/s |
-| T1 `round_bench` at equal `vram=40%` (`1x1` / `4x1` / `1x4`) | 41.9 / 130.8 / 103.1 tok/s | 44.8 / 142.7 / 103.8 tok/s |
+| Decode, 1 request, plain | 44.0 (43.0-44.7) tok/s | 70.0 (69.8-70.0) tok/s |
+| Decode, 1 request, DFlash2 `auto` (greedy) | 56.8 (54.1-61.4) tok/s | 100.0 (92.5-100.9) tok/s |
+| Decode, 1 request, DFlash2 `auto` (T = 1.0) | 57.9 (51.8-58.5) tok/s | 97.7 (90.8-106.6) tok/s |
+| Decode, 4 requests, plain (aggregate) | 76.8 (75.5-78.6) tok/s | 150.0 (145.5-152.6) tok/s |
+| T1 `round_bench` at equal `vram=40%` (`1x1` / `4x1` / `1x4`) | 43.2 / 134.5 / 105.0 tok/s | 52.4 / 151.2 / 105.7 tok/s |
 | Prefill (`infernix_bench` `pp4096` / `pp16384` / `pp32768`) | 2.37k / 5.75k / 5.68k tok/s (exact: 2.38k / 3.47k / 3.40k) | 4.48k / 4.46k / 4.32k tok/s (exact: 1.56k-1.59k) |
 | Live serving prefill, 17.6K prompt beside 3 decodes | 5.68k tok/s | 4.40k tok/s |
 | Live serving peak VRAM (3 × 1K decodes + 17.6K prompt + repeat, `--vision`) | 92,666 MiB (headroom 327 MiB) | 91,986 MiB (headroom 1,007 MiB) |
@@ -503,13 +504,15 @@ and layer walks promote nothing (MoE §7.3).
 ### 6.3 Miss service
 
 CPU-served misses default to 14 workers (`cpu_expert_workers`), up to 16 jobs per layer call
-(`cpu_expert_jobs`), and per-format PCIe link shares: for NVFP4 banks, `cpu_link_share256` =
-128/256 (50 % on PCIe / 50 % on CPU, exact `M / 2` at `T = 1..3` without truncating small miss
-counts) stepping to `cpu_wide_link_share256` = 120/256 (~46.9 % on PCIe / ~53.1 % on CPU) from
-`T >= 4` (`cpu_wide_link_share_from = 4`); for GGUF K-quant banks, `cpu_ggml_link_share256` =
-104/256 (~40.6 % on PCIe, ~59.4 % on CPU) at all widths (tuned alongside AVX-512 VNNI block-half
-unrolling in `cpu/ggml_expert.cpp`, a 32-CTA × 32 KiB staging window in `moe_layer.cu`, and fused
-route/dispatch/plan with inline `encode_x_acts` and fast-skip `fetch_plan`, MoE §5.4-§5.6). The CPU
+(`cpu_expert_jobs`), and per-format PCIe link shares: both formats take 128/256 (50 % on PCIe /
+50 % on CPU, exact `M / 2` at `T = 1..3` without truncating `M = 2` misses to zero PCIe copies and
+landing hot misses into VRAM faster) on narrow calls (`cpu_link_share256` / `cpu_ggml_link_share256`),
+stepping from `T >= 4` (`cpu_wide_link_share_from` / `cpu_ggml_wide_link_share_from` = 4) to
+`cpu_wide_link_share256` = 120/256 (~46.9 % on PCIe) for NVFP4 and `cpu_ggml_wide_link_share256` =
+104/256 (~40.6 % on PCIe, ~59.4 % on CPU) for GGUF K-quant banks (tuned alongside AVX-512 VNNI
+block-half unrolling in `cpu/ggml_expert.cpp`, a 32-CTA × 32 KiB staging window in `moe_layer.cu`,
+and fused route/dispatch/plan with inline `encode_x_acts` / `ggml_encode_x` and fast-skip
+`fetch_plan`, MoE §5.4-§5.6). The CPU
 computes any column count without changing a bit, since every W4A16 and exact ggml route is
 bit-exact. While the host computes a call's misses the device runs the shared expert and warms the
 next layer's attention mix and projection chain into L2 (budget scaled to `7/8` of device L2 at one
@@ -533,7 +536,7 @@ one-row rounds are ≥ 98 % GPU-busy; the DFlash2 drafter's own kernels take ≤
 80-84 % of a verify round is target expert service. At plain one-row decode (`vram=42%`, 21.3 ms
 round), time split into BF16 dense GEMVs 8.1 ms (at DRAM roofline), hit experts 4.3 ms, miss
 staging 4.2 ms, CPU wait 2.7 ms, and 0.5 ms GPU idle. Current plain one-row decode rounds average
-≈ 22.7 ms on NVFP4 (`vram=40%`, 44.0 tok/s) and ≈ 14.5 ms on GSQ-Q4 (`vram=59%`, 69.1 tok/s).
+≈ 22.7 ms on NVFP4 (`vram=40%`, 44.0 tok/s) and ≈ 14.3 ms on GSQ-Q4 (`vram=59%`, 70.0 tok/s).
 
 ### 6.6 RAM tier, warm start and multi-pool landing
 
@@ -779,9 +782,15 @@ prefill (§1):
   DMA-bound because every non-resident expert (~96 GiB) moves once for one chunk. Multi-chunk
   walks amortize each streamed expert copy across up to 8 chunks (32,768 tokens), reaching 5.75k
   tok/s at `pp16384` and 5.68k tok/s at `pp32768` (live 17.6K prompt beside three decodes: 5.68k).
+  Under Nsight Systems (`pp16384`, 2026-11-28, 5.77k tok/s), the GPU is 99.6 % busy with 98.8 GB
+  of PCIe H2D (`57.5 GB/s`) 100 % hidden behind compute (~281 TFLOPs BF16 dense, ~695 TFLOPs
+  3-term FP4 MoE).
 - **GSQ-Q4 (`vram=59%,ram=41%`):** smaller records and higher VRAM residency (~48 GiB streamed
   per pass) already keep `pp4096` near the compute envelope (4.48k tok/s), with `pp16384` /
-  `pp32768` at 4.46k / 4.32k tok/s (live 17.6K: 4.40k).
+  `pp32768` at 4.46k / 4.32k tok/s (live 17.6K: 4.40k). Under Nsight Systems (`pp16384`,
+  2026-11-28, 4.29k tok/s), the GPU is 99.9 % busy with 48.8 GB of PCIe H2D (`57.4 GB/s`) 100 %
+  hidden behind compute (~241 TFLOPs Q8 dense; `ggml-bf16-prefill` K-quant decode+MMA 54.8 % of
+  wall).
 
 Under a small RAM tier the walk loses its advantage over chunk-major: the stream's read slots are
 an eighth of the tier's, so a layer's SSD-only experts beyond that share go to the fetch channel
@@ -1095,6 +1104,7 @@ decided the shared machinery are in
 | Folding W_uk into W_qb or W_uv into W_o offline | Changes the stored weights and reads more bytes per token (50 M and 134 M parameters against 33 M and 75 M) |
 | The staged wide prefill pass, and an expert-group pipelining design | Overlapped wide staging measured nondeterministic in Flash-Next (FN §13.4); the streamed ring (§11.2) replaced both |
 | An SSD share in the serving split | Slower at serving settings when host RAM holds 100 % of non-VRAM experts (§6.1) |
+| Multi-column (`kCols = 2, 4`) coalesced GGUF narrow `gate_up_kernel_ggml` | Regressed `1x4` and `4x1` decode by ≈ 1.1-1.2 ms due to SM occupancy drop (`4` vs `5-6` CTAs/SM) when 85-90 % of active jobs have `count == 1` |
 
 ### 17.2 Not built
 

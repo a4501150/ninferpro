@@ -222,9 +222,9 @@ void linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
  *
  * @details Rows [b_i, b_i + r_i) of the `[N,T]` result go to `parts[i]`, a contiguous, 16-byte-aligned
  * BF16 `[r_i,T]` tensor, with the bits linear() followed by split_rows() produces. Where the selected
- * route can store the ranges itself (row-FP8 on the fp8-a8-pair route and BF16 on the decode skinny
- * route, at most four parts, each a multiple of eight rows), no complete output is materialized;
- * otherwise the call projects into `workspace` and splits.
+ * route can store the ranges itself (row-FP8 on the fp8-a8-pair route, BF16 on the decode skinny
+ * route, and Q8 on the shared sliced-K decode routes, at most four parts, each a multiple of eight
+ * rows), no complete output is materialized; otherwise the call projects into `workspace` and splits.
  */
 void linear_rows(const Tensor& x, const Weight& w, std::span<Tensor* const> parts, LinearPolicy policy,
                  WorkspaceArena& workspace, cudaStream_t stream, LinearRoutes routes = LinearRoutes::Exact);

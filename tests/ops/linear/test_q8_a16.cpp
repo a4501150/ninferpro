@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <exception>
 #include <iostream>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -237,6 +238,99 @@ int q8_a16_invariant_route() {
     }
     return failures;
 }
+// Direct Q8 sliced-K linear_rows must match ops::linear() bit-for-bit across split parts and widths.
+int q8_a16_linear_rows() {
+    struct Case {
+        std::int32_t n;
+        std::int32_t k;
+        std::uint32_t seed;
+        std::vector<std::int32_t> splits;
+    };
+    const std::vector<Case> cases{
+        {4096, 4096, 503U, {2048, 2048}},
+        {24576, 4096, 509U, {8192, 8192, 8192}},
+        {4096, 8192, 521U, {1024, 2048, 1024}},
+    };
+    int failures = 0;
+    for (const auto& c : cases) {
+        const auto host          = make_q8_g32_fp16_weight(c.n, c.k, c.seed);
+        constexpr int kMaxTokens = 17;
+        std::vector<std::uint16_t> activation(static_cast<std::size_t>(c.k) * kMaxTokens);
+        std::uint32_t state = c.seed;
+        for (auto& bits : activation) {
+            state = state * 1664525U + 1013904223U;
+            bits  = infernix::test::f32_to_bf16(
+                static_cast<float>(static_cast<std::int32_t>(state >> 8) - (1 << 23)) /
+                static_cast<float>(1 << 23));
+        }
+        const std::size_t out_bytes = static_cast<std::size_t>(c.n) * kMaxTokens * 2;
+        void *weight = nullptr, *x = nullptr, *y_ref = nullptr, *y_parts = nullptr;
+        const std::size_t ws_bytes = out_bytes + (1ULL << 20);
+        infernix::test::cuda_check(cudaMalloc(&weight, host.payload.size()), "weight");
+        infernix::test::cuda_check(cudaMalloc(&x, activation.size() * 2), "activation");
+        infernix::test::cuda_check(cudaMalloc(&y_ref, out_bytes), "y_ref");
+        infernix::test::cuda_check(cudaMalloc(&y_parts, out_bytes + 4096), "y_parts");
+        infernix::test::cuda_check(
+            cudaMemcpy(weight, host.payload.data(), host.payload.size(), cudaMemcpyHostToDevice),
+            "upload weight");
+        infernix::test::cuda_check(
+            cudaMemcpy(x, activation.data(), activation.size() * 2, cudaMemcpyHostToDevice),
+            "upload activation");
+        const infernix::Weight w = host.device_weight(weight);
+        infernix::WorkspaceArena arena(ws_bytes);
+        for (int t : {1, 2, 4, 8, 9, 16, 17}) {
+            infernix::Tensor input(x, infernix::DType::BF16, {c.k, t});
+            infernix::Tensor ref(y_ref, infernix::DType::BF16, {c.n, t});
+            arena.reset();
+            infernix::ops::linear(input, w, ref, infernix::ops::LinearPolicy::A16Only, arena, nullptr);
+
+            std::vector<infernix::Tensor> part_tensors;
+            std::vector<infernix::Tensor*> part_ptrs;
+            part_tensors.reserve(c.splits.size());
+            part_ptrs.reserve(c.splits.size());
+            std::size_t byte_off = 0;
+            for (const std::int32_t r : c.splits) {
+                part_tensors.push_back(infernix::Tensor(static_cast<std::uint8_t*>(y_parts) + byte_off,
+                                                        infernix::DType::BF16, {r, t}));
+                byte_off += ((static_cast<std::size_t>(r) * t * 2 + 255) / 256) * 256;
+            }
+            for (auto& pt : part_tensors) { part_ptrs.push_back(&pt); }
+            arena.reset();
+            infernix::ops::linear_rows(input, w, part_ptrs, infernix::ops::LinearPolicy::A16Only, arena, nullptr);
+
+            std::vector<std::uint16_t> h_ref(static_cast<std::size_t>(c.n) * t);
+            infernix::test::cuda_check(cudaMemcpy(h_ref.data(), y_ref, h_ref.size() * 2, cudaMemcpyDeviceToHost),
+                                       "read ref");
+            std::int32_t row_off = 0;
+            for (std::size_t p = 0; p < c.splits.size(); ++p) {
+                const std::int32_t r = c.splits[p];
+                std::vector<std::uint16_t> h_part(static_cast<std::size_t>(r) * t);
+                infernix::test::cuda_check(
+                    cudaMemcpy(h_part.data(), part_tensors[p].data, h_part.size() * 2, cudaMemcpyDeviceToHost),
+                    "read part");
+                std::size_t diff = 0;
+                for (int col = 0; col < t; ++col) {
+                    for (int row = 0; row < r; ++row) {
+                        const auto got = h_part[static_cast<std::size_t>(col) * r + row];
+                        const auto exp = h_ref[static_cast<std::size_t>(col) * c.n + row_off + row];
+                        diff += got != exp;
+                    }
+                }
+                if (diff != 0) {
+                    std::cerr << "Q8_A16 linear_rows [" << c.n << "," << c.k << "] T=" << t << " part=" << p
+                              << ": " << diff << " outputs differ\n";
+                    ++failures;
+                }
+                row_off += r;
+            }
+        }
+        cudaFree(weight);
+        cudaFree(x);
+        cudaFree(y_ref);
+        cudaFree(y_parts);
+    }
+    return failures;
+}
 } // namespace
 
 int main() {
@@ -245,7 +339,8 @@ int main() {
         return 77;
     }
     try {
-        const int failures = q8_a16_conformance() + q8_a16_column_invariance() + q8_a16_invariant_route();
+        const int failures =
+            q8_a16_conformance() + q8_a16_column_invariance() + q8_a16_invariant_route() + q8_a16_linear_rows();
         std::cout << (failures == 0 ? "OK" : "FAIL") << " Q8_A16 Linear\n";
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {

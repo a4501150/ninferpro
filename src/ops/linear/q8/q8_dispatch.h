@@ -16,5 +16,7 @@ Q8Launch select_q8_launch(std::int32_t n, std::int32_t k, std::int32_t t, Linear
 [[nodiscard]] bool q8_column_invariant_supported(std::int32_t n, std::int32_t k) noexcept;
 void q8_dispatch(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
                  LinearRoutes routes, cudaStream_t stream);
+bool q8_dispatch_rows(const Tensor& x, const Weight& w, const LinearBf16RowParts& targets,
+                      LinearPolicy policy, LinearRoutes routes, cudaStream_t stream);
 
 } // namespace infernix::ops::detail

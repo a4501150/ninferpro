@@ -176,8 +176,6 @@ void linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
 }
 
 namespace {
-// Checks linear_rows' parts and fills `targets` with their row ranges; whether a route may store
-// them itself (row-FP8, at most kMaxParts parts, each a multiple of eight rows).
 // Checks linear_rows' parts and fills `targets` with their row ranges; whether a kernel can store
 // them itself (at most kMaxParts parts, each a multiple of eight rows).
 bool collect_row_parts(const Tensor& x, const Weight& w, std::span<Tensor* const> parts, LinearPolicy policy,
@@ -226,6 +224,9 @@ void linear_rows(const Tensor& x, const Weight& w, std::span<Tensor* const> part
             return;
         }
         if (w.qtype == QType::BF16 && detail::bf16_dispatch_rows(x, w, targets, policy, routes, stream)) {
+            return;
+        }
+        if (w.qtype == QType::Q8_G32_FP16 && detail::q8_dispatch_rows(x, w, targets, policy, routes, stream)) {
             return;
         }
     }

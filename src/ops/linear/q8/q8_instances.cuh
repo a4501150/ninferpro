@@ -38,6 +38,8 @@ using SimtR1T4W8       = Q8A16SimtSchedule<1, 4, 8, 32, 2, Cache::cg, 1>;
 using SimtR1T8W8       = Q8A16SimtSchedule<1, 8, 8, 32, 2, Cache::cg, 1>;
 using GemvR4W1K16384   = Q8A16GemvSchedule<4, 1, 2, 16384>;
 using SimtR4T4W2G16S2  = Q8A16SimtSchedule<4, 4, 2, 16, 2, Cache::cg, 1>;
+using SlicedR16T8W8S1  = Q8A16SlicedKMmaSchedule<8, 8, 1, 1, Q8ScaleAccess::Shared, Cache::ca,
+                                                 Cache::cg, Q8ActivationStage::PaddedZero>;
 using SlicedR16T16W8S2 = Q8A16SlicedKMmaSchedule<16, 8, 2, 1, Q8ScaleAccess::Shared>;
 using SlicedR16T16W4S2 = Q8A16SlicedKMmaSchedule<16, 4, 2, 1, Q8ScaleAccess::Shared, Cache::ca,
                                                  Cache::cg, Q8ActivationStage::PaddedZero>;
