@@ -1,13 +1,12 @@
 # GLM-5.3-Flash: design
 
 This document is the design authority for `Glm5NextForConditionalGeneration` (GLM-5.3-Flash),
-model family `glm5_next` (the name is the Hugging Face model type). The family runs on the shared
-offload tier: the expert banks, residency, tiers, placement, the CPU expert engine and decode and
-prefill on an offloaded MoE are designed once in [MoE offload design](moe-offload-design.md),
-cited below as **MoE §N**. This document keeps the family's own facts, formats, kernels,
-constants, memory and measurements, and cites [Qwen3.8-Flash-Next's
-design](qwen3_8-flash-next-design.md) as **FN §x** for that family's measurements. Commands and
-flags are in [CLI](../cli.md) and [serving](../serving.md).
+model family `glm5_next`. Shared mechanisms live in their own authorities:
+[MoE offload design](moe-offload-design.md) (**MoE §N**), [DFlash and DFlash2](dflash.md),
+[Hybrid prefix cache](hybrid-prefix-cache-spec.md), [Model quality](model-quality.md) §6, and
+user guides [GLM-5.3-Flash](../glm5_3-flash.md) / [Expert placement](../expert-placement.md).
+[Qwen3.8-Flash-Next's design](qwen3_8-flash-next-design.md) is cited as **FN §x** only for
+comparative measurements.
 
 Built: the Engine, `infernix`, `infernix-serve`, `infernix_bench` and causal scoring; NVFP4
 W4A16 and GGUF K-quant (Q4_K/Q3_K/Q2_K) routed experts in any VRAM : RAM : SSD ratio; BF16 and
@@ -122,12 +121,10 @@ without error; one-lane decode after a 130,164-token prompt retains 97 % of its 
 (36.8 vs 38.1 tok/s on the 2026-11-24 build); adding image (551 tokens) and video (1,544 tokens)
 requests under `--vision` stays within the text-serving VRAM peak.
 
-At the serving splits the engine's VRAM ledgers read: NVFP4 model 16.70 GiB (with drafter), KV
-6.36 GiB (four lanes), expert cache 63.8 GiB (4,838 frames); GSQ-Q4 model 10.51 GiB (with
-drafter), KV 6.36 GiB, expert cache 69.3 GiB (7,098 frames). Speeds sit below Flash-Next's
-(384 tok/s at `vram=100%`, FN §1.3) because routed experts exceed VRAM (159.5 / 118.1 GiB),
-each miss moves 8.26-14.16 MB (3-5× Flash-Next's 2.76 MB), dense reads per token are large
-(≈ 16.7 GB BF16 on NVFP4; ≈ 9.3 GB Q8 on GSQ-Q4), and routing locality is flatter (§18).
+Speeds sit below Flash-Next's (384 tok/s at `vram=100%`, FN §1.3) because routed experts exceed
+VRAM (159.5 / 118.1 GiB), each miss moves 8.26-14.16 MB (3-5× Flash-Next's 2.76 MB), dense reads
+per token are large (≈ 16.7 GB BF16 on NVFP4; ≈ 9.3 GB Q8 on GSQ-Q4), and routing locality is
+flatter (§18). Current 6-lane / 524K serving VRAM ledgers are in §13.1.
 
 An opt-in Q8-dense NVFP4 recipe (`glm5_3_flash_nvfp4_orcarouter_q8dense`, model 9.17 GiB,
 fitting `vram=44%`) is built but not served: even with embeddings, `lm_head`, routers, KDA
@@ -513,17 +510,11 @@ SSD. Adding an SSD share measured slower under production's DFlash2 and prefix-c
 ### 6.2 VRAM policy and promotions
 
 Decode and verification rounds use the shared **LFRU-Blend** adaptive decode policy
-(`ExpertResidency::after_round`, MoE §4.3-§4.4): landed misses settle into per-pool reserved
-landing frames (`kLandingSlots = 16` per layer) gated by copy-cost score margins (`1.0×` against
-a shadowed RAM victim, `1.10×` when eviction needs D2H); Phase A asynchronously pre-demotes
-unranked `count == 0` startup placeholders into spare/shadow RAM slots so active misses land
-immediately; Phase B promotes top-scoring non-landed misses (e.g. CPU-served misses) via explicit
-H2D up to `kDecodeAdaptiveH2DCap = 6` total admissions per round (`1.05×` shadow / `1.15×` D2H
-margin); Phase C maintains a steady-state landing frontier (~1 free frame per layer) bounded by
-RAM headroom so no RAM-only expert spills to SSD. Unconditional per-token promotion saturated PCIe
-and lost ≈ 25 % decode speed (§17.1). `kDecodePromotionInterval = 32` (`decode_budget`) applies
-only to non-decode served calls (small prefill chunks of at most 8 columns); wide prefill calls
-and layer walks promote nothing (MoE §7.3).
+(`ExpertResidency::after_round`, MoE §4.3-§4.4: `kLandingSlots = 16`/layer, `kDecodeAdaptiveH2DCap
+= 6` H2D admissions/round, cold pre-demotion, steady landing frontier). Unconditional per-token
+promotion saturated PCIe and lost ≈ 25 % decode speed (§17.1). `kDecodePromotionInterval = 32`
+(`decode_budget`) applies only to small prefill chunks (`<= 8` columns); wide prefill calls and
+layer walks promote nothing (MoE §7.3).
 
 ### 6.3 Miss service
 
@@ -865,11 +856,9 @@ Forward) are not built (§17.2).
 
 ## 12. Prefix cache
 
-The hybrid prefix cache binds as for Qwen3.8-Flash-Next; the spec's
-[§18](hybrid-prefix-cache-spec.md#18-glm-53-flash-binding) states the differences that a change to
-the shared cache must respect, and this section gives the family's facts. The family owns its
-prefix index (a fork of Qwen4Exp's, `program/prefix/prefix_index.*`) and its physical binding
-(`prefix_cache.*`, `state_image.*`):
+The hybrid prefix cache binds via the shared contracts in
+[Hybrid prefix cache §17–§18](hybrid-prefix-cache-spec.md#18-family-bindings); this section records
+the family's specifics (`src/models/glm5_next/program/prefix/`):
 
 - **KV blocks:** 64-token content-addressed blocks of MLA latents (BF16, or INT8-G64 with their
   scales) and their BF16 pooled keys. Pools start at the sequence start, so a block holds exactly 16
@@ -1054,12 +1043,9 @@ Behind `--vision`.
   downsample (its weight permuted at load to the merged column order) and the gated merger into the
   text width. One pass runs every item of a prompt layer-major; each image, and each frame pair of a
   video, is its own item, so an item's embeddings are the same alone or beside others.
-- **Offload** (`--vision-offload auto|on|off`, auto on). The tower binds `HostPinned`; the encode
-  lends the weight staging with the handoff and the pass (`src/models/common/vision/`: the pinned
-  layout in groups, and the weight stream, which uploads the patch embedding, then each layer one
-  layer ahead of compute into two slots, then everything after the last layer). The pass reads a
-  copy of its parameters rebased onto the staging (`vision_window_weights`); the blocks' joined
-  gate/up biases (0.4 MB) stay in device memory.
+- **Offload** (`--vision-offload auto|on|off`, auto on). Uses the shared vision weight stream over
+  lent expert frames (MoE §4.5, `src/models/common/vision/`); only the blocks' joined gate/up biases
+  (0.4 MB) stay resident in device memory.
 - **Program** (`program/vision.cpp`). Binding plans the items whose tokens end past the reused
   prefix; the lane's first prefill call runs the whole pass into one token-ordered handoff
   (BF16 [hidden, tokens]) in lent expert frames, or an allocation when the residency lends none, and
@@ -1164,7 +1150,7 @@ open research/compute choices:
 | **A teacher-forced KL gate on frozen texts** (≥ 2,500 positions in the GLM template, including a block past 8K; mean KL ≤ 0.002, p99 ≤ 0.05, top-1 ≥ 99 %) | Defined but not run; current qualification is §14 and the quick-corpus KL check |
 | **An opt-in approximate expert mode** (per-layer keep map or routing-weight skip threshold) | Not built: alters model output and would require opt-in flags and KL gates (external engines report +23-30 % decode at KL 0.018-0.022, §18) |
 | **Multi-drive striped expert volumes, SSD lookahead, draft-informed SSD prefetch** | Designed for multi-NVMe machines with SSD-tiered experts; the production machine has one drive and serves 0 % on SSD |
-| **KV host tier; `fp8`/`nvfp4`/rotated latents; FP8 indexer scan past 256K** | Device INT8 KV (1.59 GiB per lane at 262K) fits every served context and sits within BF16 rounding noise (§7.4); deferred until > 262K or smaller-card workloads need them |
+| **KV host tier; `fp8`/`nvfp4`/rotated latents; FP8 indexer scan** | Device INT8 KV (6.36 GiB for a unified 1M-token pool across 6 × 524K lanes via incremental KV + pause/Replay, §13.1) and the 1M-capable BF16 wide indexer (§7.3) cover native context without extra precision loss; deferred unless smaller-card workloads need tighter KV compression |
 | **Stepped vision encodes; fused vision Q/K/V GEMMs; D64 2-D rope** | Not built; current streamed vision pass hides upload behind compute (411 ms for four images, §15.2) |
 | **Per-kernel ncu budgets; RTX 5090 (32 GB, Windows) measurements** | Shared smaller-card tier supports RTX 5090, but this family has only been measured on RTX PRO 6000 Linux |
 

@@ -19,56 +19,20 @@ commit from Infernix commit `accbd1e3` ([Wallawalla47/Infernix](https://github.c
 - ninferpro is now a standalone project and no longer syncs with upstream Infernix. Keep `LICENSE`
   and `NOTICE` provenance intact, and optimize or simplify architecture and build policies directly
   for this repository.
-- What this repository adds to Infernix:
-  - three-tier expert placement for Qwen3.8-Flash-Next: every routed expert lives in exactly one of
-    VRAM, RAM or SSD (`--experts vram=N%,ram=M%[,ssd=K%]` or counts; `--expert-placement FILE`),
-    switched at runtime through `POST /admin/expert-placement` with `GET` reporting counts, bytes,
-    KV, free memory and the last switch's outcome; within the counts the engine swaps hot experts
-    in and cold ones out; the frame limit covers every expert;
-  - `--served-model-name` aliases;
-  - the prefix-cache tail snapshot for fresh one-call spans, in both resume modes (the finish
-    endpoint covers continuations only; without the tap, repeats of a prompt that fits one call
-    start from the root);
-  - the zero-token resume for exact repeats (every drafter mode): the prefill-to-decode
-    transition captures a prompt-end snapshot carrying the pre-head residual, and a repeat of the
-    prompt regenerates its first token from it with no prefill at all (under MTP the drafter's
-    pending cell stays unwritten in the snapshot and the resumed lane's first round writes it in a
-    private page copy; the capture is value-gated — within one tap separation of the path's
-    deepest published frontier it is skipped, so one-call spans keep their tail tap and only
-    spans whose opener demoted to the last inner boundary capture);
-  - a construction-exact exact route on recipe C with BF16, INT8 or FP8 KV
-    (`FastPathSelection::construction_exact`): every projection, mixer and attention call, the MTP
-    drafter's included, takes its column-invariant route and the GDN prefill runs the recurrent
-    arithmetic at every width, so a position's bits (and the drafter's drafts) do not depend on how
-    its prompt and output were split into prefill calls, decode steps and verifications; the exact
-    route there resumes, taps and publishes endpoints at any position without the
-    free-cache-resume path, and its fast route runs the compensated chunked GDN prefill
-    (`gdn-compensated`); other configurations keep their own routes bit for bit;
-  - a Disk tier for the Qwen3.8-Flash-Next prefix cache (`--prefix-cache-disk DIR`,
-    `--prefix-cache-disk-gib N`): a third residency of its prefix index on the SSD, moved through
-    cuFile (GPUDirect Storage with `nvidia_fs` loaded, its compatibility mode otherwise), kept
-    across restarts by a journal; a background writer copies every retained snapshot and its path
-    to it and the RAM tier drops Disk-backed copies before valuing others (or, at
-    `--host-context-mib 0`, captures write through); the family owns its prefix index for this
-    (hybrid-prefix-cache-spec §17.1); it replaces this model's whole-file save;
-  - batched DFlash2 drafting at any round size with an online cost fit;
-  - prefill beside decode for Qwen3.8-Flash-Next: while another lane decodes, a prompt's calls are
-    split to `--prefill-chunk-beside-decode` and each but the last rides in the decode round's
-    Forward (mixed rounds, `ForwardBatch::prefill_part`); only the column-invariant exact route
-    (where the bits equal the separate calls') and request-coupled fast routes mix;
-  - tool-call grammar fixes: a call opener inside Markdown code is text, and the constraint
-    grammar's reasoning section refuses an unquoted opener, so a call cannot start inside
-    thinking and the turn cannot end there; the thinking-recovery machinery is gone;
-  - no spill detection without a WDDM budget (Linux allocations are VRAM-or-fail);
-  - the GLM-5.3-Flash family (`glm5_next`, docs/maintainer/glm5_3-flash-design.md): KDA, sparse
-    MLA with the pooled indexer (up to 1M context, wide 8-column `cp.async` prefill scorer and
-    workspace-spilled radix bitmap), mHC and NVFP4 or GGUF K-quant experts on the shared three-tier
-    placement, DFlash2 drafting, causal scoring, incremental KV reservation with pause/Replay over
-    a unified fixed KV pool, and a prefix cache of its own index (chunk-grid taps, zero-token
-    resume, and `--host-context-mib` auto-sized to 1 full `max-context` line or 2-3 lines when
-    oversubscribed, clamped to spare host RAM); image and video prompts (`--vision`;
-    `--vision-offload` streams the tower from pinned RAM, shared with Qwen3.8-Flash-Next through
-    `src/models/common/vision/`).
+- Major additions over Infernix (full provenance in `NOTICE`; architecture in `docs/README.md`):
+  - **Shared three-tier expert placement** (`src/models/offload/`, `docs/expert-placement.md`):
+    VRAM/RAM/SSD placement (`--experts`, `--expert-placement`), live `POST /admin/expert-placement`
+    switching, LFRU-Blend adaptive swapping, and client reserve policy in `infernix-monitor`.
+  - **GLM-5.3-Flash (`glm5_next`, default)** (`docs/maintainer/glm5_3-flash-design.md`): KDA,
+    sparse MLA + 1M pooled DSA indexer, mHC, NVFP4 / GGUF K-quant experts, DFlash2 `auto`,
+    incremental KV reservation with pause/Replay over a unified KV pool, chunk-grid prefix cache
+    with auto-sized Host tier, and `--vision` (`--vision-offload` via `src/models/common/vision/`).
+  - **Qwen3.8-Flash-Next (`qwen4_exp`)** (`docs/maintainer/qwen3_8-flash-next-design.md`):
+    construction-exact recipe C (`gdn-compensated` fast path), batched DFlash2 with online cost
+    fit, mixed rounds (`--prefill-chunk-beside-decode`), fresh one-call tail tap, value-gated
+    zero-token prompt-end resume, and optional cuFile Disk prefix tier (`--prefix-cache-disk`).
+  - **Serving & platform fixes**: `--served-model-name` aliases, tool-call grammar preventing
+    unquoted openers in reasoning/Markdown code, Linux VRAM spill fix (no WDDM budget).
 
 ### Mechanism and policy
 
@@ -326,7 +290,7 @@ Read the authority relevant to the current decision; this is not a mandatory rea
 
 | Decision | Entry point |
 |---|---|
-| Product capabilities and exact commands | `README.md`, executable `--help`; `docs/cli.md`, `docs/serving.md`, `docs/perplexity.md` |
+| Product capabilities and exact commands | `README.md`, executable `--help`; `docs/cli.md`, `docs/serving.md`, `docs/expert-placement.md`, `docs/glm5_3-flash.md`, `docs/qwen3_8-flash-next.md`, `docs/perplexity.md` |
 | Execution, model/runtime ownership, scheduling, transactions, graphs | `docs/maintainer/engine-architecture.md` |
 | Scheduling, permits, preemption; prefix cache; physical KV | `docs/maintainer/resource-scheduling-and-context-cache.md`; `docs/maintainer/hybrid-prefix-cache-spec.md`; `docs/maintainer/paged-kv-cache.md` |
 | Artifact, layout, codec, conversion, or model mathematics | model/artifact references and conversion guide linked from `docs/README.md` |

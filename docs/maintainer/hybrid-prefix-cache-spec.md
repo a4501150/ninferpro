@@ -1,136 +1,55 @@
 # Hybrid prefix cache: design and decisions
 
-The hybrid prefix cache (HPC) is the engine's prefix cache for every supported artifact. It reuses
-prompt prefixes through content-addressed 64-token KV blocks and sparse recurrent-state snapshots,
-kept on the Device and in one pinned Host tier. "Legacy" names the continuation/checkpoint cache it
-replaced; it appears only where it explains a decision or a measurement. Scheduling, permits, preemption
+The hybrid prefix cache (HPC) is the engine's prefix cache for every supported model family. It
+reuses prompt prefixes through content-addressed 64-token KV blocks and sparse recurrent-state
+snapshots across Device, pinned Host, and optional Disk tiers. Scheduling, permits, preemption,
 and Replay recovery are in [Resource scheduling](resource-scheduling-and-context-cache.md).
 
-This document is the authority for the prefix cache. §0–§11 describe the design as built; §12–§15
-cover restore pipelining and coalescing, tests, configuration and risks; §16 gives the decisions
-with the measurements behind them, and §16.7 every option that was rejected or not built, with
-the reason. §17 and §18 are the Qwen4Exp and GLM-5.3-Flash bindings.
-
-Scope: prefix reuse, snapshot retention and cache pressure for
-`Qwen3_5ForCausalLM` / `Qwen3_5MoeForCausalLM`, with `max_concurrency` 1..8, every KV profile
-(BF16, INT8-G64, FP8-E4M3FN-row256, NVFP4-G16, K8V4, K4V2, VQ2) and every speculative backend
-(none, MTP, DFlash, DFlash2). `Qwen4ExpForCausalLM` (Qwen3.8-Flash-Next) has its own binding of
-the same index and frontend keys (§17), and GLM-5.3-Flash (`glm5_next`) a fork of that binding
-(§18). Production runs on one RTX PRO 6000 Blackwell (96 GB,
-Linux) with current measurements on it (§17); the design and the §3.3/§16 records were measured
-on one RTX 5090 (Windows, `sm_120a`), whose smaller-card path stays supported.
+This document owns the shared prefix-cache architecture and rules (§0–§15, §17). Model-family
+bindings and model-specific policies live in each family's design doc, summarized in
+[§18 Family bindings](#18-family-bindings).
 
 Configuration rules:
 
-- `--host-context-mib` sizes the Host slab pool. `--no-prefix-reuse` disables the cache: every
-  request starts from the root on the same Engine core, with no Device snapshot slots and no Host
-  tier; it is rejected with `--host-context-mib` and with every cache option.
-- The cache plugs into the active-execution machinery: the Engine core and scheduler, incremental
-  unit reservation, preemption and Replay recovery, the binding transaction,
-  `LogicalKVPageStore`, `KVAddressSpaceStore`, execution rows, the `StateImageStore` images and the
-  prefill/decode/speculative paths. It owns admission-source selection, retention, taps and cache
-  eviction. Tree nodes hold non-writer references to logical pages; an admitted request maps those
-  pages through the page-prefix fork (§6.4).
+- `--host-context-mib` sizes the pinned Host slab pool (`0` disables it where allowed; GLM-5.3-Flash
+  auto-sizes when omitted). `--no-prefix-reuse` disables the cache: every request starts from the
+  root on the same Engine core, with no snapshot retention, and is rejected with cache options.
+- The cache plugs into `EngineCore`, `HybridResourceManager`, incremental unit reservation,
+  preemption/Replay, `LogicalKVPageStore`, `KVAddressSpaceStore`, and `StateImageStore`. Tree nodes
+  hold non-writer references to logical pages; an admitted request maps them through page-prefix
+  fork (§6.4).
 
 ---
 
 ## Status
 
-The cache configures itself: the only capacity a deployment chooses is `--host-context-mib`
-(default 8192, 0 = Device only; Qwen3.8-Flash-Next: 0 only with its Disk tier, `--prefix-cache-disk`
-and `--prefix-cache-disk-gib`, §17); every other value is derived from the rest of the
-configuration (§14.2).
-
 | area | state |
 |---|---|
-| §5 index, §9 eviction (device LRU, host superseded-first then GDSF, dead KV), §7.1 tap planner | implemented; host-only unit tests (`infernix_prefix_cache_index_test`) |
-| §5.4 automatic Device sizing | implemented: with the cache enabled the Main pool is not clamped to `C·L`, and `infernix-serve` defaults `--kv-capacity` to `auto`, so free VRAM becomes Device block cache |
-| §5.4 unified Host slab pool | implemented: KV blocks, snapshot images (split over slabs) and snapshot tails share one pinned pool; GDSF and the dead-KV sweep decide the split at run time |
-| §6 admission as the Engine's binding transaction | implemented: staging reserves the first unit's Device pages and the state slot, Host restores run on a dedicated restore stream, and completion forks the lane at once; its Device work queues behind the copies it reads, layer by layer (§6.4, §6.5, §12.1). Later units reserve incrementally; preemption recovers by Replay (§9.5) |
-| §6.6 prefetching the blocked head | implemented: Host-only path blocks are copied into spare Device cache while the FIFO head waits |
-| §9.6 queue holds | implemented (default on, `--no-queue-holds`): waiting requests' resume snapshots and paths are evicted last, the back of the queue first; host-only unit tests. End-to-end effect not yet measured |
-| §7.1 taps | implemented: exact taps (explicit, generation opener, structural) split the chunk; flexible taps (prompt tail, ladder) are realized at chunk boundaries at no extra forward pass |
-| §7.2 tap publication | implemented: deferred until the anchoring blocks commit (a frontier inside a block, or an MTP backend one token behind); exact-frontier tails are copied into cache-owned pages |
-| §7.4 block publication, write-through | implemented: blocks join the tree at every commit; a lane's blocks are written to Host in one batch when it releases them. A recomputation that displaces a node's copy (a resume inside a published block runs another call grid, so its bits differ) drops the node's Host record at the insert — the record no longer describes the block, and a Host restore or the persisted file would serve bits the recomputing sequence's own state contradicts — and the lane's release writes the new page through. A pinned node keeps its records (Qwen4Exp's Disk record with the Host one, so the tiers never disagree about which computation they hold): a restore copy may still be reading the Host slab, which serves the bits the snapshot it was pinned for recorded |
-| §7.5 endpoint snapshots at finish and consistent abort | implemented |
-| §7.1 the Qwen4Exp prompt-end capture and zero-token resume (§17) | implemented in every drafter mode: a Boundary snapshot at the prompt's own frontier carries the pre-LM-head residual, and an exact repeat regenerates its first token with no prefill call; value-gated to spans at least one tap separation past their deepest published frontier (Taps) |
-| §6.2 cost model | implemented: the Engine's context-cost coefficients (prefill and Host-to-Device transfer) rank sources and value snapshots |
-| §5.5 persistence across restarts | implemented (opt-in `--prefix-cache-file`); Qwen3.8-Flash-Next instead keeps a Disk tier (§17) |
-| §12.2 in-flight prefix coalescing | implemented: requests sharing a new prefix with a lane still prefilling wait for its snapshot at the divergence instead of prefilling the prefix again |
-| §16.7.2 zero-split GDN state tap and phase alignment | not built: an exact tap costs one prefill split (about 15 ms per turn on 27B); flexible taps avoid it, and requests resuming from an endpoint skip the opener tap (§7.1) |
-| §11.2 KV transfer | copy-engine path only (`cudaMemcpy2DAsync` runs over consecutive pages and slabs); a transfer Op is not built (§16.7.2) |
-| §6.3 persistent backfill proof | not issued: a blocked FIFO head is never overtaken (a proof with a growth reserve was measured and rejected, §16.7.1) |
-| output-boundary snapshots, KV-write elision | not built (§16.7.2) |
-| §5.6 Host state precision, §9.7 tool-call holds | implemented: tool-call holds on by default (30 s), packed Host state an option (default `fp32`); branch-point taps and pause snapshots were rejected (§16.7.1). An Op test for the state codec, a state-image test, option tests and a `cache-replay` preemption real scenario |
-| §13.2 real-artifact scenarios | `infernix_qwen3_5_hybrid_prefix_real_test`: Host vs Device restore exactness (with and without MTP), generation-opener and system-block reuse, Device-only mode, protocol cache hints, Vision, persistence across a restart, cancellation mid-prefill (with and without DFlash2); `INFERNIX_HYBRID_KV_DTYPE` runs them for every KV storage (bf16, int8, fp8, nvfp4, k8v4 pass). `infernix_qwen3_5_prefix_real_test`, `infernix_ngram_concurrent_real` and the other real tests run on the cache as well |
+| §5 index, §9 eviction (Device LRU, Host superseded-first + GDSF, dead KV), §7.1 tap planner | implemented (`infernix_prefix_cache_index_test`) |
+| §5.4 automatic Device sizing & unified Host slab pool | implemented: KV blocks, snapshot images, and snapshot tails share one pinned slab pool |
+| §6 admission, layer-pipelined Host restore, §6.6 blocked-head prefetch, §12.2 coalescing | implemented |
+| §9.6 queue holds & §9.7 tool-call holds (Qwen3.5) | implemented |
+| §7.1–§7.5 taps, block write-through, endpoints, value-gated prompt-end zero-token resume (§17.2) | implemented |
+| §5.5 file persistence (Qwen3.5) & §17.1 three-tier VRAM/RAM/Disk residency (Qwen4Exp) | implemented |
+| §16.2 zero-split GDN tap, KV transfer Op, backfill proof, output-boundary snapshots | not built / rejected |
 
 ## 0. Summary
 
-| | Legacy (removed) | Hybrid |
-|---|---|---|
-| Unit of reuse | owner/checkpoint (private continuation, shared prefix, 5 checkpoint kinds) | content-addressed 64-token KV block + sparse state snapshot |
-| Identity | per-owner token ledgers, session index, shortlist keys, markers | exact token path in one radix tree (hash only for lookup) |
-| KV sharing across sessions | only through an optional shared-prefix publication that must beat a private baseline | unconditional: identical blocks are one physical page |
-| State checkpoint capture | prefill chunk split at the frontier + copy | a copy of the committed state at a chunk boundary; only exact taps (client breakpoints, generation opener, structural boundaries) split a chunk (§7.1) |
-| Admission | bounded heuristic search over complete targets; up to 250 ms planning allowance per admission boundary | O(prompt blocks) lookup + arithmetic capacity check, no search |
-| Pressure | monotone degradation graph, joint post-state projection, ordered stage peaks, one global transaction | independent eviction per tier: device LRU and host GDSF (GreedyDual-Size-Frequency) |
-| Host tier | variable-extent arena with allocator geometry and a separate StateImage slot count | one pinned slab pool; KV blocks and snapshots share it with no fixed split between them |
-| Device ↔ host | demote on pressure (copy before release) | asynchronous write-through when a lane releases its blocks; device eviction never copies |
-| Code | ≈25 k lines in `runtime/engine/context_cache`, `program/{planning,transactions,storage}`, host arena, resource contracts | ≈6.1 k lines in `runtime/prefix_cache`, `program/prefix` and the Engine's `HybridResourceManager`, plus ≈1.8 k lines of integration |
+- **Unit of reuse:** content-addressed 64-token KV blocks in one radix tree (exact token path,
+  hash for lookup only) plus sparse recurrent-state snapshots. Identical blocks across sessions
+  share one physical page unconditionally.
+- **Admission:** `O(prompt blocks)` tree lookup + arithmetic capacity check, zero planning search.
+  Host restores overlap the first prefill pass layer by layer (§6.5).
+- **Memory efficiency:** dead KV (blocks with no reachable live snapshot) is reclaimed first;
+  blocks and snapshots share one unfragmented Host slab pool split dynamically by GDSF value;
+  Device eviction never copies to Host (blocks write through asynchronously on release).
 
-What the design changes for users:
+## 1. Hybrid recurrent-state constraint
 
-- **More reuse.** Every committed full block of every request becomes reusable, including
-  cancelled and partially prefilled requests. Snapshots are deduplicated by content, so one
-  snapshot serves every session that shares its prefix. Tap density is limited only by host memory,
-  not by per-continuation anchor counts or catalog slots.
-- **Lower TTFT.** No planning search. Host restores never hold an admission: they overlap the
-  restored request's first prefill pass layer by layer while other lanes keep decoding (§6.5).
-  Only exact taps split a prefill chunk; the template's rewrite frontiers do not.
-- **Throughput unchanged.** Kernels, page layout, block tables and CUDA Graph keys are unchanged.
-  A flexible tap costs one Device copy of the state image (about 0.25 ms) at a chunk boundary.
-  Cold prefill and decode match Legacy at the same pool size (§16.1).
-- **Better memory efficiency.** Shared prefixes are stored once. KV that no snapshot can reach
-  ("dead KV") is reclaimed first. The host pool has no fragmentation and no split between KV and
-  state.
-
----
-
-## 1. Why it replaced the original design
-
-Evidence is taken from the Legacy sources and documents.
-
-1. **Ownership instead of content.** Reuse depends on which *owner* holds a checkpoint: private
-   continuation, shared prefix, SessionIndex binding, or one of five checkpoint kinds
-   (`SessionEndpoint`, `TurnClosure`, `ResponseReplay`, `LongAnchor`, `SharedStablePrefix`). It is
-   also bounded by catalog slots (`max_private_continuations`, `max_shared_prefixes`,
-   `max_long_anchors_per_continuation`). Two sessions with the same 30 k-token system+tools prefix
-   share KV only if a shared prefix was published. Publication must be *strictly better than the
-   private-only baseline* (resource-scheduling §7.2, §8.3).
-2. **Planning cost on the critical path.** Materialization runs a bounded heuristic search over
-   complete pressure targets. The Program projects joint post-states, stage peaks and Host
-   allocator geometry for each target (§7.3–§8.7). Every admission boundary has a 250 ms
-   planning allowance. That time sits directly in TTFT for the head request and
-   stalls the worker for everyone else.
-3. **Split chunks.** A checkpoint at an arbitrary frontier splits a prefill chunk (`text.cpp`
-   `prefill_split_frontier_`), producing a short, inefficient chunk. `rewrite_execution_frontiers`
-   adds more splits so replay matches the original decomposition.
-4. **Host fragmentation and partitioning.** Host KV is a variable-extent arena whose feasibility
-   depends on extent geometry, not free bytes (paged-kv §5.3). Host StateImages are a separate
-   slot count. `--host-cache-mib` resolves a *static* split between them at startup.
-5. **Fragility.** Correctness depends on invariants spread across the ResourceManager and Program
-   boundary: capability generations, resource revisions, owner edges, claims, seal windows,
-   borrowed-read ownership, and absolute ResourceResult adoption. Recent fix history
-   (planning races, shared catalog saturation, lease reclaim) shows the maintenance cost.
-6. **Size.** About 25 k lines: `context_cache/` 7.0 k, `planning/` pressure/recovery/request 6.6 k,
-   `transactions/` 4.5 k, `storage/` 5.2 k, Host arena + prefix identity + resource contracts
-   1.8 k.
-
-The fundamental constraint does not change. Qwen3.5 is hybrid: 48/64 (27B) or 30/40 (35B-A3B)
-layers are Gated DeltaNet with a recurrent state that cannot be rolled back. A prefix is therefore
-reusable only at a position where the complete recurrent state exists. HPC keeps that rule and
-builds everything else around making such states **cheap to create, cheap to store, and exactly
-addressable**.
+Hybrid models (GDN in Qwen3.5/Qwen4Exp, KDA in GLM-5.3-Flash) maintain recurrent states that cannot
+be rolled back from KV alone. A prefix is therefore reusable only where a complete state snapshot
+exists; HPC makes snapshots cheap to capture at chunk/exact boundaries, cheap to pack into slabs,
+and exactly addressable.
 
 ---
 
@@ -1300,550 +1219,99 @@ nonzero value is rejected.
 
 ---
 
-## 16. Decisions and the measurements behind them
+## 16. Standing decisions and rejected options
 
-Unless a row says otherwise, the measurements ran on one RTX 5090 (Windows, CUDA 13.4) with
-Qwen3.8-27B NVFP4. That machine's Host-to-Device link runs at PCIe 5.0 x8 (the GPU supports x16),
-so restores and prefetches move about 25 GB/s. The Qwen4Exp and GLM-5.3-Flash measurements on the
-RTX PRO 6000 are in §17, §18 and the family documents.
+### 16.1 Standing decisions
 
-### 16.1 Hybrid against Legacy
+- **One cache across every model.** Disabling the cache (`--no-prefix-reuse`) runs on the same
+  Engine core from the root, with pause/Replay still available.
+- **Chunk-boundary snapshots.** Only exact taps (explicit, structural, generation opener, branch,
+  coalescing) split a prefill chunk; template rewrite frontiers do not. After an endpoint resume,
+  the opener tap is skipped because the client echoes generated turns verbatim (§7.1).
+- **One pinned Host slab pool, pinned in ≤ 4 GiB chunks.** KV blocks, snapshot images, and
+  snapshot tails share one slab pool split dynamically by GDSF value; strided transfers never cross
+  4 GiB chunk boundaries (required under WDDM).
+- **Non-blocking layer-pipelined restores & coalescing.** Host restores overlap the first prefill
+  pass layer by layer (§6.5); concurrent prompts sharing a new prefix wait for a boundary tap from
+  the leading lane instead of prefilling twice (§12.2).
+- **Eviction & supersession.** Dead KV goes first, then superseded snapshots, then lowest-GDSF
+  retained snapshots (valued against nearest retained ancestor); queue holds protect waiting
+  requests' resume sources (§9.6); blocked-head Host blocks prefetch into spare Device cache (§6.6).
+- **Operational safety.** Restoring from a persistence file larger than `--host-context-mib`
+  restores highest-value snapshots and their paths first (with a warning). Shutdown answers
+  running/queued requests before writing persistence. Cancellations and failed admissions wait for
+  the Device before returning pages or slots.
 
-Legacy is the continuation/checkpoint cache this design replaced (§0, §1).
+### 16.2 Rejected and not built
 
-`infernix-serve --max-context 32768 --max-concurrency 2 --kv-dtype int8 --kv-capacity auto
---prefill-chunk 2048 --host-cache-mib 12000`, plus `--use-original-prefix-caching` for Legacy, a
-fresh server per workload:
-
-| workload | Legacy | Hybrid |
-|---|---|---|
-| 4 conversations × 6 turns, thinking, shared ~5.9K-token system prompt: prompt tokens from cache | 83.0% | 90.9% |
-| same: TTFT p50 / p90 / mean | 0.177 / 0.962 / 0.331 s | 0.149 / 0.283 / 0.200 s |
-| same: TTFT median of later turns | 0.173 s | 0.129 s |
-| 8 distinct ~11.4K-token prompts overflowing the Device pool, revisited: tokens reused on revisit | 0 of 8 | ~11,400 of each |
-| cold ~8.6K-token prompts: server prefill / decode tok/s (median of 6) | 10.1k / 84.9 | 10.2k / 84.6 |
-| 64-token prompt, 2048 output tokens: decode tok/s | 86.3 | 86.0–86.1 (86.1–86.3 with `--kv-capacity 65536`) |
-
-With `--spec dflash2 --draft-tokens 7` and `--spec mtp --draft-tokens 3` the conversation workload
-served 90.8% and 90.9% of prompt tokens from cache with no errors.
-
-### 16.2 Design decisions
-
-1. **One cache for every artifact.** A disabled cache binds every request from the root on the
-   same Engine core, and a paused request recovers by Replay. Qwen3.5 publishes no pause
-   snapshots (§16.7.1).
-2. **Snapshots copy the committed state at chunk boundaries; the zero-split GDN tap was not
-   built.** A tap copies the lane's StateImage into a snapshot slot (about 0.25 ms D2D), so only
-   exact taps split a prefill chunk, at about 15 ms per split on 27B. The zero-split design that
-   would remove the split is in §16.7.2.
-3. **Hybrid ignores the chat template's rewrite frontiers.** Legacy splits prefill after each
-   assistant header, after `<think>` and after the reasoning close for its rewrite checkpoints.
-   Hybrid captures nothing there, so a short chat turn prefills in two passes (to the opener, then
-   the rest) instead of four (§7.1).
-4. **No opener tap after an endpoint resume.** On a tool-calling agent trace (27B NVFP4, INT8 KV,
-   `--preserve-thinking`) the opener split cost about 15 ms of a ~70–130 ms turn TTFT. A request
-   that resumed from an endpoint proves its client echoes generated turns token for token, so its
-   own endpoint serves the next turn (§7.1).
-5. **Free VRAM becomes Device block cache.** Removing the `C·L` clamp and defaulting
-   `--kv-capacity` to `auto` makes the pool several times larger. At the Legacy pool size decode is
-   within noise; the automatic pool costs about 0.2–0.35% decode throughput, attributed by the
-   capped runs to KV placement across the larger pool, not to per-round cache work (§16.1).
-6. **One pinned Host slab pool, pinned in chunks.** KV blocks and snapshots share one pool with no
-   fixed split (§5.4). A single very large pinned allocation can fail or stall under WDDM, so the
-   pool is pinned in chunks of at most 4 GiB; strided copy runs never cross chunks, after a 52 GB
-   Host tier produced an invalid `cudaMemcpy2DAsync` that aborted the server.
-7. **In-flight prefix coalescing** (§12.2). With `--max-concurrency 4`, four requests arriving
-   together with a new ~13.9K-token system prompt served 74.9% of prompt tokens from cache (the
-   three followers reuse 13,888 tokens each) instead of 11.0%. Mean TTFT fell from 3.52 s to
-   1.48 s and the burst's wall time from 5.56 s to 1.80 s.
-8. **Restores never hold the admission, and the first prefill pass waits layer by layer** (§6.5).
-   Copies run at 24–27 GB/s. Revisits of 8 ~11.4K-token prompts under two clients, each restoring
-   its 147 MiB state image, have a median TTFT of 45.7 ms, against 60.0 ms when the admission
-   waited for the copy. Revisits of two alternating ~90K-token conversations, each restoring
-   2.6–2.8 GiB, have a TTFT of 268 ms with a short question (was 301 ms) and 1186 ms with a
-   3.4K-token tool output (was 1208 ms). An Nsight Systems trace of a 44K-token revisit (1.49 GiB
-   restored in 60 ms) shows the pipelining at work: the first prefill pass runs its
-   linear-attention layers at once and waits ~2.2 ms at each attention layer for its KV, finishing
-   as the copy does. The rest of that TTFT was not the restore: the 45 new tokens ran as four
-   passes over the model, split at exact snapshot and template boundaries (~12–15 ms each), which
-   decision 3 removed, and the prompt-attention kernel took ~2.3 ms per attention layer over the
-   44K context in the one pass that used it.
-9. **Short prefill passes over long contexts use split-KV attention.** Single-row passes of 17–64
-   new tokens were then routed to the chunked split-KV attention once the context held 64 visible
-   keys per new token (80 for 16 query heads), 4–12× faster than the prompt kernels at 16K–180K
-   keys (32 new tokens at 180K keys: 1.06 ms per layer instead of 9.5 ms). With ~90K cached tokens,
-   one client:
-
-   | revisit | before | after |
-   |---|---|---|
-   | Device-resident, short question | 204 ms | 91 ms |
-   | Device-resident, 3.4K-token tool output | 1101 ms | 1050 ms |
-   | Host restore (2.6–2.8 GiB), short question | 268 ms | 170 ms |
-   | Host restore, 3.4K-token tool output | 1186 ms | 1067 ms |
-
-   Under two clients, ~11.4K-token Host revisits went from a 45.7 ms to a 30.1 ms median TTFT. Cold
-   prefill was unchanged (10.1k vs 10.2k tok/s). Causal attention's grouped split-KV routes now
-   take single-row passes of up to 256 new tokens (BF16, INT8), 192 (NVFP4) or 80 (FP8, K8V4)
-   directly, so no cache-specific routing remains; the numbers above were measured on the
-   kernels before that change.
-
-### 16.3 Eviction and prefetch under an agent workload
-
-A production request log (889 requests over 70 min, 27B NVIDIA NVFP4 + DFlash2, INT8 KV, C=2,
-`--host-cache-mib 52000`, 247K-token Device pool) of an agent harness with about ten concurrent
-conversations (17-tool subagents of 30K–208K tokens and a 20-tool orchestrator) served 94.9 % of
-prompt tokens from cache but prefilled 5.02M tokens (994 s). It showed three problems:
-
-1. **Host eviction kept the wrong snapshots.** The Host tier was full from minute 4. The GDSF value
-   of a snapshot counted only aligned ancestors, so tailed endpoints were priced as full
-   re-prefills from the root: about 100 stale chain endpoints (~19 GB) stayed, while shared
-   system/tools taps and fresh endpoints went first. 68 turns re-prefilled 758K tokens because
-   their resume point was stuck at an old aligned tap while the suffix grew to 42K tokens, and 24
-   subagent turns prefilled from the root next to a cached 19.8K-token shared prefix.
-2. **Only one lane ran for half the wall time.** Two 150K–200K contexts do not fit in the Device
-   pool together, and Hybrid mode never issued a backfill proof: the average decode batch was
-   1.27 of 2.
-3. **Every turn restored its whole context from the Host tier**: 2.59 TB in total, 2.7 GB per turn
-   (median), while the FIFO head had usually been waiting seconds to minutes.
-
-| change | section | A/B result |
-|---|---|---|
-| Superseded snapshots evicted first; valuation against the nearest retained ancestor | §9.3 | prompt tokens prefilled −10.8 % (seed 42) and −3.4 % (seed 43); main-session turns that re-prefilled the whole prompt 3 → 1 (seed 42); TTFT without queue wait −6 % and −3 % |
-| Prefetch of the blocked head's Host-only blocks | §6.6 | admission Host restores −22 % (seed 42, 62.4 → 48.6 GB) and −25 % (seed 43, 68.4 → 51.3 GB), 10–11 GB prefetched per run; TTFT without queue wait −3 % and −6 %; decode rounds/s unchanged (57.8 vs 57.8, one request decoding) | kept |
-
-The prefetch was measured on top of the backfill proof (rejected, §16.7.1). The build that combined all three against
-the base: at the 16 GB Host tier, prompt tokens prefilled −13.9 % (seed 42) and −2.7 % (seed 43),
-TTFT without queue wait 0.82 → 0.74 s and 0.75 → 0.73 s; at 52 GB (seed 42), prompt tokens
-prefilled −9.2 % (623,853 → 566,189), served from cache 89.1 → 90.1 %, no turn prefilled from the
-root beside cached blocks (3 before), TTFT without queue wait 0.68 → 0.60 s (−12 %), workload wall
-time −7.8 % for the same output volume (130K tokens). That 52 GB arm's mean TTFT including queue
-wait rose from 2.1 to 2.8 s: in a closed loop, turns that finish sooner re-queue sooner, and the
-queue-wait increase was spread over requests that no change touches. Backfill triggered at most
-twice in it. The two kept changes together (without the backfill proof) ran the pressure workload at
-scale 0.3 (54 requests, no failures, 1.2 GB prefetched); that combination was not A/B tested on its
-own.
-
-Measurement: `bench/agentic_ab` (3 interleaved sessions and 11 subagents, 130 requests; seeds 42
-and 43) on the production flags with the Device pool and Host tier scaled down to that workload
-(`--kv-capacity 160000`, `--max-context 160000`, `--host-cache-mib 16000`; `--vram-headroom-mib`
-dropped, since it requires `--kv-capacity auto`). Each change is compared with the build before it
-at a 16 GB Host tier, where eviction matters, and all three with the base at 52 GB, where it rarely
-does. The policy does not depend on the tier size (`--host-cache-mib` 0 to 230 GiB): snapshot count
-is bounded by `host_cache_bytes / image_bytes` (about 1,300 at 230 GiB), and victim selection is a
-scan over snapshots.
-
-### 16.4 Operational rules
-
-None of these was A/B tested; each is a correctness, behavior or log rule.
-
-- **A Host tier smaller than the saved file** restores its most valuable snapshots and only their
-  paths (file format 3 writes the tables before the slab bytes), with a startup warning. A tier
-  that keeps none of the file's snapshots warns `prefix cache not restored` and names the tier the
-  file needs. Restoring blocks first, in file order, left nothing resumable: for a production file
-  of 15,807 blocks and 98 snapshots (49.97 GiB, saved at `--host-cache-mib 52000`), any tier below
-  about 32,800 MiB filled with blocks and kept no snapshot (§5.5).
-- **The chunk function takes a Host restore's layer events itself**
-  (`PrefillContext::take_layer_ready`), immediately before the first prefill chunk, so program
-  code never holds the view. A view taken before the MTP bridge, whose KV commit polls the cache,
-  could outlive a batch that landed and was freed, and the first chunk then waited on a recycled
-  event: funguf's report (Wallawalla47/ninfer-custom pull request 2) had an AddressSanitizer trace
-  and 9 production crashes in `cuStreamWaitEvent` in one day with `--spec mtp`. The path depends
-  on timing, so a deterministic test would need a product seam or AddressSanitizer (§6.5).
-- **A stop answers running and queued requests before the save** (`Engine::stop()`;
-  `infernix-serve` stops on Ctrl+C pressed twice within 5 s). One more Ctrl+C during the stop
-  exits without saving and deletes the unfinished file (`PrefixCacheSaveControl`). A silent wait
-  left requests unfinished and wrote no file. Answering after the save made each 503 wait for the
-  whole save (392 ms for 1,438 MiB), against 8 ms when answered first. The `persist` real test
-  checks that the file is not yet saved when the running generation is answered (§5.5).
-- **A cancellation, and a failed admission's rollback, wait for the Device** before the lane's
-  pages, state image and execution row return to the pools or move into the index. A non-final
-  prefill step returns without waiting, so a cancel can arrive with the lane's next chunk still
-  queued. It was not reproduced as a failure; the `cancel-prefill` and `cancel-prefill-dflash2`
-  real scenarios cancel after the first reported chunk and check the next requests against
-  uncached runs (§7.5).
-
-### 16.5 Supersession and Host admission
-
-NInfer's `tools/bench/ttft` campaign (cache profiles translated to this cache's options, one
-sample per case, RTX 5090 in WSL2) and the Qwen3.5 prefix real test on NInfer's official NVFP4
-Qwen3.8-27B artifact decided these rules; each result is the case before and after the rule.
-
-| rule | section | result |
-|---|---|---|
-| A sequence supersedes the snapshot it resumed from before its new snapshot takes a slot | §9.2, §9.3 | `session-alternating` (2 Device snapshot slots, no Host tier; two sessions sharing a 4K prefix): A2 and B2 TTFT 305 → 22 ms. Before, each session's endpoint took the slot of the other session's endpoint, not of the shared tap it had resumed from |
-| Device-only slots evicted by GDSF priority, only for a new snapshot worth as much, and before a Host-backed slot gives up its Device copy | §9.2 | `resume-after-interference-device` (same profile; two short requests between a 7.7K conversation's turns): resume 600 → 22 ms |
-| A snapshot image goes to the Host only by displacing snapshots worth no more; protocol-automatic markers published as ordinary taps rather than `Boundary` snapshots | §7.1, §8.3, §9.3 | `private-state-working-set-shift` (2 Device slots, 384 MiB Host, DFlash2; four 2K conversations in two phases): the second phase's continuations 204–215 → 40–49 ms. New images had displaced the snapshots the waiting conversations resume from |
-| A `Boundary` snapshot is superseded like any other while no other conversation has continued from it | §9.3 | same case: B1 207 → 39 ms, and all eight continuations 20–40 ms. Each conversation kept its system-block boundary beside its newer snapshot, so the other conversation's snapshot lost its slot |
-| A deeper tap supersedes the sequence's previous tap of the same prompt (the endpoint does not supersede the prompt's last tap) | §9.3 | `session-alternating-64k-host-swap` (4.5 GiB Host for two 64K sessions whose KV takes 4 GiB): A2 2381 → 176 ms, B2 164 → 113 ms. Valued against the tap below it, each ladder tap was worth more per byte than the prompt's last tap, so GDSF kept the four ladder taps and evicted the last tap until A resumed from 48K |
-| A lineage resuming from a non-Boundary snapshot supersedes the never-resumed endpoints below it that it goes past (passed endpoints) | §9.3 | `agent-continuation-device` (4 Device slots, no Host tier; 16 main turns that re-render the reply, one branch at turn 8): before, the endpoints of turns 3 and 6 and the one below the system-block boundary held three slots for good, the branch's endpoint took the slot of the tap the main conversation resumes from, and the main turn after the branch recomputed all 784 prompt tokens (reused 0, expected 720). After, that turn computes 64, and the trajectory's totals (11,148 tokens reused, 1,784 computed) equal those with a 2 GiB Host tier (`agent-continuation`). Every other prefix scenario, the hybrid prefix test and the Qwen4Exp prefix test (Uncensored and Dense8) pass |
-| Qwen4Exp: a request's captures do not supersede its own earlier taps; only its first capture supersedes the resume snapshot (§17) | §9.3, §17 | Flash-Next Dense8 agentic replay (seeds 42-44, scale 0.5, two lanes, 8 GiB Host tier) against 1090adf29, whose in-prompt supersession took effect only when the previous tap had already published (rarely inside a long prefill). With in-walk taps resolving it always, each seed lost the main session's system-block boundary (8,343 tokens) before its history-edit turn and the 45K ladder tap of its first loop-detection call before the second: 82.9 % of prompt tokens from cache against 84.7 %. Without in-prompt supersession: 84.8 % (seed range −0.4 to +0.5 points), average TTFT −8.7 % (−12.1 to −5.9), continuing turns −13.2 %, wall time −7.4 %; median TTFT +11.9 % (seed 43 +34.7 %, the other two +1.7 and −0.6 %) |
-
-The full campaign after these changes ran 0.658× NInfer's checkpoint-catalog cache in geometric-mean TTFT over 259
-(case, role) observations; the remaining slower roles were arrival races and profiles with the
-cache off, not eviction.
-
-### 16.6 Host state precision and tool-call holds
-
-Four policies from a review of the cache against recent work (Marconi, KVFlow, Continuum, state
-compression) were each tried behind their own flag. Tool-call holds are on by default for Qwen3.5
-(30 s, `--cache-tool-hold-secs 0` turns them off): they were the only policy with a gain in the
-most controlled series, and they cost no exactness. The packed Host state stays an option with
-`fp32` the default. Branch-point taps and pause snapshots are rejected (§16.7.1).
-
-| policy | expected effect | measurement that decided it | outcome |
-|---|---|---|---|
-| Host state precision (§5.6) | 19 % (`fp24`) or 39 % (`bf16`) smaller 27B DFlash2 images: more snapshots per Host byte, fewer restore bytes | resume equivalence on real 27B prompts against `fp32` (greedy agreement), then `bench/agentic_ab` at a 16 GB Host tier: prompt tokens prefilled, Host restore bytes, TTFT | option, default `fp32` |
-| Branch-point taps (Marconi's speculative insertion: a snapshot where a prompt leaves a cached path that another conversation continued) | third and later prompts sharing a prefix that no structural boundary marks resume at the branch | `bench/agentic_ab`: prompt tokens prefilled, TTFT, split count | rejected |
-| Pause snapshots (a Qwen3.5 pause publishing its state, as Qwen3.8-Flash-Next does) | a paused request resumes without recomputation | preemption runs: replayed tokens; `bench/agentic_ab` | rejected |
-| Tool-call holds (§9.7) | an agent's next turn finds its blocks on the Device after its tool ran | `bench/agentic_ab`: TTFT of continuing turns, cache hits, at a 30 s hold | on by default |
-
-Noise floor of the A/B series that decided the table (`bench/agentic_ab` at the §16.3 scale, seeds
-42/43, three series: sampled at temperature 1.0, greedy with two lanes, greedy with one lane — the
-last also with a fixed send order). At temperature 1.0 every arm generates its own replies, so
-only greedy pairs requests. Two-lane greedy does not pair at all: two lanes share one decode and
-verification batch per round, the NVFP4 linear routes change with its column count, and which
-rounds two requests share depends on wall time, so near-ties flip and the conversation diverges.
-One-lane base runs reproduce themselves wherever the requests arrive in the same order, but the
-workload's subagent fan-out reaches the server in a client-thread order that varies per run, so
-the runner sends every request of a seed in one order fixed by the plan
-(`bench/agentic_ab/README.md`, "Fixed send order"). Against that floor the base runs themselves
-differed by up to 20 % average TTFT and 6.5 points of cache hits, and the only result outside it
-in the same direction on both seeds was tool-call holds in the fixed-order series (−12 to −17 %
-average and p90 TTFT against the nearest base run), which decided the default. The production
-request log of 2026-09-26 to 10-03 (37,759 requests) bounds what tool-call holds can gain: 11 % of
-replies end in a tool call, 87 % of their clients return within 5 s with no other prefill in
-between, and continuations already take 97.9 % of their prompt tokens from cache. The resume
-quality of the packed Host forms is in §5.6.
-
-### 16.7 Rejected and not built
-
-#### 16.7.1 Rejected
-
-| option | reason and measurement | section |
-|---|---|---|
-| Legacy: owner/checkpoint reuse with a planning search and a demote-on-pressure Host arena | ownership-bounded reuse, up to 250 ms of planning per admission, split chunks, Host fragmentation, about 25 k lines; Hybrid served more from cache at lower TTFT with cold prefill and decode unchanged (§16.1) | §0, §1 |
-| Persistent backfill proof with a 16K-token growth reserve | targeted scenario: four 12K-token requests queued behind a blocked 90K-token head finish in 1.6 s instead of 35–36 s; the long request already decoding takes 4.7 s (12 %) longer, about the borrowers' prefill time, and the head starts that much later (its answer ends at the same time); no answer is cut short. Agentic workload: 0–9 backfills per run, effect within sampling noise; it moves latency from short requests to long ones (below) | §6.3 |
-| Flexible taps (prompt tail, ladder) as a separate snapshot kind, evicted before every other retained snapshot | broke a regenerate-after-edit resume: with DFlash2 and a 1 GiB Host tier, the prompt-tail tap a request diverging late in the previous prompt needed went first (`restore-exact-dflash2` real test) | §9.3 |
-| The same kind starting from half a hit in its GDSF value | no change on the two cases it targeted | §9.3 |
-| Host admission by value (`F·C/Z`) instead of priority `H` | meant for small tiers, where `L` rises by a whole snapshot's value per eviction and almost any new image outranks the rest: stale snapshots worth more per byte then kept the tier from new ones, and the index test's Host backup found no slabs | §9.3 |
-| Branch-point taps for Qwen3.5 (Marconi's speculative insertion) | no gain; they lost cache hits on both seeds of the last series (§16.6). Qwen4Exp plans its own branch taps, where a prefill call's fixed cost is large (§17) | §7.1 |
-| Pause snapshots for Qwen3.5 (a pause publishing its state) | no gain; they need two lanes under pressure to act at all (§16.6). Qwen4Exp publishes them (§17.1 rule 7) | §9.5 |
-
-**The backfill proof.** Backfill lets a shorter request start beside a long one
-while a longer FIFO head waits for pages. The GPU time the borrower uses comes out of the long
-requests: the one decoding slows by about the borrower's prefill time, and the blocked head starts
-that much later. Short requests gain a lot, long ones lose a little, and aggregate throughput hardly
-moves. When long main-agent requests dominate, the proof rarely passes (two long contexts never
-fit, and the growth reserve leaves room only for small borrowers; in the production log about
-225 of the 2,122 s spent with one lane decoding and requests waiting), and when it passes the
-latency cost falls on those long requests. The Engine therefore issues no backfill proof.
-
-The measured proof used §6.3's arithmetic plus a growth reserve. Without the reserve,
-a borrower can take the pages a long answer would grow into, and that answer then ends early
-(bounded completion, paged-kv §6.2). The reserve kept every active sequence, the borrower and the
-head able to grow by 16K more tokens:
-
-```text
-Σ_active (entitlement + G) + entitlement(c) + G(c)                      ≤ capacity   // now
-Σ_borrowers (entitlement + G) + entitlement(c) + G(c) + root(h) + G(h)  ≤ capacity   // donors ended
-G(x) = min(pages to x's lease ceiling beyond its entitlement, pages of 16K tokens)
-```
-
-It was safe (no answer cut short). A version worth building needs a clear win, for example:
-
-- bound the borrower's cost to the donor: only borrowers whose whole service (prefill and expected
-  answer) is small against the donor's remaining time, so the head's delay stays negligible;
-- keep donor decode rounds running while a borrower prefills (prefill in short slices between
-  rounds), since most of the donor's slowdown was the borrower's prefill blocking its rounds;
-- make the reserve unnecessary by suspending a borrower to the Host tier when a donor needs its
-  pages (a product change: active-request preemption).
-
-#### 16.7.2 Not built
-
-**The zero-split GDN tap** (phase-aligned chunked GDN and the tap Op contracts below). The built
-tap copies the lane's committed StateImage at a chunk boundary (about 0.25 ms D2D), so only exact
-taps pay a split, about 15 ms per split on 27B. Build this only if measurement shows that split
-matters.
-
-##### Phase-aligned chunked GDN
-
-The chunked GDN kernel's intra-chunk grid is relative to the call start. To make every internal
-boundary an absolute multiple of 64, the Op gains a `phase = base % 64` parameter:
-
-- The kernel treats the call as if it were left-padded by `phase` virtual tokens with
-  `k = 0, v = 0, g = 0, β = 0`. For such a token, `α = exp(0) = 1` exactly and
-  `delta = 0 · (v − αS·k) = 0` exactly, so `S ← 1·S + outer(0, k) = S` **bit-exactly**.
-- Padded outputs are not written.
-- Padding is by predicated loads, with no workspace copy.
-- `phase = 0` is the current behaviour, bit for bit.
-
-Prefill chunks remain `--prefill-chunk` tokens long. The **first** chunk after a non-aligned base
-is `chunk − phase` tokens long, so every later chunk starts page-aligned. This is one boundary
-change in `TextContext::prefill`. A cached lane requests no `prefill_split_frontier_` or
-`rewrite_execution_frontiers` split.
-
-##### Tap Op contracts
-
-For each prefill unit with taps `T_u = T ∩ (unit_begin, unit_end]`, `|T_u| ≤ taps_per_unit`
-(default 4, bounded by free snapshot slots):
-
-1. **GDN state tap**: `gated_delta_net(..., StateTapSet taps)`. For each tap `j`, the kernel writes
-   the FP32 state after absolute position `p_j` for every value head into
-   `snapshot_slot[j].ssm_state[layer]`.
-   - Stores use `st.global.cs` (streaming) to avoid displacing prefill working sets in L2.
-   - Oracle: the FP64 naive recurrence evaluated to `p_j` (op-development §numerical).
-   - Exactness criterion: the tapped state is **bit-identical** to the final state of a separate
-     call on the same inputs ending at `p_j` with the same phase. Same chunk grid, same
-     arithmetic.
-2. **Conv tap**: per GDN layer, copy the `kernel_width − 1 = 3` pre-conv projected columns
-   `[p_j − 3, p_j)`, taken from the current unit's projection output or the previous conv history
-   when `p_j − unit_begin < 3`, into the slot's conv history. Exact copy, exact oracle.
-3. **Hidden tap**: the continuation hidden at column `p_j − 1`, stored for completeness. It is
-   never used for a full hit (§6.1).
-4. **DFlash/DFlash2 ring tap**: after the unit's context K/V materialisation, and *before* the
-   ring is overwritten, assemble `slot.ring = ring(positions [p_j − S, p_j))`. Each position comes
-   from the pre-unit ring if `< unit_begin`, otherwise from the unit's freshly materialised K/V.
-   The materialiser writes this unit's context K/V to a unit staging buffer first; the ring commit
-   and the tap gathers both read from it. Exact copy.
-   - The DFlash Full (paged) pool is committed through the chunk at unit commit, so its pages
-     belong to the tree like Main pages.
-5. **MTP**: MTP KV is paged. Tap snapshots carry no MTP state. A resume performs the Program's
-   existing MTP bridge from the resumed frontier, as for any Program-resumed frontier today.
-
-If no snapshot slot is free when the unit starts, the tap is skipped and counted
-(`taps_skipped_no_slot`). In practice D2H of a slot (≈4 ms) finishes long before the next unit
-(≥0.3 s).
-
-**A KV page transfer Op** (§11.2), kept as an option if restore bandwidth or SM interference ever
-matters: an SM copy kernel reading pinned slabs through mapped pointers (16 B vector accesses, a
-capped grid so other lanes' decode keeps its SMs, layer-major work items), or
-`cudaMemcpyBatchAsync` over coalesced runs. The acceptance bar is ≥ 85 % of the contiguous `cudaMemcpyAsync` peak for 2 MiB copies in each
-direction.
-
-**Op qualification for the two Ops above** (op-development.md contract, real 27B and 35B-A3B
-shapes):
-
-- **GDN tap and phase**
-  - FP64 naive-recurrence oracle at every tap, phases 0..63, T in {1, 63, 64, 65, 2048, 4096};
-  - **bitwise** equality of each tap with a truncated call on the same phase;
-  - `phase > 0` with zero taps matches the unpadded oracle within the existing GDN criterion;
-  - `phase = 0` is bit-identical to the pre-change kernel.
-- **Conv, hidden and ring taps**: exact byte comparison against a host reference gather, including
-  `p − unit_begin < 3` and ring wrap (`p > S`, `unit length > S`).
-- **`paged_kv_transfer`**
-  - exact bytes for BF16, INT8, FP8, NVFP4 and K8V4, with Main+MTP and Main+DraftFull bundles,
-    random page IDs, both directions;
-  - bandwidth ≥ 85 % of the contiguous peak;
-  - a concurrent-decode interference measurement is recorded.
-
-**Snapshot and page options:**
-
-- **Output-boundary snapshots.** The Frontend's output parser signals structural boundaries
-  (after `</think>`, before `<tool_call>`), and the Program snapshots the state at that exact
-  committed frontier.
-  - Without speculation: D2D of the active slot at the round boundary.
-  - With speculation: a two-segment ReplaySSM Fold, `S0 → slot` over the first `j` records, then
-    `slot → active` over the rest. This is bit-identical by the Fold contract. Conv and ring taps
-    are handled as in the tap Op contracts above.
-  - Gate: reuse gain on thinking-stripped agent traces.
-- **KV-write elision** for the recomputed region (§7.5): map existing pages and send those KV
-  writes to a scratch page.
-  - Gate: measurable page savings under pressure.
-
-## 17. Qwen4Exp binding (Qwen3.8-Flash-Next)
-
-`Qwen4ExpForCausalLM` keeps every routed expert in pinned Host RAM and streams them into a Device
-expert cache, so VRAM and pinned RAM are budgeted against the experts. Its prefix cache runs this
-design's index (tree, snapshots, GDSF, superseding) in its own copy with its own residency rules
-(§17.1), and `plan_taps` and the frontend's keys and hints (`block_hashes`, `block_extras`,
-`tap_hints`) unchanged; the physical binding and its orchestration are its own
-(`src/models/qwen4_exp/program/prefix/`). The model-level
-rules, measurements and the build record are in the
-[Flash-Next design](qwen3_8-flash-next-design.md) §15; this section states the contract.
-
-| area | Qwen4Exp |
+| Option | Status & reason |
 |---|---|
-| Configuration | `normalize_engine_options` resolves the Host tier per architecture (default the common 8 GiB, `kDefaultHybridHostCacheBytes`; 0 only with a Disk tier), the Disk tier (`disk_directory`, `disk_capacity_bytes`, default 64 GiB; refused for Qwen3.5 and on Windows), no Device snapshot slots (`--device-snapshot-slots` is refused), no `persistent_file`, the common tap budget (8 with a Host tier, else 2). The ladder chunk is clamped to min(chunk, 4,096) (`tap_ladder_chunk`), so the defaults are ladder max(4096, 2·min(chunk, 4096)) and gap max(1024, min(chunk, 4096)) — 8,192 and 4,096 at the default 16,384 chunk. A Qwen4Exp Engine runs with the cache or with the context cache disabled |
-| Disk tier | A third residency (§17.1): Disk slots of one Host slab each. The binding moves page records and packed images through `core/cufile_io.h`: device memory by cuFile batch I/O (GPUDirect Storage where `nvidia_fs` serves the file, the compatibility mode otherwise), host memory by `pread`/`pwrite` on the queue's threads; urgent reads and region writes go ahead of the writer's. Without a Host tier (`--host-context-mib 0`) every capture lands in one of two VRAM staging regions (the packed image and its tail record), is written to reserved Disk slots and publishes when the writes complete; its path blocks follow from their Device pages through 64 staging records; a tap that finds both regions held is skipped, a prompt-end capture waits in its fixed Device slot. Only that mode allocates VRAM staging (354 MiB); with a Host tier the block records are pinned memory, since with every expert resident the prefill chunk is sized from the VRAM left free. A fetched image whose header differs from its record counts as a failure and is not fetched again. `DiskStore` (`prefix/disk_store.h`) keeps `slots.bin`, a CRC-framed journal written only after the slots it names are durable (and a freed slot rewritten only after its removal is durable), a manifest of the fingerprint and geometry (a mismatch empties the tier) and a `flock`ed lock. A block record follows its parent's, a snapshot's its anchor's, and replay links each to the record live at that slot when it was read; a block whose Disk record a recomputing sequence replaced is written again and the records below it journaled again after it; startup rebuilds Disk-only entries without reading data and compacts the journal. The shutdown writes every retained snapshot still without a Disk copy, most valuable first, under `persistent_save`. `clear()` (a failed round) empties the tier too. Block bytes carry no checksum |
-| Snapshots | Host-born, or with no Host tier written through to the Disk tier: a capture reserves Host slabs and copies the lane's state image (GDN recurrent and conv state, PLE state, QSA tails, the MTP drafter's saved residual, and on a non-MTP prompt-end capture the pre-LM-head residual — the HeadSaved part; under MTP the drafter's saved residual is that same column, so the image keeps it once) and its partial page, one decoder layer at a time on the transfer stream; the next call of the lane waits per layer. Restores are one batch per admission on the restore stream, waited on per layer by the first call |
-| MTP drafter | Cells and anchors follow rules MR1-MR6 (design §15.2): blocks record `mtp_next`, snapshots `mtp_written`/`mtp_next`; a resume whose continuation differs rewrites the anchor's last cell in a private copy. The MR6 guard reads `history[F]`: at F == n (a zero-token resume) that token is the one the resume regenerates, unknown at admission, so a block-aligned prompt end always copies its anchor |
-| Admission | Two sources per request: the affordable snapshot chosen without a lane, then the root. `start_binding` re-selects for the actual lane (crediting a lane-resident snapshot) and returns no reservation when the choice changed, so the Engine falls back to the root; otherwise it reserves the prompt's pages plus one round, and later rounds grow the lane (design §15.7). A prefetch landing over the prompt's path is waited for before matching, and pending Host writes are drained before a cached source is given up (as §6.6). A blocked FIFO head's Host-only blocks are prefetched into free and Host-backed Device pages, never growing the pool into the expert frames (`RuntimeStats::hybrid_prefetched_blocks`). A fresh request whose prompt shares a prefix (media agreeing, as §12.2) with a lane still prefilling waits for that lane's snapshot at the divergence when the predicted wait is within half the queue timeout: an exact tap is planned there (splitting the lane's pending call) and published as a Boundary. Shortages are reclaimed by evicting unpinned cached Device blocks |
-| Taps | `plan_taps` with Vision exclusions, then the call planner (`prefix/call_plan.h`); the rules are the prose below the table |
-| Supersession | Unlike §9.3, a request's captures never supersede its own earlier ones: its first capture (tap or endpoint) supersedes the snapshot it resumed from and the endpoints it went past; its ladder taps, system-block boundary and the prompt's last tap stay retained and GDSF values them. The prompt-end capture is a Boundary like them, and it never raises the capturing lane's `deepest`: the finish endpoint still publishes over the turn's generated tokens. In agentic replays the edits and loop-detection side calls diverge at exactly those taps: superseded first, a full Host tier evicted them before they were reused |
-| Prefill calls | The plan's calls from the resume frontier: without exact taps `F, F + chunk, ...` (for F = 0 the cold grid). Calls of at most 8 columns are CPU-served and promote experts at the decode rate |
-| Vision | A resume frontier strictly inside an item, or past its start in the block it begins in (rule 3 of §6.1), is never chosen; items ending at or before the frontier are not encoded again (the encode window is planned from the frontier); suffix M-RoPE positions come from the prompt |
-| Statistics | `RuntimeStats::hybrid_*` and the request log's `cached_prefix_tokens` / `restored_host_bytes` as in Qwen3.5, plus `hybrid_prompt_end_captures`, `hybrid_prompt_end_gated` (skipped by design) and `hybrid_prompt_end_failed` (refused for capacity) and the Disk tier's `hybrid_disk_*` (capacity, use, image and block writes, fetches, read bytes, failures, capture and spill skips, evictions); a request resumed from a fetched source reports `prefix_from_disk` (`, from disk` on its `req#N done` line) |
-| Persistence | The Disk tier (above): its journal records each block's `mtp_next` and each snapshot's meta (`StateImageHeader`), and its manifest the slot geometry and the state-image layout fingerprint. The whole-file save (`--prefix-cache-file`) is Qwen3.5's only |
-| Preemption | A pause publishes the lane's blocks and its state at the frontier to the cache, as a consistent abort does, and releases the lane (design §15.7); the snapshot is held, written to the Disk first, and fetched before the resume (§17.1 rule 7), which binds from it without replay |
-| Not built | Device snapshot slots (refused) and the C > 1 extras; the prefill CPU assist is built (design §10.6) |
+| Legacy owner/checkpoint cache with heuristic planning search | **Replaced:** ownership-bounded reuse, up to 250 ms admission planning, chunk splits, Host fragmentation, ~25K lines. |
+| Persistent backfill proof with 16K growth reserve | **Rejected:** shifts latency from short borrowers onto active long requests with negligible aggregate throughput gain. |
+| Flexible taps evicted as a separate lower-priority kind | **Rejected:** broke regenerate-after-edit resumes under small Host tiers. |
+| Host admission gated by `F*C/Z` instead of GDSF priority `H` | **Rejected:** stale high-value-per-byte snapshots locked new entries out of small tiers. |
+| Qwen3.5 branch-point taps & pause snapshots | **Rejected:** no net gain on Qwen3.5 (Qwen4Exp enables both where expert-streamed calls are expensive). |
+| Zero-split GDN state tap / phase-aligned chunked GDN | **Not built:** exact chunk-boundary D2D copies (~0.25 ms) suffice; build only if split cost dominates. |
+| SM KV-transfer Op (`paged_kv_transfer`), output-boundary snapshots, KV-write elision | **Not built:** copy-engine `cudaMemcpy2DAsync` meets restore throughput without stealing compute SMs. |
 
-#### Taps
+---
 
-Boundary exact taps (Explicit, Structural) always split; the generation opener and Automatic taps
-split only when the split adds at most 0.1 s of call cost (a CPU-served opener tail costs ~35 ms),
-else become flexible. Taps planned as boundaries (Explicit, Structural, coalescing, branch) are
-published as `SnapshotKind::Boundary`. The opener is kept after endpoint resumes; a resume from an
-opener snapshot whose capturing request had resumed from an endpoint counts
-`endpoint_mismatch_fallbacks`. A flexible tap realizes only at an inner call boundary.
+## 17. Multi-tier residency and zero-token resume
 
-A **branch tap** is an exact boundary tap where the prompt leaves its cached path (the end of its
-matched blocks), planned when that point is at least 1,024 tokens past the resume frontier
-(`kBranchTapMinTokens`): a client re-sending a long transcript with new content inserted before its
-end then resumes at the branch instead of the last chunk boundary. Unlike Qwen3.5's rejected
-branch-point taps (§16.7.1), a Flash-Next prefill call has a large fixed cost (the expert stream), so
-re-prefilling the shared tokens after a chunk boundary costs nearly a full call. Measured
-2026-10-17: the first diverging query paid +0.6 s for the split and the agentic replay (seeds 42/43,
-scale 0.5) kept its cache hits (84.6 against 84.5 % and 84.9 against 85.2 %); the reuse and TTFT
-numbers are in the
-[Flash-Next design §15.3](qwen3_8-flash-next-design.md#153-taps-the-call-planner-and-the-cost-model).
-
-The finish endpoint (free cache resume) covers the whole generated turn, so a continuation takes
-the endpoint but a repeat of the prompt alone cannot (it sits past the prompt's own length): a
-prompt whose remaining prefill fits one call would publish nothing a repeat or fork could resume
-from. The tap set also cuts an exact boundary tap at the resume-grid frontier at or before the
-prompt's last token (`plan_prefill`), splitting a final call of at most `kResumeGrid` tokens.
-Free cache resume is the free-cache-resume fast path or, without it, a construction-exact exact
-route (recipe C with BF16, INT8 or FP8 KV; model-quality.md §6.8), whose kernels give a position
-the same bits whatever call, decode step or verification computed it, so there every resume,
-coalescing wait and decode-state endpoint equals the cold run. Without free cache resume the
-opener is grid-floored and demoted, never realizing at all, so every span gets the tail tap; with
-it, only a fresh one-call span does — a multi-call span's opener already realizes at its last
-inner boundary, and a tail tap beside it would only absorb that realization (stranding sharers
-that diverge before the tail, the prefix-cache real test's E3), while a resumed span's
-decomposition is what the preemption and replay equivalences are verified on (resumed-span splits
-are the hazard class generally, and branch taps split them too, pre-existing). Resumed spans also
-skip the tap when the tail already holds a published snapshot (`existing`). Where the opener
-demoted, repeats of multi-call prompts re-filled up to `chunk` − 1 tokens on every occurrence;
-where the call planner kept the opener exact at n − 1 (production chunk 4,096, a 5,121-token
-prompt) the repeat reused the whole tail. Measured 2026-10-21, orcarouter recipe C, RTX PRO 6000
-(without free cache resume): a 4,005-token prompt's repeat resumed 4,000 tokens at 18.5 against
-665 ms TTFT, and four concurrent forks of a 14,777-token prefix each resumed 14,768 at 57-231 ms;
-2026-10-23 with free cache resume (the tap beside the path): single-chunk repeats (~2,000-token
-prompt, chunk 4,096) resumed 99.4 % at 16-17 ms (178 ms without the tap), second-turn
-continuations resumed 98.9 % from the endpoint at 28 against 76 ms, and the 5,121-token repeat
-resumed 5,120 of 5,121 at 23 ms.
-
-The multi-call loss itself is recovered by the **prompt-end capture**: at the
-prefill→decode transition of a fresh span (free cache resume, no MTP) the lane captures a
-`Boundary` snapshot at its own frontier n whose image carries the pre-LM-head residual
-(`head_residual`; the resume-grid decomposition of spans is untouched — resumed spans never reach
-the capture, their lanes sit mid-context). An exact repeat matches it — `match` walks up to
-`prompt_tokens / 64` blocks and rejects a candidate at frontier == n without a residual — resumes
-with an empty prefill plan, and regenerates its first token from the stored residual through the
-head at the same logit width the cold run's finish used (the finish gather is width-exact), drawing at the same logical position; `computed_prefill_tokens` is 0. Under MTP the
-snapshot is the transition itself (MR1): the drafter's pending cell n − 1 is unwritten, its token
-being the first one the resume regenerates, and the resumed lane's first decode round writes it
-into a private copy — of the snapshot's tail page, or for a block-aligned n of the anchor block
-(MR6 at F == n; the snapshot's meta says `mtp_written = false`). The capturing lane publishes that
-anchor block only once its own first round (or the finish's MR3 flush) has written the cell
-(`anchor_pending`; a lane that ends before its first token is decided abandons it). The resumed
-run's drafter state is the cold run's at every round: its rounds, drafted and accepted counts equal
-the capturing run's (asserted by the prefix-cache real test, with the tokens, greedy and seeded).
-The capture does not raise the lane's `deepest`, so the finish endpoint still publishes — a
-continuation resumes there, past the decode-KV blocks the turn published, and a resume inside such
-a block would deduplicate to the published copy, pairing the lane's prefill state with a path its
-own KV contradicts. The capture bypasses the tap spacing rule (the lane's `deepest` does not
-suppress it the way it would a new tap) but not the value gate: what the image saves a repeat is
-the re-fill from the path's deepest published frontier up to n, so within one tap separation (64)
-of that frontier — a one-call span's tail tap, an opener that realized just below n — it is
-skipped, the image costing more than the short tail call it saves. The gate's cost A/B (2026-10-23,
-fp8 KV, DFlash2, four boots alternating) is in the
-[Flash-Next design §15.4](qwen3_8-flash-next-design.md#154-zero-token-resume); gated, demoted-opener
-spans still capture, and their repeats resumed 6 ms at 100 % reuse against 125 ms at 80 %. A
-Vision exclusion or capacity (a free pool page for the tail copy, Host slabs for the image) also
-skips it, and every skip is counted: `hybrid_prompt_end_gated` for the value gate, an exclusion or
-an unpublished block, `hybrid_prompt_end_failed` for want of a staging slot, Host slabs or a free
-page.
+Offloaded MoE families (`qwen4_exp`, `glm5_next`) own family-local copies of the prefix index so
+they can pair Host-born snapshots, value-gated prompt-end zero-token resume, and (on Linux
+`qwen4_exp`) a persistent Disk tier with the shared tree, matching, GDSF, and queue-hold rules of
+§5–§9.
 
 ### 17.1 Tiers: VRAM, RAM and Disk
 
-Qwen4Exp owns its index (`src/models/qwen4_exp/program/prefix/prefix_index.*`, forked from
-`runtime/prefix_cache`): the tree, matching, choice, supersession and GDSF valuation are this
-design's (§5-§9.3), the residency rules below replace §9.3's allocation steps and §9.4 for it. They
-exist because the first Disk tier broke them: a spilled snapshot kept its path's Host block copies
-forever (only snapshots were Host victims), release write-back bypassed the value gate, queued
-writes pinned whole paths, and Disk I/O advanced only when a request polled. A full Host tier then
-refused every new tap (a repeat after a fill reused nothing, against 99.9 % without the Disk), and a
-worker drain of the Disk backlog stalled every request for 15-35 s.
+**Copies.** A 64-token block or snapshot (packed image + optional tail record) has up to three
+copies: Device (pool page; images live only while on a lane), Host (slabs), and Disk (slots of
+one slab each), each `Absent`, `Filling`, or `Resident`. A copy is *backed* when a lower tier
+holds a `Resident` copy of the same bytes; otherwise *sole*.
 
-**Copies.** A block (one 64-token page record) or a snapshot (its packed image, plus a tail record
-when its frontier is not block aligned) has up to three copies: Device (a pool page; an image only
-while its lane holds it), Host (slabs) and Disk (slots of one slab each), each Absent, Filling or
-Resident. A copy is *backed* when a lower tier holds a Resident copy of the same bytes (Device by
-Host or Disk, Host by Disk); otherwise it is *sole*. An entry is usable while its image and every
-block of its path have a Resident copy somewhere.
+1. **Backed copies go first, ungated.** Eviction never touches a pinned copy and frees in order:
+   (1) dead copies (no live snapshot at or below them); (2) backed copies LRU-first (queue-held
+   last, ungated); (3) superseded snapshots' copies; (4) minimum-GDSF retained snapshot if
+   `H(victim) <= H(claim)`.
+2. **Every allocation carries a claim.** Captures, release write-backs, fetches, and Disk writes
+   all claim their snapshot's `H`; nothing bypasses step 4.
+3. **Background write-back to Disk.** A background writer copies retained snapshots and path blocks
+   lacking a Disk copy (highest `H` first, paused requests first), making Host copies backed so
+   step 2 frees Host space cleanly. Without a Host tier (`--host-context-mib 0`), captures write
+   through to Disk.
+4. **Pins only for transfers in flight.** The writer advances one snapshot at a time with a cursor
+   bounded by `kDiskWriteWindow` (64 MiB), never pinning whole paths in advance.
+5. **Non-blocking worker.** The worker drains copy streams only, never waiting on the Disk backlog.
+   Admissions needing Disk-only bytes defer while a fetch runs into Host fills (idle Engine waits
+   up to 5 s). Shutdown and `clear()` drain Disk.
+6. **Idle progress.** `PrefixCache::poll` runs via `Program::background_poll` every worker step and
+   every 2 ms while idle when Disk work is pending.
+7. **Pause snapshots.** Where enabled (`qwen4_exp`), a pause publishes the lane's blocks and an
+   Endpoint at its frontier, ranked first in queue holds and Disk writes, so resumption binds
+   without replay.
 
-**Rule 1 — backed copies go first, ungated.** A tier frees space in this order, never touching a
-pinned copy: (1) dead copies, block copies with no live snapshot at or below them; (2) backed
-copies, least recently used first (a copy rejoins the order when its last pin goes) and queue-held
-ones last, with no value gate, since dropping one loses nothing; (3) superseded snapshots' copies;
-(4) the retained snapshot with the minimum GDSF value H, whose sole copies go and whose exclusive
-path then becomes dead — refused when H(victim) exceeds the allocation's claim. The Device tier
-evicts Host- or Disk-backed pages first (§9.1); the Host tier's step 2 covers block slabs and
-snapshot images with a Disk copy (`host_backed_evictions`); the Disk tier has no step 2.
+Observability: `/metrics` exports `prefix_cache_*`; `--debug prefix-cache|disk|scheduler` traces
+decisions.
 
-**Rule 2 — every allocation carries a claim.** A capture claims its own H; the release write-back of
-a lane's Device-only blocks claims the highest H of a retained snapshot on their path, or of the
-lane's capture still landing there; a fetch claims the H of the source it reads; the Disk writer
-claims the H of the snapshot it writes. Nothing bypasses step 4: a refused write-back leaves the
-block Device-only, a refused fetch leaves the request a shallower source, a refused capture is
-counted (`taps_skipped`, `prompt_end_failed`).
+### 17.2 Zero-token resume (prompt-end capture)
 
-**Rule 3 — write-back down to the Disk.** With a Disk tier the Disk backs the memory tiers: a writer
-copies every retained snapshot's image, tail and path blocks that lack a Disk copy, highest H first,
-a paused request's snapshot before everything else. Host copies become backed as their writes land,
-so a full Host tier frees space by step 2. When the writer falls behind, step 4 decides as it would
-without a Disk: the cache loses its least valuable entries; it never refuses everything.
+At the prefill→decode transition of a fresh span, offloaded MoE families capture a `Boundary`
+snapshot at prompt frontier `n` carrying the pre-LM-head residual (`head_residual`). An exact
+repeat matches it (`computed_prefill_tokens = 0`) and regenerates its first token directly from the
+stored residual. The capture does not raise the lane's `deepest` (so finish endpoints still
+publish), and is **value-gated**: skipped when within one tap separation (64 tokens) of the path's
+deepest published frontier (counted in `hybrid_prompt_end_gated` / `hybrid_prompt_end_failed`).
 
-**Rule 4 — pins only for transfers in flight.** A copy is pinned while a transfer reads or writes it,
-or while a lane maps it. The writer works on one snapshot at a time with a cursor over its path, not
-a queue: it issues the next block write while the block writes in flight stay under
-`kDiskWriteWindow` (64 MiB), pinning only those, then the image; an entry evicted before its turn
-ends the job, and a snapshot whose job failed waits until the cache's snapshots change. Without a
-Host tier, a written-through capture's path follows as the writer's next job.
+---
 
-**Rule 5 — who waits.** The worker never waits for the Disk backlog. It waits for the copy streams
-only (`drain`: captures, Host write-back and restores in flight, each bounded by one batch's copy
-time) and, for a prompt extending an endpoint still being copied, for that copy (without a Host
-tier, its region's Disk writes). An admission whose source holds Disk-only bytes is deferred while a
-fetch reads them into Host fills, fresh and restoring admissions alike (a deferred restore retries
-at the next step); an idle Engine waits up to 5 s instead, since nothing else runs and an empty
-source list would fail the request. `clear()` and the shutdown drain the Disk; the shutdown also
-writes every retained snapshot the writer has not reached, most valuable first.
+## 18. Family bindings
 
-**Rule 6 — Disk progress without requests.** Disk completions, the writer, fetches and the journal
-advance in `PrefixCache::poll`, which the Engine runs at the start of every worker step
-(`Program::background_poll`) and, while the Program reports tier work (`background_pending`: transfers
-in flight, records to journal, or snapshots published since the writer last found nothing), every
-2 ms from the idle worker.
+Each family implements its own physical binding over the shared contracts above; model-specific
+rules and measurements live in the family's design doc:
 
-**Rule 7 — pause snapshots.** A pause publishes the lane's blocks and an Endpoint at its frontier.
-Queue holds (§9.6, paused requests ranked first) keep that snapshot out of steps 3-4 while it waits
-and put its copies last in step 2; the writer takes held snapshots first, by rank; when its bytes
-have left VRAM and RAM, the restoring admission defers while the fetch runs and binds from it
-without replay.
-
-**Observability.** `/metrics` exports the tier gauges and counters (`prefix_cache_*`); `--debug
-prefix-cache` traces refused captures and prompt ends, `--debug disk` the writer's jobs, and
-`--debug scheduler` deferrals, admissions with their reuse, and pauses; an engine step spending over 1 s
-outside its prefill call is a warning at any log level.
-
-## 18. GLM-5.3-Flash binding
-
-`glm5_next` forks Qwen4Exp's index (`src/models/glm5_next/program/prefix/prefix_index.*`) and owns
-its physical binding; the [GLM-5.3-Flash design §12](glm5_3-flash-design.md#12-prefix-cache) is
-its authority. The differences from §17 that a change here must respect:
-
-- **Taps on the chunk grid only.** GLM's projection routes are chosen by call width, so a resume is
-  exact only when its calls repeat the publishing run's call boundaries. Every tap lands on a
-  multiple of the prefill chunk (itself a multiple of 64), and the finish endpoints are not
-  published. The prompt-end capture and the zero-token resume are built.
-- **Host tier only.** The Disk tier, the persistence file, Device snapshot slots, packed Host
-  state and tool-call holds are refused; when `--host-context-mib` is omitted, the Host tier
-  auto-sizes to at least 1 full `max-context` line (+ 512 MiB snapshot headroom, floor 2 GiB) when
-  all concurrent lanes fit in the KV pool, or 2-3 lines when `max-concurrency × max-context`
-  exceeds `--kv-capacity`, clamped against spare Host RAM after RAM experts so smaller-RAM hosts do
-  not spill experts to SSD.
-- **Mixed rounds are refused for a lane that publishes**, for the same call-grid reason.
-- Eviction, supersession, queue holds and the blocked-head prefetch are this design's (§9, §9.6,
-  §6.6).
+| Family | Tiers & Host default | Snapshot & tap rules | Preemption & special rules | Authority |
+|---|---|---|---|---|
+| **Qwen3.5 (`qwen3_5`)** | Device + Host (`8192 MiB`, `0` = Device-only); optional `--prefix-cache-file`; Device snapshot slots, tool-call holds (30 s), packed Host state (`fp32\|fp24\|bf16`) | Exact + flexible ladder taps + finish endpoints; shared `runtime/prefix_cache` index | Replay recovery (no pause snapshots); `cache-host-state` non-`fp32` refused under `--disable-fast-paths` | §4–§15 above, [Qwen3.5 model](qwen3_5-model.md) |
+| **Qwen3.8-Flash-Next (`qwen4_exp`)** | Device + Host (`8192 MiB`; `0` allowed only with Disk) + optional cuFile Disk tier (`--prefix-cache-disk`, Linux); no Device snapshot slots, file save, packed state, or tool-call holds | Own index (§17.1); branch taps (`>= 1024`), fresh one-call tail tap, prompt-end zero-token resume (§17.2), finish endpoints; captures do not supersede earlier taps of the same prompt | Pause snapshots (§17.1 rule 7); MTP cell rules MR1–MR9; construction-exact recipe C resumes at any position | [Qwen3.8-Flash-Next §15](qwen3_8-flash-next-design.md#15-prefix-cache-preemption-and-scheduling) |
+| **GLM-5.3-Flash (`glm5_next`)** | Device + Host only (`0`, Disk, file save, Device slots, packed state, tool-call holds refused); omitted `--host-context-mib` auto-sizes to 1–3 `max-context` lines (floor 2 GiB, clamped to spare Host RAM after RAM experts) | Own index; chunk-grid taps only (projection routes are width-keyed); no finish endpoints; prompt-end zero-token resume (§17.2); mixed rounds refused when publishing | Incremental KV reservation with pause/Replay recovery (reuses snapshots up to paused frontier) | [GLM-5.3-Flash §12](glm5_3-flash-design.md#12-prefix-cache) |

@@ -4,7 +4,7 @@ This document owns the tuning extents, workload priorities, dispatch tradeoffs, 
 format for Linear and related token projections. [Op development](op-development.md) owns the
 shared implementation boundaries, candidate workflow, and numerical qualification rules.
 [Linear benchmark](linear-benchmark.md) defines the logical metrics;
-[bench/README.md](../../bench/README.md#linear-op-benchmark) provides executable commands.
+[bench/README.md](../../bench/README.md#op-microbenchmarks) provides executable commands.
 
 ## 1. Workload and tuning extent
 

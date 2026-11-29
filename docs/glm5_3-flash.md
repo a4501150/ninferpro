@@ -1,0 +1,111 @@
+# GLM-5.3-Flash (`glm5_next`)
+
+GLM-5.3-Flash is ninferpro's default serving model (`configs/GLM-5.3-Flash.toml` for NVFP4;
+`configs/GLM-5.3-Flash-GSQ.toml` for GSQ-Q4 GGUF). It implements Kimi Delta Attention (KDA),
+sparse MLA over a BF16 or INT8-G64 latent KV cache with a pooled DSA indexer up to 1M context,
+manifold-constrained hyper-connections (mHC), 12,096 routed experts across VRAM/RAM/SSD
+([Expert placement](expert-placement.md)), DFlash2 speculative decoding, incremental KV
+reservation with pause/Replay, prefix caching, and image/video input (`--vision`).
+
+Full architecture, mathematics, kernel details, and T3 benchmark tables live in
+[GLM-5.3-Flash design](maintainer/glm5_3-flash-design.md).
+
+## Artifacts and requirements
+
+| Profile / artifact | Weights | Serving split (96 GB card) | Measured GPU VRAM | Host RAM (experts + prefix) |
+|---|---|---|---|---|
+| **NVFP4 (default)** `configs/GLM-5.3-Flash.toml` | BF16 dense 15.44 GiB, NVFP4 experts 159.5 GiB | `vram=39%,ram=61%` (4,717 / 7,379 / 0) | 92,299 MiB | ~97.5 GiB experts + 11.25 GiB prefix |
+| **GSQ-Q4 GGUF** `configs/GLM-5.3-Flash-GSQ.toml` | Q8 dense 9.25 GiB, Q4_K/Q3_K/Q2_K experts 118.1 GiB | `vram=58%,ram=42%` (7,014 / 5,082 / 0) | 92,384 MiB | ~64.7 GiB experts + 11.25 GiB prefix |
+
+- **GPU.** One `sm_120a` card. Both serving profiles stay under the 95 % VRAM cap (92,993 MiB on
+  an RTX PRO 6000 Blackwell) with 6 lanes up to 524,288 tokens sharing a 1,048,576-token INT8 KV
+  pool (`6.36 GiB`), DFlash2 `auto`, and `--vision`. Full VRAM residency (`vram=100%`) exceeds
+  96 GB and is refused.
+- **Host RAM.** Keeping every off-GPU expert in RAM needs ~115 GiB free for NVFP4 or ~82 GiB free
+  for GSQ-Q4 (including the auto-sized Host prefix tier, pinned embeddings, and streamed vision
+  tower). Smaller-RAM hosts can assign an SSD share (`--experts vram=...,ram=...,ssd=...`); the
+  auto Host prefix tier automatically clamps to spare RAM after RAM experts so it never forces
+  experts to SSD.
+
+## Convert
+
+Convert with Python 3.11 (`.venv-convert/bin/python`; see [Weight conversion](weight-conversion.md)):
+
+```bash
+# NVFP4 (orcarouter) + vision
+python -m tools.convert --model <orcarouter GLM-5.3-Flash NVFP4 dir> \
+  --recipe glm5_3_flash_nvfp4_orcarouter --components text,vision --device cpu \
+  --name GLM-5.3-Flash-Uncensored-NVFP4-Infernix \
+  --out GLM-5.3-Flash-Uncensored-NVFP4-Infernix.infernix
+
+# GSQ-Q4 GGUF (GCSA-AiLab RCO-GSQ) + vision from orcarouter
+python -m tools.convert --model <orcarouter GLM-5.3-Flash NVFP4 dir> \
+  --gguf <GSQ-Q4-00001-of-0000N.gguf> ... \
+  --recipe glm5_3_flash_gguf --components text,vision --device cpu \
+  --name GLM-5.3-Flash-Uncensored-GSQ-Q4-Infernix \
+  --out GLM-5.3-Flash-Uncensored-GSQ-Q4-Infernix.infernix
+
+# DFlash2 companion drafter (shared by both artifacts)
+python -m tools.convert --model <orcarouter GLM-5.3-Flash NVFP4 dir> \
+  --source dflash2=<GLM-5.3-Flash DFlash2 dir> \
+  --components dflash2 --recipe glm5_3_flash_dflash2 --device cpu \
+  --name GLM-5.3-Flash-DFlash2-Infernix \
+  --out GLM-5.3-Flash-DFlash2-Infernix.infernix
+```
+
+## Run
+
+Use one of the checked-in profiles directly or through `infernix-monitor`:
+
+```bash
+build/apps/infernix-serve --config configs/GLM-5.3-Flash.toml
+build/apps/infernix-serve --config configs/GLM-5.3-Flash-GSQ.toml
+
+# Or through infernix-monitor:
+build/apps/infernix-monitor load                  # loads GLM-5.3-Flash
+build/apps/infernix-monitor load GLM-5.3-Flash-GSQ
+```
+
+Key options specific to GLM-5.3-Flash:
+
+- **KV cache and unified pool (`--kv-dtype`, `--max-context`, `--kv-capacity`).** Supports `bf16`
+  and `int8` (INT8-G64 latent cache, recommended for serving: 3.18 GiB per 524,288-token line,
+  6.36 GiB per 1,048,576 tokens); other KV formats are refused. Native context reaches 1,048,576
+  tokens. Setting an explicit `--kv-capacity` (such as `1048576` with `--max-context 524288` and
+  `--max-concurrency 6`) allocates one fixed paged KV pool shared across lanes; requests reserve
+  pages incrementally as they prefill and decode, evicting unpinned prefix-cache blocks or
+  pausing/Replaying a younger lane if active tokens exceed the pool. Omitting `--kv-capacity`
+  allocates `max-concurrency * max-context`.
+- **Prefix cache (`--host-context-mib`).** Host-tier only (`0`, `--prefix-cache-disk`,
+  `--prefix-cache-file`, `--device-snapshot-slots`, and `--cache-tool-hold-secs` are refused).
+  Taps land on the prefill chunk grid plus value-gated prompt-end zero-token resume. When
+  `--host-context-mib` is omitted, it auto-sizes to 1 full `max-context` line plus 512 MiB
+  headroom (floor 2 GiB) when all lanes fit in the KV pool, 2 lines when
+  `max-concurrency * max-context / kv-capacity <= 2`, and 3 lines above 2× (11.25 GiB at 6 × 524K
+  over a 1M INT8 pool), clamped against spare Host RAM after RAM experts.
+- **Speculative decoding (`--spec dflash2 --draft-model FILE --draft-tokens auto`).** Drafts on
+  one-row rounds with an online cost fit over calibrated draft probabilities (0 drafts falls back
+  to plain decode); multi-row rounds decode plainly. Fixed `--draft-tokens 1..7` and
+  `--spec-min-p P` are supported.
+- **Prefill (`--prefill-chunk`, `--prefill-expert-stream`).** Defaults to 4,096-token chunks with
+  the streamed expert ring on; layer-major walks activate automatically on long prompts to avoid
+  re-reading cold experts per chunk. Qualified fast paths (`expert-a4-residual` on NVFP4,
+  `ggml-bf16-prefill` on GSQ-Q4) run by default and disable with `--disable-fast-paths`.
+- **Vision (`--vision`, `--vision-offload auto|on|off`).** `auto` streams the 1.13 GB vision tower
+  from pinned RAM through lent expert frames (~2.5 ms upload overhead over resident).
+- **Reasoning (`--reasoning-effort low|high|max`).** Defaults to `max`; individual requests may
+  override.
+
+## Performance
+
+Measured T3 HTTP serving matrices (`make t3 FAMILY=glm5_next`, commit `b57026de9`, RTX PRO 6000
+Blackwell, DFlash2 `auto`, INT8 KV, 4 lanes × 262K; see
+[GLM-5.3-Flash design §1](maintainer/glm5_3-flash-design.md#1-status-and-measured-performance) for
+full four-placement matrices and conditions):
+
+- **NVFP4 (`vram=40%,ram=60%`):** `short_C1` 53 tok/s, `ctx30k_C1` 51 tok/s, `prefill30k`
+  5,850 tok/s, `C6_agg` 61 tok/s (steady 4-lane batch decode 75.2 tok/s; `engine_bench` plain
+  1-request 44.0 tok/s, DFlash2 `auto` 56.8–57.9 tok/s).
+- **GSQ-Q4 (`vram=59%,ram=41%`):** `short_C1` 97 tok/s, `ctx30k_C1` 93 tok/s, `prefill30k`
+  4,500 tok/s, `C6_agg` 120 tok/s (steady 4-lane batch decode 152–160 tok/s; `engine_bench` plain
+  1-request 70.0 tok/s, DFlash2 `auto` 97.7–100.0 tok/s).

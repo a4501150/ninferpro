@@ -139,10 +139,8 @@ selected local inputs; it does not make repository state part of report validity
 
 ## Serving corpus benchmark
 
-[Published coverage and model results](../../docs/performance.md) identify the recorded runs.
-The [serving methodology](../../docs/performance/methodology.md) owns workload definitions,
-metric boundaries, aggregation, comparison rules, and publication format. This section describes
-runner usage and output files.
+[Serving performance](../../docs/performance.md) documents active T3 workloads and results. This
+section describes the legacy corpus/concurrency runner usage and output files.
 
 `run_serve_corpus.py` accepts explicit `--artifact LABEL=PATH` entries. Labels identify report groups;
 the selected artifact supplies the architecture, public name and weight bindings.
@@ -168,9 +166,8 @@ not alter the measurement method.
 
 ## Concurrent serving benchmark
 
-`run_serve_concurrency.py` selects `--suite decode-saturation` or `--suite corpus-makespan`.
-Their distinct time boundaries and workload dispatch are defined in the
-[serving methodology](../../docs/performance/methodology.md#workloads-and-measurement-boundaries).
+`run_serve_concurrency.py` selects `--suite decode-saturation` or `--suite corpus-makespan`
+([Serving performance](../../docs/performance.md)).
 Repeat `--concurrency` to select C points; each point starts a fresh server. The point report
 records the actual Engine configuration, automatic KV capacity, shuffle seed where applicable,
 dispatch method, and per-request positions.

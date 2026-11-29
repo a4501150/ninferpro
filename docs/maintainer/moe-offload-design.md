@@ -311,6 +311,15 @@ leases do not leave decode a cache short of what it evicted. Each pool always ke
 of its frames; a lease is one contiguous run, so an earlier lease in the middle of a pool
 splits what remains. Under a resident placement (§4.8) `lend()` refuses.
 
+**Shared vision weight streaming (`src/models/common/vision/`).** With `--vision-offload auto|on`
+(default on for offloaded MoE families), the vision tower binds `HostPinned` and streams through
+lent expert frames (or a temporary device allocation when `lend()` refuses under `vram=100%`).
+`overlay_layout` groups weights into prelude, per-layer blocks, and merger; `VisionWeightStream`
+double-buffers layer uploads one layer ahead of compute into two staging slots while rebasing
+family parameters onto staging (`vision_window_weights`), releasing the staging and workspace
+frames immediately after the pass while keeping only the token handoff until the prompt's final
+prefill call. Each family owns its own processor, tower Op sequence, and qualification.
+
 ### 4.6 The RAM tier
 
 The RAM tier (`HostExpertTier` with the `HostTier` controller) holds expert records in pinned
@@ -887,8 +896,6 @@ Each entry names the option and the reason or measurement that decided it.
 
 ### 10.4 Tier extensions (§9)
 
-- **Expert records striped over several drives** (more segments per record, one read queue per
-  drive) — not built. It was designed for the RTX 5090 machine's drives
-  ([GLM-5.3-Flash §17.2](glm5_3-flash-design.md#172-not-built)), and the
-  [DeepSeek-V4.1-Flash proposal](deepseek_v4_1-flash-design.md) needs it. The production machine
-  has one drive.
+- **Expert records striped over more than two drives** (one read queue per drive) — not built.
+  The production machine holds its models on one Gen5 NVMe drive, and `--expert-stripe` already
+  covers a second drive ([GLM-5.3-Flash §17.2](glm5_3-flash-design.md#172-not-built)).
