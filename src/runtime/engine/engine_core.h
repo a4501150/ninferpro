@@ -994,6 +994,10 @@ private:
             publish_diagnostic(diagnostics_, DiagnosticLevel::Error,
                                "%s: failed 1 request; the Engine keeps serving", error.what());
             complete_error(request, std::current_exception());
+        } catch (...) {
+            publish_diagnostic(diagnostics_, DiagnosticLevel::Error,
+                               "unknown error: failed 1 request; the Engine keeps serving");
+            complete_error(request, std::current_exception());
         }
     }
 

@@ -104,14 +104,22 @@ bool same_vision_item(const VisionItem& lhs, const VisionItem& rhs) noexcept {
 std::uint32_t media_agreed_prefix(const PreparedPromptData& waiting,
                                   const PreparedPromptData& sibling,
                                   std::uint32_t shared) noexcept {
-    for (std::size_t item = 0; item < waiting.vision_items.size(); ++item) {
-        const VisionItem& own = waiting.vision_items[item];
-        const std::size_t begin = own.token_spans.empty() ? 0 : own.token_spans.front().begin;
-        if (begin >= shared) { break; }
-        if (item >= sibling.vision_items.size() ||
-            !same_vision_item(own, sibling.vision_items[item])) {
-            return static_cast<std::uint32_t>(begin);
-        }
+    const auto item_begin = [](const VisionItem& item) noexcept -> std::size_t {
+        return item.token_spans.empty() ? 0 : item.token_spans.front().begin;
+    };
+    const std::size_t common = std::min(waiting.vision_items.size(), sibling.vision_items.size());
+    for (std::size_t item = 0; item < common; ++item) {
+        const VisionItem& own  = waiting.vision_items[item];
+        const VisionItem& peer = sibling.vision_items[item];
+        const std::size_t begin = std::min(item_begin(own), item_begin(peer));
+        if (begin >= shared) { return shared; }
+        if (!same_vision_item(own, peer)) { return static_cast<std::uint32_t>(begin); }
+    }
+    if (waiting.vision_items.size() != sibling.vision_items.size()) {
+        const VisionItem& extra = waiting.vision_items.size() > common ? waiting.vision_items[common]
+                                                                       : sibling.vision_items[common];
+        const std::size_t begin = item_begin(extra);
+        if (begin < shared) { return static_cast<std::uint32_t>(begin); }
     }
     return shared;
 }

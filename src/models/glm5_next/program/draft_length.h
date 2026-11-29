@@ -42,9 +42,10 @@ struct SelectorCalibration {
     }
 };
 
-// A one-row round's time by the drafts it verifies, in plain rounds, the proposal included: the
-// BF16-dense artifact at vram=42%,ram=58%, one request, 512-token essays (design §10.3: 28 ms plain,
-// 42 / 50 / 55 / 64 / 75 ms at K = 1..5). Used as the warm-up prior before the online fit settles.
+// A one-row round's time by the drafts it verifies, in plain rounds, the proposal included
+// (calibrated from the 2026-11-24 BF16-dense vram=42%,ram=58% one-request essay sweep: 28 ms
+// plain, 42 / 50 / 55 / 64 / 75 ms at K = 1..5). Used as the warm-up prior before the online
+// RoundCostModel fit settles.
 inline constexpr std::array<double, 8> kRoundCost = {1.07, 1.50, 1.79, 1.96, 2.29, 2.68, 3.07, 3.46};
 
 // Online one-row round-time model: learns the proposal overhead, the plain-step time (k = 0), and

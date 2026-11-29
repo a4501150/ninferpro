@@ -502,8 +502,9 @@ __device__ __forceinline__ void compute_decode_impl(DecodeShared<F>& sm, RowOf r
                 const auto* aligned     = reinterpret_cast<const std::uint8_t*>(reinterpret_cast<std::uintptr_t>(src) & ~std::uintptr_t{3});
                 const int offset        = static_cast<int>(src - aligned);
                 if (lane == 0) { sm.raw_offset[buf][r] = static_cast<std::uint8_t>(offset); }
-                if (4 * lane < offset + kUnitBytes<F>) {
-                    tile::cp_async4(&sm.raw[buf][r * kRawRowBytes + 4 * lane], aligned + 4 * lane);
+                const int need = offset + kUnitBytes<F> - 4 * lane;
+                if (need > 0) {
+                    tile::cp_async4(&sm.raw[buf][r * kRawRowBytes + 4 * lane], aligned + 4 * lane, need < 4 ? need : 4);
                 }
             }
         }

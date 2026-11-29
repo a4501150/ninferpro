@@ -1010,6 +1010,7 @@ void PrefixCache::clear() noexcept {
     while (!staged_.empty()) { abandon_staged_capture(staged_.begin()->first); }
     // Landed captures still waiting for their anchor (drain published every other one).
     while (!captures_.empty()) { abandon_capture(captures_.front().capture.id); }
+    for (PendingWrite& w : writes_) { recycle(w.done); }
     writes_.clear();
     published_.clear();
     for (auto& [id, w] : block_writes_) { recycle(w.copied); }

@@ -8,6 +8,7 @@
 #include "models/qwen_common/frontend/test_access.h"
 #include "models/qwen_common/frontend/tokenizer.h"
 #include "models/qwen_common/frontend/tool_call_parser.h"
+#include "models/qwen_common/program/prefix/block_keys.h"
 #include "runtime/contract/execution.h"
 #include "runtime/prefix_cache/block_hash.h"
 #include "text/json_input.h"
@@ -2006,6 +2007,19 @@ int test_prefix_block_keys(const Frontend& frontend) {
                           before_image ? "a block before the image carried a Vision key"
                                        : "a block from the image on did not identify the image");
     }
+    const auto full_len = static_cast<std::uint32_t>(first.token_ids.size());
+    failures += check(
+        infernix::models::qwen_common::detail::media_agreed_prefix(first, second, full_len) ==
+            image_begin,
+        "media_agreed_prefix must stop at differing vision items");
+    auto no_vision = first;
+    no_vision.vision_items.clear();
+    failures += check(
+        infernix::models::qwen_common::detail::media_agreed_prefix(first, no_vision, full_len) ==
+                image_begin &&
+            infernix::models::qwen_common::detail::media_agreed_prefix(no_vision, first,
+                                                                       full_len) == image_begin,
+        "media_agreed_prefix must be symmetric when only one prompt carries a vision item");
     return failures;
 }
 

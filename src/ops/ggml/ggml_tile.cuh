@@ -114,6 +114,12 @@ __device__ __forceinline__ void cp_async4(void* shared, const void* global) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(s), "l"(global));
 }
 
+// 4 bytes into shared memory, of which the first `bytes` are read (the rest zero-filled).
+__device__ __forceinline__ void cp_async4(void* shared, const void* global, int bytes) {
+    const auto s = static_cast<unsigned>(__cvta_generic_to_shared(shared));
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" ::"r"(s), "l"(global), "r"(bytes));
+}
+
 __device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::); }
 
 template <int N>
