@@ -542,9 +542,13 @@ struct ContextCacheOptions {
     bool enabled = true;
     HybridPrefixCacheOptions hybrid;
     // The pinned Host slab pool that cached KV blocks and state snapshots share (default
-    // kDefaultHybridHostCacheBytes, 0 disables the Host tier; 0 when the cache is disabled). This
-    // does not bound total process RAM. Engine::options() returns the resolved capacity.
+    // kDefaultHybridHostCacheBytes or family-derived, 0 disables the Host tier; 0 when the cache
+    // is disabled). This does not bound total process RAM. Engine::options() returns the resolved
+    // capacity.
     std::optional<std::size_t> host_capacity_bytes;
+    // True when host_capacity_bytes was resolved automatically rather than supplied explicitly;
+    // family constructors may clamp an automatic default against spare Host RAM.
+    bool host_capacity_auto = false;
 };
 
 struct ContextCostOptions {

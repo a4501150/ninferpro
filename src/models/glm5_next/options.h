@@ -25,9 +25,13 @@ constexpr bool kVisionOffloadAuto = true;
 // costs eight staging slots (§6.4).
 constexpr std::uint32_t kDraftTokensAuto = 5U;
 
-// The prefix cache Host tier's default (glm5_3-flash-design.md §12): about 26 snapshots beside
-// the expert bank, each GiB costing about 78 RAM expert slots.
+// The prefix cache Host tier's floor (glm5_3-flash-design.md §12). When --host-context-mib is not
+// given, default_host_cache_bytes() scales the default to 1 full max_context line when every lane
+// fits in the VRAM KV pool, or 2-3 lines when the KV pool is oversubscribed, clamped to spare Host
+// RAM at startup so it never spills experts to SSD.
 inline constexpr std::uint64_t kDefaultPrefixHostBytes = 2ULL << 30;
+
+[[nodiscard]] std::uint64_t default_host_cache_bytes(const EngineOptions& options);
 
 // The family's prefix-cache tier rules: snapshots are born in the Host tier (its default is the
 // design's 2 GiB); the Disk tier, a save file, Device snapshot slots, lossy Host state and

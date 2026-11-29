@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <stdexcept>
 #include <string>
@@ -154,7 +155,7 @@ struct ConstructedGlm5Next {
     ModelMetadata model_metadata;
 };
 
-ConstructedGlm5Next construct_glm5_next(const EngineOptions& options, DeviceContext& device) {
+ConstructedGlm5Next construct_glm5_next(EngineOptions& options, DeviceContext& device) {
     validate(options);
     const auto start = std::chrono::steady_clock::now();
     StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
@@ -203,8 +204,8 @@ ConstructedGlm5Next construct_glm5_next(const EngineOptions& options, DeviceCont
             27.5e9; // the reference link, until measured
         program_options.prefix_cost.transfer_batch_seconds = 20.0e-6;
     }
-    // A binding reserves its request's whole extent, so the automatic capacity holds every lane
-    // at max_context and admission never waits for pages.
+    // In automatic mode, hold every lane at max_context; explicit --kv-capacity sets a fixed
+    // unified paged KV pool shared across concurrent lanes via incremental reservation and Replay.
     program_options.kv_capacity_tokens = options.kv_capacity.mode == KvCapacityMode::Explicit
                                              ? options.kv_capacity.explicit_tokens
                                              : options.max_context * options.max_concurrency;
@@ -277,7 +278,50 @@ ConstructedGlm5Next construct_glm5_next(const EngineOptions& options, DeviceCont
     if (placement.tier_expert_cap) { demand.expert_cap = *placement.tier_expert_cap; }
     if (placement.clear_lean_auto_cap) { demand.lean_auto_cap = false; }
 
-    const auto ledger = offload::plan_host_memory(host_memory_snapshot(), demand);
+    const auto host_snapshot = host_memory_snapshot();
+    // Clamp an automatically sized Host prefix tier against spare Host RAM left after full RAM
+    // experts so it never spills experts to SSD on smaller-RAM hosts. Explicit --host-context-mib
+    // is never overridden.
+    if (options.context_cache.enabled && options.context_cache.host_capacity_auto) {
+        const auto lock_bytes = [&](std::uint64_t bytes) {
+            return bytes +
+                   static_cast<std::uint64_t>(std::ceil(static_cast<double>(bytes) * demand.lock_overhead));
+        };
+        const std::uint64_t expert_target =
+            demand.expert_cap ? std::min(*demand.expert_cap, demand.expert_banks) : demand.expert_banks;
+        const std::uint64_t non_cache_need =
+            demand.reserve + lock_bytes(demand.other_pinned + demand.later_pinned + expert_target) +
+            demand.pageable + demand.load_staging + demand.process_growth + demand.full_margin;
+        const std::uint64_t avail = std::min(host_snapshot.available_physical, host_snapshot.available_commit);
+        std::uint64_t spare       = avail > non_cache_need ? avail - non_cache_need : 0U;
+        if (demand.pin_room) {
+            const std::uint64_t non_cache_pins =
+                lock_bytes(demand.other_pinned + demand.later_pinned + expert_target);
+            const std::uint64_t pin_spare =
+                *demand.pin_room > non_cache_pins ? *demand.pin_room - non_cache_pins : 0U;
+            spare = std::min(spare, pin_spare);
+        }
+        const std::uint64_t max_auto_prefix =
+            static_cast<std::uint64_t>(static_cast<double>(spare / 2U) / (1.0 + demand.lock_overhead));
+        const std::uint64_t desired = options.context_cache.host_capacity_bytes.value();
+        constexpr std::uint64_t kAutoStep = 64ULL << 20;
+        const std::uint64_t cap =
+            std::max(glm::kDefaultPrefixHostBytes, max_auto_prefix / kAutoStep * kAutoStep);
+        const std::uint64_t resolved =
+            desired <= glm::kDefaultPrefixHostBytes ? desired : std::min(desired, cap);
+        options.context_cache.host_capacity_bytes = static_cast<std::size_t>(resolved);
+        demand.prefix_cache                       = resolved;
+        program_options.prefix_host_bytes         = resolved;
+        char note[256];
+        std::snprintf(note, sizeof(note),
+                      "prefix cache Host tier: auto %.2f GiB%s (max_context=%u, kv_capacity=%u, lanes=%u)",
+                      static_cast<double>(resolved) / static_cast<double>(1ULL << 30),
+                      resolved < desired ? " (clamped by spare Host RAM)" : "",
+                      options.max_context, program_options.kv_capacity_tokens, options.max_concurrency);
+        report(options, DiagnosticLevel::Info, note);
+    }
+
+    const auto ledger = offload::plan_host_memory(host_snapshot, demand);
     report(options, DiagnosticLevel::Info, ledger.summary());
     report(options, DiagnosticLevel::Debug, ledger.describe());
     if (ledger.cap_too_large) {
@@ -476,7 +520,8 @@ ConstructedBackend construct_glm5_next_backend(EngineOptions& options, DeviceCon
 
 std::unique_ptr<Glm5NextInstance> construct_glm5_next_instance(const EngineOptions& options,
                                                                DeviceContext& device) {
-    return construct_glm5_next(options, device).instance;
+    EngineOptions resolved = options;
+    return construct_glm5_next(resolved, device).instance;
 }
 
 } // namespace infernix::runtime

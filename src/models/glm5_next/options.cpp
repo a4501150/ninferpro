@@ -1,8 +1,41 @@
 #include "models/glm5_next/options.h"
 
+#include <algorithm>
 #include <stdexcept>
 
 namespace infernix::models::glm5_next {
+
+std::uint64_t default_host_cache_bytes(const EngineOptions& options) {
+    // 11 MLA layers, 64-token pages rounded to the Host slab pool's 4 KiB alignment
+    // (glm5_3-flash-design.md §7.4):
+    //   INT8-G64: 64 * 11 * (528 + 64) = 416,768 B -> 417,792 B (408 KiB) per page
+    //   BF16:     64 * 11 * (1024 + 64) = 765,952 B (748 KiB) per page
+    // Plus 512 MiB of state-snapshot headroom per line (~3-4 chunk taps + prompt-end image).
+    constexpr std::uint64_t kPageTokens            = 64ULL;
+    constexpr std::uint64_t kInt8SlabBytes         = 417'792ULL;
+    constexpr std::uint64_t kBf16SlabBytes         = 765'952ULL;
+    constexpr std::uint64_t kSnapshotMarginPerLine = 512ULL << 20;
+    constexpr std::uint64_t kGranularity           = 256ULL << 20;
+
+    const std::uint64_t slab_bytes =
+        options.kv_cache == KvCacheStorage::Int8Group64 ? kInt8SlabBytes : kBf16SlabBytes;
+    const std::uint64_t context_pages =
+        (static_cast<std::uint64_t>(options.max_context) + kPageTokens - 1U) / kPageTokens;
+    const std::uint64_t line_bytes = context_pages * slab_bytes + kSnapshotMarginPerLine;
+
+    const std::uint64_t full_need_tokens =
+        static_cast<std::uint64_t>(options.max_context) * options.max_concurrency;
+    const std::uint64_t pool_tokens =
+        options.kv_capacity.mode == KvCapacityMode::Explicit
+            ? static_cast<std::uint64_t>(options.kv_capacity.explicit_tokens)
+            : full_need_tokens;
+    std::uint64_t lines = 1U;
+    if (full_need_tokens > pool_tokens) {
+        lines = full_need_tokens > 2U * pool_tokens ? 3U : 2U;
+    }
+    const std::uint64_t raw = std::max(kDefaultPrefixHostBytes, lines * line_bytes);
+    return (raw + kGranularity - 1U) / kGranularity * kGranularity;
+}
 
 void resolve_cache(ContextCacheOptions& cache, const EngineOptions& options,
                    std::uint32_t concurrency, bool host_tier) {
@@ -49,6 +82,7 @@ const runtime::FamilyOptionRules& option_rules() {
         .prefill_chunk_beside_decode = kPrefillChunkBesideDecode,
         .draft_tokens_auto           = kDraftTokensAuto,
         .host_cache_default          = kDefaultPrefixHostBytes,
+        .default_host_cache_bytes    = default_host_cache_bytes,
         .resolve_cache               = resolve_cache,
     };
     return rules;

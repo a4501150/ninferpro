@@ -1839,7 +1839,11 @@ its authority. The differences from §17 that a change here must respect:
   multiple of the prefill chunk (itself a multiple of 64), and the finish endpoints are not
   published. The prompt-end capture and the zero-token resume are built.
 - **Host tier only.** The Disk tier, the persistence file, Device snapshot slots, packed Host
-  state and tool-call holds are refused; `--host-context-mib` defaults to 2 GiB.
+  state and tool-call holds are refused; when `--host-context-mib` is omitted, the Host tier
+  auto-sizes to at least 1 full `max-context` line (+ 512 MiB snapshot headroom, floor 2 GiB) when
+  all concurrent lanes fit in the KV pool, or 2-3 lines when `max-concurrency × max-context`
+  exceeds `--kv-capacity`, clamped against spare Host RAM after RAM experts so smaller-RAM hosts do
+  not spill experts to SSD.
 - **Mixed rounds are refused for a lane that publishes**, for the same call-grid reason.
 - Eviction, supersession, queue holds and the blocked-head prefetch are this design's (§9, §9.6,
   §6.6).

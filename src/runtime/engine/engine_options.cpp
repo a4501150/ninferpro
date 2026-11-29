@@ -176,10 +176,17 @@ EngineOptions normalize_engine_options(EngineOptions options, const FamilyOption
     if (cache.enabled) {
         // One pinned Host slab pool serves blocks and snapshots alike; its size is the only
         // capacity a deployment has to choose (docs/maintainer/hybrid-prefix-cache-spec.md §5.4).
-        // A family may default it smaller (its snapshots' size sets the value).
-        cache.host_capacity_bytes = cache.host_capacity_bytes.value_or(
-            family.host_cache_default != 0 ? family.host_cache_default
-                                           : kDefaultHybridHostCacheBytes);
+        // A family may derive the default from max_context, KV format, and KV pool capacity.
+        const bool host_explicit = cache.host_capacity_bytes.has_value();
+        if (!host_explicit) {
+            const std::uint64_t fallback =
+                family.default_host_cache_bytes != nullptr
+                    ? family.default_host_cache_bytes(options)
+                    : (family.host_cache_default != 0 ? family.host_cache_default
+                                                      : kDefaultHybridHostCacheBytes);
+            cache.host_capacity_bytes = static_cast<std::size_t>(fallback);
+        }
+        cache.host_capacity_auto         = !host_explicit;
         const bool host_tier             = *cache.host_capacity_bytes != 0;
         HybridPrefixCacheOptions& hybrid = cache.hybrid;
         // Whether a turn resumes from lossy Host state depends on what eviction left, so the exact
@@ -242,6 +249,7 @@ EngineOptions normalize_engine_options(EngineOptions options, const FamilyOption
             throw std::invalid_argument("prefix cache policies require the context cache to be enabled");
         }
         cache.host_capacity_bytes          = 0U;
+        cache.host_capacity_auto           = false;
         cache.hybrid.disk_capacity_bytes   = 0U;
         cache.hybrid.device_snapshot_slots = 0U;
         cache.hybrid.tool_call_hold        = std::chrono::milliseconds{0};

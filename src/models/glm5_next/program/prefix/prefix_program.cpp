@@ -103,10 +103,13 @@ void ProgramImpl::pc_make_room(std::uint32_t pages) {
 // Chooses the resume source for `prompt` in lane `lane`: the deepest affordable snapshot, else the
 // root, or nothing when even the root does not fit now (design §12).
 std::optional<PrefixSelection> ProgramImpl::prefix_select(const PreparedPromptData& prompt,
-                                                          const BasePlanImpl& base, std::uint32_t lane) {
+                                                          const BasePlanImpl& base, std::uint32_t lane,
+                                                          std::uint32_t max_frontier,
+                                                          bool allow_off_grid) {
     pc::PrefixCacheIndex& index = prefix_->index();
     const auto n                = static_cast<std::uint32_t>(prompt.token_ids.size());
-    const std::uint32_t E       = base.pages;
+    const std::uint32_t limit   = std::min(n, max_frontier);
+    const std::uint32_t E       = binding_pages(base, n);
     const auto fits = [&](PrefixSelection& s) {
         // Entries this admission pins stop being evictable: its unpinned Device path blocks and a
         // Device copy-on-write source.
@@ -158,15 +161,16 @@ std::optional<PrefixSelection> ProgramImpl::prefix_select(const PreparedPromptDa
         // (no prefill at all). Snapshots inside the grid (their tails) serve only that.
         const std::uint32_t chunk = static_cast<std::uint32_t>(chunk_);
         std::erase_if(match.candidates, [&](const pc::MatchCandidate& c) {
-            return c.filling_blocks != 0 ||
-                   (c.frontier != n && c.frontier % chunk != 0) ||
+            if (c.filling_blocks != 0 || c.frontier > limit) { return true; }
+            if (allow_off_grid) { return false; }
+            return (c.frontier != n && c.frontier % chunk != 0) ||
                    (c.frontier == n && !c.head_residual);
         });
         // A lane-resident snapshot needs no image restore: its state is still in the lane.
         const std::optional<pc::SnapshotRef> resident =
             lane < lanes_.size() ? prefix_resident(lanes_[lane]) : std::nullopt;
         prefix_credit(match.candidates, resident);
-        const pc::AdmissionChoice choice = index.choose(match, n);
+        const pc::AdmissionChoice choice = index.choose(match, limit);
         std::vector<std::uint32_t> frontiers;
         for (const pc::MatchCandidate& c : match.candidates) { frontiers.push_back(c.frontier); }
         std::vector<std::size_t> order;
@@ -185,11 +189,9 @@ std::optional<PrefixSelection> ProgramImpl::prefix_select(const PreparedPromptDa
             if (c.frontier % kBlock != 0) { s.cow_tail = true; }
             s.image_restore = !(resident && *resident == c.snapshot);
             s.existing      = frontiers;
-            if (c.frontier == n) {
-                // The zero-token resume: the snapshot at the prompt's own end carries the whole
-                // state and its head's saved residual, so the prefill plan is empty and the first
-                // token regenerates from the residual. Match offers the frontier only with its
-                // residual.
+            if (c.frontier == limit) {
+                // Either the zero-token resume at the prompt's own end (with head residual) or a
+                // zero-replay resume at a paused request's frontier: no prefill calls needed.
                 if (fits(s)) {
                     s.cached_tokens = cached_tokens;
                     return s;
@@ -213,7 +215,7 @@ std::optional<PrefixSelection> ProgramImpl::prefix_select(const PreparedPromptDa
                 if (c.frontier % kBlock != 0) { s.cow_tail = true; }
                 s.image_restore = !(resident && *resident == c.snapshot);
                 s.existing      = frontiers;
-                if (c.frontier == n) {
+                if (c.frontier == limit) {
                     if (fits(s)) {
                         s.cached_tokens = cached_tokens;
                         return s;
@@ -755,9 +757,34 @@ std::optional<pc::SnapshotRef> ProgramImpl::prefix_resident(const Lane& lane) co
 
 PrefixSelection ProgramImpl::prefix_root(const PreparedPromptData& prompt, const BasePlanImpl& base) {
     PrefixSelection root;
-    root.need = base.pages;
+    root.need = binding_pages(base, static_cast<std::uint32_t>(prompt.token_ids.size()));
     root.plan = plan_prefill(prompt, 0, {}, base.reuse);
     return root;
+}
+
+PreparedPromptData ProgramImpl::ledger_prompt(const PreparedPromptData& prompt,
+                                              const ResumeStateImpl& r) const {
+    PreparedPromptData out = prompt;
+    const std::size_t n = r.history.size(), p = prompt.token_ids.size();
+    if (r.prompt_tokens != p || n <= p ||
+        !std::equal(prompt.token_ids.begin(), prompt.token_ids.end(), r.history.begin())) {
+        throw std::logic_error("Glm5Next: a paused ledger does not extend its prompt");
+    }
+    out.token_ids.assign(r.history.begin(), r.history.end());
+    out.token_types.resize(n, 0);
+    std::uint64_t trailing = 0;
+    for (const VisionTokenRange& range : vision_ranges(prompt)) {
+        trailing = accumulate_vision(trailing, range.key);
+    }
+    const bool extras = !prompt.block_extras.empty();
+    for (std::size_t b = out.block_hashes.size(); b < n / kBlock; ++b) {
+        const std::uint64_t previous = b == 0 ? pc::kRootLookupHash : out.block_hashes[b - 1];
+        const std::span<const TokenId> tokens(out.token_ids.data() + b * kBlock, kBlock);
+        out.block_hashes.push_back(pc::block_lookup_hash(previous, tokens, trailing));
+        if (extras) { out.block_extras.push_back(trailing); }
+    }
+    out.tap_hints.hints.clear();
+    return out;
 }
 
 } // namespace infernix::models::glm5_next::detail

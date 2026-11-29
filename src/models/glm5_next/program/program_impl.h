@@ -152,7 +152,19 @@ struct LaneVision {
 };
 
 struct ResumeStateImpl {
-    std::uint32_t target = 0;
+    bool generated              = false; // paused after at least one committed output token
+    std::uint32_t target        = 0;     // state_tokens frontier to rebuild before Decode
+    std::uint32_t prompt_tokens = 0;
+    std::vector<std::int32_t> history;
+    runtime::BeginSummary begin;
+    std::uint64_t prefill_ns      = 0;
+    std::uint64_t decode_ns       = 0;
+    std::uint64_t decode_share_ns = 0;
+    SpeculativeStats speculative;
+    SelectorCalibration calibration;
+    std::uint64_t policy_rounds = 0;
+    std::vector<ConstrainedDraw> constraint_trace;
+    offload::ExpertResidency::Stats cache_at_admission;
 };
 
 struct ContractAccess {
@@ -277,9 +289,11 @@ public:
         runtime::BeginSummary begin;
         std::vector<std::int32_t> history; // prompt, then committed output
         std::uint32_t prompt_tokens = 0;
+        std::uint32_t prefill_end   = 0; // prompt_tokens normally, or paused frontier during replay
         std::uint32_t state_tokens  = 0; // positions already in the model state
         std::uint32_t extent        = 0; // the positions the request may ever hold (prompt + output)
-        // The prompt's prefill calls: exclusive ends, the last prompt_tokens.
+        bool replay                 = false;
+        // The prompt's or replay's prefill calls: exclusive ends, the last prefill_end.
         std::vector<std::uint32_t> calls;
         std::size_t next_call = 0;
         ops::SamplingConfig sampling;
@@ -333,8 +347,11 @@ public:
     [[nodiscard]] runtime::ResourceReservation start_binding(const RequestBasePlan& base, runtime::LaneId lane,
                                                              const SourceCandidate& source, ResumeState* resume);
     [[nodiscard]] ContextProgress poll_context(runtime::CancellationFlagView cancellation);
-    [[nodiscard]] bool in_transaction() const noexcept { return transaction_lane_.has_value(); }
+    [[nodiscard]] bool in_transaction() const noexcept {
+        return transaction_lane_.has_value() || pause_.has_value();
+    }
     [[nodiscard]] bool context_blocks(SequenceHandle sequence) const noexcept;
+    [[nodiscard]] bool hybrid_reclaim(runtime::ContextResourceUsage shortage);
     [[nodiscard]] runtime::ResourceReservation reserve_units(std::span<const ExecutionUnit> units);
     [[nodiscard]] bool start_pause(SequenceHandle sequence);
     [[nodiscard]] ReplayProgress advance_replay(SequenceHandle sequence);
@@ -393,8 +410,18 @@ private:
     void allocate(DeviceBuffer& buffer, std::size_t bytes, std::uint64_t& tally);
 
     // ---- admission helpers (binding.cpp)
+    [[nodiscard]] std::uint32_t round_positions() const noexcept {
+        return static_cast<std::uint32_t>(plan_.width);
+    }
+    [[nodiscard]] std::uint32_t binding_pages(const BasePlanImpl& base,
+                                              std::uint32_t end) const noexcept;
     [[nodiscard]] std::vector<std::uint32_t> plan_calls(std::uint32_t begin, std::uint32_t end) const;
     void reset_slot(std::uint32_t slot);
+    void save_request(const Lane& lane, ResumeStateImpl& r) const;
+    void restore_request(Lane& lane, const ResumeStateImpl& r);
+    [[nodiscard]] runtime::ResourceReservation bind_replay(const BasePlanImpl& base,
+                                                           std::uint32_t index, ResumeStateImpl& r);
+    void rebuild_token_counts(const Lane& lane);
 
     // ---- execution helpers (execution.cpp)
     [[nodiscard]] std::uint32_t lane_of(const SequenceHandle& sequence) const;
@@ -608,10 +635,16 @@ private:
     void create_prefix_cache(std::uint64_t& allocated);
     void pc_make_room(std::uint32_t pages);
     // Chooses the resume source for `prompt` in lane `lane` (kNoLane while quoting): the deepest
-    // affordable chunk-grid snapshot, else the root, or nothing when even the root does not fit
-    // now.
+    // affordable snapshot at most `max_frontier`, else the root, or nothing when even the root does
+    // not fit now. `allow_off_grid` permits off-chunk snapshots (such as a prompt-end capture) for
+    // Replay recovery, which publishes no blocks or taps.
     std::optional<PrefixSelection> prefix_select(const PreparedPromptData& prompt,
-                                                 const BasePlanImpl& base, std::uint32_t lane);
+                                                 const BasePlanImpl& base, std::uint32_t lane,
+                                                 std::uint32_t max_frontier = UINT32_MAX,
+                                                 bool allow_off_grid        = false);
+    // Extends `prompt` with a paused request's committed output tokens and block hashes for Replay.
+    [[nodiscard]] PreparedPromptData ledger_prompt(const PreparedPromptData& prompt,
+                                                   const ResumeStateImpl& r) const;
     // The root start of a request with a prefix cache: every page reserved, the cold call grid.
     PrefixSelection prefix_root(const PreparedPromptData& prompt, const BasePlanImpl& base);
     // The prompt's prefill calls from `frontier`, and with `taps` the prefix taps they realize: a
@@ -701,6 +734,8 @@ private:
     std::uint64_t next_transaction_ = 0;
     std::uint64_t pending_transaction_ = 0;
     std::optional<std::uint32_t> transaction_lane_;
+    std::optional<ResumeState> pause_;
+    bool replaying_ = false;
     // The pending round's tokens: one a row, or each row's licensed tokens at row * round_width_.
     std::array<TokenId, kMaximumConcurrency * 16> pending_tokens_{};
     std::array<std::int32_t, kMaximumConcurrency> pending_counts_{};

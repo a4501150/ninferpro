@@ -116,6 +116,9 @@ struct ForwardBatch {
     std::span<const std::int32_t> host_slots; // the same slots on the host
     std::int32_t batch = 0;
     std::int32_t width = 0;
+    // Optional host-known maximum cache position in this call for eager (non-graphed) prefill so
+    // the indexer sizes its workspace and launches from actual context rather than max_context_.
+    std::int32_t max_position = -1;
     // When set: BF16 [S*H, T] copy of the final residual.
     Tensor residual_out;
     // When set: BF16 [S*H, 1] copy of the final residual of the call's last column (the prefix

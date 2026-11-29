@@ -152,6 +152,84 @@ int main() {
             check(b.tokens == cold.tokens,
                   "drafting: the resumed prompt generates its cold drafting tokens");
         }
+        // Oversubscribed unified KV pool: max_context = 4096, max_concurrency = 4, explicit
+        // kv_capacity = 4096 (64 pages shared across 4 lanes). Tests both incremental KV growth
+        // with large requested_output_tokens and genuine KV saturation triggering pause + Replay.
+        {
+            infernix::EngineOptions options = engine_options(artifact);
+            options.max_context             = 4096;
+            options.max_concurrency         = 4;
+            options.max_pending_requests    = 8;
+            options.prefill_chunk           = 1024;
+            options.kv_capacity             = infernix::KvCapacityPolicy::explicit_capacity(4096);
+            options.kv_cache                = infernix::KvCacheStorage::Int8Group64;
+            options.context_cache.host_capacity_bytes = 512ULL << 20;
+            infernix::Engine engine(options);
+
+            // 1. Four concurrent requests whose combined prompt + requested_output_tokens exceeds
+            //    the 4096-token pool; incremental reservation admits them without upfront stalls
+            //    and grows KV pages across 64-token boundaries during decode.
+            auto make_prompt = [&](int lines, const std::string& tag) {
+                std::string text = tag + "\n";
+                for (int i = 0; i < lines; ++i) {
+                    text += "line " + std::to_string(i) + ": alpha beta gamma delta epsilon zeta eta theta.\n";
+                }
+                text += "Reply concisely.";
+                infernix::PromptInput input;
+                input.messages.push_back(
+                    {.role  = infernix::ChatRole::User,
+                     .parts = {{.kind = infernix::MessagePartKind::Text, .text = std::move(text)}}});
+                return engine.prepare(std::move(input));
+            };
+            {
+                std::vector<infernix::GenerationHandle> handles;
+                for (int i = 0; i < 4; ++i) {
+                    infernix::RequestOptions req = greedy(true);
+                    req.execution.requested_output_tokens = 128;
+                    handles.push_back(engine.submit(make_prompt(8, "inc-" + std::to_string(i)), req));
+                }
+                bool all_ok = true;
+                for (auto& h : handles) {
+                    const auto r = h.wait();
+                    all_ok       = all_ok && r.generated_token_ids.size() == 128;
+                }
+                check(all_ok, "oversubscribed KV: four concurrent requests grow incrementally and complete");
+            }
+
+            // 2. Two distinct ~1840-token prompts (~29 pages each = 58 <= 64 pages, so both admit
+            //    together) each generating 384 tokens (+6 pages each -> 70 > 64 pages): must
+            //    trigger mid-decode preemption pause and Replay recovery and finish both cleanly.
+            {
+                auto p0 = make_prompt(130, "pause-alpha-0");
+                auto p1 = make_prompt(130, "pause-beta-1");
+                const auto p0_toks = p0.summary().prompt_tokens;
+                const auto p1_toks = p1.summary().prompt_tokens;
+                std::printf("oversubscribed pause prompts: %u + %u tokens in 4096-token pool\n",
+                            p0_toks, p1_toks);
+                check(p0_toks + p1_toks < 4096 && p0_toks + p1_toks + 768 > 4096,
+                      "oversubscribed KV: both prompts fit initially and exceed pool during decode");
+                infernix::RequestOptions req0 = greedy(true);
+                req0.execution.requested_output_tokens = 384;
+                infernix::RequestOptions req1 = greedy(true);
+                req1.execution.requested_output_tokens   = 384;
+                req1.execution.sampling.presence_penalty = 0.5F;
+                auto h0 = engine.submit(std::move(p0), req0);
+                auto h1 = engine.submit(std::move(p1), req1);
+                const auto r0 = h0.wait();
+                const auto r1 = h1.wait();
+                const auto m  = engine.runtime_stats();
+                std::printf("oversubscribed pause metrics: preemptions=%llu replay_restores=%llu "
+                            "snapshot_restores=%llu replayed_tokens=%llu\n",
+                            static_cast<unsigned long long>(m.preemptions),
+                            static_cast<unsigned long long>(m.replay_restores),
+                            static_cast<unsigned long long>(m.snapshot_restores),
+                            static_cast<unsigned long long>(m.replayed_tokens));
+                check(r0.generated_token_ids.size() == 384 && r1.generated_token_ids.size() == 384,
+                      "oversubscribed KV: both requests complete after pause/replay");
+                check(m.preemptions > 0 && (m.replay_restores > 0 || m.snapshot_restores > 0),
+                      "oversubscribed KV: KV saturation triggered preemption and replay/snapshot restore");
+            }
+        }
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL: %s\n", error.what());
         return 1;

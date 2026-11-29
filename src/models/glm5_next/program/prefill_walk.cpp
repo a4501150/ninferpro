@@ -252,6 +252,7 @@ execution::ForwardBatch ProgramImpl::walk_batch(std::size_t c) const {
     fb.host_slots    = std::span<const std::int32_t>(&walk_.host_slot, 1);
     fb.batch         = 1;
     fb.width         = w;
+    fb.max_position  = static_cast<std::int32_t>(lanes_[walk_.lane].calls[walk_.first_call + c]) - 1;
     vision_batch(lanes_[walk_.lane], walk_.vision_first[c], walk_.vision_count[c],
                  area + walk_.vision + 4 * offset, fb);
     if (drafter_) {
@@ -262,7 +263,8 @@ execution::ForwardBatch ProgramImpl::walk_batch(std::size_t c) const {
                                    {rows, std::min(w, window)});
     }
     // The prompt's last call keeps its final residual (the zero-token resume's head input).
-    if (c + 1 == walk_.widths.size() && walk_.end_call == lanes_[walk_.lane].calls.size()) {
+    if (!lanes_[walk_.lane].replay && c + 1 == walk_.widths.size() &&
+        walk_.end_call == lanes_[walk_.lane].calls.size()) {
         fb.head_residual_out = Tensor(static_cast<std::byte*>(head_saved_.p) +
                                           static_cast<std::size_t>(walk_.lane) * plan_.head_saved,
                                       DType::BF16, {width_, 1});
@@ -323,7 +325,7 @@ PrefillProgress ProgramImpl::walk_step(Lane& lane, std::uint32_t index, Clock::t
                     prefix_->capture_staged_group(walk_.taps[c].staged, l, index, s);
                 }
                 if (l + 1 < L) { continue; }
-                const bool logits_here = last && c + 1 == n;
+                const bool logits_here = !lane.replay && last && c + 1 == n;
                 Tensor logits(logits32_.p, DType::FP32, {vocab_, 1});
                 forward_->finish(fb, columns, logits_here ? &logits : nullptr);
                 if (logits_here) { round_logits(1); }
@@ -377,7 +379,7 @@ PrefillProgress ProgramImpl::walk_step(Lane& lane, std::uint32_t index, Clock::t
     walk_commit_taps(lane);
     walk_ = LayerWalk{};
     if (last && !prefilling_besides(index)) { return_stream_lease(); }
-    prefix_after_prefill_call(lane, index, last);
+    if (!lane.replay) { prefix_after_prefill_call(lane, index, last); }
     return after_prefill(lane, index, begin, width, tokens, last, 0, start);
 }
 

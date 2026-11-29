@@ -56,18 +56,20 @@ Measurements ran on the production machine — one RTX PRO 6000 Blackwell (96 GB
 **Serving configurations:**
 
 - **NVFP4 (default)** (`configs/GLM-5.3-Flash.toml`): `orcarouter/GLM-5.3-Flash-Uncensored-NVFP4`
-  (BF16 dense 15.44 GiB, NVFP4 experts 159.5 GiB), `--experts vram=40%,ram=60%` (4,838 VRAM /
-  7,258 RAM / 0 SSD), INT8 latents, `--max-context 262144`, four lanes, DFlash2 `--draft-tokens
-  auto` on one-row rounds (§10.2), the prefix cache with a 2 GiB Host tier, and `--vision` with
-  the tower streamed from pinned RAM.
+  (BF16 dense 15.44 GiB, NVFP4 experts 159.5 GiB), `--experts vram=39%,ram=61%` (4,717 VRAM /
+  7,379 RAM / 0 SSD), INT8 latents, `--max-context 524288`, unified `--kv-capacity 1048576`
+  (6.36 GiB) shared across six concurrent lanes via incremental KV reservation and pause/Replay,
+  DFlash2 `--draft-tokens auto` on one-row rounds (§10.2), the prefix cache with auto-sized Host
+  tier (11.25 GiB = 3 × 512K lines, §12), and `--vision` with the tower streamed from pinned RAM.
 - **GSQ-Q4 GGUF (optional)** (`configs/GLM-5.3-Flash-GSQ.toml`): `GCSA-AiLab` RCO-GSQ Q4
-  GGUF (Q8 dense 9.25 GiB, Q4_K/Q3_K/Q2_K experts 118.1 GiB, §3.3), `--experts vram=59%,ram=41%`
-  (7,098 VRAM / 4,998 RAM / 0 SSD), same serving flags (`--vision` imports the tower from the
+  GGUF (Q8 dense 9.25 GiB, Q4_K/Q3_K/Q2_K experts 118.1 GiB, §3.3), `--experts vram=58%,ram=42%`
+  (7,014 VRAM / 5,082 RAM / 0 SSD), same serving flags (`--vision` imports the tower from the
   orcarouter checkpoint).
 
-Both configurations stay under the 95 % VRAM cap (92,993 MiB). KV is allocated for every lane at
-the full context at startup (6.36 GiB INT8 at 4 × 262,144 with the prefix cache on; 1.59 GiB at
-one lane).
+Both configurations stay under the 95 % VRAM cap (92,993 MiB). Explicit `--kv-capacity` sizes one
+unified paged KV pool shared across concurrent lanes (6.36 GiB INT8 at 1,048,576 tokens), while
+requests reserve KV incrementally per unit and recover by pause/Replay if active tokens exceed the
+pool; automatic mode sizes KV to `max-concurrency × max-context`.
 
 Measured on the 2026-11-28 build for decode and T1 (and 2026-11-27 for prefill and perplexity:
 LRFU-Blend shared offload cache policy with adaptive decode admissions, fused route/dispatch/plan
@@ -495,12 +497,12 @@ subject is the 12,096 routed keys (42 × 288).
 
 ### 6.1 Placement
 
-The serving splits are `vram=40%,ram=60%` for NVFP4 (4,838 / 7,258 / 0) and `vram=59%,ram=41%`
-for GSQ-Q4 (7,098 / 4,998 / 0); the opt-in Q8-dense NVFP4 artifact fits `vram=44%`. Each is the
-largest VRAM share that stays under the 95 % cap (92,993 MiB) with the prefix cache on at
-4 × 262,144 INT8 tokens and puts no expert on the SSD. Adding an SSD share measured slower under
-production's DFlash2 and prefix-cache settings (NVFP4, `infernix_glm5_next_engine_bench`, K = 3,
-4 sets, 2026-11-24):
+The serving splits are `vram=39%,ram=61%` for NVFP4 (4,717 / 7,379 / 0) and `vram=58%,ram=42%`
+for GSQ-Q4 (7,014 / 5,082 / 0); the opt-in Q8-dense NVFP4 artifact fits `vram=44%` at 4 lanes.
+Each is the largest VRAM share that stays under the 95 % cap (92,993 MiB) with the prefix cache
+on at 6 lanes × 524,288 sharing a unified 1,048,576-token INT8 KV pool and puts no expert on the
+SSD. Adding an SSD share measured slower under production's DFlash2 and prefix-cache settings
+(NVFP4, `infernix_glm5_next_engine_bench`, 4 × 262K, K = 3, 4 sets, 2026-11-24):
 
 | Split | VRAM / RAM / SSD experts | One request, tok/s | Four requests, aggregate tok/s |
 |---|---|---|---|
@@ -632,12 +634,17 @@ Every step follows the reference (§2.2) at its precision:
 | score_p = Σ_h w_h relu(q_h · key_p / √128) | FP32 accumulation over BF16 keys | — |
 | Top-min(512, P) pools + tail | Exact radix select, lower pool id on ties | Pool ids for the attention |
 
-Decode scans every complete pool (8 MB per layer and token at 128K context). Prompt scores run a
-column-invariant `mma_bf16` Tensor Core GEMM (FP32 accumulation) over queries × pools per head
-followed by the weighted relu sum, in query sub-chunks so the score tile stays bounded at long
-contexts (16.6× faster than the earlier register-tiled FP32 GEMM: 40.6 ms on `pp16384`,
-2026-11-27). Pooled keys and selection never depend on `--kv-dtype`, so changing the latent format
-never changes which tokens a query attends to.
+Decode scans every complete pool (8 MB per layer and token at 128K context; 108.5 µs per layer at
+1M context for 1 lane, 210.9 µs for 4 lanes on `infernix_mla_sparse_bench`, 2026-11-29). Wide
+prompt calls (`width >= 8`) run a bit-exact 16-warp `indexer_score_wide_kernel` tiling 8 query
+columns over 4 KV pages (64 pools) double-buffered with `cp.async.cg`, floor-wave sliced so
+every tile shares L2 pooled keys without a tail wave (32K: 2.70 → 1.87 ms, 131K: 7.59 → 5.92 ms,
+262K: 12.61 → 10.59 ms, 524K: 19.23 ms, 1M: 36.50 ms per layer at `width = 4,096`), and eager
+prefill passes the chunk's actual `max_position` so short prompts never pay for a 512K–1M
+`max_context`. Above 512K tokens, `exact_topk_select` spills its per-column bitmap into the
+caller's workspace state so dynamic shared memory stays `<= 48 KiB` (2 CTAs/SM) at every context
+length up to 1M and beyond. Pooled keys and selection never depend on `--kv-dtype`, so changing
+the latent format never changes which tokens a query attends to.
 
 ### 7.4 KV formats
 
@@ -656,9 +663,11 @@ it. Serving uses `int8`.
 
 ### 7.5 Long context
 
-The device cache holds every served context: at 262,144 tokens the INT8 cache is 1.59 GiB per
-lane. Up to 1,048,576 positions are accepted, also from the device cache. The KV host tier is not
-built (§17.2).
+The device cache holds every served context: INT8 latents take 1.59 GiB per 262,144 tokens
+(3.18 GiB per 524,288-token line; 6.36 GiB for a unified 1,048,576-token pool shared across
+concurrent lanes via incremental KV reservation and pause/Replay). Up to 1,048,576 positions are
+accepted from the device cache, with both `dsa_indexer` and `exact_topk_select` supporting 1M+.
+The KV host tier is not built (§17.2).
 
 ## 8. Kimi Delta Attention
 
@@ -875,9 +884,13 @@ prefix index (a fork of Qwen4Exp's, `program/prefix/prefix_index.*`) and its phy
   state with the target head's saved residual, so an exact repeat regenerates its first token with
   no prefill (exact under DFlash2: the drafter's ring is in the image, and its proposal reads only
   the ring).
-- **Host tier only,** default 2 GiB (`--host-context-mib`; each GiB costs ≈ 78 RAM expert slots).
-  The Disk tier, persistence, Device snapshot slots, packed Host state and tool-call holds are
-  refused.
+- **Host tier only,** configurable via `--host-context-mib`. When omitted, it auto-sizes from
+  `max-context`, `--kv-dtype`, and KV pool oversubscription: at least 1 full `max-context` line
+  plus 512 MiB snapshot headroom (floor 2 GiB) when all lanes fit in the KV pool, or 2–3 lines
+  when `max-concurrency × max-context` exceeds `--kv-capacity` (11.25 GiB for 6 × 524K on a 1M
+  INT8 pool), clamped against spare Host RAM after RAM experts so smaller-RAM hosts do not spill
+  experts to SSD (each GiB costs ≈ 78 RAM expert slots when RAM-constrained). The Disk tier,
+  persistence, Device snapshot slots, packed Host state and tool-call holds are refused.
 - Mixed rounds are refused for a lane that publishes, for the call-grid reason.
 
 Measured (`vram=42%,ram=58%`, chunk 1,024, `tests/models/glm5_next/test_prefix_real.cpp`): a
@@ -895,26 +908,30 @@ The sizing law, the spill guard and the monitor are the shared tier's (MoE §4.9
 embedding stays host-resident (pinned, one row read per token). `vram=100%` is refused: the bank
 (159.4 GiB in frames) exceeds the card.
 
-The serving splits' ledgers (§1, four lanes × 262,144 INT8 tokens with prefix cache, `--draft-tokens
-auto`, `--vision`, against the 92,993 MiB cap):
+The serving splits' ledgers (§1, six lanes up to 524,288 tokens sharing a unified 1,048,576-token
+INT8 KV pool with prefix cache, `--draft-tokens auto`, `--vision`, against the 92,993 MiB cap):
 
-- **NVFP4 (`vram=40%,ram=60%`):** model 16.70 GiB (dense BF16, drafter, workspace), KV 6.36 GiB
-  (1.59 GiB at one lane), expert cache 63.8 GiB (4,838 frames of 13.5 MiB, plus 48 staging slots);
-  measured peak **92,666 MiB** (headroom 327 MiB; `vram=42%` exceeded the cap at 95,672 MiB).
-- **GSQ-Q4 (`vram=59%,ram=41%`):** model 10.51 GiB (dense Q8, drafter, workspace), KV 6.36 GiB,
-  expert cache 69.3 GiB (7,098 frames across stride pools, plus 48 staging slots); measured peak
-  **91,986 MiB** (headroom 1,007 MiB).
+- **NVFP4 (`vram=39%,ram=61%`):** model 16.70 GiB (dense BF16, drafter, workspace), KV 6.36 GiB
+  (unified 1M pool), expert cache 62.2 GiB (4,717 frames of 13.5 MiB, plus 48 staging slots);
+  measured total GPU memory **92,299 MiB** (headroom 694 MiB; prior 4 × 262K `vram=40%` was
+  92,666 MiB).
+- **GSQ-Q4 (`vram=58%,ram=42%`):** model 10.51 GiB (dense Q8, drafter, workspace), KV 6.36 GiB
+  (unified 1M pool), expert cache 68.5 GiB (7,014 frames across stride pools, plus 48 staging
+  slots); measured total GPU memory **92,373 MiB** (headroom 620 MiB; `vram=59%` at 6 lanes reached
+  93,204 MiB, +211 MiB over cap).
 
-KV is allocated for every lane at the full context at startup, so the VRAM share must be
-re-measured whenever `--max-context` or `--max-concurrency` changes. Each lane also holds its KDA
+KV pool size is fixed by `--kv-capacity` (default `max-concurrency × max-context`), and each extra
+lane adds ≈ 185 MiB of state/rings plus graph reserve, so the VRAM share must be re-measured
+whenever `--kv-capacity`, `--max-context`, or `--max-concurrency` changes. Each lane holds its KDA
 state (141 MB).
 
 ### 13.2 Host RAM
 
 The ledger's law and terms are the shared tier's (MoE §4.10). At the serving split the RAM tier
-holds every expert outside VRAM (7,258 records, ≈ 96 GiB). Beside it sit the pinned token embedding
-(1.18 GiB), the prefix Host tier (2 GiB), the streamed vision tower (1.13 GB pinned) and the
-process; the rest of the 182 GiB stays with the OS, the page cache and other programs.
+holds every expert outside VRAM (7,379 NVFP4 records ≈ 97.5 GiB; 5,082 GGUF records ≈ 64.7 GiB).
+Beside it sit the pinned token embedding (1.18 GiB), the auto-sized prefix Host tier (11.25 GiB at
+6 × 524K / 1M pool), the streamed vision tower (1.13 GB pinned) and the process; the rest of the
+182 GiB stays with the OS, the page cache and other programs.
 
 ## 14. Numerics and qualification
 
@@ -1087,9 +1104,10 @@ sizing headrooms (`--vram-headroom-mib`, `--ram-headroom-mib`) are shared. This 
 | `--spec-min-p P` | 0 | Verify drafts only up to the first whose temperature-1 selector probability falls below P (§10.2) |
 | `--kv-dtype bf16\|int8` | `bf16` | **Changes output**; every other profile is refused |
 | `--max-context N` | the Engine's | Up to 1,048,576, from the device cache |
+| `--kv-capacity N\|auto` | `auto` (`C × max-context`) | Explicit `N` sets a unified paged KV pool shared across lanes via incremental reservation and pause/Replay |
 | `--prefill-chunk N`, `--prefill-chunk-beside-decode N` | 4,096, 1,024 | Chunking (§11) |
 | `--prefill-expert-stream on\|off` | on | The streamed ring (§11.2) |
-| `--host-context-mib N` | 2048 | The prefix Host tier; must be positive while the cache is on |
+| `--host-context-mib N` | auto (1–3 lines, floor 2048 MiB) | The prefix Host tier; must be positive while the cache is on |
 | `--vision`, `--vision-offload auto\|on\|off`, `--vision-max-merged-tokens N` | off, auto (on) | Image and video prompts (§15.2) |
 | `--route-trace FILE` | off | Write per-round expert routing trace for offline policy replay (`src/models/offload/route_trace.h`) |
 | `--reasoning-effort low\|high\|max` | max | Template default; requests may override |

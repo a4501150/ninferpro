@@ -37,7 +37,36 @@ constexpr int kScoreTileColumns = 4;                             // columns of o
 constexpr int kScoreMaxSlices   = 256;
 constexpr int kScoreGroupCols   = 64; // columns per select pass
 
+// Wide prefill scoring: 16 warps (512 threads) over 8 query columns and 4 KV pages (64 pools)
+// double-buffered via cp.async.cg (4 warps per page, each warp owning 2 columns). Shares every
+// pooled-key page across 8 columns instead of 4 while preserving bit-identical FP32 scores.
+constexpr int kWideThreads      = 512;
+constexpr int kWideTileColumns  = 8;
+constexpr int kWideStepPages    = 4;
+constexpr int kWideStepPools    = kWideStepPages * kScoreWarpPools; // 64 pools per step
+constexpr int kWideHeads        = 32;
+
 static_assert(kScoreWarpPools * 4 == kPagedKVPageSize);
+
+int multiprocessors() {
+    static const int count = [] {
+        int device = 0, value = 0;
+        CUDA_CHECK(cudaGetDevice(&device));
+        CUDA_CHECK(cudaDeviceGetAttribute(&value, cudaDevAttrMultiProcessorCount, device));
+        return value;
+    }();
+    return count;
+}
+
+std::size_t optin_shared_limit() {
+    static const std::size_t limit = [] {
+        int device = 0, value = 0;
+        CUDA_CHECK(cudaGetDevice(&device));
+        CUDA_CHECK(cudaDeviceGetAttribute(&value, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
+        return static_cast<std::size_t>(std::max(value, 0));
+    }();
+    return limit;
+}
 
 void require(bool condition, const char* message) {
     if (!condition) { throw std::invalid_argument(std::string("dsa indexer: ") + message); }
@@ -384,6 +413,244 @@ __global__ void __launch_bounds__(kScoreThreads)
     }
 }
 
+// Wide prefill scoring: 16 warps (512 threads) over up to 8 query columns of one row and 4 KV
+// pages (64 pools) per step, double-buffered in shared memory with cp.async.cg. Each warp handles
+// (warp_page = warp & 3, columns 2*(warp >> 2) .. 2*(warp >> 2) + 1) using identical m16n8k16
+// K-steps and head-reduction order as indexer_score_kernel (strict bitwise identity).
+__global__ void __launch_bounds__(kWideThreads)
+    indexer_score_wide_kernel(const bf16* __restrict__ q, const bf16* __restrict__ w,
+                              const bf16* __restrict__ pooled, const std::int32_t* __restrict__ tables,
+                              int table_stride, const std::int32_t* __restrict__ table_rows,
+                              const std::int32_t* __restrict__ positions, int width, int pool, int top,
+                              float scale, int group_begin, int group_columns, int tile_base,
+                              float* __restrict__ scores, int score_stride) {
+    constexpr int kChunks128 = kIdxHeadDim / 8; // 16 uint4 chunks per 128-BF16 row
+    extern __shared__ __align__(16) unsigned char smem[];
+    auto* q_s = reinterpret_cast<bf16*>(smem); // [8][32][128] swizzled
+    auto* k_s = q_s + static_cast<std::size_t>(kWideTileColumns) * kWideHeads * kIdxHeadDim; // [2][64][128]
+    auto* w_s = reinterpret_cast<float*>(k_s + 2 * kWideStepPools * kIdxHeadDim); // [8][32]
+    auto* column_pools = reinterpret_cast<int*>(w_s + kWideTileColumns * kWideHeads); // [8]
+
+    const int tiles_per_row = (width + kWideTileColumns - 1) / kWideTileColumns;
+    const int tile          = tile_base + static_cast<int>(blockIdx.y);
+    const int row = tile / tiles_per_row, col_in = (tile % tiles_per_row) * kWideTileColumns;
+    const int c0   = row * width + col_in;
+    const int nc   = min(min(kWideTileColumns, width - col_in), group_begin + group_columns - c0);
+    const int skip = max(0, group_begin - c0);
+    if (nc <= skip) { return; }
+
+    const int tid = static_cast<int>(threadIdx.x);
+    if (tid < nc) { column_pools[tid] = (positions[c0 + tid] + 1) / pool; }
+    __syncthreads();
+
+    int tile_pools = 0;
+    for (int c = skip; c < nc; ++c) { tile_pools = max(tile_pools, column_pools[c]); }
+    if (tile_pools <= top) { return; }
+    const int steps = (tile_pools + kWideStepPools - 1) / kWideStepPools;
+    if (static_cast<int>(blockIdx.x) >= steps) { return; }
+
+    const int live_cols    = nc - skip;
+    const int total_q_vecs = live_cols * kWideHeads * kChunks128;
+    for (int i = tid; i < total_q_vecs; i += kWideThreads) {
+        const int ch = i & (kChunks128 - 1);
+        const int hr = i >> 4;
+        const int c  = skip + hr / kWideHeads;
+        const int h  = hr % kWideHeads;
+        const bf16* src = q + static_cast<std::int64_t>(c0 + c) * kWideHeads * kIdxHeadDim +
+                          static_cast<std::int64_t>(h) * kIdxHeadDim + ch * 8;
+        *reinterpret_cast<uint4*>(q_s + static_cast<std::size_t>(c) * kWideHeads * kIdxHeadDim +
+                                  swizzled_128(h, ch)) = *reinterpret_cast<const uint4*>(src);
+    }
+    for (int i = tid; i < live_cols * kWideHeads; i += kWideThreads) {
+        const int c = skip + i / kWideHeads, h = i % kWideHeads;
+        w_s[c * kWideHeads + h] = __bfloat162float(w[h + static_cast<std::int64_t>(c0 + c) * kWideHeads]);
+    }
+    __syncthreads();
+
+    const std::int32_t* table = tables + static_cast<std::int64_t>(table_rows[row]) * table_stride;
+    const int warp            = tid >> 5;
+    const int lane            = tid & 31;
+    const int warp_page       = warp & 3;  // 0..3
+    const int warp_col_grp    = warp >> 2; // 0..3 -> columns [2*g, 2*g + 2)
+    const int c_lo            = max(skip, 2 * warp_col_grp);
+    const int c_hi            = min(nc, 2 * warp_col_grp + 2);
+    const bool full_pair      = (c_lo == 2 * warp_col_grp && c_hi == c_lo + 2);
+
+    const int grp         = lane >> 2; // 0..7 -> rows grp and grp + 8
+    const int tid4        = lane & 3;  // 0..3 -> pools 2*tid4 and 2*tid4 + 1
+    const int b_row_local = 8 * (lane >> 4) + (lane & 7);
+    const int b_ch_off    = (lane >> 3) & 1;
+    const int a_row_off   = lane & 15;
+    const int a_ch_off    = lane >> 4;
+
+    const auto load_step = [&](int step, int stage) {
+        bf16* const stage_k = k_s + static_cast<std::size_t>(stage) * (kWideStepPools * kIdxHeadDim);
+#pragma unroll
+        for (int i = tid; i < kWideStepPools * kChunks128; i += kWideThreads) {
+            const int p_idx          = i >> 8;        // 0..3
+            const int lp             = (i >> 4) & 15; // 0..15
+            const int ch             = i & 15;        // 0..15
+            const int page_pool_base = step * kWideStepPools + p_idx * kScoreWarpPools;
+            const bool valid         = (page_pool_base + lp) < tile_pools;
+            const bf16* src          = pooled;
+            if (valid) {
+                const int page = table[page_pool_base >> 4];
+                src = pooled + static_cast<std::int64_t>(page) * (kScoreWarpPools * kIdxHeadDim) +
+                      lp * kIdxHeadDim + ch * 8;
+            }
+            cp_async_zfill<16, Cache::cg>(
+                stage_k + static_cast<std::size_t>(p_idx) * (kScoreWarpPools * kIdxHeadDim) +
+                    swizzled_128(lp, ch),
+                src, valid ? 16 : 0);
+        }
+        cp_commit();
+    };
+
+    int stage = 0;
+    load_step(static_cast<int>(blockIdx.x), 0);
+
+    for (int step = static_cast<int>(blockIdx.x); step < steps;
+         step += static_cast<int>(gridDim.x)) {
+        const int next_step = step + static_cast<int>(gridDim.x);
+        if (next_step < steps) { load_step(next_step, stage ^ 1); }
+        if (next_step < steps) {
+            cp_wait<1>();
+        } else {
+            cp_wait<0>();
+        }
+        __syncthreads();
+
+        const int page_pool_base = step * kWideStepPools + warp_page * kScoreWarpPools;
+        if (page_pool_base < tile_pools && c_lo < c_hi) {
+            const bf16* const warp_k_s =
+                k_s + static_cast<std::size_t>(stage) * (kWideStepPools * kIdxHeadDim) +
+                static_cast<std::size_t>(warp_page) * (kScoreWarpPools * kIdxHeadDim);
+
+            if (full_pair) {
+                float sum0[2][2] = {};
+                float sum1[2][2] = {};
+#pragma unroll
+                for (int hg = 0; hg < kWideHeads; hg += 16) {
+                    float acc[2][2][4] = {};
+#pragma unroll
+                    for (int ks = 0; ks < 8; ++ks) {
+                        unsigned b0, b1, b2, b3;
+                        ldmatrix_x4(b0, b1, b2, b3,
+                                    smem_address(warp_k_s +
+                                                 swizzled_128(b_row_local, 2 * ks + b_ch_off)));
+#pragma unroll
+                        for (int lc = 0; lc < 2; ++lc) {
+                            unsigned a0, a1, a2, a3;
+                            ldmatrix_x4(
+                                a0, a1, a2, a3,
+                                smem_address(q_s +
+                                             static_cast<std::size_t>(c_lo + lc) * kWideHeads * kIdxHeadDim +
+                                             swizzled_128(hg + a_row_off, 2 * ks + a_ch_off)));
+                            mma_bf16(acc[lc][0][0], acc[lc][0][1], acc[lc][0][2], acc[lc][0][3],
+                                     a0, a1, a2, a3, b0, b1);
+                            mma_bf16(acc[lc][1][0], acc[lc][1][1], acc[lc][1][2], acc[lc][1][3],
+                                     a0, a1, a2, a3, b2, b3);
+                        }
+                    }
+#pragma unroll
+                    for (int lc = 0; lc < 2; ++lc) {
+                        const float w0 = w_s[(c_lo + lc) * kWideHeads + hg + grp];
+                        const float w1 = w_s[(c_lo + lc) * kWideHeads + hg + grp + 8];
+#pragma unroll
+                        for (int nt = 0; nt < 2; ++nt) {
+                            sum0[lc][nt] += w0 * fmaxf(acc[lc][nt][0], 0.0F);
+                            sum0[lc][nt] += w1 * fmaxf(acc[lc][nt][2], 0.0F);
+                            sum1[lc][nt] += w0 * fmaxf(acc[lc][nt][1], 0.0F);
+                            sum1[lc][nt] += w1 * fmaxf(acc[lc][nt][3], 0.0F);
+                        }
+                    }
+                }
+#pragma unroll
+                for (int lc = 0; lc < 2; ++lc) {
+                    const int c      = c_lo + lc;
+                    const int blocks = column_pools[c];
+                    if (page_pool_base >= blocks) { continue; }
+                    float* const out_row =
+                        scores + static_cast<std::size_t>(c0 + c - group_begin) * score_stride;
+#pragma unroll
+                    for (int nt = 0; nt < 2; ++nt) {
+                        float s0 = sum0[lc][nt];
+                        float s1 = sum1[lc][nt];
+                        s0 += __shfl_xor_sync(0xFFFFFFFFU, s0, 4);
+                        s0 += __shfl_xor_sync(0xFFFFFFFFU, s0, 8);
+                        s0 += __shfl_xor_sync(0xFFFFFFFFU, s0, 16);
+                        s1 += __shfl_xor_sync(0xFFFFFFFFU, s1, 4);
+                        s1 += __shfl_xor_sync(0xFFFFFFFFU, s1, 8);
+                        s1 += __shfl_xor_sync(0xFFFFFFFFU, s1, 16);
+                        if (grp == 0) {
+                            const int p0 = page_pool_base + 8 * nt + 2 * tid4;
+                            if (p0 < blocks) { out_row[p0] = s0 * scale; }
+                            if (p0 + 1 < blocks) { out_row[p0 + 1] = s1 * scale; }
+                        }
+                    }
+                }
+            } else {
+                const int c      = c_lo;
+                const int blocks = column_pools[c];
+                if (page_pool_base < blocks) {
+                    float sum0[2] = {0.0F, 0.0F};
+                    float sum1[2] = {0.0F, 0.0F};
+#pragma unroll
+                    for (int hg = 0; hg < kWideHeads; hg += 16) {
+                        float acc[2][4] = {};
+#pragma unroll
+                        for (int ks = 0; ks < 8; ++ks) {
+                            unsigned b0, b1, b2, b3;
+                            ldmatrix_x4(b0, b1, b2, b3,
+                                        smem_address(warp_k_s +
+                                                     swizzled_128(b_row_local, 2 * ks + b_ch_off)));
+                            unsigned a0, a1, a2, a3;
+                            ldmatrix_x4(
+                                a0, a1, a2, a3,
+                                smem_address(q_s +
+                                             static_cast<std::size_t>(c) * kWideHeads * kIdxHeadDim +
+                                             swizzled_128(hg + a_row_off, 2 * ks + a_ch_off)));
+                            mma_bf16(acc[0][0], acc[0][1], acc[0][2], acc[0][3], a0, a1, a2, a3,
+                                     b0, b1);
+                            mma_bf16(acc[1][0], acc[1][1], acc[1][2], acc[1][3], a0, a1, a2, a3,
+                                     b2, b3);
+                        }
+                        const float w0 = w_s[c * kWideHeads + hg + grp];
+                        const float w1 = w_s[c * kWideHeads + hg + grp + 8];
+#pragma unroll
+                        for (int nt = 0; nt < 2; ++nt) {
+                            sum0[nt] += w0 * fmaxf(acc[nt][0], 0.0F);
+                            sum0[nt] += w1 * fmaxf(acc[nt][2], 0.0F);
+                            sum1[nt] += w0 * fmaxf(acc[nt][1], 0.0F);
+                            sum1[nt] += w1 * fmaxf(acc[nt][3], 0.0F);
+                        }
+                    }
+                    float* const out_row =
+                        scores + static_cast<std::size_t>(c0 + c - group_begin) * score_stride;
+#pragma unroll
+                    for (int nt = 0; nt < 2; ++nt) {
+                        float s0 = sum0[nt];
+                        float s1 = sum1[nt];
+                        s0 += __shfl_xor_sync(0xFFFFFFFFU, s0, 4);
+                        s0 += __shfl_xor_sync(0xFFFFFFFFU, s0, 8);
+                        s0 += __shfl_xor_sync(0xFFFFFFFFU, s0, 16);
+                        s1 += __shfl_xor_sync(0xFFFFFFFFU, s1, 4);
+                        s1 += __shfl_xor_sync(0xFFFFFFFFU, s1, 8);
+                        s1 += __shfl_xor_sync(0xFFFFFFFFU, s1, 16);
+                        if (grp == 0) {
+                            const int p0 = page_pool_base + 8 * nt + 2 * tid4;
+                            if (p0 < blocks) { out_row[p0] = s0 * scale; }
+                            if (p0 + 1 < blocks) { out_row[p0 + 1] = s1 * scale; }
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        stage ^= 1;
+    }
+}
+
 // ------------------------------------------------------------------------------------------ host
 
 void require_geometry(const DsaIndexerGeometry& g) {
@@ -477,8 +744,18 @@ SelectLayout select_layout(const DsaIndexerGeometry& geometry, std::int32_t colu
     l.group  = std::min<int>(columns, kScoreGroupCols);
     l.stride = (max_context / geometry.pool + 4 + 31) / 32 * 32;
     l.scores = align256(sizeof(float) * static_cast<std::size_t>(l.group) * l.stride);
-    l.total  = l.scores + detail::topk_select_state_bytes(l.group);
+    l.total  = l.scores + detail::topk_select_state_bytes(l.group, max_context / geometry.pool);
     return l;
+}
+
+template <class Kernel>
+void reserve_kernel_smem(Kernel kernel, std::size_t smem, std::atomic<std::size_t>& reserved) {
+    if (smem <= 48 * 1024 || smem <= reserved.load(std::memory_order_acquire)) { return; }
+    require(smem <= optin_shared_limit(), "heads need more shared memory than a CTA has");
+    CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                    static_cast<int>(smem)));
+    std::size_t seen = reserved.load(std::memory_order_relaxed);
+    while (seen < smem && !reserved.compare_exchange_weak(seen, smem, std::memory_order_acq_rel)) {}
 }
 
 } // namespace
@@ -518,25 +795,24 @@ void dsa_indexer_select(const Tensor& q, const Tensor& w, const DsaIndexerCacheV
     auto* state =
         reinterpret_cast<std::uint32_t*>(static_cast<unsigned char*>(workspace) + l.scores);
 
-    // Dynamic shared memory of the score kernel: swizzled BF16 queries, per-warp pooled-key slabs,
-    // head weights, and column pool counts.
-    const std::size_t smem = sizeof(bf16) * kScoreTileColumns * geometry.heads * kIdxHeadDim +
-                             sizeof(bf16) * kScoreStepPools * kIdxHeadDim +
-                             sizeof(float) * kScoreTileColumns * geometry.heads +
-                             sizeof(int) * kScoreTileColumns;
-    static std::atomic<std::size_t> reserved{0};
-    if (smem > 48 * 1024 && smem > reserved.load(std::memory_order_acquire)) {
-        int device = 0, limit = 0;
-        CUDA_CHECK(cudaGetDevice(&device));
-        CUDA_CHECK(cudaDeviceGetAttribute(&limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
-        require(smem <= static_cast<std::size_t>(limit),
-                "heads need more shared memory than a CTA has");
-        CUDA_CHECK(cudaFuncSetAttribute(indexer_score_kernel,
-                                        cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                        static_cast<int>(smem)));
-        std::size_t seen = reserved.load(std::memory_order_relaxed);
-        while (seen < smem &&
-               !reserved.compare_exchange_weak(seen, smem, std::memory_order_acq_rel)) {}
+    constexpr std::size_t kWideSmem =
+        sizeof(bf16) * kWideTileColumns * kWideHeads * kIdxHeadDim +
+        sizeof(bf16) * 2 * kWideStepPools * kIdxHeadDim +
+        sizeof(float) * kWideTileColumns * kWideHeads + sizeof(int) * kWideTileColumns;
+    const bool use_wide =
+        batch.width >= kWideTileColumns && geometry.heads == kWideHeads &&
+        kWideSmem <= optin_shared_limit();
+
+    const std::size_t narrow_smem = sizeof(bf16) * kScoreTileColumns * geometry.heads * kIdxHeadDim +
+                                    sizeof(bf16) * kScoreStepPools * kIdxHeadDim +
+                                    sizeof(float) * kScoreTileColumns * geometry.heads +
+                                    sizeof(int) * kScoreTileColumns;
+    static std::atomic<std::size_t> narrow_reserved{0};
+    static std::atomic<std::size_t> wide_reserved{0};
+    if (use_wide) {
+        reserve_kernel_smem(indexer_score_wide_kernel, kWideSmem, wide_reserved);
+    } else {
+        reserve_kernel_smem(indexer_score_kernel, narrow_smem, narrow_reserved);
     }
 
     const auto* qp          = static_cast<const bf16*>(q.data);
@@ -547,24 +823,42 @@ void dsa_indexer_select(const Tensor& q, const Tensor& w, const DsaIndexerCacheV
     const auto* rows        = static_cast<const std::int32_t*>(batch.table_rows.data);
     const auto* pos         = static_cast<const std::int32_t*>(batch.positions.data);
     const int max_pools     = max_context / geometry.pool;
-    const int tiles_per_row = ceil_div(batch.width, kScoreTileColumns);
-    const int slices =
-        std::clamp(ceil_div(static_cast<std::int64_t>(max_pools), kScoreStepPools), 1,
-                   kScoreMaxSlices);
-    auto* pools_out  = reinterpret_cast<std::int32_t*>(pools.data);
-    auto* counts_out = reinterpret_cast<std::int32_t*>(counts.data);
+    const int tile_cols     = use_wide ? kWideTileColumns : kScoreTileColumns;
+    const int step_pools    = use_wide ? kWideStepPools : kScoreStepPools;
+    const int tiles_per_row = ceil_div(batch.width, tile_cols);
+    const int max_steps     = std::max(1, ceil_div(static_cast<std::int64_t>(max_pools), step_pools));
+    const int sms           = multiprocessors();
+    auto* pools_out         = reinterpret_cast<std::int32_t*>(pools.data);
+    auto* counts_out        = reinterpret_cast<std::int32_t*>(counts.data);
     for (int begin = 0; begin < columns; begin += l.group) {
         const int n = std::min<int>(l.group, columns - begin);
         const int tile_lo =
-            (begin / batch.width) * tiles_per_row + (begin % batch.width) / kScoreTileColumns;
+            (begin / batch.width) * tiles_per_row + (begin % batch.width) / tile_cols;
         const int last = begin + n - 1;
         const int tile_hi =
-            (last / batch.width) * tiles_per_row + (last % batch.width) / kScoreTileColumns;
-        indexer_score_kernel<<<dim3(static_cast<unsigned>(slices),
-                                    static_cast<unsigned>(tile_hi - tile_lo + 1)),
-                               dim3(kScoreThreads), smem, stream>>>(
-            qp, wp, geometry.heads, pooled, tables, table_stride, rows, pos, batch.width,
-            geometry.pool, geometry.top_pools, scale, begin, n, tile_lo, scores, l.stride);
+            (last / batch.width) * tiles_per_row + (last % batch.width) / tile_cols;
+        const int tiles_in_group = tile_hi - tile_lo + 1;
+        // Fit one full wave (<= SMs CTAs for 1 CTA/SM wide kernel, <= 2*SMs for 2 CTA/SM narrow
+        // kernel) using floor division so we never spill a tiny tail wave that doubles runtime
+        // (e.g. 24*8=192 CTAs on 188 SMs vs 23*8=184 CTAs). All tiles sharing a slice then execute
+        // concurrently and hit the same pooled-key pages in L2.
+        const int wave_ctas = (use_wide ? 1 : 2) * sms;
+        const int slices =
+            std::clamp(std::min(max_steps, std::max(1, wave_ctas / tiles_in_group)), 1,
+                       kScoreMaxSlices);
+        if (use_wide) {
+            indexer_score_wide_kernel<<<dim3(static_cast<unsigned>(slices),
+                                             static_cast<unsigned>(tiles_in_group)),
+                                        dim3(kWideThreads), kWideSmem, stream>>>(
+                qp, wp, pooled, tables, table_stride, rows, pos, batch.width, geometry.pool,
+                geometry.top_pools, scale, begin, n, tile_lo, scores, l.stride);
+        } else {
+            indexer_score_kernel<<<dim3(static_cast<unsigned>(slices),
+                                        static_cast<unsigned>(tiles_in_group)),
+                                   dim3(kScoreThreads), narrow_smem, stream>>>(
+                qp, wp, geometry.heads, pooled, tables, table_stride, rows, pos, batch.width,
+                geometry.pool, geometry.top_pools, scale, begin, n, tile_lo, scores, l.stride);
+        }
         CUDA_CHECK(cudaGetLastError());
         detail::exact_topk_select(pos, geometry.pool, geometry.top_pools, begin, n, scores,
                                   l.stride, state, pools_out, counts_out, max_pools, false, stream);

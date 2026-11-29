@@ -462,12 +462,12 @@ public:
     [[nodiscard]] std::uint64_t hybrid_cache_epoch() const noexcept;
     [[nodiscard]] HybridPrefixCacheStats hybrid_stats() const noexcept;
 
-    // ---- execution units: a binding reserves the request's whole extent ----
+    // ---- execution units: incremental KV page reservation per unit ----
     [[nodiscard]] runtime::ResourceReservation reserve_units(std::span<const ExecutionUnit> units);
     void release_units(std::span<const SequenceHandle>) noexcept {}
     [[nodiscard]] bool recovery_pending(SequenceHandle) const noexcept { return false; }
 
-    // ---- pause and replay: never needed (no unit grows); a pause is refused ----
+    // ---- pause and replay recovery under KV pool pressure ----
     [[nodiscard]] bool start_pause(SequenceHandle sequence, runtime::ExecutionTiming* = nullptr);
     [[nodiscard]] ReplayProgress advance_replay(SequenceHandle sequence, runtime::ExecutionTiming* = nullptr);
 

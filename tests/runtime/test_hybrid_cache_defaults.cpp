@@ -350,6 +350,67 @@ int main() {
         failures += check(accepted, "--experts refused a valid spec");
     }
 
+    // GLM-5.3-Flash auto Host prefix tier sizing: >= 1 full max_context line when all lanes fit
+    // in the VRAM KV pool, 2-3 lines when oversubscribed, and explicit --host-context-mib overrides.
+    {
+        auto glm_default = [&](std::uint32_t max_context, std::uint32_t concurrency,
+                               infernix::KvCapacityPolicy kv_cap,
+                               infernix::KvCacheStorage kv_dtype =
+                                   infernix::KvCacheStorage::Int8Group64) {
+            EngineOptions o;
+            o.max_context     = max_context;
+            o.max_concurrency = concurrency;
+            o.kv_capacity     = kv_cap;
+            o.kv_cache        = kv_dtype;
+            return normalize_engine_options(o, Architecture::Glm5Next);
+        };
+        const EngineOptions fit_262k =
+            glm_default(262144, 4, infernix::KvCapacityPolicy::automatic());
+        const EngineOptions fit_524k =
+            glm_default(524288, 4, infernix::KvCapacityPolicy::automatic());
+        const EngineOptions over2_524k =
+            glm_default(524288, 4, infernix::KvCapacityPolicy::explicit_capacity(1048576));
+        const EngineOptions over3_524k =
+            glm_default(524288, 6, infernix::KvCapacityPolicy::explicit_capacity(1048576));
+        const EngineOptions over3_1m =
+            glm_default(1048576, 6, infernix::KvCapacityPolicy::explicit_capacity(1048576));
+        const EngineOptions bf16_524k =
+            glm_default(524288, 4, infernix::KvCapacityPolicy::automatic(),
+                        infernix::KvCacheStorage::BFloat16);
+        failures += check(fit_262k.context_cache.host_capacity_auto &&
+                              *fit_262k.context_cache.host_capacity_bytes >= (2ULL << 30) &&
+                              *fit_262k.context_cache.host_capacity_bytes <= (3ULL << 30),
+                          "Glm5Next auto Host tier holds >= 1 full 262K INT8 line");
+        failures += check(*fit_524k.context_cache.host_capacity_bytes >= (3584ULL << 20) &&
+                              *fit_524k.context_cache.host_capacity_bytes <= (4096ULL << 20),
+                          "Glm5Next auto Host tier scales to ~1 full 524K INT8 line when VRAM fits");
+        failures += check(*over2_524k.context_cache.host_capacity_bytes >
+                              *fit_524k.context_cache.host_capacity_bytes &&
+                              *over2_524k.context_cache.host_capacity_bytes >= (7ULL << 30),
+                          "Glm5Next auto Host tier scales to ~2 lines at 2x KV oversubscription");
+        failures += check(*over3_524k.context_cache.host_capacity_bytes >
+                              *over2_524k.context_cache.host_capacity_bytes &&
+                              *over3_524k.context_cache.host_capacity_bytes >= (11ULL << 30),
+                          "Glm5Next auto Host tier scales to ~3 lines at >2x KV oversubscription");
+        failures += check(*over3_1m.context_cache.host_capacity_bytes >= (20ULL << 30),
+                          "Glm5Next auto Host tier scales to ~3 lines at 1M oversubscribed context");
+        failures += check(*bf16_524k.context_cache.host_capacity_bytes >
+                              *fit_524k.context_cache.host_capacity_bytes,
+                          "Glm5Next auto Host tier accounts for larger BF16 KV pages");
+
+        EngineOptions explicit_host;
+        explicit_host.max_context                       = 524288;
+        explicit_host.max_concurrency                   = 6;
+        explicit_host.kv_capacity                       = infernix::KvCapacityPolicy::explicit_capacity(1048576);
+        explicit_host.kv_cache                          = infernix::KvCacheStorage::Int8Group64;
+        explicit_host.context_cache.host_capacity_bytes = 4096ULL << 20;
+        const EngineOptions out_explicit =
+            normalize_engine_options(explicit_host, Architecture::Glm5Next);
+        failures += check(!out_explicit.context_cache.host_capacity_auto &&
+                              out_explicit.context_cache.host_capacity_bytes == (4096ULL << 20),
+                          "Glm5Next explicit --host-context-mib overrides automatic sizing");
+    }
+
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;
 }

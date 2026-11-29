@@ -695,10 +695,25 @@ void test_invariance() {
     lanes.fill_pooled_random(61);
     lanes.run_select(stream);
     lanes.read_cache();
-    bool same =
-        one.counts_host[0] == pair.counts_host[0] && one.counts_host[0] == lanes.counts_host[0];
+    // Wide-kernel invariance: flat column 0 of width = 16 and width = 13 (non-multiple of 8)
+    // must select bit-identically to width = 1 (narrow kernel).
+    Fixture wide16(1, 16, {6015}, 61);
+    wide16.fill_pooled_random(61);
+    wide16.run_select(stream);
+    wide16.read_cache();
+    Fixture wide13(1, 13, {6012}, 61);
+    wide13.fill_pooled_random(61);
+    wide13.run_select(stream);
+    wide13.read_cache();
+    bool same = one.counts_host[0] == pair.counts_host[0] &&
+                one.counts_host[0] == lanes.counts_host[0] &&
+                one.counts_host[0] == wide16.counts_host[0] &&
+                one.counts_host[0] == wide13.counts_host[0];
     for (int k = 0; same && k < kTopPools; ++k) {
-        same = one.pools_host[k] == pair.pools_host[k] && one.pools_host[k] == lanes.pools_host[k];
+        same = one.pools_host[k] == pair.pools_host[k] &&
+               one.pools_host[k] == lanes.pools_host[k] &&
+               one.pools_host[k] == wide16.pools_host[k] &&
+               one.pools_host[k] == wide13.pools_host[k];
     }
     // The shared column's pooled keys are the same bytes too.
     const auto pk_one        = one.pooled_key(0, 1499);
@@ -706,7 +721,65 @@ void test_invariance() {
     const auto pk_lanes      = lanes.pooled_key(0, 1499);
     same                     = same && pk_one == pk_pair && pk_one == pk_lanes;
     expect(same,
-           "select: a column's selection bits do not depend on the call's other columns or lanes");
+           "select: a column's selection bits do not depend on the call's other columns, width or lanes");
+    CUDA_CHECK(cudaStreamDestroy(stream));
+}
+
+// ---------------------------------------------------------------------------- long context (512K/1M)
+
+void test_long_context() {
+    cudaStream_t stream = nullptr;
+    CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    // Verify exact top-512 selection past 256K (524,288 and 1,048,576 positions, where
+    // exact_topk_select spills its column bitmap out of 48 KiB dynamic shared memory) for both
+    // narrow decode (width = 1) and wide prefill (width = 16).
+    for (const int context : {524288, 1048576}) {
+        for (const int width : {1, 16}) {
+            Fixture f(1, width, {context}, 137);
+            const int total_pools = context / kPool;
+            // Background pooled keys = 0.0 (score 0); plant 512 distinct pools spread across the
+            // full context (including near the 512K/1M tail) with positive keys so their exact
+            // top-512 set is uniquely determined regardless of score ties at 0.
+            std::fill(f.pooled_host.begin(), f.pooled_host.end(), static_cast<std::uint16_t>(0));
+            const std::uint16_t bf16_one = to_bf16(1.0F);
+            std::fill(f.q_host.begin(), f.q_host.end(), bf16_one);
+            std::fill(f.w_host.begin(), f.w_host.end(), bf16_one);
+            std::vector<int> planted;
+            planted.reserve(kTopPools);
+            const int stride = (total_pools - 16) / kTopPools;
+            for (int k = 0; k < kTopPools; ++k) {
+                const int pool_id = k == kTopPools - 1 ? total_pools - 5 : k * stride + 3;
+                planted.push_back(pool_id);
+                const int page       = pool_id / (kPage / kPool);
+                const int lp         = pool_id % (kPage / kPool);
+                const std::size_t at = (static_cast<std::size_t>(page) * (kPage / kPool) + lp) * kHeadDim;
+                for (int d = 0; d < kHeadDim; ++d) { f.pooled_host[at + d] = bf16_one; }
+            }
+            f.pooled_buf.copy_from_host(f.pooled_host.data(), f.pooled_host.size() * 2);
+            f.q_buf.copy_from_host(f.q_host.data(), f.q_host.size() * 2);
+            f.w_buf.copy_from_host(f.w_host.data(), f.w_host.size() * 2);
+            CUDA_CHECK(cudaDeviceSynchronize());
+
+            f.run_select(stream);
+            f.read_cache();
+            bool ok = true;
+            for (int c = 0; c < width && ok; ++c) {
+                if (f.counts_host[c] != kTopPools) {
+                    ok = false;
+                    break;
+                }
+                for (int k = 0; k < kTopPools; ++k) {
+                    if (f.pools_host[static_cast<std::size_t>(k) +
+                                     static_cast<std::size_t>(c) * kTopPools] != planted[k]) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            expect(ok, "select: exact top-512 at context " + std::to_string(context) + " width " +
+                           std::to_string(width));
+        }
+    }
     CUDA_CHECK(cudaStreamDestroy(stream));
 }
 
@@ -722,6 +795,7 @@ int main() {
         test_wide_and_rollback();
         test_select();
         test_invariance();
+        test_long_context();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "infernix_dsa_indexer_test: %s\n", error.what());
         return 1;

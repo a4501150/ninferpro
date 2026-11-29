@@ -302,6 +302,7 @@ __global__ void __launch_bounds__(kTopkSelectThreads)
     topk_select_kernel(const std::int32_t* __restrict__ positions, int ratio, int top,
                        int group_begin, const float* __restrict__ scores, int score_stride,
                        unsigned* __restrict__ histograms, unsigned* __restrict__ arrivals,
+                       unsigned* __restrict__ global_bitmaps, int bitmap_stride,
                        std::int32_t* __restrict__ selected, std::int32_t* __restrict__ counts) {
     pdl::enter();
     extern __shared__ __align__(16) unsigned char dynamic_smem[];
@@ -347,8 +348,11 @@ __global__ void __launch_bounds__(kTopkSelectThreads)
     find_score_bin(hist, top, sh);
     const int bin = sh.bin, needed = top - sh.bin_above, in_bin = sh.bin_count;
     auto* candidates = reinterpret_cast<std::uint64_t*>(dynamic_smem); // the histogram is read
-    auto* bitmap =
-        reinterpret_cast<unsigned*>(dynamic_smem + sizeof(std::uint64_t) * kTopkCandidateCapacity);
+    unsigned* bitmap =
+        global_bitmaps != nullptr
+            ? global_bitmaps + static_cast<std::size_t>(c) * bitmap_stride
+            : reinterpret_cast<unsigned*>(dynamic_smem +
+                                          sizeof(std::uint64_t) * kTopkCandidateCapacity);
     filter_scores<BinShift>(column, 0, n, bin, bitmap, candidates, &sh.candidates, sh);
     __syncthreads();
     const bool buffered         = in_bin <= kTopkCandidateCapacity;
@@ -400,35 +404,40 @@ int multiprocessors() {
     return count;
 }
 
-// Opts a kernel into `bytes` of dynamic shared memory beyond the default 48 KiB, once per size.
-template <class Kernel>
-void reserve_shared(Kernel kernel, std::size_t bytes, std::atomic<std::size_t>& reserved) {
-    if (bytes <= 48 * 1024 || bytes <= reserved.load(std::memory_order_acquire)) { return; }
-    int device = 0, limit = 0;
-    CUDA_CHECK(cudaGetDevice(&device));
-    CUDA_CHECK(cudaDeviceGetAttribute(&limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
-    if (bytes > static_cast<std::size_t>(limit)) {
-        throw std::runtime_error(
-            "exact_topk_select: max bounds need more shared memory than a CTA has");
-    }
-    CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                    static_cast<int>(bytes)));
-    std::size_t seen = reserved.load(std::memory_order_relaxed);
-    while (seen < bytes &&
-           !reserved.compare_exchange_weak(seen, bytes, std::memory_order_acq_rel)) {}
+constexpr std::size_t kCandidateSmemBytes = sizeof(std::uint64_t) * kTopkCandidateCapacity;
+static_assert(kCandidateSmemBytes <= kTopkMaxSmemBytes);
+
+int bitmap_words_per_column(std::int32_t max_bounds) {
+    return 4 * ceil_div(static_cast<std::int64_t>(max_bounds) + 1, 128);
 }
 
-std::atomic<std::size_t> g_topk_reserved{0};
+bool bitmap_spills_to_global(std::int32_t max_bounds) {
+    if (max_bounds <= 0) { return false; }
+    const std::size_t bitmap_bytes =
+        sizeof(unsigned) * static_cast<std::size_t>(bitmap_words_per_column(max_bounds));
+    return kCandidateSmemBytes + bitmap_bytes > kTopkMaxSmemBytes;
+}
+
+std::size_t base_state_bytes(std::int32_t columns) {
+    return align256(sizeof(std::uint32_t) * static_cast<std::size_t>(columns) *
+                    (kTopkScoreBins + 1));
+}
 
 } // namespace
 
-std::size_t topk_select_state_bytes(std::int32_t columns) {
+std::size_t topk_select_state_bytes(std::int32_t columns, std::int32_t max_bounds) {
     if (columns <= 0) {
         throw std::invalid_argument("exact_topk_select: columns must be positive");
     }
-    // kTopkScoreBins histogram words, then one arrival counter, per column.
-    return align256(sizeof(std::uint32_t) * static_cast<std::size_t>(columns) *
-                    (kTopkScoreBins + 1));
+    if (max_bounds < 0) {
+        throw std::invalid_argument("exact_topk_select: max_bounds must be nonnegative");
+    }
+    std::size_t total = base_state_bytes(columns);
+    if (bitmap_spills_to_global(max_bounds)) {
+        total += align256(sizeof(unsigned) * static_cast<std::size_t>(columns) *
+                          static_cast<std::size_t>(bitmap_words_per_column(max_bounds)));
+    }
+    return total;
 }
 
 void exact_topk_select(const std::int32_t* positions, int ratio, int top, int group_begin,
@@ -442,15 +451,21 @@ void exact_topk_select(const std::int32_t* positions, int ratio, int top, int gr
     if (columns <= 0 || ratio <= 0 || top <= 0 || stride < max_bounds + 1 || max_bounds < 0) {
         throw std::invalid_argument("exact_topk_select: invalid geometry");
     }
-    const std::size_t state_size = topk_select_state_bytes(columns);
-    CUDA_CHECK(cudaMemsetAsync(state, 0, state_size, stream));
+    const std::size_t base_size = base_state_bytes(columns);
+    CUDA_CHECK(cudaMemsetAsync(state, 0, base_size, stream));
 
-    // Dynamic shared memory: candidates (aliasing the histogram) and the column bitmap.
+    const int bitmap_words = bitmap_words_per_column(max_bounds);
+    const bool spill       = bitmap_spills_to_global(max_bounds);
+    // Keep dynamic shared memory <= 48 KiB at every context length (no opt-in needed and >= 2
+    // CTAs/SM occupancy). When the bitmap exceeds 16 KiB (> 512K tokens at pool = 4), filter_scores
+    // writes it into the caller's state buffer (overwritten unconditionally, so never memset).
     const std::size_t smem =
-        sizeof(std::uint64_t) * kTopkCandidateCapacity +
-        sizeof(unsigned) * 4 * static_cast<std::size_t>(ceil_div(max_bounds + 1, 128));
-    reserve_shared(topk_select_kernel<20>, smem, g_topk_reserved);
-    reserve_shared(topk_select_kernel<21>, smem, g_topk_reserved);
+        spill ? kCandidateSmemBytes
+              : kCandidateSmemBytes + sizeof(unsigned) * static_cast<std::size_t>(bitmap_words);
+    unsigned* global_bitmaps =
+        spill ? reinterpret_cast<unsigned*>(reinterpret_cast<unsigned char*>(state) + base_size)
+              : nullptr;
+    const int bitmap_stride = spill ? bitmap_words : 0;
 
     const int slices  = std::clamp(std::min(ceil_div(max_bounds, kTopkSliceBlocks),
                                             ceil_div(std::int64_t{4} * multiprocessors(), columns)),
@@ -461,7 +476,8 @@ void exact_topk_select(const std::int32_t* positions, int ratio, int top, int gr
              dim3(kTopkSelectThreads), smem, stream},
             topk_select_kernel<BinShift>, positions, ratio, top, group_begin,
             static_cast<const float*>(scores), stride, state,
-            state + static_cast<std::size_t>(columns) * kTopkScoreBins, selected, counts));
+            state + static_cast<std::size_t>(columns) * kTopkScoreBins, global_bitmaps,
+            bitmap_stride, selected, counts));
     };
     if (non_negative_scores) {
         launch.template operator()<20>();

@@ -61,8 +61,10 @@ void ProgramImpl::release(std::uint32_t index) noexcept {
     lane.constraint_round.clear();
     lane.constraint_trace.clear();
     lane.phase        = Phase::Free;
+    lane.prefill_end  = 0;
     lane.state_tokens = 0;
     lane.extent       = 0;
+    lane.replay       = false;
 }
 
 void ProgramImpl::split_beside_decode(Lane& lane, std::uint32_t index) {
@@ -131,7 +133,12 @@ void ProgramImpl::forward_call(std::int32_t batch, std::int32_t width, std::int3
                                bool verify) {
     set_expert_route();
     execution::ForwardBatch fb = io_batch(batch, width, logit_columns);
-    if (verify) { fb.verify = &records_; }
+    if (verify) {
+        fb.verify = &records_;
+    } else if (width > 1 && batch == 1) {
+        const auto* pos = reinterpret_cast<const std::int32_t*>(host_io() + plan_.io.positions);
+        fb.max_position = pos[width - 1];
+    }
     // The drafter's features: every column of a round, a call's last window.
     if (drafter_) {
         const std::int32_t window = dim(parameters_.model.config().dflash2->window);
@@ -442,7 +449,7 @@ PrefillProgress ProgramImpl::advance_prefill(SequenceHandle sequence, runtime::T
     split_beside_decode(lane, index);
     const auto begin         = static_cast<std::int32_t>(lane.state_tokens);
     const auto width         = static_cast<std::int32_t>(lane.calls[lane.next_call++] - lane.state_tokens);
-    const bool last          = lane.state_tokens + static_cast<std::uint32_t>(width) == lane.prompt_tokens;
+    const bool last          = lane.state_tokens + static_cast<std::uint32_t>(width) == lane.prefill_end;
     // A call the size of a decode round promotes at the decode rate; wider prefill calls promote
     // nothing (their routes still count toward the cache's scores).
     const std::size_t promotions = width <= kServedCallColumns ? decode_budget(static_cast<std::uint32_t>(width)) : 0;
@@ -467,14 +474,14 @@ PrefillProgress ProgramImpl::advance_prefill(SequenceHandle sequence, runtime::T
                                    device_.stream));
     }
     score_column_ = begin;
-    if (last) { head_saved_lane_ = static_cast<std::int32_t>(index); }
+    if (last && !lane.replay) { head_saved_lane_ = static_cast<std::int32_t>(index); }
     run(1, width, 1, false);
     vision_call_lane_ = -1;
     // The stream ring stays lent across the prompt's calls; it returns once the prompt's last is
     // enqueued (its compute has waited for every copy) and no lane is prefilling.
     if (last && !prefilling_besides(index)) { return_stream_lease(); }
     lane.state_tokens += static_cast<std::uint32_t>(width);
-    prefix_after_prefill_call(lane, index, last);
+    if (!lane.replay) { prefix_after_prefill_call(lane, index, last); }
     return after_prefill(lane, index, begin, width, static_cast<std::uint32_t>(width), last,
                          promotions, start);
 }
@@ -486,6 +493,22 @@ PrefillProgress ProgramImpl::after_prefill(Lane& lane, std::uint32_t index, std:
     out.summary                 = lane.begin;
     out.processed_prompt_tokens = tokens;
     out.complete                = last;
+    if (last && lane.replay) {
+        // Replay ends at the paused frontier; the next decode input token is already in history.
+        device_.synchronize();
+        check_device_error();
+        vision_release(lane);
+        note_prompt_routes(lane, width);
+        host_lanes_[0] = static_cast<std::int32_t>(index);
+        after_call(width, promotions, offload::RouteTraceKind::PrefillChunk, 1, width, tokens,
+                   static_cast<std::uint32_t>(begin));
+        seed_prompt_experts(lane);
+        lane.replay = false;
+        lane.phase  = Phase::Decode;
+        out.timing.submit_host_ns = elapsed_ns(start);
+        lane.prefill_ns += out.timing.submit_host_ns;
+        return out;
+    }
     if (last) {
         const std::uint32_t lanes[]    = {index};
         const std::int32_t positions[] = {begin + width - 1};
@@ -758,6 +781,8 @@ void ProgramImpl::release_all() noexcept {
         if (lanes_[i].phase != Phase::Free) { release(i); }
     }
     transaction_lane_.reset();
+    pause_.reset();
+    replaying_           = false;
     pending_transaction_ = 0;
     round_width_         = 1;
     try {

@@ -57,7 +57,9 @@ std::vector<SourceCandidate> Program::hybrid_sources(const RequestBasePlan& base
     return impl_->hybrid_sources(base, maximum_frontier);
 }
 
-bool Program::hybrid_reclaim(runtime::ContextResourceUsage) { return false; }
+bool Program::hybrid_reclaim(runtime::ContextResourceUsage shortage) {
+    return impl_->hybrid_reclaim(shortage);
+}
 
 std::optional<std::uint32_t> Program::hybrid_prefetch(const RequestBasePlan& base) {
     return impl_->hybrid_prefetch(base);

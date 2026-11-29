@@ -446,8 +446,8 @@ Layout layout(const QsaGeometry& g, std::int32_t columns, std::int32_t max_conte
     l.group  = std::min(columns, kQsaSelectGroupColumns);
     l.stride = (max_context / g.ratio + 1 + 31) / 32 * 32;
     l.scores = align256(sizeof(float) * static_cast<std::size_t>(l.group) * l.stride);
-    // kScoreBins histogram words, then one arrival counter, per column.
-    l.state = align256(sizeof(std::uint32_t) * static_cast<std::size_t>(l.group) * (kScoreBins + 1));
+    // kScoreBins histogram words, one arrival counter, and optional spilled bitmap per column.
+    l.state = topk_select_state_bytes(l.group, max_context / g.ratio);
     l.total = l.scores + l.state;
     return l;
 }

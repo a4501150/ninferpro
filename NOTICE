@@ -54,9 +54,11 @@ Modifications made in this product (summary; see README.md for details):
   the shared expert placement runtime (lifted out of Qwen3.8-Flash-Next into
   src/models/offload/), DFlash2 drafting and streamed prefill, with new Ops for
   Kimi delta attention, sparse MLA over a BF16 or INT8-G64 latent cache, the pooled
-  DSA indexer and a second NVFP4 expert geometry (including the qualified
+  DSA indexer (supporting 1M+ context with a wide 8-column cp.async prefill scorer and
+  workspace-spilled radix bitmap) and a second NVFP4 expert geometry (including the qualified
   expert-a4-residual 3-term NVFP4 prefill fast path and 4-column weight-reusing A16
-  decode narrow rows); its prefix cache, the layer-major
+  decode narrow rows); its prefix cache (with context- and oversubscription-aware Host tier
+  auto-sizing), incremental KV reservation with pause/Replay over a unified KV pool, the layer-major
   prefill walk, CPU-served decode misses, and image and video prompts (its processor
   and vision tower), whose tower streams from pinned RAM through the vision weight
   stream now shared with Qwen3.8-Flash-Next (src/models/common/vision/); and the

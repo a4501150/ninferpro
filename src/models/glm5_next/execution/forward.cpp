@@ -492,11 +492,16 @@ Tensor Forward::mla(const MlaParameters& p, const Tensor& x, std::uint32_t index
             project(query_rank, p.index_query, index_query, work_, s);
         }
         // The reference's 1 / sqrt(heads) on the head weights scales every score alike, so the
-        // selection omits it.
-        const std::size_t bytes = ops::dsa_indexer_select_workspace_bytes(index_geometry, T, max_context_);
+        // selection omits it. Eager prefill passes the call's actual context upper bound so short
+        // prompts do not pay for a 1M max_context_; graphed decode/verify keep max_context_.
+        const std::int32_t select_context =
+            (eager_ && batch.max_position >= 0) ? std::min(max_context_, batch.max_position + 1)
+                                                : max_context_;
+        const std::size_t bytes =
+            ops::dsa_indexer_select_workspace_bytes(index_geometry, T, select_context);
         const DeviceSpan workspace = work_.alloc_bytes(bytes);
         ops::dsa_indexer_select(index_query.view({ID, IH, T}), head_weight, cache.index, sparse, index_geometry,
-                                static_cast<float>(1.0 / std::sqrt(static_cast<double>(ID))), max_context_,
+                                static_cast<float>(1.0 / std::sqrt(static_cast<double>(ID))), select_context,
                                 workspace.data, bytes, pools, counts, s);
     }
 
