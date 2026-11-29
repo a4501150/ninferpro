@@ -56,7 +56,7 @@ public:
         std::uint32_t prefetch  = 16;
         std::uint32_t demotion  = 32;
         double half_life        = 64;
-        std::uint32_t slots_per_chunk = 0; // pinned in chunks of this many slots (0: about 256 MiB each)
+        std::uint32_t slots_per_chunk = 0; // pinned in chunks of this many slots (0: default chunk size)
         // Fewest pinned slots the tier runs with (default: the lists plus one resident slot).
         std::uint32_t min_slots = 0;
         // Unpinned records beyond the slots (at most the keys the resident slots leave).

@@ -55,13 +55,21 @@ void relax() {
 }
 
 // Pinning and releasing host chunks hold the CUDA driver lock for the call, and other threads'
-// CUDA calls wait behind it. Chunking to kChunkBytes with a short pause bounds live-switch jitter.
-// On Linux, wave-prefaulting separate 4 KiB-paged mmap VMAs across threads before cudaHostRegister
-// avoids per-VMA lock contention and keeps page zeroing outside the CUDA driver lock (~2.1x faster
-// pinning, ~2.2x faster release, and ~5x shorter lock holds than cudaHostAlloc). Avoid MADV_HUGEPAGE:
-// at 100+ GiB under Linux's default defrag=madvise, hugepage compaction stalls prefaulting >2x.
-// Windows keeps cudaHostAlloc because WDDM cudaHostRegister can return a distinct device pointer.
+// CUDA calls wait behind it. On Linux, parallel-prefaulting each anonymous 4 KiB-paged mmap VMA
+// across threads keeps page zeroing outside the driver lock, and munmap runs outside it too.
+// Because cudaHostUnregister implicitly synchronizes the GPU device on every call, small chunks
+// serialize release behind hundreds of active GPU rounds during a live placement switch (489
+// chunks at 256 MiB stalled a 116 GiB rebuild for 127 s under load). At 2 GiB (59 chunks for
+// 116 GiB), release cuts GPU syncs ~8x while keeping per-chunk driver lock holds short (~49 ms
+// register, ~21 ms unregister). Avoid MADV_HUGEPAGE: at 100+ GiB under Linux's default
+// defrag=madvise, hugepage compaction stalls prefaulting >2x.
+// Windows keeps 256 MiB cudaHostAlloc chunks because WDDM cudaHostRegister can return a distinct
+// device pointer and cudaHostAlloc zeroes pages inside the driver lock.
+#ifdef _WIN32
 constexpr std::uint64_t kChunkBytes = 256ULL << 20;
+#else
+constexpr std::uint64_t kChunkBytes = 2048ULL << 20;
+#endif
 
 void pace() { std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
 
@@ -136,68 +144,59 @@ HostExpertTier::Pinned HostExpertTier::pin_slots(const ExpertStore& store, const
     bool refused = false;
 #ifndef _WIN32
     if (!options.allocate) {
-        const std::size_t wave_cap = std::clamp(std::thread::hardware_concurrency() / 2, 2U, 8U);
-        struct WaveChunk {
-            std::byte* ptr   = nullptr;
-            std::size_t bytes = 0;
-            std::uint32_t here = 0;
+        const std::size_t max_threads = std::clamp(std::thread::hardware_concurrency() / 2, 2U, 8U);
+        const auto prefault_slice     = [](std::byte* ptr, std::size_t beg, std::size_t end) {
+            auto* p = reinterpret_cast<volatile std::byte*>(ptr);
+            for (std::size_t off = beg; off < end; off += 4096) { p[off] = std::byte{0}; }
         };
-        std::vector<WaveChunk> wave;
-        wave.reserve(wave_cap);
-        for (std::uint32_t s = 0; s < options.slots && !refused;) {
-            wave.clear();
-            for (std::size_t w = 0; w < wave_cap && s < options.slots; ++w) {
-                const std::uint32_t here = std::min(options.slots_per_chunk, options.slots - s);
-                const std::size_t bytes  = static_cast<std::size_t>(here) * store.record_bytes();
-                void* p = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-                if (p == MAP_FAILED) {
-                    refused = true;
-                    break;
-                }
-                wave.push_back({static_cast<std::byte*>(p), bytes, here});
-                s += here;
+        for (std::uint32_t s = 0; s < options.slots; s += options.slots_per_chunk) {
+            const std::uint32_t here = std::min(options.slots_per_chunk, options.slots - s);
+            const std::size_t bytes  = static_cast<std::size_t>(here) * store.record_bytes();
+            void* mapped = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (mapped == MAP_FAILED) {
+                refused = true;
+                break;
             }
-            if (wave.size() == 1) {
-                auto* p = reinterpret_cast<volatile std::byte*>(wave[0].ptr);
-                for (std::size_t off = 0; off < wave[0].bytes; off += 4096) { p[off] = std::byte{0}; }
-            } else if (wave.size() > 1) {
+            auto* ptr = static_cast<std::byte*>(mapped);
+            const std::size_t threads = bytes >= (16ULL << 20) ? max_threads : 1U;
+            if (threads == 1U) {
+                prefault_slice(ptr, 0, bytes);
+            } else {
+                const std::size_t pages      = bytes / 4096;
+                const std::size_t per_worker = (pages + threads - 1) / threads;
                 std::vector<std::thread> workers;
-                workers.reserve(wave.size());
-                for (const auto& c : wave) {
-                    workers.emplace_back([ptr = c.ptr, bytes = c.bytes] {
-                        auto* p = reinterpret_cast<volatile std::byte*>(ptr);
-                        for (std::size_t off = 0; off < bytes; off += 4096) { p[off] = std::byte{0}; }
-                    });
+                workers.reserve(threads - 1);
+                for (std::size_t t = 1; t < threads; ++t) {
+                    const std::size_t beg = std::min(pages, t * per_worker) * 4096;
+                    const std::size_t end = std::min(pages, (t + 1) * per_worker) * 4096;
+                    if (beg < end) { workers.emplace_back(prefault_slice, ptr, beg, end); }
                 }
+                prefault_slice(ptr, 0, std::min(pages, per_worker) * 4096);
                 for (auto& w : workers) { w.join(); }
             }
-            for (std::size_t i = 0; i < wave.size(); ++i) {
-                const auto& c = wave[i];
-                if (cudaHostRegister(c.ptr, c.bytes, cudaHostRegisterPortable | cudaHostRegisterMapped) != cudaSuccess) {
-                    (void)cudaGetLastError();
-                    for (std::size_t j = i; j < wave.size(); ++j) { (void)::munmap(wave[j].ptr, wave[j].bytes); }
-                    refused = true;
-                    break;
-                }
-                void* device = nullptr;
-                if (cudaHostGetDevicePointer(&device, c.ptr, 0) != cudaSuccess || device != c.ptr) {
-                    (void)cudaGetLastError();
-                    (void)cudaHostUnregister(c.ptr);
-                    for (std::size_t j = i; j < wave.size(); ++j) { (void)::munmap(wave[j].ptr, wave[j].bytes); }
-                    refused = true;
-                    break;
-                }
-                pace();
-                if (reinterpret_cast<std::uintptr_t>(c.ptr) % DirectReadQueue::kAlignment != 0) {
-                    release_chunk(out.release, c.ptr, c.bytes);
-                    for (std::size_t j = i + 1; j < wave.size(); ++j) { (void)::munmap(wave[j].ptr, wave[j].bytes); }
-                    throw std::runtime_error("SSD tier: expert slots must be 4 KiB-aligned");
-                }
-                out.chunks.push_back(c.ptr);
-                out.chunk_bytes.push_back(c.bytes);
-                sizes.push_back(c.here);
-                out.slots += c.here;
+            if (cudaHostRegister(ptr, bytes, cudaHostRegisterPortable | cudaHostRegisterMapped) != cudaSuccess) {
+                (void)cudaGetLastError();
+                (void)::munmap(ptr, bytes);
+                refused = true;
+                break;
             }
+            void* device = nullptr;
+            if (cudaHostGetDevicePointer(&device, ptr, 0) != cudaSuccess || device != ptr) {
+                (void)cudaGetLastError();
+                (void)cudaHostUnregister(ptr);
+                (void)::munmap(ptr, bytes);
+                refused = true;
+                break;
+            }
+            pace();
+            if (reinterpret_cast<std::uintptr_t>(ptr) % DirectReadQueue::kAlignment != 0) {
+                release_chunk(out.release, ptr, bytes);
+                throw std::runtime_error("SSD tier: expert slots must be 4 KiB-aligned");
+            }
+            out.chunks.push_back(ptr);
+            out.chunk_bytes.push_back(bytes);
+            sizes.push_back(here);
+            out.slots += here;
         }
     } else
 #endif

@@ -399,13 +399,16 @@ copies them, and the boundary after that waits for in-flight reads of the old ti
 residency to the new one and frees the old tier on a reaper thread. Otherwise the boundary
 swaps in a reader-sized tier (the lists SSD reads stage through, about 2 GiB), and the worker
 frees the old tier before it pins the new one, which then lands empty for the tier fill; the
-two large tiers never coexist. Tiers pin in chunks of about 256 MiB with a 1 ms pause after each
-chunk's driver call: pinning and releasing hold the CUDA driver's lock, and 5.4 GB chunks held the
-engine thread's launches for 3-5 s. On Linux, `HostExpertTier` maps waves of up to 8 separate
+two large tiers never coexist. Tiers pin in chunks with a 1 ms pause after each
+chunk's driver call: pinning and releasing hold the CUDA driver's lock, and 5.4 GB `cudaHostAlloc`
+chunks held the engine thread's launches for 3-5 s. On Linux, `HostExpertTier` maps 2 GiB
 anonymous 4 KiB-paged VMAs (`mmap` without `MADV_HUGEPAGE`, whose `defrag=madvise` compaction stalls
-at 100+ GiB), prefaults them in parallel outside the driver lock, and pins/releases each chunk via
-`cudaHostRegister` / `cudaHostUnregister` plus `munmap`; Windows keeps `cudaHostAlloc` and
-`cudaFreeHost` because WDDM `cudaHostRegister` can return a distinct device pointer. Available host memory on Linux is
+at 100+ GiB), prefaults each VMA in parallel across threads outside the driver lock, and
+pins/releases each chunk via `cudaHostRegister` / `cudaHostUnregister` plus `munmap` (~49 ms
+register and ~21 ms unregister driver-lock holds, while keeping GPU device syncs during
+`cudaHostUnregister` to 59 chunks rather than 489 at 256 MiB); Windows keeps 256 MiB `cudaHostAlloc`
+and `cudaFreeHost` chunks because WDDM `cudaHostRegister` can return a distinct device pointer and
+`cudaHostAlloc` zeroes pages inside the driver lock. Available host memory on Linux is
 MemAvailable less the whole CMA area (`/proc/zoneinfo`): page-locked memory cannot use CMA pages,
 and reclaiming the cache that sits in them frees only more of them (two OOM kills hit with 17-18
 GB of CMA reported free). The tier fill that follows a rebuild or shrink reads its records on the
