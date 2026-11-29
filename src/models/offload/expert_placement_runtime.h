@@ -104,6 +104,8 @@ public:
         bool resident_experts = false;
         std::uint32_t expert_frame_target = 0;
         std::uint32_t expert_frame_ceiling = 0;
+        // Explicit placement's named RAM resident count (empty: take what expert_ram_bytes fits).
+        std::optional<std::uint32_t> expert_ram_target;
         std::vector<std::uint32_t> expert_pinned_keys;
         std::vector<std::uint32_t> expert_tier_order;
         bool expert_swap = true;
@@ -405,13 +407,25 @@ private:
     // kFillBatchBytes, so the tier converges on its named capacity. The reads run on the tier's
     // agent beside the rounds (a synchronous 512-record batch held the engine thread 0.4 s per
     // boundary on 10.5 MB records).
+    // Resident RAM slots needed for `ram_target` beside `frame_target`: when the placement asks
+    // for zero SSD experts (vram + ram >= total), add any frames rounded down by multi-pool sizing
+    // plus LFRU-Blend's steady-state landing frontier so zero experts spill to SSD and boot sizing
+    // matches runtime switches identically.
+    [[nodiscard]] std::uint32_t effective_ram_target(std::uint32_t frame_target, std::uint32_t ram_target) const;
+
     struct TierBackfill {
         std::vector<std::uint32_t> order; // keys in read order (the ranking, VRAM keys skipped)
         std::size_t at  = 0;              // cursor into `order`
         std::uint32_t stall = 0;          // consecutive ticks without a read
         std::uint32_t landed = 0;         // records the fill has added
+        std::uint32_t total  = 0;         // records the fill targets (for status reporting)
         bool active = false;
     } tier_backfill_;
+    // Atomic snapshot of `tier_backfill_` progress for cross-thread placement_status() queries.
+    std::atomic<bool> tier_backfill_active_{false};
+    std::atomic<std::uint32_t> tier_backfill_total_{0};
+    std::atomic<std::uint32_t> tier_backfill_landed_{0};
+    void publish_tier_backfill() noexcept;
 
     void start_tier_fill();
     // Waits for the fill's reads in flight and adopts their records; returns how many.

@@ -71,6 +71,8 @@ struct StartupPlacement {
     // The frame-pool target and the monitor's ceiling (an explicit placement names both).
     std::uint32_t frame_target = 0;
     std::uint32_t frame_ceiling = 0;
+    // The explicit placement's named RAM resident count (empty when not placed).
+    std::optional<std::uint32_t> ram_target;
     // The placement's vram set (a file names exact keys: pinned; a counts spec names sizes
     // only: the pools stay adaptive within the count).
     std::vector<std::uint32_t> pinned_keys;

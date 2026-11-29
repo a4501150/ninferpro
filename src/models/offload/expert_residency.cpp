@@ -542,6 +542,29 @@ std::uint32_t ExpertResidency::steady_landing_target(const Pool& pool) const noe
     return std::min<std::uint32_t>(static_cast<std::uint32_t>(pool.layers.size()), max_overhead);
 }
 
+std::uint32_t ExpertResidency::steady_landing_frames() const noexcept {
+    if (!swap_enabled_ || resident_ || frames() == 0) { return 0; }
+    std::uint32_t total = 0;
+    for (const Pool& pool : pools_) { total += steady_landing_target(pool); }
+    return total;
+}
+
+std::uint32_t ExpertResidency::steady_landing_frames_for(std::uint32_t total_frames) const {
+    if (!swap_enabled_ || resident_ || total_frames == 0) { return 0; }
+    const std::vector<std::uint32_t> split = split_frames(total_frames);
+    std::uint32_t total                    = 0;
+    for (std::size_t p = 0; p < pools_.size(); ++p) {
+        const std::uint32_t pf = split[p];
+        if (pf == 0 || pools_[p].layers.empty()) { continue; }
+        const std::uint64_t pool_keys = static_cast<std::uint64_t>(pools_[p].layers.size()) * experts_;
+        if (pf >= pool_keys) { continue; }
+        const std::uint32_t max_overhead = pf / 32U;
+        if (max_overhead == 0) { continue; }
+        total += std::min<std::uint32_t>(static_cast<std::uint32_t>(pools_[p].layers.size()), max_overhead);
+    }
+    return total;
+}
+
 std::size_t ExpertResidency::tier_ram_room() const noexcept {
     if (tier_ == nullptr) { return std::numeric_limits<std::size_t>::max(); }
     const auto& host = tier_->controller();

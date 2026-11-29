@@ -213,6 +213,10 @@ public:
     [[nodiscard]] std::size_t pinned_keys_total() const;
     // Keys resident in frames now, over every pool.
     [[nodiscard]] std::size_t resident_count() const;
+    // Steady-state free landing frames LFRU-Blend reserves across the pools (0 when resident or
+    // swap is off); the `_for` overload predicts the same count for a prospective frame target.
+    [[nodiscard]] std::uint32_t steady_landing_frames() const noexcept;
+    [[nodiscard]] std::uint32_t steady_landing_frames_for(std::uint32_t total_frames) const;
     // Whether the device table gives every key a frame, so no call can miss: false while a change
     // to it is not uploaded yet (the next round's upload decides).
     [[nodiscard]] bool every_key_ready() const noexcept { return every_key_ready_ && !table_dirty_; }

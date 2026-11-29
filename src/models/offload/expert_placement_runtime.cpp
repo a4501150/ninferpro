@@ -74,28 +74,46 @@ void ExpertPlacementRuntime::create_tier(const ExpertStore& store) {
     const std::uint32_t base_lists    = tier.ring + tier.prefetch + tier.demotion;
     // Grow the demotion list up to 128 only out of spare RAM slots beyond the experts that live
     // outside VRAM, so raising demotion depth never spills a RAM-tier expert onto the SSD.
-    const std::uint64_t min_vram =
-        options_.expert_frame_target > store.layers() ? options_.expert_frame_target - store.layers() : 0ULL;
-    const std::uint64_t need_ram = keys > min_vram ? keys - min_vram : 0ULL;
-    if (options_.expert_frame_target > 0 && ram_slots_est > need_ram + base_lists + 16U) {
-        const std::uint64_t extra = ram_slots_est - need_ram - base_lists - 16U;
-        tier.demotion = static_cast<std::uint32_t>(std::min<std::uint64_t>(128ULL, tier.demotion + extra));
+    std::optional<std::uint32_t> named_residents;
+    if (options_.expert_ram_target.has_value()) {
+        named_residents = effective_ram_target(options_.expert_frame_target, *options_.expert_ram_target);
+        if (*named_residents >= 2048U &&
+            ram_slots_est >= static_cast<std::uint64_t>(*named_residents) + base_lists + 96U) {
+            tier.demotion = 128U;
+        }
+    } else {
+        const std::uint64_t min_vram =
+            options_.expert_frame_target > store.layers() ? options_.expert_frame_target - store.layers() : 0ULL;
+        const std::uint64_t need_ram = keys > min_vram ? keys - min_vram : 0ULL;
+        if (options_.expert_frame_target > 0 && ram_slots_est > need_ram + base_lists + 16U) {
+            const std::uint64_t extra = ram_slots_est - need_ram - base_lists - 16U;
+            tier.demotion = static_cast<std::uint32_t>(std::min<std::uint64_t>(128ULL, tier.demotion + extra));
+        }
     }
     const std::uint32_t lists = tier.ring + tier.prefetch + tier.demotion;
-    // Pinned slots up to every key besides the lists; unpinned records for the keys they leave.
+    // Pinned slots up to every key besides the lists (or the named placement's resident target);
+    // unpinned records for the keys they leave.
     // With unpinned records, tier.bounce of the pinned slots stage their promotions and
     // tier.stream_bounce the prefill stream's copies of them.
     if (options_.prefill_stream && options_.expert_cache && options_.stream_bounce_per_part > 0) {
         tier.stream_bounce = options_.stream_bounce_parts * options_.stream_bounce_per_part;
     }
-    tier.slots    = static_cast<std::uint32_t>(std::min<std::uint64_t>(options_.expert_ram_bytes / record_stride_, keys + lists));
+    std::uint64_t max_slots = keys + lists;
+    const bool capped_named = named_residents.has_value() && *named_residents >= options_.min_tier_slots;
+    if (capped_named) {
+        max_slots = std::min<std::uint64_t>(max_slots, static_cast<std::uint64_t>(*named_residents) + lists);
+    }
+    tier.slots = static_cast<std::uint32_t>(std::min<std::uint64_t>(ram_slots_est, max_slots));
     // The prefill stream's reads of SSD-only experts (one per layer walk span instead of one
     // per call) borrow RAM slots for the span (the lowest-ranked residents leave RAM).
     if (options_.prefill_stream && options_.expert_cache) { tier.stream = std::min(options_.stream_read_slots, tier.slots / 8); }
     const std::uint32_t reserved =
         options_.expert_unpinned_bytes >= record_stride_ ? lists + tier.bounce + tier.stream_bounce : lists;
-    tier.unpinned = static_cast<std::uint32_t>(std::min<std::uint64_t>(
-        options_.expert_unpinned_bytes / record_stride_, keys - std::min<std::uint64_t>(keys, tier.slots - std::min(tier.slots, reserved))));
+    tier.unpinned = capped_named && tier.slots >= *named_residents + lists
+                        ? 0U
+                        : static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                              options_.expert_unpinned_bytes / record_stride_,
+                              keys - std::min<std::uint64_t>(keys, tier.slots - std::min(tier.slots, reserved))));
     tier.min_slots    = std::max<std::uint32_t>(options_.min_tier_slots, lists + options_.min_tier_slots / 2);
     tier.pin_reserve  = options_.later_pinned_bytes;
     const std::uint32_t needed = tier.min_slots + (tier.unpinned > 0 ? tier.bounce + tier.stream_bounce : 0U);
@@ -628,6 +646,7 @@ void ExpertPlacementRuntime::ensure_tier(std::uint32_t residents, bool backgroun
             // the new one; the old tier's slots must not still be receiving demotions.
             residency_->quiesce_tier(device_.stream);
             tier_backfill_.active = false;
+            publish_tier_backfill();
             rebuild.old = swap_tier(std::make_unique<HostExpertTier>(*tier_store_, rebuild_options(0)));
         }
         rebuild.phase.store(TierRebuild::Phase::kPinning);
@@ -742,6 +761,7 @@ void ExpertPlacementRuntime::cancel_tier_rebuild() {
 void ExpertPlacementRuntime::shrink_tier_to_reader(const char* why) {
     if (tier_ == nullptr) { return; }
     tier_backfill_.active = false;
+    publish_tier_backfill();
     if (residency_->resident_count() >= static_cast<std::size_t>(options_.geometry.banks) *
                                             options_.geometry.experts_per_bank) {
         release_tier(why); // every key holds a frame: nothing is read through RAM
@@ -757,6 +777,7 @@ void ExpertPlacementRuntime::release_tier(const char* why) {
     if (tier_ == nullptr) { return; }
     (void)finish_tier_fill();
     tier_backfill_.active = false;
+    publish_tier_backfill();
     residency_->retier(nullptr, device_.stream);
     device_.synchronize();
     tier_.reset();
@@ -766,13 +787,45 @@ void ExpertPlacementRuntime::release_tier(const char* why) {
     diagnostic(std::string("expert placement: RAM tier released (") + why + ")", DiagnosticLevel::Info);
 }
 
+std::uint32_t ExpertPlacementRuntime::effective_ram_target(std::uint32_t frame_target,
+                                                           std::uint32_t ram_target) const {
+    if (ram_target == 0 || frame_target == 0 || residency_ == nullptr) { return ram_target; }
+    const std::uint32_t total = keys();
+    if (static_cast<std::uint64_t>(frame_target) + ram_target < total) { return ram_target; }
+    const std::uint32_t reachable = residency_->reachable_frames(frame_target);
+    const std::uint32_t slack     = frame_target > reachable ? frame_target - reachable : 0U;
+    const std::uint32_t landing   = residency_->steady_landing_frames_for(reachable);
+    return std::min<std::uint32_t>(total, ram_target + slack + landing);
+}
+
+void ExpertPlacementRuntime::publish_tier_backfill() noexcept {
+    tier_backfill_total_.store(tier_backfill_.active ? tier_backfill_.total : 0U, std::memory_order_relaxed);
+    tier_backfill_landed_.store(tier_backfill_.active ? tier_backfill_.landed : 0U, std::memory_order_relaxed);
+    tier_backfill_active_.store(tier_backfill_.active, std::memory_order_release);
+}
+
 void ExpertPlacementRuntime::start_tier_fill() {
     if (tier_ == nullptr || residency_ == nullptr || tier_->resident_capacity() == 0) { return; }
+    const std::uint32_t total = keys();
+    const std::int32_t* table = residency_->host_table();
+    std::uint32_t missing     = 0;
+    for (std::uint32_t key = 0; key < total; ++key) {
+        if (table[key] < 0 && tier_->record(key) == nullptr) { ++missing; }
+    }
+    const std::uint32_t target =
+        std::min<std::uint32_t>(static_cast<std::uint32_t>(tier_->controller().free_residents()), missing);
+    if (target == 0) {
+        tier_backfill_.active = false;
+        publish_tier_backfill();
+        return;
+    }
     const expert_cache::SavedState state = residency_->saved_state();
-    tier_backfill_          = TierBackfill{};
+    tier_backfill_                       = TierBackfill{};
     // Every key by usage: the residents (skipped, they hold frames), then the rest by count.
     tier_backfill_.order  = tier_fill_order(&state);
+    tier_backfill_.total  = target;
     tier_backfill_.active = true;
+    publish_tier_backfill();
     wake_maintenance();
 }
 
@@ -783,6 +836,7 @@ void ExpertPlacementRuntime::advance_tier_fill() {
     if (tier_->fill_in_flight()) {
         if (!tier_->fill_landed()) { return; }
         tier_backfill_.landed += finish_tier_fill();
+        publish_tier_backfill();
     }
     const std::uint32_t total = keys();
     const std::int32_t* table = residency_->host_table();
@@ -796,6 +850,7 @@ void ExpertPlacementRuntime::advance_tier_fill() {
     const std::uint32_t started = want.empty() ? 0 : tier_->start_fill(want, batch, [this] { wake_maintenance(); });
     if (started == 0 && (!tier_->controller().has_free_resident() || tier_backfill_.at >= tier_backfill_.order.size())) {
         tier_backfill_.active = false;
+        publish_tier_backfill();
         diagnostic("expert placement: RAM tier fill read " + std::to_string(tier_backfill_.landed) + " records; "
                    "the tier is full or the order is exhausted", DiagnosticLevel::Info);
         return;
@@ -804,6 +859,7 @@ void ExpertPlacementRuntime::advance_tier_fill() {
         tier_backfill_.stall = 0;
     } else if (++tier_backfill_.stall >= 2) {
         tier_backfill_.active = false;
+        publish_tier_backfill();
         return;
     }
     wake_maintenance();
@@ -841,21 +897,23 @@ bool ExpertPlacementRuntime::request_placement(const ExpertPlacementRequest& req
         }
         return false;
     }
-    if (request.has_ram_target && request.ram_target > 0 &&
-        tier_capacity_.load(std::memory_order_relaxed) != request.ram_target) {
+    const std::uint32_t ram_target =
+        request.has_ram_target ? effective_ram_target(target, request.ram_target) : 0U;
+    if (request.has_ram_target && ram_target > 0 &&
+        tier_capacity_.load(std::memory_order_relaxed) != ram_target) {
         // The records the rebuilt RAM tier would pin, plus its lists: they must fit the host's
         // free memory and what the current tier gives back (the rebuild copies from it beside the
         // new tier when both fit, else releases it first; ensure_tier). The mechanism's numbers;
         // whether to spend them is client policy. A tier that already has the named capacity is
         // kept as it is.
         const HostMemorySnapshot host = host_memory_snapshot();
-        const std::uint64_t bytes     = tier_bytes(request.ram_target);
+        const std::uint64_t bytes     = tier_bytes(ram_target);
         const std::uint32_t current   = tier_capacity_.load(std::memory_order_relaxed);
         const std::uint64_t room =
             host.available_physical + (current != 0 ? tier_bytes(current) : 0);
         if (bytes > room) {
             if (error != nullptr) {
-                *error = "the RAM tier's " + std::to_string(request.ram_target) + " records need " +
+                *error = "the RAM tier's " + std::to_string(ram_target) + " records need " +
                          std::to_string(bytes >> 20) + " MiB of host memory; " +
                          std::to_string(host.available_physical >> 20) +
                          " MiB is free beside the current tier's " +
@@ -904,18 +962,20 @@ void ExpertPlacementRuntime::apply_pending_placement() {
         return;
     }
     try {
+        const std::uint32_t ram_target =
+            request.has_ram_target ? effective_ram_target(target, request.ram_target) : tier_resident_slots();
         record_switch(true, "applied: " + std::to_string(target) + " VRAM frames, RAM tier target " +
-                                std::to_string(request.has_ram_target ? request.ram_target : tier_resident_slots()));
+                                std::to_string(ram_target));
         const bool full = target >= residency_->frame_limit();
         // The RAM tier first: a shrink demotes into its slots, so it must exist with the
         // named capacity before the pool resizes.
         if (request.has_ram_target) {
-            if (full && request.ram_target == 0) {
+            if (full && ram_target == 0) {
                 placement_wants_no_tier_ = true;
             } else {
                 placement_wants_no_tier_ = false;
-                if (tier_ == nullptr || tier_resident_slots() != request.ram_target) {
-                    ensure_tier(request.ram_target, true);
+                if (tier_ == nullptr || tier_resident_slots() != ram_target) {
+                    ensure_tier(ram_target, true);
                 } else {
                     start_tier_fill(); // the capacity is right; top up what a drop left free
                 }
@@ -950,7 +1010,7 @@ void ExpertPlacementRuntime::apply_pending_placement() {
             if (resized.frames > before) {
                 // The refill reads through the tier: a reader-sized tier stages one key a
                 // tick, so give the walk a batch of slots and shrink back when it finishes.
-                const std::uint32_t named = request.has_ram_target ? request.ram_target : tier_resident_slots();
+                const std::uint32_t named = ram_target;
                 const bool staging        = tier_ != nullptr && tier_resident_slots() < kRefillBatch;
                 if (staging) { ensure_tier(kRefillBatch); }
                 start_placement_fill(request.order);
@@ -1139,8 +1199,15 @@ ExpertPlacementStatus ExpertPlacementRuntime::placement_status() const {
     }
     status.pinned     = residency_->pinned_keys_total();
     status.residents  = residency_->resident_count();
-    status.fill_total  = placement_fill_.active ? placement_fill_.total : 0;
-    status.fill_seeded = placement_fill_.active ? placement_fill_.seeded : 0;
+    if (placement_fill_.active) {
+        status.fill_total  = placement_fill_.total;
+        status.fill_seeded = placement_fill_.seeded;
+    } else if (tier_backfill_active_.load(std::memory_order_acquire)) {
+        const std::uint32_t total  = tier_backfill_total_.load(std::memory_order_relaxed);
+        const std::uint32_t landed = tier_backfill_landed_.load(std::memory_order_relaxed);
+        status.fill_total          = total;
+        status.fill_seeded         = std::min(landed, total);
+    }
     { // The swap counters: the residency's per-round policy and the tier's admissions.
         const auto& stats = residency_->stats();
         status.swap_routed     = stats.routed;
@@ -1211,15 +1278,20 @@ bool ExpertPlacementRuntime::export_placement(const std::filesystem::path& path,
 
 bool ExpertPlacementRuntime::placement_drifted() const {
     if (tier_ == nullptr || residency_ == nullptr || tier_backfill_.active || placement_fill_.active) { return false; }
-    if (residency_->stats().lent_frames == 0 && residency_->resident_count() + 1 < residency_->frames()) { return true; }
+    const std::uint32_t landing_frontier = residency_->steady_landing_frames();
+    if (residency_->stats().lent_frames == 0 &&
+        residency_->resident_count() + landing_frontier + 1 < residency_->frames()) {
+        return true;
+    }
     auto& tier = tier_->controller();
     return tier.shadow_count() > 0 || tier.has_free_resident();
 }
 
 void ExpertPlacementRuntime::settle_placement() {
     if (!placement_drifted()) { return; }
-    const std::size_t resident = residency_->resident_count();
-    if (residency_->stats().lent_frames == 0 && resident + 1 < residency_->frames()) {
+    const std::size_t resident           = residency_->resident_count();
+    const std::uint32_t landing_frontier = residency_->steady_landing_frames();
+    if (residency_->stats().lent_frames == 0 && resident + landing_frontier + 1 < residency_->frames()) {
         diagnostic("expert placement: refilling " + std::to_string(residency_->frames() - resident) +
                        " empty VRAM frames (a lease evicted their experts)",
                    DiagnosticLevel::Info);

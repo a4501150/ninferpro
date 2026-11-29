@@ -354,6 +354,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     if (!placement.pinned_keys.empty()) { program_options.expert_pinned_keys = placement.pinned_keys; }
     program_options.expert_tier_order    = placement.tier_order;
     program_options.expert_frame_ceiling = placement.frame_ceiling;
+    program_options.expert_ram_target    = placement.ram_target;
     if (placement.tier_expert_cap) { demand.expert_cap = *placement.tier_expert_cap; }
     if (placement.clear_lean_auto_cap) { demand.lean_auto_cap = false; }
     program_options.resident_experts = placement.resident;

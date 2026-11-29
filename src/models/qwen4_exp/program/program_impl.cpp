@@ -540,6 +540,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
     placement.resident_experts        = options_.resident_experts;
     placement.expert_frame_target     = options_.expert_frame_target;
     placement.expert_frame_ceiling    = options_.expert_frame_ceiling;
+    placement.expert_ram_target       = options_.expert_ram_target;
     placement.expert_pinned_keys      = options_.expert_pinned_keys;
     placement.expert_tier_order       = options_.expert_tier_order;
     placement.expert_swap             = options_.expert_swap;

@@ -73,6 +73,7 @@ StartupPlacement resolve_startup_placement(const StartupPlacementInputs& inputs)
         out.tier_order    = out.spec.order;
         // The placement names the pool's size: the VRAM monitor never grows past it.
         out.frame_ceiling = static_cast<std::uint32_t>(out.spec.vram.size());
+        out.ram_target    = static_cast<std::uint32_t>(out.spec.ram.size());
         set_tier_cap(out.spec.ram.size());
         if (inputs.report) {
             inputs.report(DiagnosticLevel::Info,

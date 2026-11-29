@@ -271,6 +271,7 @@ ConstructedGlm5Next construct_glm5_next(const EngineOptions& options, DeviceCont
     experts_options.resident_experts     = placement.resident;
     experts_options.expert_frame_target  = placement.frame_target;
     experts_options.expert_frame_ceiling = placement.frame_ceiling;
+    experts_options.expert_ram_target    = placement.ram_target;
     experts_options.expert_pinned_keys   = placement.pinned_keys;
     experts_options.expert_tier_order    = placement.tier_order;
     if (placement.tier_expert_cap) { demand.expert_cap = *placement.tier_expert_cap; }

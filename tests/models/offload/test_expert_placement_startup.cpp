@@ -84,6 +84,8 @@ void test_counts_form() {
             "the shares round by largest remainder to the key count");
     require(out.frame_target == out.spec.vram.size() && out.frame_ceiling == out.frame_target,
             "the counts form names the target and the ceiling");
+    require(out.ram_target && *out.ram_target == out.spec.ram.size(),
+            "the counts form names the RAM resident target");
     require(out.pinned_keys.empty(), "the counts form pins nothing (the pools stay adaptive)");
     require(out.tier_order.size() == 48 * 512, "the counts form names the whole fill order");
     require(out.tier_expert_cap && *out.tier_expert_cap == tier_cap(out.spec.ram.size()),
@@ -108,6 +110,7 @@ void test_resident_probe() {
     const auto out = f.resolve();
     require(out.resident && !out.placed, "a fitting probe is resident");
     require(out.frame_target == f.max_frames, "the resident target is the plan's frame limit");
+    require(!out.ram_target, "the resident placement leaves ram_target unset");
     require(out.tier_expert_cap && *out.tier_expert_cap == tier_cap(0),
             "the resident placement caps the tier at its floor");
     require(out.clear_lean_auto_cap, "the resident cap is not the lean default");
@@ -145,6 +148,7 @@ void test_file_form() {
     require(out.placed, "a file is placed");
     require(out.pinned_keys == out.spec.vram && out.pinned_keys.size() == 1, "a file's vram set pins");
     require(out.frame_target == 1 && out.frame_ceiling == 1, "a file names the target and the ceiling");
+    require(out.ram_target && *out.ram_target == 1, "a file names the RAM resident target");
     require(out.tier_expert_cap && *out.tier_expert_cap == tier_cap(1), "the file's RAM set caps the tier");
     // The placed form probes the fit of its vram set: a target beyond the fit fails the start.
     Fixture tight;

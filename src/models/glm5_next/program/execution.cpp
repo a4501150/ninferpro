@@ -717,6 +717,7 @@ FinishResult ProgramImpl::finish(SequenceHandle sequence) noexcept {
         out.expert_cache      = expert_cache_stats(lanes_[index]);
         prefix_finish(lanes_[index], index);
         release(index);
+        if (placement_->placement_drifted()) { placement_->wake_maintenance(); }
         out.status = runtime::ConsumeStatus::Consumed;
     } catch (const std::exception& error) {
         // The Engine fails a terminal sequence that does not finish; say why.
@@ -737,6 +738,7 @@ AbortResult ProgramImpl::abort(SequenceHandle sequence) noexcept {
         // prefix stays reusable).
         prefix_finish(lanes_[index], index);
         release(index);
+        if (placement_->placement_drifted()) { placement_->wake_maintenance(); }
         out.status = runtime::ConsumeStatus::Consumed;
     } catch (...) {}
     return out;

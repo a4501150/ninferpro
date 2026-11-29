@@ -426,6 +426,7 @@ struct ProgramOptions {
     // to it, not to the automatic fill -- otherwise the monitor would undo the placement's
     // reserved VRAM as soon as the machine looks idle). 0: automatic.
     std::uint32_t expert_frame_ceiling = 0;
+    std::optional<std::uint32_t> expert_ram_target;
     std::vector<std::uint32_t> expert_pinned_keys;
     std::vector<std::uint32_t> expert_tier_order;
     // --expert-swap off: the per-round policy never promotes or evicts; the pools' content stays
