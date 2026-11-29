@@ -279,15 +279,15 @@ class LogParser:
                 self.max_id = max(self.max_id, rid)
                 d = {"ts": ts, "line": line}
                 pats = [
-                    ("prompt", r"prompt (\d+)"),
-                    ("output", r"output (\d+)"),
+                    ("prompt", r"prompt ([\d,]+)"),
+                    ("output", r"output ([\d,]+)"),
                     ("prefill_tps", r"prefill ([\d.]+[kK]?) tok/s"),
                     ("decode_tps", r"decode ([\d.]+[kK]?) tok/s"),
                 ]
                 for key, pat in pats:
                     mm = re.search(pat, line)
                     if mm:
-                        d[key] = num(mm.group(1))
+                        d[key] = num(mm.group(1).replace(",", ""))
                 # Speculative acceptance names whichever drafter the server ran
                 # (dflash2, mtp, mixed speculation, ...): that segment reads
                 # "| <name> accepted a/b (p%)". The ngram ("ngram a/b accepted,
@@ -498,13 +498,13 @@ def post_placement(base, spec):
     return last
 
 
-def wait_move_done(base, timeout=30):
+def wait_move_done(base, timeout=180):
     """Poll GET until switching is false and any background fill finished.
 
-    Real switches clear in ~1-3 s. A placement whose switching flag never
-    clears (observed for no-op re-applies and demotions from the resident
-    default) is given up after `timeout` so the run keeps the GPU busy; the
-    row still records the raw GET state.
+    Small-bank switches clear in ~1-7 s; large 60-120 GiB RAM-tier rebuilds
+    (GLM-5.3-Flash) can take 25-60 s. A placement whose switching flag never
+    clears is given up after `timeout` so the run keeps the GPU busy; the row
+    still records the raw GET state.
     """
     t0 = time.time()
     g = None
@@ -696,6 +696,8 @@ def main():
     ap.add_argument("--draft-model", default=None)
     ap.add_argument("--spec", default=None,
                     help="speculative drafter for --spec (default: profile TOML's spec)")
+    ap.add_argument("--move-timeout", type=int, default=180,
+                    help="seconds to wait for a runtime placement switch and fill to finish")
     ap.add_argument("--server-args", default="",
                     help="extra server flags, split like a shell command line")
     args = ap.parse_args()
@@ -795,7 +797,7 @@ def run_matrix(args, env, out):
             st, resp, body = post_placement(srv.base, spec)
             row["post_status"] = st
             row["post_body"] = body
-            g, sw_s = wait_move_done(srv.base)
+            g, sw_s = wait_move_done(srv.base, timeout=args.move_timeout)
             row["switch_s"] = round(sw_s, 1)
             row["get"] = g if isinstance(g, dict) else str(g)
             path, hb = find_host_expert_bytes(g)

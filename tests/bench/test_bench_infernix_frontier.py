@@ -80,6 +80,8 @@ class AcceptanceParsingTest(unittest.TestCase):
         d = p.reqs[7]
         self.assertEqual(d["drafter"], "dflash2")
         self.assertEqual((d["acc_a"], d["acc_b"]), (299, 456))
+        self.assertEqual(d["prompt"], 33399.0)
+        self.assertEqual(d["output"], 578.0)
         self.assertEqual(d["decode_tps"], 266.2)
         self.assertEqual(d["prefill_tps"], 10800.0)
 

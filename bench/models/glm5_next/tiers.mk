@@ -3,6 +3,7 @@
 ARTIFACT   ?= $(MODELS)/GLM-5.3-Flash-Uncensored-NVFP4-Infernix.infernix
 DRAFTER    ?= $(MODELS)/GLM-5.3-Flash-DFlash2-Infernix.infernix
 T3_CONFIG  ?= configs/GLM-5.3-Flash.toml
+PLACEMENTS ?= vram=40%,ram=60%
 MODEL_ENV   = INFERNIX_GLM_ARTIFACT=$(ARTIFACT) INFERNIX_GLM_DRAFT=$(DRAFTER)
 ROUND_ARGS  = --artifact $(ARTIFACT) --draft $(DRAFTER)
 # The golden shapes: plain rounds of one, two and four rows, and a one-row round drafting three
