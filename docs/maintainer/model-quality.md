@@ -1568,6 +1568,8 @@ and recomputes the previous output) or admission (whole extents held without `pr
   +6.0 % at 32K / 64K above); the other formats were not timed. It is request-coupling: a dense
   call takes the pair route from its problem's admission width, which batched rounds share.
 
+**`ggml-bf16-prefill`: BF16 tensor-core tiles in Flash-Next's GGUF prefill (IQ3_S with INT8, FP8,
+NVFP4, K8V4, VQ2 or K4V2 KV; qualified 2026-10-19).**
 - **What changes:** eager prefill calls of 32 or more columns run the GGUF dense projections
   (`ops::ggml_linear`, `LinearRoutes::GgmlBf16Wide`) as BF16 m16n8k16 MMAs with FP32 accumulation over
   the exact route's decoded planes: each code is exact in BF16, x is read as stored, each
@@ -1633,6 +1635,34 @@ and recomputes the previous output) or admission (whole extents held without `pr
   fixed draft length, ABBA) the branch's second session ran 182.6 tok/s against the release's 182.3
   and 183.6; its first, right after a build, ran 174.5 (design §13.5).
 - **Not qualified:** BF16 KV (above); other dense families (no kernels).
+
+**`ggml-bf16-prefill` on GLM-5.3-Flash (the GSQ-Q4 GGUF artifact with INT8 KV, qualified
+2026-11-26).** The family's exact route is its 16-bit-activation route, so the reference is that
+route with BF16 KV in one 8,192-token pass (`--a16-activations`). Prefill gate
+(`fast_path_gate.py prefill --quick --context 8192 --stride 4096 --kv int8 --chunk 1024 2048 4096
+8192`, 60 windows, 1,011,292 positions per route, RTX PRO 6000): mean KL excess -1.4e-4 (bound
+3.0e-5 of 1.5e-3; floor 4.8e-3), top-1 excess -0.06 points (bound 0.004), corpus NLL excess
+-1.6e-4 (perplexity ratio 0.99984), p99.9 KL ratio 0.98, both context buckets within budget: the
+fast route sits slightly closer to the reference than the exact route with INT8 KV. No decode gate:
+decode and verification calls are never wide, so the path changes no decode arithmetic; decode reads
+a prompt's KV computed under it, which the gate's later-window positions cover. BF16 KV is not gated
+(its exact route is the reference itself, floor 0), so the path stays off there.
+
+**`expert-a4-residual` on GLM-5.3-Flash (the NVFP4 artifact with INT8 KV, qualified
+2026-11-27).** Wide expert calls (`columns >= 64` for all active non-CPU jobs with in-place
+`h_rows` residual reuse, or `> 8` entries at 9-63 columns) encode activations as 3-term NVFP4
+residuals on SM120 FP4 Tensor Cores at the 4096 × 2048 geometry with clamped SwiGLU (limit 10).
+Prefill gate (`fast_path_gate.py prefill --quick --context 8192 --stride 4096 --kv int8 --chunk
+1024 2048 4096 8192 --fast-path expert-a4-residual`, 60 windows, 1,011,292 positions per route,
+RTX PRO 6000): mean KL excess -1.72e-4 (95 % bound -1.51e-5 of 1.5e-3; floor 5.50e-3), top-1
+disagreement excess -0.016 points (bound +0.041 of 0.5; floor 2.63 %), corpus NLL excess -3.31e-4
+(perplexity ratio 0.99967, default 1.14745 vs fast 1.14712), p99.9 KL ratio 0.992 (default 0.1995,
+fast 0.1979 / budget 1.25), context `[2048,4096)` KL excess -4.51e-4 and `[4096,8192)` -1.50e-4
+(budget 3.0e-3). Decode and verification calls (`<= 8` columns) keep the exact narrow A16 dp4a
+route, so no decode arithmetic changes; BF16 KV stays off (not gated, floor 0). Prefill throughput
+(`infernix_bench`, INT8 KV, `max-ctx 65536`, `prefill-chunk 4096`, `work peak 1.16 GiB`): `pp4096`
+2,381 -> 2,395 tok/s (PCIe DMA-bound), `pp16384` 3,474 -> 5,564 tok/s (+60.2 %), `pp32768`
+3,402 -> 5,414 tok/s (+59.1 %).
 
 **`q4-w4a8`: int8 activations in the groupwise Q4 MLP gate/up (fails; not qualified).**
 - **Selected by:** `--fast-path q4-w4a8` on artifacts whose text MLP gate/up is RowSplit
@@ -2009,37 +2039,6 @@ ratio 1.261): the pair's NLL shift on top of the top-1 and tail budget `expert-a
 already used. A bit-exact alternative cannot recover the speed — the gain is the FP8 Tensor
 Core rate (0.69-0.78 of the exact route's time at 4,096 columns, its BF16 MMAs already level
 with the Tensor Core pipe) — so the scales were made powers of two instead.
-
-**`ggml-bf16-prefill`: BF16 tensor-core tiles in Flash-Next's GGUF prefill (IQ3_S with INT8, FP8,
-NVFP4, K8V4, VQ2 or K4V2 KV; qualified 2026-10-19).**
-
-**`ggml-bf16-prefill` on GLM-5.3-Flash (the GSQ-Q4 GGUF artifact with INT8 KV, qualified
-2026-11-26).** The family's exact route is its 16-bit-activation route, so the reference is that
-route with BF16 KV in one 8,192-token pass (`--a16-activations`). Prefill gate
-(`fast_path_gate.py prefill --quick --context 8192 --stride 4096 --kv int8 --chunk 1024 2048 4096
-8192`, 60 windows, 1,011,292 positions per route, RTX PRO 6000): mean KL excess -1.4e-4 (bound
-3.0e-5 of 1.5e-3; floor 4.8e-3), top-1 excess -0.06 points (bound 0.004), corpus NLL excess
--1.6e-4 (perplexity ratio 0.99984), p99.9 KL ratio 0.98, both context buckets within budget: the
-fast route sits slightly closer to the reference than the exact route with INT8 KV. No decode gate:
-decode and verification calls are never wide, so the path changes no decode arithmetic; decode reads
-a prompt's KV computed under it, which the gate's later-window positions cover. BF16 KV is not gated
-(its exact route is the reference itself, floor 0), so the path stays off there.
-
-**`expert-a4-residual` on GLM-5.3-Flash (the NVFP4 artifact with INT8 KV, qualified
-2026-11-27).** Wide expert calls (`columns >= 64` for all active non-CPU jobs with in-place
-`h_rows` residual reuse, or `> 8` entries at 9-63 columns) encode activations as 3-term NVFP4
-residuals on SM120 FP4 Tensor Cores at the 4096 × 2048 geometry with clamped SwiGLU (limit 10).
-Prefill gate (`fast_path_gate.py prefill --quick --context 8192 --stride 4096 --kv int8 --chunk
-1024 2048 4096 8192 --fast-path expert-a4-residual`, 60 windows, 1,011,292 positions per route,
-RTX PRO 6000): mean KL excess -1.72e-4 (95 % bound -1.51e-5 of 1.5e-3; floor 5.50e-3), top-1
-disagreement excess -0.016 points (bound +0.041 of 0.5; floor 2.63 %), corpus NLL excess -3.31e-4
-(perplexity ratio 0.99967, default 1.14745 vs fast 1.14712), p99.9 KL ratio 0.992 (default 0.1995,
-fast 0.1979 / budget 1.25), context `[2048,4096)` KL excess -4.51e-4 and `[4096,8192)` -1.50e-4
-(budget 3.0e-3). Decode and verification calls (`<= 8` columns) keep the exact narrow A16 dp4a
-route, so no decode arithmetic changes; BF16 KV stays off (not gated, floor 0). Prefill throughput
-(`infernix_bench`, INT8 KV, `max-ctx 65536`, `prefill-chunk 4096`, `work peak 1.16 GiB`): `pp4096`
-2,381 -> 2,395 tok/s (PCIe DMA-bound), `pp16384` 3,474 -> 5,564 tok/s (+60.2 %), `pp32768`
-3,402 -> 5,414 tok/s (+59.1 %).
 
 ### 7.4 A UD-Q4_K_XL artifact for Qwen3.8-Flash-Next (not built)
 

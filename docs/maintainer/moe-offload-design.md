@@ -415,8 +415,10 @@ GB of CMA reported free). The tier fill that follows a rebuild or shrink reads i
 tier's read agent in 512 MiB batches into lent slots, which join the tier at the boundary after
 they land. `GET
 /admin/expert-placement` reports the placement's counts, bytes, KV, free device and host
-memory, the fill's progress, the swap counters and the last switch's outcome; `?export=PATH`
-writes the current placement as a loadable file whose row order reproduces the ranking. The
+memory, the fill's progress, the swap counters and the last switch's outcome; `?format=csv`
+streams the current placement as a loadable CSV whose row order reproduces the ranking (server-side
+`?export=PATH` file writes are refused). Without `--api-key`, `POST /admin/expert-placement` is
+restricted to loopback peers without cross-origin browser headers. The
 boot warm start fills the frames from the saved state and the tier fill tops the RAM tier up
 between requests.
 

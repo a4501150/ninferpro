@@ -2941,7 +2941,7 @@ it belongs to. The rejections that decided the shared offload tier are
 
 | Item | Why it lost (hardware, date) |
 |---|---|
-| Lookahead prefetch of next-layer experts by the router | Never built; the host cache policy (§9) and the CPU wait's L2 warming cover the same window |
+| Lookahead prefetch of next-layer experts by the router | Never built on Flash-Next (measured slower in a GLM-5.3-Flash prototype, MoE §10.3); the host cache policy (§9) and the CPU wait's L2 warming cover the same window |
 | The 2026-10-03 kernel plan (K1-K7b, byte budgets at 1.5 TB/s) | Superseded by the built chain; `make t1 PROFILE=1` measures the real round (2026-10-22) and `make t1` its speed of light |
 | Pipelined decode (chained drafting; a round committed ahead into a spare state slot) | tg512 MTP +1 %, code decode −0.3 %, ~420 lines (RTX 5090, 2026-10-05/06) |
 | Weight self-prefetch at kernel start | Bulk prefetches compete with the kernel's own ordered stream: NVFP4 A16 T = 1 34.1 → 43.8 µs (+29 %, RTX 5090, 2026-10-12) |

@@ -314,8 +314,8 @@ the same bits in every placement.
 - **`--expert-placement FILE`.** A CSV assigning (layer, expert) pairs to tiers; `vram` rows are
   pinned exactly (never eviction victims), `ram` rows fill the RAM tier, and everything else
   (listed `ssd` or unlisted) reads from the artifact on use. It overrides `--experts`. Export the
-  current placement with `GET /admin/expert-placement?export=PATH`: rows of
-  `layer,expert,tier[,uses]`, best first, so loading the file reproduces the ranking too.
+  current placement with `GET /admin/expert-placement?format=csv` (redirect to a local file): rows
+  of `layer,expert,tier[,uses]`, best first, so loading the file reproduces the ranking too.
 
   ```text
   # infernix expert placement v1
@@ -330,10 +330,12 @@ the same bits in every placement.
 
 **Runtime switch.** `POST /admin/expert-placement` applies a new placement between rounds while
 requests keep running; only the experts whose tier changes move, and freed VRAM and RAM go back
-to the system:
+to the system. Without `--api-key`, mutating `POST` switches require a loopback client without
+cross-origin browser headers:
 
 ```text
 curl -s localhost:8000/admin/expert-placement
+curl -s 'localhost:8000/admin/expert-placement?format=csv' > placement.csv
 curl -s -X POST 'localhost:8000/admin/expert-placement?dry_run=1' -d '{"vram":"50%","ram":"50%"}'
 curl -s -X POST localhost:8000/admin/expert-placement -d '{"vram":"50%","ram":"50%"}'
 curl -s -X POST localhost:8000/admin/expert-placement -d '{"file":"/path/to/placement.csv"}'

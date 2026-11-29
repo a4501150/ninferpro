@@ -1447,9 +1447,10 @@ curl http://127.0.0.1:8080/v1/models \
 ## Server options
 
 The table lists executable defaults. The startup example selects a long-context FP8/MTP3 profile.
-The Qwen3.8-Flash-Next expert options — `--experts`, `--expert-swap`, `--expert-placement`,
-`--ngram-volume` — are described in the
-[Flash-Next guide](qwen3_8-flash-next.md#expert-placement).
+The offloaded-MoE expert options (GLM-5.3-Flash and Qwen3.8-Flash-Next) — `--experts`,
+`--expert-swap`, `--expert-placement`, and Qwen3.8-Flash-Next's `--ngram-volume` — are described in
+the [Flash-Next guide](qwen3_8-flash-next.md#expert-placement) and
+[GLM-5.3-Flash design §16](maintainer/glm5_3-flash-design.md#16-configuration).
 
 | Option | Meaning | Default |
 |---|---|---:|
@@ -1463,10 +1464,10 @@ The Qwen3.8-Flash-Next expert options — `--experts`, `--expert-swap`, `--exper
 | `--rope-yarn-factor F` | startup-fixed runtime YaRN factor, finite `[1,4]`; extends allowed ceiling only | `1` |
 | `--max-context N` | logical context ceiling of each sequence | `8192` |
 | `--kv-capacity N\|auto` | explicit shared Main Text KV capacity, or maximize it from remaining GPU memory; omitted means `auto` with the prefix cache and `--max-context` with `--no-prefix-reuse` | `auto` |
-| `--vram-headroom-mib N\|auto` | VRAM in MiB that startup sizing leaves free. Qwen3.5: after `--kv-capacity auto` sizes the KV pool (requires `auto`; `auto` = 1024). Qwen3.8-Flash-Next: after the expert cache takes the rest, for the display and other programs (`auto` = 1024 with a display on the GPU, 256 without; [details](qwen3_8-flash-next.md#vram)) | `auto` |
+| `--vram-headroom-mib N\|auto` | VRAM in MiB that startup sizing leaves free. Qwen3.5: after `--kv-capacity auto` sizes the KV pool (requires `auto`; `auto` = 1024). Offloaded MoE models (GLM-5.3-Flash, Qwen3.8-Flash-Next): after the expert cache takes the rest, for the display and other programs (`auto` = 1024 with a display on the GPU, 256 without; [details](qwen3_8-flash-next.md#vram)) | `auto` |
 | `--vram-past-budget` | Qwen3.8-Flash-Next on Windows: also size the expert cache into the VRAM the Windows per-process budget withholds (~0.6 GiB, ~240 more expert frames on an RTX 5090), measured at startup; that memory may be moved to system memory if another program needs VRAM ([details](qwen3_8-flash-next.md#vram)) | off |
 | `--expert-tail-skip R` | Qwen3.8-Flash-Next, approximate: trades quality for decode speed. In decode and verification rounds, a routed expert missing from VRAM that every token of the round routes at top-10 rank `R` or lower (`1..9`, 0-based; 9 skips least) is neither copied nor computed: it adds zero and the other experts keep their router weights. The output changes, is slightly worse, and depends on which experts the cache holds; prefill is unchanged; the exact route (`--disable-fast-paths`) refuses it. Strata does the same by default at rank 7 (`STRATA_ROUTE_TAIL_SKIP=7`) ([details](qwen3_8-flash-next.md#expert-tail-skip)) | off |
-| `--expert-state FILE\|off` | Qwen3.8-Flash-Next: the expert cache's saved state. At startup the engine fills the VRAM expert cache with the experts the file ranks highest (about 1 s for a full cache) and starts their use counts from it; it writes the file when it stops and every 10 minutes between requests (through `FILE.tmp` and a rename). A file from another artifact or of another size is ignored and replaced. Without a usable file the engine seeds the cache from a built-in calibrated expert order instead. `off` starts with an empty cache, no seed, and saves nothing; cold benchmarks need it | `<artifact>.expert-state` |
+| `--expert-state FILE\|off` | Offloaded MoE models (GLM-5.3-Flash, Qwen3.8-Flash-Next): the expert cache's saved state. At startup the engine fills the VRAM expert cache with the experts the file ranks highest (about 1 s for a full cache) and starts their use counts from it; it writes the file when it stops and every 10 minutes between requests (through `FILE.tmp` and a rename). A file from another artifact or of another size is ignored and replaced. Without a usable file Qwen3.8-Flash-Next seeds the cache from a built-in calibrated expert order instead. `off` starts with an empty cache, no seed, and saves nothing; cold benchmarks need it | `<artifact>.expert-state` |
 | `--expert-stripe FILE` | Qwen3.8-Flash-Next with the SSD expert tier: an expert stripe (`tools/artifact/expert_stripe.py`) holding the tail of every expert record on a second drive; each record not in RAM is then read in two parts, its head from the artifact and its tail from the stripe, at the same time. The stripe must belong to the artifact. Unused when every expert fits in RAM ([guide](qwen3_8-flash-next.md#ssd-expert-tier)) | none |
 | `--max-concurrency N` | resident execution lanes; valid range `1..8` | `1` |
 | `--max-pending-requests N` | additional requests allowed to wait for admission, 1 to 1024 (the HTTP pool starts a worker for each admitted or waiting request) | `16` |
@@ -1488,8 +1489,8 @@ The Qwen3.8-Flash-Next expert options — `--experts`, `--expert-swap`, `--exper
 | `--log-file PATH` | duplicate the console log records to a plain timestamped file (appended, each record written through as it is logged, so a crash leaves every earlier record in it) beside, never instead of, the console; the file carries no logger-added colour or cursor control, and records that colour their own message under `--log-colours` (the serve panels) keep those escapes; a file that cannot be opened leaves the console logging, with a warning | none |
 | `--debug LIST` | log the Engine's trace lines for these subsystems at any log level, comma-separated: `prefix-cache` (captures, refusals, evictions, selections), `disk` (the prefix cache's Disk tier), `scheduler` (admissions, deferrals, pauses, restores), or `all` | off |
 | `--device N` | CUDA device index | `0` |
-| `--ram-headroom-mib N` | physical Host RAM in MiB that pinned weights and caches leave free for the system; startup refuses a lock that would take it (Qwen3.8-Flash-Next plans every allocation against it in its RAM ledger) | `2048` |
-| `--expert-ram-mib N\|auto` | Qwen3.8-Flash-Next: Host RAM in MiB for the routed experts; less than all of them need (~64.5 GiB) keeps that many in RAM and reads the rest from the artifact ([SSD expert tier](qwen3_8-flash-next.md#ssd-expert-tier)); more than is free is an error | `auto` (what the ledger leaves) |
+| `--ram-headroom-mib N` | physical Host RAM in MiB that pinned weights and caches leave free for the system; startup refuses a lock that would take it (offloaded MoE models plan every allocation against it in their RAM ledger) | `2048` |
+| `--expert-ram-mib N\|auto` | Offloaded MoE models (GLM-5.3-Flash, Qwen3.8-Flash-Next): Host RAM in MiB for the routed experts; less than all of them need keeps that many in RAM and reads the rest from the artifact ([SSD expert tier](qwen3_8-flash-next.md#ssd-expert-tier)); more than is free is an error | `auto` (what the ledger leaves) |
 | `--ngram-residency auto\|ram\|volume` | Qwen3.8-Flash-Next: where the PLE n-gram table lives. `ram` reads the whole table into pinned Host RAM at startup (27.1 GiB for a GGUF import's IQ4_NL table, 48.8 GiB for the FP8 table) and never reads the volume again; `volume` reads rows on demand through a 2^20-row cache; `auto` takes RAM only when the RAM ledger still keeps every expert in RAM beside it ([details](qwen3_8-flash-next.md#n-gram-table-in-ram)) | `auto` |
 | `--expert-pin-mib N\|auto` | Qwen3.8-Flash-Next: at most N MiB of the experts' RAM page-locked for the GPU; the rest stays in RAM unpinned and the CPU serves it ([Page-locking limit](qwen3_8-flash-next.md#page-locking-limit)) | `auto` (what Windows lets the GPU page-lock) |
 | `--context-cost-presets FILE` | optional runtime context-cost preset registry | generic + compiled defaults |
@@ -1737,8 +1738,9 @@ expert-cache series read the placement report, which waits for the worker's curr
 initiate device work. Detailed per-request records remain available through the JSONL log.
 Monitoring tools with engine-specific metric names need an engine adapter; `infernix-monitor`
 ([tools/monitor](../tools/monitor/README.md)) is a live status page built on this endpoint, the
-placement report and the two logs; it also switches the placement through
-`POST /admin/expert-placement`.
+placement report (`GET /admin/expert-placement`, or `?format=csv` for a loadable CSV snapshot) and
+the two logs; it also switches the placement through `POST /admin/expert-placement` (restricted to
+loopback peers without cross-origin browser headers when `--api-key` is unset).
 
 ## Structured request log
 

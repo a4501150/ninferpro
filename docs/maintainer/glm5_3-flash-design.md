@@ -934,8 +934,9 @@ not gated and stays exact):
   1.16 GiB`); calls of 9-63 columns route jobs of more than 8 entries through it. Qualified
   2026-11-27 ([model quality §6.7](model-quality.md#67-fast-path-registry); mean KL excess
   -1.72e-4, top-1 excess -0.016 pts, PPL ratio 0.99967, p99.9 ratio 0.992), lifting `pp16384`
-  from 3.47k exact to 5.75k tok/s (+65.6 %) and `pp32768` from 3.40k exact to 5.68k tok/s (+67.1 %
-  with the MLA and `mhc` prefill optimizations, §1).
+  from 3.47k exact to 5.56k tok/s (+60.2 %; 5.75k / +65.6 % with the MLA and `mhc` prefill
+  optimizations, §1) and `pp32768` from 3.40k exact to 5.41k tok/s (+59.1 %; 5.68k / +67.1 % with
+  MLA and `mhc`, §1).
 - **`ggml-bf16-prefill` (GGUF artifact, §3.3).** Calls of 64 or more columns run every active
   non-CPU expert job on BF16 tiles directly from BF16 x (skipping limb encoding and narrow dp4a),
   while calls of 9-63 columns route jobs of more than 8 entries to BF16 tiles. Qualified 2026-11-26

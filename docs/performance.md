@@ -1,5 +1,13 @@
 # Serving performance
 
+## GLM-5.3-Flash on RTX PRO 6000
+
+GLM-5.3-Flash is the default serving model (`configs/GLM-5.3-Flash.toml` for NVFP4 and
+`configs/GLM-5.3-Flash-GSQ.toml` for GSQ-Q4 GGUF). Its four-placement live-switch T3 HTTP serving
+matrices (`make t3 FAMILY=glm5_next`, `bench/t3/bench_infernix.py`, DFlash2 `auto`, INT8 KV,
+4 lanes × 262,144 context) live in
+[GLM-5.3-Flash design §1](maintainer/glm5_3-flash-design.md#1-status-and-measured-performance).
+
 ## Qwen3.8-Flash-Next on RTX PRO 6000
 
 ninferpro's own measurements are the README's [Measured](../README.md#measured) table: one RTX PRO

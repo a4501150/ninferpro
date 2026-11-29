@@ -20,9 +20,9 @@ The executable `--help` output is the exact source for command-line option spell
 
 ## Model artifacts
 
-The [project README](../README.md#models) gives the conversion commands for the Qwen3.8-Flash-Next
-artifacts used in production. [`model-cards/`](../model-cards/) holds the
-versioned source of each repository's model card.
+The [project README](../README.md#models) gives the conversion commands for the GLM-5.3-Flash
+(default) and Qwen3.8-Flash-Next artifacts used in production. [`model-cards/`](../model-cards/)
+holds the versioned source of each repository's model card.
 
 ## Repository-local guides
 

@@ -22,8 +22,8 @@ benchmark informed them. Where this repository's own reading or measurement diff
 | [#62](https://github.com/kido5217/Infernix/issues/62) | Learned per-round draft policy: n-gram vs MTP from per-match-bucket acceptance and measured width cost | Candidate. The engine already has an online width policy (EWMA acceptance, measured width costs, forced probes); the gain is bucket granularity, and Basalt documents a 2-8 % loss only when the choice is mis-made |
 | [#63](https://github.com/kido5217/Infernix/issues/63) | Request-time RAM-low abort with named remedies | **Not adopted.** Basalt's request reads stream through the page cache and its RAM use grows per prompt, so stopping a request frees memory. The engine pins its host memory when the Program starts (expert arena, prefix-cache Host tier, Program buffers; `memory_plan.h`), its pageable parts are a bounded n-gram row cache and a 1 GiB growth budget, and it reserves its own working set; aborting a request would free almost nothing while another program held the RAM |
 | [#64](https://github.com/kido5217/Infernix/issues/64) | SSD file-cache floor in the RAM expert plan | **Not applicable.** Landed on the fork (`ec65e88a`), but the engine's SSD expert tier reads the artifact unbuffered on both platforms (`DirectReadQueue`: `FILE_FLAG_NO_BUFFERING` / `O_DIRECT`), so expert pages never enter the OS page cache; the floor would take RAM from the expert tier and add SSD reads. The OS mapped-file tier the floor serves is rejected in the [design record](qwen3_8-flash-next-design.md) (Strata's `--mmap-experts`: 7.54 vs 12.18 tok/s) |
-| [#65](https://github.com/kido5217/Infernix/issues/65) | Single `--config` JSON, CLI > file > defaults, validated at startup | Candidate (usability only) |
-| [#66](https://github.com/kido5217/Infernix/issues/66) | Warn when binding beyond loopback without `--api-key` | Candidate (tiny) |
+| [#65](https://github.com/kido5217/Infernix/issues/65) | Single `--config` JSON, CLI > file > defaults, validated at startup | **Adopted** as TOML `--config FILE` on `infernix` and `infernix-serve` (CLI overrides file, validated at startup; checked-in profiles under `configs/`) |
+| [#66](https://github.com/kido5217/Infernix/issues/66) | Warn when binding beyond loopback without `--api-key` | **Adopted** (`operational_log.cpp` warns on non-loopback bind without `--api-key`; `POST /admin/expert-placement` also refuses non-loopback peers without `--api-key`) |
 | [#67](https://github.com/kido5217/Infernix/issues/67) | Converter-shipped expert profile seeding the warm-start pipeline | Candidate. Its motivation cites a −19 % miss reduction, which is a leave-one-out **upper bound** for a category-keyed seed, not a measured gain over the existing warm-start seed ([design record](qwen3_8-flash-next-design.md) §9) |
 | [#68](https://github.com/kido5217/Infernix/issues/68) | 2 MiB alignment of streamed expert objects | **Not adopted.** Landed on the fork (`945d301d`) as a writer-only change; only each layer's bank start moves (records keep a 4 KiB pitch and are not 2 MiB multiples), and the engine's reader neither maps the file nor issues reads across banks, so nothing in this tree uses the alignment. No gain was measured |
 | [#69](https://github.com/kido5217/Infernix/issues/69) | Decode-path full-vocabulary KLD gate with per-row diff output | Partly present: `infernix_decode_quality_forced --observe` and `tools/quality/fast_path_gate.py` give a teacher-forced decode KL over the reference's top 64 tokens, TV and top-1; full-vocabulary KL would only tighten the KL bound |
@@ -79,9 +79,14 @@ It publishes no single-GPU IQ3_S decode figure.
   scale per 32), the same arithmetic; Basalt's precision notes confirm the choice.
 - **64 KiB binary section header and the blanket no-requantization rule:** framing taste; the v3
   container and converter recipes cover the needs.
-- **Live-stats web UI and JSON `/slots`:** the console panel and the Prometheus endpoint remain the
-  observability surface.
-- **GGUF format internals** (i-quant codebooks, sub-scale packing, affine K-quant minima): format
-  changes with no site in the closed registry and the hardware-fixed per-16 `ue4m3` block-scale MMA.
-- **DNS-rebinding Host allow-list:** defends a multi-tenant trust model this local, single-owner
-  product does not have.
+- **Live-stats web UI and JSON `/slots` inside `infernix-serve`:** the server itself keeps only the
+  console panel, Prometheus `/metrics`, and `/admin/expert-placement`; ninferpro ships a separate
+  native manager and live web UI (`infernix-monitor` on `127.0.0.1:8090`, `tools/monitor/README.md`).
+- **GGUF format internals inside dense Qwen3.5 kernels:** not added to the dense Qwen3.5 path.
+  Offloaded MoE families (`qwen4_exp`, `glm5_next`) later added bit-exact GGUF K-quant and I-quant
+  block formats (`Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ*`) through `src/ops/ggml/` and
+  `src/ops/offloaded_sparse_moe/`.
+- **DNS-rebinding Host allow-list on inference endpoints:** `infernix-serve` keeps the local
+  single-owner model on inference routes; `infernix-monitor` (`page_request_allowed` in
+  `tools/monitor/control.cpp`) enforces Host/Origin/Content-Type checks on mutating web-UI routes,
+  and `POST /admin/expert-placement` enforces loopback + non-cross-origin when `--api-key` is unset.
