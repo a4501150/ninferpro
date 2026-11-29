@@ -93,6 +93,28 @@ INT8 KV, 252,823 positions):
 | Live serving peak VRAM (3 × 1K decodes + 17.6K prompt + repeat, `--vision`) | 92,666 MiB (headroom 327 MiB) | 91,986 MiB (headroom 1,007 MiB) |
 | Quick-corpus perplexity (different abliterations; not a quant comparison) | 3.1496 (`mean_nll` 1.1473) | 3.2526 (`mean_nll` 1.1794) |
 
+Full T3 HTTP serving matrices (`make t3 FAMILY=glm5_next`, `bench/t3/bench_infernix.py`, commit
+`b57026de9`, one boot per artifact, placements switched live via `POST /admin/expert-placement`,
+DFlash2 `auto`, INT8 KV, 4 lanes × 262,144 context, zero disturbed rows; `C6_agg` queues 6
+requests across 4 lanes while steady batch-4 decode reached 75.2 tok/s on NVFP4 and 152-160 tok/s
+on GSQ-Q4):
+
+| Artifact / placement | VRAM / RAM / SSD experts | Switch | Proc VRAM (experts / KV / other GiB) | `short_C1` | `ctx30k_C1` | `prefill30k` | `C6_agg` | Accept |
+|---|---|---|---|---|---|---|---|---|
+| **NVFP4** `vram=40%,ram=60%` | 4,796 / 7,044 / 256 | 0.0 s | 90.5 (63.8 / 6.4 / 20.3) | 53 tok/s | 51 tok/s | 5,850 tok/s | 61 tok/s | 72.5 % |
+| **NVFP4** `vram=30%,ram=70%` | 3,587 / 8,284 / 225 | 21.3 s | 74.6 (47.9 / 6.4 / 20.3) | 39 tok/s | 37 tok/s | 5,790 tok/s | 44 tok/s | 74.0 % |
+| **NVFP4** `vram=25%,ram=55%,ssd=20%` | 2,991 / 6,653 / 2,452 | 15.9 s | 66.6 (39.9 / 6.4 / 20.3) | 31 tok/s | 28 tok/s | 5,780 tok/s | 35 tok/s | 74.5 % |
+| **NVFP4** `vram=40%,ram=60%` (return) | 4,796 / 7,026 / 274 | 28.2 s | 90.5 (63.8 / 6.4 / 20.3) | 52 tok/s | 50 tok/s | 5,760 tok/s | 61 tok/s | 72.1 % |
+| **GSQ-Q4** `vram=59%,ram=41%` | 7,057 / 4,926 / 113 | 0.0 s | 89.8 (69.4 / 6.4 / 14.1) | 97 tok/s | 93 tok/s | 4,500 tok/s | 120 tok/s | 61.6 % |
+| **GSQ-Q4** `vram=45%,ram=55%` | 5,376 / 6,424 / 296 | 11.9 s | 73.5 (53.1 / 6.4 / 14.1) | 65 tok/s | 65 tok/s | 4,450 tok/s | 87 tok/s | 68.5 % |
+| **GSQ-Q4** `vram=40%,ram=40%,ssd=20%` | 4,830 / 4,838 / 2,428 | 9.9 s | 67.8 (47.3 / 6.4 / 14.1) | 49 tok/s | 45 tok/s | 4,480 tok/s | 68 tok/s | 67.5 % |
+| **GSQ-Q4** `vram=59%,ram=41%` (return) | 7,056 / 4,930 / 110 | 12.3 s | 89.8 (69.4 / 6.4 / 14.1) | 97 tok/s | 94 tok/s | 4,470 tok/s | 120 tok/s | 62.0 % |
+
+Each `vram + ram = 100 %` row starts the workload at 0 SSD experts (`4,838 / 7,258 / 0` NVFP4;
+`7,098 / 4,998 / 0` GSQ-Q4); the small post-workload SSD counts (`110-296`) are experts evicted by
+`prefill30k`'s frame lease immediately before `C6`, which idle `settle_placement()` releases shadows
+for and pulls back into RAM (`0` shadows remaining after settle).
+
 Long-context and vision checks (NVFP4, 2026-11-24): a 255,771-token prompt prefills and decodes
 without error; one-lane decode after a 130,164-token prompt retains 97 % of its 3,964-token speed
 (36.8 vs 38.1 tok/s on the 2026-11-24 build); adding image (551 tokens) and video (1,544 tokens)
