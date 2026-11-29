@@ -700,6 +700,133 @@ int run_bf16_index_mma_route() {
                      {640, 2560, 640 + 2560 + 911, Comparison::Full, true, calls});
 }
 
+// BF16 linear_rows direct store (T <= 64, including multi-chunk T > 8 slicing and N <= 256 preload)
+// and BF16+BF16 linear_group composition (T <= 8) must match separate ops::linear bit for bit.
+int run_bf16_rows_and_group() {
+    DeviceContext context;
+    int failures = 0;
+
+    struct RowsCase {
+        std::int32_t n, k;
+        std::vector<std::int32_t> parts;
+    };
+    const RowsCase rows_cases[] = {
+        {192, 4096, {64, 64, 64}},         // N <= 256 small-N preload path
+        {320, 4096, {128, 128, 64}},       // 3-way split
+        {2048, 4096, {1536, 512}},         // 2-way split
+        {4096, 4096, {2048, 2048}},        // equal split
+    };
+    for (const RowsCase& c : rows_cases) {
+        const DeviceWeight weight(make_patterned(c.n, c.k, 701U + static_cast<std::uint32_t>(c.n)));
+        for (const std::int32_t t : {1, 4, 6, 8, 9, 17, 64}) {
+            const auto x_bits = make_activation_bits(c.k, t);
+            DeviceBuffer d_x  = to_device(x_bits);
+            DeviceBuffer d_full(static_cast<std::size_t>(c.n) * t * sizeof(std::uint16_t));
+            DeviceArena ws(static_cast<std::size_t>(c.n) * t * sizeof(std::uint16_t) + 4096);
+            Tensor x(d_x.p, DType::BF16, {c.k, t});
+            Tensor full(d_full.p, DType::BF16, {c.n, t});
+            ops::linear(x, weight.view(), full, ops::LinearPolicy::A16Only, ws, context.stream);
+
+            std::vector<DeviceBuffer> bufs;
+            std::vector<Tensor> tensors;
+            bufs.reserve(c.parts.size());
+            tensors.reserve(c.parts.size());
+            for (const std::int32_t r : c.parts) {
+                bufs.emplace_back(static_cast<std::size_t>(r) * t * sizeof(std::uint16_t));
+                tensors.emplace_back(bufs.back().p, DType::BF16, std::initializer_list<std::int32_t>{r, t});
+            }
+            std::vector<Tensor*> ptrs;
+            for (Tensor& tensor : tensors) ptrs.push_back(&tensor);
+            ops::linear_rows(x, weight.view(), ptrs, ops::LinearPolicy::A16Only, ws, context.stream);
+            cuda_synchronize(context.stream);
+
+            const auto expected = from_device<std::uint16_t>(d_full.p, static_cast<std::size_t>(c.n) * t);
+            std::int32_t begin  = 0;
+            std::int64_t diff   = 0;
+            for (std::size_t p = 0; p < c.parts.size(); ++p) {
+                const std::int32_t r = c.parts[p];
+                const auto actual    = from_device<std::uint16_t>(bufs[p].p, static_cast<std::size_t>(r) * t);
+                for (std::int32_t tok = 0; tok < t; ++tok)
+                    for (std::int32_t row = 0; row < r; ++row)
+                        diff += actual[static_cast<std::size_t>(tok) * r + row] !=
+                                expected[static_cast<std::size_t>(tok) * c.n + begin + row];
+                begin += r;
+            }
+            if (diff != 0) {
+                std::cerr << "FAIL BF16 linear_rows [" << c.n << "," << c.k << "] T=" << t << ": " << diff
+                          << " differing values\n";
+                ++failures;
+            }
+        }
+    }
+
+    struct GroupCase {
+        std::int32_t first_n, second_n, k;
+        std::vector<std::int32_t> first_parts;
+        std::vector<std::int32_t> second_parts;
+    };
+    const GroupCase group_cases[] = {
+        {24576, 320, 4096, {24576}, {128, 128, 64}},
+        {2048, 288, 4096, {1536, 512}, {128, 128, 32}},
+        {4096, 16384, 1536, {4096}, {16384}},
+    };
+    for (const GroupCase& c : group_cases) {
+        const DeviceWeight w1(make_patterned(c.first_n, c.k, 809U + static_cast<std::uint32_t>(c.first_n)));
+        const DeviceWeight w2(make_patterned(c.second_n, c.k, 821U + static_cast<std::uint32_t>(c.second_n)));
+        for (const std::int32_t t : {1, 2, 4, 6, 8, 9}) {
+            const auto x_bits = make_activation_bits(c.k, t);
+            DeviceBuffer d_x  = to_device(x_bits);
+            DeviceBuffer d_f1(static_cast<std::size_t>(c.first_n) * t * sizeof(std::uint16_t));
+            DeviceBuffer d_f2(static_cast<std::size_t>(c.second_n) * t * sizeof(std::uint16_t));
+            DeviceArena ws(static_cast<std::size_t>(c.first_n + c.second_n) * t * sizeof(std::uint16_t) + 4096);
+            Tensor x(d_x.p, DType::BF16, {c.k, t});
+            Tensor f1(d_f1.p, DType::BF16, {c.first_n, t});
+            Tensor f2(d_f2.p, DType::BF16, {c.second_n, t});
+            ops::linear(x, w1.view(), f1, ops::LinearPolicy::A16Only, ws, context.stream);
+            ops::linear(x, w2.view(), f2, ops::LinearPolicy::A16Only, ws, context.stream);
+
+            std::vector<DeviceBuffer> bufs;
+            std::vector<Tensor> tensors;
+            bufs.reserve(c.first_parts.size() + c.second_parts.size());
+            tensors.reserve(bufs.capacity());
+            for (const auto* list : {&c.first_parts, &c.second_parts})
+                for (const std::int32_t r : *list) {
+                    bufs.emplace_back(static_cast<std::size_t>(r) * t * sizeof(std::uint16_t));
+                    tensors.emplace_back(bufs.back().p, DType::BF16, std::initializer_list<std::int32_t>{r, t});
+                }
+            std::vector<Tensor*> p1, p2;
+            for (std::size_t i = 0; i < tensors.size(); ++i)
+                (i < c.first_parts.size() ? p1 : p2).push_back(&tensors[i]);
+            ops::linear_group(x, w1.view(), p1, ops::LinearRoutes::Exact, w2.view(), p2, ops::LinearRoutes::Exact,
+                              ops::LinearPolicy::A16Only, ws, context.stream);
+            cuda_synchronize(context.stream);
+
+            const auto e1 = from_device<std::uint16_t>(d_f1.p, static_cast<std::size_t>(c.first_n) * t);
+            const auto e2 = from_device<std::uint16_t>(d_f2.p, static_cast<std::size_t>(c.second_n) * t);
+            std::int64_t diff = 0;
+            std::size_t idx   = 0;
+            for (const auto& [list, exp, n] :
+                 {std::tuple{&c.first_parts, &e1, c.first_n}, std::tuple{&c.second_parts, &e2, c.second_n}}) {
+                std::int32_t begin = 0;
+                for (const std::int32_t r : *list) {
+                    const auto actual = from_device<std::uint16_t>(bufs[idx++].p, static_cast<std::size_t>(r) * t);
+                    for (std::int32_t tok = 0; tok < t; ++tok)
+                        for (std::int32_t row = 0; row < r; ++row)
+                            diff += actual[static_cast<std::size_t>(tok) * r + row] !=
+                                    (*exp)[static_cast<std::size_t>(tok) * n + begin + row];
+                    begin += r;
+                }
+            }
+            if (diff != 0) {
+                std::cerr << "FAIL BF16 linear_group [" << c.first_n << "+" << c.second_n << "," << c.k << "] T=" << t
+                          << ": " << diff << " differing values\n";
+                ++failures;
+            }
+        }
+    }
+    return failures;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -718,7 +845,10 @@ int main(int argc, char** argv) {
             throw std::invalid_argument("usage: infernix_linear_bf16_a16_test [--shape N K]");
         }
         const int failures =
-            (n == 0 ? run_bf16_linear() + run_bf16_invariant_route() + run_bf16_index_mma_route() : 0) + run_new_bf16(n, k);
+            (n == 0 ? run_bf16_linear() + run_bf16_invariant_route() + run_bf16_index_mma_route() +
+                          run_bf16_rows_and_group()
+                    : 0) +
+            run_new_bf16(n, k);
         std::cout << (failures == 0 ? "OK" : "FAIL") << " BF16_A16 Linear\n";
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {

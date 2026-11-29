@@ -220,9 +220,14 @@ void linear_rows(const Tensor& x, const Weight& w, std::span<Tensor* const> part
         return;
     }
     detail::LinearBf16RowParts targets{};
-    if (collect_row_parts(x, w, parts, policy, targets) && w.qtype == QType::FP8_E4M3FN_ROW_BF16 &&
-        detail::fp8_dispatch_rows(x, w, targets, policy, routes, &workspace, stream)) {
-        return;
+    if (collect_row_parts(x, w, parts, policy, targets)) {
+        if (w.qtype == QType::FP8_E4M3FN_ROW_BF16 &&
+            detail::fp8_dispatch_rows(x, w, targets, policy, routes, &workspace, stream)) {
+            return;
+        }
+        if (w.qtype == QType::BF16 && detail::bf16_dispatch_rows(x, w, targets, policy, routes, stream)) {
+            return;
+        }
     }
     const std::int32_t T = x.ne[1];
     auto scope = workspace.scope();
@@ -239,11 +244,10 @@ void linear_group(const Tensor& x, const Weight& first, std::span<Tensor* const>
         throw std::invalid_argument("linear: unsupported route set");
     }
     detail::LinearBf16RowParts first_targets{}, second_targets{};
-    // The composed problems register no route flag at the widths they compose, so either call's
-    // flags select the same routes the composition runs.
     if (collect_row_parts(x, first, first_parts, policy, first_targets) &&
         collect_row_parts(x, second, second_parts, policy, second_targets) &&
-        detail::linear_group_composed(x, first, first_targets, second, second_targets, policy, stream)) {
+        detail::linear_group_composed(x, first, first_targets, first_routes, second, second_targets, second_routes,
+                                      policy, stream)) {
         return;
     }
     linear_rows(x, first, first_parts, policy, workspace, stream, first_routes);

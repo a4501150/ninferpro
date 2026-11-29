@@ -51,4 +51,12 @@ void bf16_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearPol
                    LinearRoutes routes, cudaStream_t stream) {
     select_bf16_launch(weight.n, weight.k, x.ne[1], policy, routes)(x, weight, out, stream);
 }
+
+bool bf16_dispatch_rows(const Tensor& x, const Weight& weight, const LinearBf16RowParts& parts,
+                        LinearPolicy policy, LinearRoutes routes, cudaStream_t stream) {
+    if (select_bf16_launch(weight.n, weight.k, x.ne[1], policy, routes) != select_bf16_general_launch(x.ne[1])) {
+        return false;
+    }
+    return bf16_general_small_rows(x, weight, parts, stream);
+}
 } // namespace infernix::ops::detail

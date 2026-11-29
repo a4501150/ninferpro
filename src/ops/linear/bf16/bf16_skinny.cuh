@@ -10,6 +10,7 @@
 #include "core/weight.h"
 #include "ops/linear/bf16/bf16_launch.h"
 #include "ops/linear/common/output.cuh"
+#include "ops/linear/common/row_parts.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -17,6 +18,10 @@
 #include <cstdint>
 
 namespace infernix::ops::detail {
+
+__device__ __forceinline__ float2 skinny_bf16x2_to_float2(std::uint32_t bits) {
+    return make_float2(__uint_as_float(bits << 16), __uint_as_float(bits & 0xFFFF0000U));
+}
 
 // Every token column's FMAs over one 16-byte chunk of a warp's rows, in the order the skinny
 // kernel's bits are defined by: per token, per row, the chunk's 8 products in k order.
@@ -27,16 +32,16 @@ __device__ __forceinline__ void skinny_accumulate(const __nv_bfloat16* __restric
 #pragma unroll
     for (int t = 0; t < Tokens; ++t) {
         const uint4 xp = __ldg(reinterpret_cast<const uint4*>(x + static_cast<std::int64_t>(t) * K) + chunk);
-        const __nv_bfloat162* xv = reinterpret_cast<const __nv_bfloat162*>(&xp);
+        const std::uint32_t* xu = reinterpret_cast<const std::uint32_t*>(&xp);
 #pragma unroll
-        for (int r = 0; r < RowsPerWarp; ++r) {
-            const __nv_bfloat162* wv = reinterpret_cast<const __nv_bfloat162*>(&w[r]);
+        for (int i = 0; i < 4; ++i) {
+            const float2 b = skinny_bf16x2_to_float2(xu[i]);
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const float2 a = __bfloat1622float2(wv[i]);
-                const float2 b = __bfloat1622float2(xv[i]);
-                sums[r][t]     = fmaf(a.x, b.x, sums[r][t]);
-                sums[r][t]     = fmaf(a.y, b.y, sums[r][t]);
+            for (int r = 0; r < RowsPerWarp; ++r) {
+                const std::uint32_t* wu = reinterpret_cast<const std::uint32_t*>(&w[r]);
+                const float2 a          = skinny_bf16x2_to_float2(wu[i]);
+                sums[r][t]              = fmaf(a.x, b.x, sums[r][t]);
+                sums[r][t]              = fmaf(a.y, b.y, sums[r][t]);
             }
         }
     }
@@ -111,6 +116,13 @@ __global__ void __launch_bounds__(Warps * 32)
                                                               static_cast<int>(blockIdx.x));
 }
 
+template <int Tokens, int Warps, int RowsPerWarp, int Preload>
+__global__ void __launch_bounds__(Warps * 32)
+    bf16_skinny_gemv_rows_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ weight,
+                                 LinearBf16RowParts parts, std::int32_t N, std::int32_t K) {
+    bf16_skinny_gemv_cta<Tokens, Warps, RowsPerWarp, Preload>(x, weight, parts, N, K, static_cast<int>(blockIdx.x));
+}
+
 // The skinny GEMV as a block (ops/common/blocks.cuh). Its own kernel is an ordinary launch, so the
 // block waits for the launch's dependencies.
 template <int Tokens, int Warps, int RowsPerWarp, int Preload, class Output>
@@ -135,6 +147,17 @@ void launch_bf16_skinny_gemv(const Tensor& x, const Weight& weight, Tensor& out,
     bf16_skinny_gemv_kernel<Tokens, Warps, RowsPerWarp, Preload><<<grid, Warps * 32, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(x.data), static_cast<const __nv_bfloat16*>(weight.qdata),
         static_cast<__nv_bfloat16*>(out.data), weight.n, weight.k);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+template <int Tokens, int Warps, int RowsPerWarp, int Preload>
+void launch_bf16_skinny_gemv_rows(const Tensor& x, const Weight& weight, const LinearBf16RowParts& parts,
+                                  cudaStream_t stream) {
+    constexpr std::int32_t rows_per_block = Warps * RowsPerWarp;
+    const dim3 grid(static_cast<unsigned>((weight.n + rows_per_block - 1) / rows_per_block));
+    bf16_skinny_gemv_rows_kernel<Tokens, Warps, RowsPerWarp, Preload><<<grid, Warps * 32, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(x.data), static_cast<const __nv_bfloat16*>(weight.qdata), parts, weight.n,
+        weight.k);
     CUDA_CHECK(cudaGetLastError());
 }
 

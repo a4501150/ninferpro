@@ -222,9 +222,9 @@ void linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
  *
  * @details Rows [b_i, b_i + r_i) of the `[N,T]` result go to `parts[i]`, a contiguous, 16-byte-aligned
  * BF16 `[r_i,T]` tensor, with the bits linear() followed by split_rows() produces. Where the selected
- * route can store the ranges itself (Qwen3.8-Flash-Next's row-FP8 projections on the fp8-a8-pair route,
- * at most four parts, each a multiple of eight rows), no complete output is materialized; otherwise
- * the call projects into `workspace` and splits.
+ * route can store the ranges itself (row-FP8 on the fp8-a8-pair route and BF16 on the decode skinny
+ * route, at most four parts, each a multiple of eight rows), no complete output is materialized;
+ * otherwise the call projects into `workspace` and splits.
  */
 void linear_rows(const Tensor& x, const Weight& w, std::span<Tensor* const> parts, LinearPolicy policy,
                  WorkspaceArena& workspace, cudaStream_t stream, LinearRoutes routes = LinearRoutes::Exact);
@@ -233,9 +233,9 @@ void linear_rows(const Tensor& x, const Weight& w, std::span<Tensor* const> part
  * @brief Two independent projections of one input: linear_rows(x, first, first_parts) and
  * linear_rows(x, second, second_parts), each with its own route flags.
  *
- * @details Each output has the bits of its own call. Registered pairs at registered widths run in one
- * launch (Qwen3.8-Flash-Next's GDN q/k/v/z with a/b, and attention q/gate/k/v with the QSA index
- * projection, at T <= 8 under A16Only); every other call runs the two in order.
+ * @details Each output has the bits of its own call. Registered row-FP8+BF16 pairs and any pair of
+ * BF16 projections selecting the decode skinny route run in one composed launch at T <= 8 under
+ * A16Only; every other call runs the two in order.
  */
 void linear_group(const Tensor& x, const Weight& first, std::span<Tensor* const> first_parts,
                   LinearRoutes first_routes, const Weight& second, std::span<Tensor* const> second_parts,

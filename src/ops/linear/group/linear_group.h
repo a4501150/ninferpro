@@ -13,7 +13,7 @@ namespace infernix::ops::detail {
 // each with the bits of its own A16 route, writing their row ranges to their parts. False (nothing
 // launched) where the pair, the width or the policy has no composition.
 bool linear_group_composed(const Tensor& x, const Weight& first, const LinearBf16RowParts& first_parts,
-                           const Weight& second, const LinearBf16RowParts& second_parts, LinearPolicy policy,
-                           cudaStream_t stream);
+                           LinearRoutes first_routes, const Weight& second, const LinearBf16RowParts& second_parts,
+                           LinearRoutes second_routes, LinearPolicy policy, cudaStream_t stream);
 
 } // namespace infernix::ops::detail

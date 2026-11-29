@@ -69,21 +69,24 @@ Both configurations stay under the 95 % VRAM cap (92,993 MiB). KV is allocated f
 the full context at startup (6.36 GiB INT8 at 4 × 262,144 with the prefix cache on; 1.59 GiB at
 one lane).
 
-Measured on the 2026-11-27 build (LRFU-Blend shared offload cache policy with adaptive decode
-admissions, conditional CPU-plan `x` copy, online DFlash2 `RoundCostModel`, 3-term
-`expert-a4-residual` and `ggml-bf16-prefill` wide prefill, 16-warp `64h × 16t` sparse MLA
-prefill, double-buffered `mhc`, 4-column weight-reusing narrow A16 rows, `MmaR128T128` Q8 dense
-prefill, and 14-worker / 16-job miss splits; `infernix_glm5_next_engine_bench` 512 tokens, median
-and range of four sets after warm-up; `infernix_bench` INT8 KV chunk 4,096; `infernix-perplexity`
-quick corpus, context 8192, stride 4096, INT8 KV, 252,823 positions):
+Measured on the 2026-11-28 build for NVFP4 decode and T1 (and 2026-11-27 for GSQ-Q4, prefill and
+perplexity: LRFU-Blend shared offload cache policy with adaptive decode admissions, fused
+route/dispatch/plan with inline `encode_x_acts` and fast-skip `fetch_plan`, online DFlash2
+`RoundCostModel`, 3-term `expert-a4-residual` and `ggml-bf16-prefill` wide prefill, 16-warp
+`64h × 16t` sparse MLA prefill, double-buffered `mhc`, direct `linear_rows` and composed
+`linear_group` BF16 skinny GEMVs with 2-inst unpack, hoisted/double-buffered 4-column narrow W4A16
+rows, L2 warming scaled to device L2 size, `MmaR128T128` Q8 dense prefill, and 14-worker / 16-job
+miss splits; `infernix_glm5_next_engine_bench` 512 tokens, median and range of four sets after
+warm-up; `infernix_bench` INT8 KV chunk 4,096; `infernix-perplexity` quick corpus, context 8192,
+stride 4096, INT8 KV, 252,823 positions):
 
 | Measurement | NVFP4, `vram=40%,ram=60%` (4,838 / 7,258 / 0) | GSQ-Q4, `vram=59%,ram=41%` (7,098 / 4,998 / 0) |
 |---|---|---|
-| Decode, 1 request, plain | 42.3 (41.5-43.4) tok/s | 69.1 (65.6-69.3) tok/s |
-| Decode, 1 request, DFlash2 `auto` (greedy) | 55.0 (52.0-57.3) tok/s | 97.7 (84.3-100.7) tok/s |
-| Decode, 1 request, DFlash2 `auto` (T = 1.0) | 54.1 (47.2-56.2) tok/s | 96.4 (87.4-97.0) tok/s |
-| Decode, 4 requests, plain (aggregate) | 75.8 (74.1-76.2) tok/s | 147.8 (144.3-150.5) tok/s |
-| T1 `round_bench` at equal `vram=40%` (`1x1` / `4x1` / `1x4`) | 35.9 / 120.0 / 100.5 tok/s | 44.8 / 142.7 / 103.8 tok/s |
+| Decode, 1 request, plain | 44.0 (43.0-44.7) tok/s | 69.1 (65.6-69.3) tok/s |
+| Decode, 1 request, DFlash2 `auto` (greedy) | 56.8 (54.1-61.4) tok/s | 97.7 (84.3-100.7) tok/s |
+| Decode, 1 request, DFlash2 `auto` (T = 1.0) | 57.9 (51.8-58.5) tok/s | 96.4 (87.4-97.0) tok/s |
+| Decode, 4 requests, plain (aggregate) | 76.8 (75.5-78.6) tok/s | 147.8 (144.3-150.5) tok/s |
+| T1 `round_bench` at equal `vram=40%` (`1x1` / `4x1` / `1x4`) | 41.9 / 130.8 / 103.1 tok/s | 44.8 / 142.7 / 103.8 tok/s |
 | Prefill (`infernix_bench` `pp4096` / `pp16384` / `pp32768`) | 2.37k / 5.75k / 5.68k tok/s (exact: 2.38k / 3.47k / 3.40k) | 4.48k / 4.46k / 4.32k tok/s (exact: 1.56k-1.59k) |
 | Live serving prefill, 17.6K prompt beside 3 decodes | 5.68k tok/s | 4.40k tok/s |
 | Live serving peak VRAM (3 × 1K decodes + 17.6K prompt + repeat, `--vision`) | 92,666 MiB (headroom 327 MiB) | 91,986 MiB (headroom 1,007 MiB) |
@@ -449,13 +452,14 @@ Every routed expert, on every route and processor, computes the same bits (MoE �
    fixed-order and identical everywhere.
 2. **Dot products.** On the exact route, BF16 activations are encoded into 24-bit fixed-point
    limbs per column and accumulated in exact int64 row sums: narrow calls (`T <= 128`) run the
-   dp4a row kernels (`gate_up_rows_kernel_a16`, `down_rows_kernel_a16`, streaming weight chunks
-   reused across up to 4 columns with direct `__ldg` activations and pre-wait `w0` down-weight
-   preloading at the 4096 × 2048 geometry), wider exact calls run the limb-tile tensor-core
-   kernels (`grouped_kernel_a16`), and the CPU lane runs the bit-exact W4A16 AVX-512 path
-   (`src/ops/offloaded_sparse_moe/cpu/w4a16_expert.cpp`). On the default INT8-KV route, wide NVFP4
-   calls run the qualified `expert-a4-residual` 3-term residual FP4 Tensor Core tiles (§14; GGUF
-   K-quant banks run `ggml_dp4a` / `ggml_tile` or `ggml-bf16-prefill` BF16 tiles, §3.3).
+   dp4a row kernels (`gate_up_rows_kernel_a16`, `down_rows_kernel_a16`, streaming double-buffered
+   weight chunks decoded once and reused across up to 4 columns with direct `__ldg` activations and
+   pre-wait `w0` down-weight preloading at the 4096 × 2048 geometry), wider exact calls run the
+   limb-tile tensor-core kernels (`grouped_kernel_a16`), and the CPU lane runs the bit-exact W4A16
+   AVX-512 path (`src/ops/offloaded_sparse_moe/cpu/w4a16_expert.cpp`). On the default INT8-KV
+   route, wide NVFP4 calls run the qualified `expert-a4-residual` 3-term residual FP4 Tensor Core
+   tiles (§14; GGUF K-quant banks run `ggml_dp4a` / `ggml_tile` or `ggml-bf16-prefill` BF16 tiles,
+   §3.3).
 3. **Clamp and SwiGLU.** gate and up outputs are clamped as exact operations on BF16 values,
    SwiGLU runs in FP32 and h rounds to BF16. The combine is `y = bf16(Σ_i w_i · y_i + y_shared)` in
    FP32, in ascending expert id, so placement cannot change it.
@@ -499,15 +503,17 @@ and layer walks promote nothing (MoE §7.3).
 ### 6.3 Miss service
 
 CPU-served misses default to 14 workers (`cpu_expert_workers`), up to 16 jobs per layer call
-(`cpu_expert_jobs`), and per-format PCIe link shares: `cpu_link_share256` = 120/256 (~46.9 % on
-PCIe, ~53.1 % on CPU) for NVFP4 banks, and `cpu_ggml_link_share256` = 104/256 (~40.6 % on PCIe,
-~59.4 % on CPU) for GGUF K-quant banks (tuned 2026-11-27 alongside AVX-512 VNNI block-half
-unrolling in `cpu/ggml_expert.cpp`, a 32-CTA × 32 KiB staging window in `moe_layer.cu`, and
-conditional CPU-plan `x` column publishing, MoE §5.4-§5.6). The CPU computes any column count
-without changing a bit, since every W4A16 and exact ggml route is bit-exact. While the host
-computes a call's misses the device runs the shared expert and warms the next layer's attention
-mix and first input projections into L2 (40 MiB at one column, 16 MiB wider: FN §8.6's budgets;
-one-row round median fell 21.6 → 20.3 ms on the 2026-11-24 Q8-dense check, bits unchanged).
+(`cpu_expert_jobs`), and per-format PCIe link shares: for NVFP4 banks, `cpu_link_share256` =
+128/256 (50 % on PCIe / 50 % on CPU, exact `M / 2` at `T = 1..3` without truncating small miss
+counts) stepping to `cpu_wide_link_share256` = 120/256 (~46.9 % on PCIe / ~53.1 % on CPU) from
+`T >= 4` (`cpu_wide_link_share_from = 4`); for GGUF K-quant banks, `cpu_ggml_link_share256` =
+104/256 (~40.6 % on PCIe, ~59.4 % on CPU) at all widths (tuned alongside AVX-512 VNNI block-half
+unrolling in `cpu/ggml_expert.cpp`, a 32-CTA × 32 KiB staging window in `moe_layer.cu`, and fused
+route/dispatch/plan with inline `encode_x_acts` and fast-skip `fetch_plan`, MoE §5.4-§5.6). The CPU
+computes any column count without changing a bit, since every W4A16 and exact ggml route is
+bit-exact. While the host computes a call's misses the device runs the shared expert and warms the
+next layer's attention mix and projection chain into L2 (budget scaled to `7/8` of device L2 at one
+column and `3/4` wider — 112 / 96 MiB on Blackwell's 128 MiB L2; fallback 40 / 16 MiB).
 
 ### 6.4 Staging slots
 
@@ -527,7 +533,7 @@ one-row rounds are ≥ 98 % GPU-busy; the DFlash2 drafter's own kernels take ≤
 80-84 % of a verify round is target expert service. At plain one-row decode (`vram=42%`, 21.3 ms
 round), time split into BF16 dense GEMVs 8.1 ms (at DRAM roofline), hit experts 4.3 ms, miss
 staging 4.2 ms, CPU wait 2.7 ms, and 0.5 ms GPU idle. Current plain one-row decode rounds average
-≈ 23.6 ms on NVFP4 (`vram=40%`, 42.3 tok/s) and ≈ 14.5 ms on GSQ-Q4 (`vram=59%`, 69.1 tok/s).
+≈ 22.7 ms on NVFP4 (`vram=40%`, 44.0 tok/s) and ≈ 14.5 ms on GSQ-Q4 (`vram=59%`, 69.1 tok/s).
 
 ### 6.6 RAM tier, warm start and multi-pool landing
 

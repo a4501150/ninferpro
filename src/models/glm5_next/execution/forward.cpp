@@ -35,6 +35,20 @@ void project_rows(const Tensor& x, const LinearParameters& p, std::span<Tensor* 
     ops::linear_rows(x, p.weight, parts, p.policy, work, s);
 }
 
+// Two independent projections of one input; runs in one composed kernel when both select a
+// composable decode route.
+void project_group(const Tensor& x, const LinearParameters& first, std::span<Tensor* const> first_parts,
+                   const LinearParameters& second, std::span<Tensor* const> second_parts, WorkspaceArena& work,
+                   cudaStream_t s) {
+    if (first.policy == second.policy) {
+        ops::linear_group(x, first.weight, first_parts, ops::LinearRoutes::Exact, second.weight, second_parts,
+                          ops::LinearRoutes::Exact, first.policy, work, s);
+        return;
+    }
+    project_rows(x, first, first_parts, work, s);
+    project_rows(x, second, second_parts, work, s);
+}
+
 ops::offloaded_moe::Geometry expert_geometry(const TextConfig& c) {
     return {.hidden = dim(c.hidden_size), .intermediate = dim(c.moe.intermediate), .swiglu_limit = c.swiglu_limit};
 }
@@ -328,14 +342,14 @@ Tensor Forward::kda(const KdaParameters& p, const Tensor& x, std::uint32_t index
         return record != nullptr ? (record->*field).slice(1, 0, T)
                                  : work_.alloc(DType::BF16, {rows, T});
     };
-    Tensor qkv = take(&KdaVerifyRecord::qkv, C);
-    project(x, p.qkv, qkv, work_, s);
+    Tensor qkv         = take(&KdaVerifyRecord::qkv, C);
     Tensor forget_down = work_.alloc(DType::BF16, {D, T});
     Tensor gate_down   = work_.alloc(DType::BF16, {D, T});
     Tensor beta        = take(&KdaVerifyRecord::beta, NH);
     {
-        Tensor* parts[] = {&forget_down, &gate_down, &beta};
-        project_rows(x, p.control, parts, work_, s);
+        Tensor* qkv_parts[]     = {&qkv};
+        Tensor* control_parts[] = {&forget_down, &gate_down, &beta};
+        project_group(x, p.qkv, qkv_parts, p.control, control_parts, work_, s);
     }
     Tensor forget = take(&KdaVerifyRecord::forget, W);
     Tensor gate   = work_.alloc(DType::BF16, {W, T});
@@ -440,34 +454,43 @@ Tensor Forward::mla(const MlaParameters& p, const Tensor& x, std::uint32_t index
                                      .batch        = batch.batch,
                                      .width        = batch.width};
 
-    Tensor query_rank = work_.alloc(DType::BF16, {QR, T});
-    Tensor latent     = work_.alloc(DType::BF16, {KR, T});
+    Tensor query_rank  = work_.alloc(DType::BF16, {QR, T});
+    Tensor latent      = work_.alloc(DType::BF16, {KR, T});
+    Tensor raw_key     = work_.alloc(DType::BF16, {ID, T});
+    Tensor key_gate    = work_.alloc(DType::BF16, {ID, T});
+    Tensor head_weight = work_.alloc(DType::BF16, {IH, T});
     {
-        auto scope        = work_.scope();
-        Tensor query_raw  = work_.alloc(DType::BF16, {QR, T});
-        Tensor latent_raw = work_.alloc(DType::BF16, {KR, T});
-        Tensor* parts[]   = {&query_raw, &latent_raw};
-        project_rows(x, p.query_latent, parts, work_, s);
+        auto scope         = work_.scope();
+        Tensor query_raw   = work_.alloc(DType::BF16, {QR, T});
+        Tensor latent_raw  = work_.alloc(DType::BF16, {KR, T});
+        Tensor* ql_parts[] = {&query_raw, &latent_raw};
+        Tensor* ix_parts[] = {&raw_key, &key_gate, &head_weight};
+        project_group(x, p.query_latent, ql_parts, p.index_inputs, ix_parts, work_, s);
         ops::rmsnorm(query_raw, p.query_norm, config_.rms_norm_eps, /*unit_offset=*/false, query_rank, s);
         ops::rmsnorm(latent_raw, p.latent_norm, config_.rms_norm_eps, /*unit_offset=*/false, latent, s);
     }
     ops::mla_latent_append(latent.view({KR, batch.width, batch.batch}), sparse, cache.latent, s);
 
     // The indexer: its keys and gates join the cache (completing pools), then every column selects
-    // its pools from the queries of the shared query rank.
+    // its pools from the queries of the shared query rank. At decode widths (T <= 8) q rides in the
+    // same composed launch as index_query since both project query_rank.
     Tensor pools  = work_.alloc(DType::I32, {index_geometry.top_pools, T});
     Tensor counts = work_.alloc(DType::I32, {T});
+    Tensor q;
+    const bool group_query_up = T <= 8;
+    if (group_query_up) { q = work_.alloc(DType::BF16, {DN * NH, T}); }
     {
-        auto scope         = work_.scope();
-        Tensor raw_key     = work_.alloc(DType::BF16, {ID, T});
-        Tensor key_gate    = work_.alloc(DType::BF16, {ID, T});
-        Tensor head_weight = work_.alloc(DType::BF16, {IH, T});
-        Tensor* parts[]    = {&raw_key, &key_gate, &head_weight};
-        project_rows(x, p.index_inputs, parts, work_, s);
+        auto scope = work_.scope();
         ops::dsa_indexer_update(raw_key, key_gate, p.index_key_norm, p.index_key_bias, p.index_position, cache.index,
                                 sparse, index_geometry, s);
         Tensor index_query = work_.alloc(DType::BF16, {ID * IH, T});
-        project(query_rank, p.index_query, index_query, work_, s);
+        if (group_query_up) {
+            Tensor* iq_parts[] = {&index_query};
+            Tensor* qu_parts[] = {&q};
+            project_group(query_rank, p.index_query, iq_parts, p.query_up, qu_parts, work_, s);
+        } else {
+            project(query_rank, p.index_query, index_query, work_, s);
+        }
         // The reference's 1 / sqrt(heads) on the head weights scales every score alike, so the
         // selection omits it.
         const std::size_t bytes = ops::dsa_indexer_select_workspace_bytes(index_geometry, T, max_context_);
@@ -479,9 +502,11 @@ Tensor Forward::mla(const MlaParameters& p, const Tensor& x, std::uint32_t index
 
     Tensor attended = work_.alloc(DType::BF16, {DN, NH, T});
     {
-        auto scope  = work_.scope();
-        Tensor q    = work_.alloc(DType::BF16, {DN * NH, T});
-        project(query_rank, p.query_up, q, work_, s);
+        auto scope = work_.scope();
+        if (!group_query_up) {
+            q = work_.alloc(DType::BF16, {DN * NH, T});
+            project(query_rank, p.query_up, q, work_, s);
+        }
         Tensor qa = work_.alloc(DType::BF16, {KR, NH, T});
         ops::mla_absorbed_q_projection(q.view({DN, NH, T}), p.key_up, qa, s);
         const ops::MlaSelectedPools selected{.pools = &pools, .counts = &counts, .pool = index_geometry.pool};
@@ -602,21 +627,25 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t moe_l
         }
     }
     // While the host computes this call's misses, the CPU wait warms the next layer's weights into
-    // L2 in the order it reads them: its attention mix, then its mixer's input projections. A
-    // one-column call warms up to 40 MiB, a wider call 16 MiB of the first projection
-    // (Qwen3.8-Flash-Next's measured budgets, its design §8.6).
+    // L2 in the order it reads them: its attention mix, then its mixer's input projections. Budget
+    // scales with the device L2 size (7/8 at T = 1 where the CPU wait hides the fill; 3/4 wider
+    // where wider activations and staged experts share L2).
     const std::uint32_t layer = moe_layer + config_.dense_layers;
     if (source.cpu.max_jobs > 0 && layer + 1 < config_.num_hidden_layers) {
-        const auto& next = parameters_.layers[layer + 1];
-        const bool whole_chain = T == 1;
-        std::size_t left       = whole_chain ? 40ULL << 20 : 16ULL << 20;
-        int spans              = 0;
-        const auto add         = [&](const void* data, std::size_t bytes) {
+        const auto& next          = parameters_.layers[layer + 1];
+        const std::size_t l2_size = device_.props.l2CacheSize > 0
+                                        ? static_cast<std::size_t>(device_.props.l2CacheSize)
+                                        : 0;
+        std::size_t left = l2_size > 0
+                               ? (T == 1 ? (l2_size * 7) / 8 : (l2_size * 3) / 4)
+                               : (T == 1 ? 40ULL << 20 : 16ULL << 20);
+        int spans        = 0;
+        const auto add   = [&](const void* data, std::size_t bytes) {
             if (spans == ops::MoeL2Warm::kSpans || left < 16 || data == nullptr ||
                 reinterpret_cast<std::uintptr_t>(data) % 16 != 0 || bytes < 16) {
                 return;
             }
-            const std::size_t take       = std::min(bytes, left);
+            const std::size_t take      = std::min(bytes, left);
             source.l2_warm.ptr[spans]   = data;
             source.l2_warm.bytes[spans] = take;
             left -= take;
@@ -625,18 +654,20 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t moe_l
         const auto add_linear = [&](const LinearParameters& linear) {
             add(linear.weight.payload, linear.weight.payload_bytes);
         };
-        if (whole_chain) { add(next.attn_hc.fn.data, next.attn_hc.fn.bytes()); }
+        add(next.attn_hc.fn.data, next.attn_hc.fn.bytes());
         if (config_.layer_types[layer + 1] == MixerKind::Kda) {
             const auto& kda = std::get<KdaParameters>(next.mixer);
             add_linear(kda.qkv);
-            if (whole_chain) { add_linear(kda.control); }
+            add_linear(kda.control);
         } else {
             const auto& mla = std::get<MlaParameters>(next.mixer);
             add_linear(mla.query_latent);
-            if (whole_chain) {
-                add_linear(mla.index_inputs);
-                add_linear(mla.query_up);
-            }
+            add_linear(mla.index_inputs);
+            add_linear(mla.index_query);
+            add_linear(mla.query_up);
+            add(mla.key_up.data, mla.key_up.bytes());
+            add(mla.value_up.data, mla.value_up.bytes());
+            add_linear(mla.output);
         }
     }
 

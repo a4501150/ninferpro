@@ -350,11 +350,15 @@ struct ProgramOptions {
     bool expert_a4_residual = false;
     // CPU-served misses of decode and verification calls: host expert-engine workers (0 disables),
     // the most of a layer call's misses they take, and the link's share of a call's host-memory
-    // misses in 256ths (NVFP4 vs GGUF K-quant banks; the rest go to the CPU).
-    std::uint32_t cpu_expert_workers    = 14;
-    std::uint32_t cpu_expert_jobs       = 16;
-    std::int32_t cpu_link_share256      = 120;
-    std::int32_t cpu_ggml_link_share256 = 104;
+    // misses in 256ths (NVFP4 narrow / wide from 4 columns vs GGUF K-quant banks; the rest go to
+    // the CPU). NVFP4 narrow calls (T = 1..3) take 128/256 (M / 2, avoiding floor starvation at
+    // M = 2, 4 misses while landing hot misses into VRAM); wider calls (T >= 4) keep 120/256.
+    std::uint32_t cpu_expert_workers         = 14;
+    std::uint32_t cpu_expert_jobs            = 16;
+    std::int32_t cpu_link_share256           = 128;
+    std::int32_t cpu_wide_link_share256      = 120;
+    std::int32_t cpu_wide_link_share_from    = 4;
+    std::int32_t cpu_ggml_link_share256      = 104;
     // Main KV capacity in tokens, shared by every lane.
     std::uint32_t kv_capacity_tokens = 0;
     // The MLA latent's storage: BF16 (1024 B a token and layer) or Int8Group64 (528 B; the

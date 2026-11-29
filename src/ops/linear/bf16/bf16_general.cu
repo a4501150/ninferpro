@@ -25,6 +25,16 @@ void bf16_skinny_gemv(const Tensor& x, const Weight& weight, Tensor& out, cudaSt
     }
 }
 
+template <int Tokens>
+void bf16_skinny_gemv_rows(const Tensor& x, const Weight& weight, const LinearBf16RowParts& parts,
+                           cudaStream_t stream) {
+    if (weight.n <= kSkinnySmallNRows && weight.k <= 8 * 32 * kSkinnySmallNPreload) {
+        launch_bf16_skinny_gemv_rows<Tokens, 2, 1, kSkinnySmallNPreload>(x, weight, parts, stream);
+    } else {
+        launch_bf16_skinny_gemv_rows<Tokens, kBf16SkinnyWarps, kBf16SkinnyRowsPerWarp, 0>(x, weight, parts, stream);
+    }
+}
+
 void bf16_skinny_dispatch(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
     switch (x.ne[1]) {
     case 1: return bf16_skinny_gemv<1>(x, weight, out, stream);
@@ -35,6 +45,20 @@ void bf16_skinny_dispatch(const Tensor& x, const Weight& weight, Tensor& out, cu
     case 6: return bf16_skinny_gemv<6>(x, weight, out, stream);
     case 7: return bf16_skinny_gemv<7>(x, weight, out, stream);
     default: return bf16_skinny_gemv<8>(x, weight, out, stream);
+    }
+}
+
+void bf16_skinny_dispatch_rows(const Tensor& x, const Weight& weight, const LinearBf16RowParts& parts,
+                               cudaStream_t stream) {
+    switch (x.ne[1]) {
+    case 1: return bf16_skinny_gemv_rows<1>(x, weight, parts, stream);
+    case 2: return bf16_skinny_gemv_rows<2>(x, weight, parts, stream);
+    case 3: return bf16_skinny_gemv_rows<3>(x, weight, parts, stream);
+    case 4: return bf16_skinny_gemv_rows<4>(x, weight, parts, stream);
+    case 5: return bf16_skinny_gemv_rows<5>(x, weight, parts, stream);
+    case 6: return bf16_skinny_gemv_rows<6>(x, weight, parts, stream);
+    case 7: return bf16_skinny_gemv_rows<7>(x, weight, parts, stream);
+    default: return bf16_skinny_gemv_rows<8>(x, weight, parts, stream);
     }
 }
 
@@ -81,6 +105,29 @@ void bf16_general_small(const Tensor& x, const Weight& weight, Tensor& out, cuda
 
 [[nodiscard]] Bf16Launch select_bf16_general_launch(std::int32_t tokens) {
     return tokens <= kSkinnyChunkedMaxTokens ? &bf16_general_small : &bf16_general_gemm;
+}
+
+bool bf16_general_small_rows(const Tensor& x, const Weight& weight, const LinearBf16RowParts& parts,
+                             cudaStream_t stream) {
+    const std::int32_t T = x.ne[1];
+    const bool vector    = T <= kSkinnyChunkedMaxTokens && weight.k % 8 == 0 &&
+                        reinterpret_cast<std::uintptr_t>(weight.qdata) % 16 == 0 &&
+                        reinterpret_cast<std::uintptr_t>(x.data) % 16 == 0;
+    if (!vector) { return false; }
+    for (std::int32_t t0 = 0; t0 < T; t0 += kSkinnyMaxTokens) {
+        const std::int32_t n = std::min(kSkinnyMaxTokens, T - t0);
+        const Tensor xs(static_cast<__nv_bfloat16*>(x.data) + static_cast<std::size_t>(t0) * weight.k, DType::BF16,
+                        {weight.k, n});
+        LinearBf16RowParts slice = parts;
+        std::int32_t begin       = 0;
+        for (int i = 0; i < LinearBf16RowParts::kMaxParts; ++i) {
+            const std::int32_t rows = slice.end[i] - begin;
+            if (rows > 0) { slice.data[i] += static_cast<std::size_t>(t0) * rows; }
+            begin = slice.end[i];
+        }
+        bf16_skinny_dispatch_rows(xs, weight, slice, stream);
+    }
+    return true;
 }
 
 } // namespace infernix::ops::detail
