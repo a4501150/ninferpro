@@ -55,6 +55,12 @@ void handle_responses_upgrade(const httplib::Request& request, httplib::Response
 // admitted or waiting request and one more, growing to --max-http-clients open connections.
 [[nodiscard]] httplib::TaskQueue* new_http_worker_pool(const ServeOptions& options);
 
+// Mutating /admin/expert-placement access check. When --api-key is configured, pre-routing auth
+// already verified the credential. Without --api-key, only loopback peers without cross-origin
+// browser headers (Origin / Sec-Fetch-Site) may mutate placement.
+[[nodiscard]] bool expert_placement_post_allowed(const httplib::Request& request, bool api_key_set,
+                                                 std::string* reason = nullptr);
+
 class HttpServer {
 public:
     // `panel` is the console panel for the session statistics; it is drawn only when enabled by
@@ -119,8 +125,8 @@ private:
     void handle_response_compact(const httplib::Request& req, httplib::Response& res);
     void handle_models(const httplib::Request& req, httplib::Response& res) const;
 
-    // /admin/expert-placement (Qwen3.8-Flash-Next): GET reports the placement (or writes it to
-    // ?export=PATH in --expert-placement's format); POST applies a switch between rounds.
+    // /admin/expert-placement (offloaded MoE families): GET reports JSON status (or CSV with
+    // ?format=csv in --expert-placement's format); POST applies a switch between rounds.
     void handle_expert_placement_get(const httplib::Request& req, httplib::Response& res) const;
     void handle_expert_placement_post(const httplib::Request& req, httplib::Response& res);
     void handle_model(const httplib::Request& req, httplib::Response& res) const;

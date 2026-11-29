@@ -456,8 +456,8 @@ public:
         return placement_runtime_->placement_status();
     }
 
-    [[nodiscard]] bool export_placement(const std::filesystem::path& path, std::string* error) {
-        return placement_runtime_->export_placement(path, error);
+    [[nodiscard]] bool export_placement_csv(std::string* csv, std::string* error) {
+        return placement_runtime_->export_placement_csv(csv, error);
     }
 
     // The maintenance waker from the engine thread: request_maintenance() only flags and notifies,

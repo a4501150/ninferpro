@@ -638,12 +638,12 @@ bool Qwen4ExpInstance::request_expert_placement(const ExpertPlacementSwitch& req
     return program->request_expert_count(request.vram_experts, request.ram_experts, error);
 }
 
-bool Qwen4ExpInstance::export_expert_placement(const std::filesystem::path& path, std::string* error) {
+bool Qwen4ExpInstance::export_expert_placement_csv(std::string* csv, std::string* error) {
     if (!program) {
         if (error != nullptr) { *error = "this engine runs without the expert cache"; }
         return false;
     }
-    return program->export_expert_placement(path, error);
+    return program->export_expert_placement_csv(csv, error);
 }
 
 ExpertPlacementPreview

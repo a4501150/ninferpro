@@ -80,8 +80,8 @@ public:
     [[nodiscard]] virtual ExpertPlacementReport expert_placement_status() const = 0;
     [[nodiscard]] virtual bool request_expert_placement(const ExpertPlacementSwitch& request,
                                                         std::string* error)     = 0;
-    [[nodiscard]] virtual bool export_expert_placement(const std::filesystem::path& path,
-                                                       std::string* error)      = 0;
+    [[nodiscard]] virtual bool export_expert_placement_csv(std::string* csv,
+                                                           std::string* error)      = 0;
     // Throws std::invalid_argument for a spec the live placement cannot take, or a model without
     // an expert cache.
     [[nodiscard]] virtual ExpertPlacementPreview

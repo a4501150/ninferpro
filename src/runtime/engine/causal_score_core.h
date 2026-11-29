@@ -112,7 +112,7 @@ public:
         if (error != nullptr) { *error = "a scoring engine has no expert placement"; }
         return false;
     }
-    [[nodiscard]] bool export_expert_placement(const std::filesystem::path&, std::string* error = nullptr) {
+    [[nodiscard]] bool export_expert_placement_csv(std::string*, std::string* error = nullptr) {
         if (error != nullptr) { *error = "a scoring engine has no expert placement"; }
         return false;
     }

@@ -50,6 +50,43 @@ bool requests_websocket(const httplib::Request& request) {
     return upgrade.find("websocket") != std::string::npos;
 }
 
+std::string ascii_lower(std::string_view text) {
+    std::string out(text);
+    std::transform(out.begin(), out.end(), out.begin(), [](unsigned char c) {
+        return static_cast<char>(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c);
+    });
+    return out;
+}
+
+bool is_loopback_addr(std::string_view addr) noexcept {
+    return addr == "127.0.0.1" || addr == "::1" || addr == "::ffff:127.0.0.1";
+}
+
+bool is_loopback_origin(std::string_view origin) {
+    const std::string lower = ascii_lower(origin);
+    std::string_view rest   = lower;
+    if (rest.starts_with("http://")) {
+        rest.remove_prefix(7);
+    } else if (rest.starts_with("https://")) {
+        rest.remove_prefix(8);
+    } else {
+        return false;
+    }
+    if (rest.starts_with("127.0.0.1")) {
+        rest.remove_prefix(9);
+    } else if (rest.starts_with("localhost")) {
+        rest.remove_prefix(9);
+    } else if (rest.starts_with("[::1]")) {
+        rest.remove_prefix(5);
+    } else {
+        return false;
+    }
+    if (rest.empty()) { return true; }
+    if (rest.front() != ':' || rest.size() == 1) { return false; }
+    rest.remove_prefix(1);
+    return std::all_of(rest.begin(), rest.end(), [](unsigned char c) { return c >= '0' && c <= '9'; });
+}
+
 void ensure_http_request_id(const httplib::Request& request, httplib::Response& response) {
     if (is_anthropic_path(request.path) && !response.has_header("request-id")) {
         response.set_header("request-id", new_anthropic_request_id());
@@ -592,25 +629,61 @@ void HttpServer::register_routes() {
 }
 
 
+bool expert_placement_post_allowed(const httplib::Request& request, bool api_key_set,
+                                   std::string* reason) {
+    if (api_key_set) { return true; }
+    if (!is_loopback_addr(request.remote_addr)) {
+        if (reason != nullptr) {
+            *reason = "POST /admin/expert-placement requires a loopback client or --api-key";
+        }
+        return false;
+    }
+    const std::string fetch_site = ascii_lower(request.get_header_value("Sec-Fetch-Site"));
+    if (!fetch_site.empty() && fetch_site != "none" && fetch_site != "same-origin") {
+        if (reason != nullptr) {
+            *reason = "cross-origin POST /admin/expert-placement is refused";
+        }
+        return false;
+    }
+    const std::string origin = request.get_header_value("Origin");
+    if (!origin.empty() && !is_loopback_origin(origin)) {
+        if (reason != nullptr) {
+            *reason = "cross-origin POST /admin/expert-placement is refused";
+        }
+        return false;
+    }
+    return true;
+}
+
 void HttpServer::handle_expert_placement_get(const httplib::Request& req, httplib::Response& res) const {
     res.set_header("Cache-Control", "no-store");
     if (req.has_param("export")) {
-        const std::filesystem::path path = req.get_param_value("export");
-        if (path.empty()) {
-            res.status = 400;
-            res.set_content(nlohmann::json{{"error", "the export parameter names the file to write"}}.dump(),
-                            "application/json");
-            return;
-        }
-        std::string error;
-        if (!service_->export_expert_placement(path, &error)) {
-            res.status = 500;
-            res.set_content(nlohmann::json{{"error", error.empty() ? "export failed" : error}}.dump(),
-                            "application/json");
-            return;
-        }
-        res.set_content(nlohmann::json{{"exported", path.string()}}.dump(), "application/json");
+        res.status = 400;
+        res.set_content(
+            nlohmann::json{{"error", "server-side ?export=PATH is not supported; use GET /admin/expert-placement?format=csv"}}
+                .dump(),
+            "application/json");
         return;
+    }
+    if (req.has_param("format")) {
+        const std::string format = req.get_param_value("format");
+        if (format == "csv") {
+            std::string csv;
+            std::string error;
+            if (!service_->export_expert_placement_csv(&csv, &error)) {
+                res.status = 500;
+                res.set_content(nlohmann::json{{"error", error.empty() ? "export failed" : error}}.dump(),
+                                "application/json");
+                return;
+            }
+            res.set_content(std::move(csv), "text/csv; charset=utf-8");
+            return;
+        }
+        if (format != "json") {
+            res.status = 400;
+            res.set_content(nlohmann::json{{"error", "format must be json or csv"}}.dump(), "application/json");
+            return;
+        }
     }
     const infernix::ExpertPlacementReport report = service_->expert_placement_status();
     res.set_content(
@@ -654,6 +727,12 @@ void HttpServer::handle_expert_placement_get(const httplib::Request& req, httpli
 
 void HttpServer::handle_expert_placement_post(const httplib::Request& req, httplib::Response& res) {
     res.set_header("Cache-Control", "no-store");
+    std::string denied;
+    if (!expert_placement_post_allowed(req, !options_.api_key.empty(), &denied)) {
+        res.status = 403;
+        res.set_content(nlohmann::json{{"error", denied}}.dump(), "application/json");
+        return;
+    }
     infernix::ExpertPlacementSwitch request;
     const bool dry_run = req.has_param("dry_run") && req.get_param_value("dry_run") != "0";
     std::string spec_text; // the new body's vram/ram/ssd, rebuilt as an --experts spec

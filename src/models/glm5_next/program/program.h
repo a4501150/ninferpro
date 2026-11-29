@@ -430,7 +430,7 @@ public:
                                                 std::string* error = nullptr);
     [[nodiscard]] bool request_expert_count(std::uint32_t vram_experts, std::uint32_t ram_experts,
                                             std::string* error = nullptr);
-    [[nodiscard]] bool export_expert_placement(const std::filesystem::path& path, std::string* error = nullptr);
+    [[nodiscard]] bool export_expert_placement_csv(std::string* csv, std::string* error = nullptr);
 
     [[nodiscard]] RequestBasePlan plan_request(PreparedPrompt&& prompt, const runtime::ResolvedExecutionOptions& options);
     [[nodiscard]] bool isolated_request_feasible(const RequestBasePlan& base) const noexcept;

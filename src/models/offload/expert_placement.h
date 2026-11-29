@@ -53,11 +53,18 @@ struct ExpertPlacementSpec {
 [[nodiscard]] ExpertPlacementSpec parse_expert_placement_file(const std::filesystem::path& path, std::uint32_t layers,
                                                                std::uint32_t experts);
 
-// Writes the current placement in the load format: every (layer, expert) as
+// Formats the current placement in the load format: every (layer, expert) as
 // `layer,expert,tier[,uses]`, tiers from the frame table (>= 0: vram), the RAM tier's host copies
 // (`ram_keys`: resident or shadow slots) and the rest ssd, rows ordered by use count (the saved
 // state's), best first, so loading the file reproduces the ranking too. `counts` may be empty
-// (rows then keep the spread order). Returns false when the file cannot be written; `error` why.
+// (rows then keep the spread order). Returns false on a dimension mismatch; `error` why.
+[[nodiscard]] bool format_expert_placement_csv(std::uint32_t layers, std::uint32_t experts,
+                                               std::span<const std::int32_t> frame_table,
+                                               std::span<const std::uint32_t> ram_keys,
+                                               std::span<const std::uint32_t> counts, std::string* csv,
+                                               std::string* error = nullptr);
+
+// Writes `format_expert_placement_csv` to `path`. Returns false when the file cannot be written; `error` why.
 [[nodiscard]] bool write_expert_placement_file(const std::filesystem::path& path, std::uint32_t layers,
                                                std::uint32_t experts, std::span<const std::int32_t> frame_table,
                                                std::span<const std::uint32_t> ram_keys,

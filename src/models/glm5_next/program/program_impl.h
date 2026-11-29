@@ -384,8 +384,8 @@ public:
     [[nodiscard]] bool request_count_placement(std::uint32_t vram, std::uint32_t ram, std::string* error) {
         return placement_->request_count_placement(vram, ram, error);
     }
-    [[nodiscard]] bool export_placement(const std::filesystem::path& path, std::string* error) {
-        return placement_->export_placement(path, error);
+    [[nodiscard]] bool export_placement_csv(std::string* csv, std::string* error) {
+        return placement_->export_placement_csv(csv, error);
     }
 
 private:

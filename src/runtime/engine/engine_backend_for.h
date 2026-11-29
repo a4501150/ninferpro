@@ -138,9 +138,9 @@ public:
         return core_->request_expert_placement(request, error);
     }
 
-    bool export_expert_placement(const std::filesystem::path& path, std::string* error) override {
+    bool export_expert_placement_csv(std::string* csv, std::string* error) override {
         if (core_ == nullptr) { return unavailable(error); }
-        return core_->export_expert_placement(path, error);
+        return core_->export_expert_placement_csv(csv, error);
     }
 
     ExpertPlacementPreview

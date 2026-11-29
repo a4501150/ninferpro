@@ -1258,7 +1258,7 @@ ExpertPlacementStatus ExpertPlacementRuntime::placement_status() const {
     return status;
 }
 
-bool ExpertPlacementRuntime::export_placement(const std::filesystem::path& path, std::string* error) {
+bool ExpertPlacementRuntime::export_placement_csv(std::string* csv, std::string* error) {
     if (residency_ == nullptr) {
         if (error != nullptr) { *error = "this engine runs without the expert cache"; }
         return false;
@@ -1271,9 +1271,9 @@ bool ExpertPlacementRuntime::export_placement(const std::filesystem::path& path,
             if (tier_->record(key) != nullptr) { ram.push_back(key); }
         }
     }
-    return write_expert_placement_file(
-        path, options_.geometry.banks, options_.geometry.experts_per_bank,
-        std::span<const std::int32_t>(residency_->host_table(), total), ram, state.counts, error);
+    return format_expert_placement_csv(
+        options_.geometry.banks, options_.geometry.experts_per_bank,
+        std::span<const std::int32_t>(residency_->host_table(), total), ram, state.counts, csv, error);
 }
 
 bool ExpertPlacementRuntime::placement_drifted() const {

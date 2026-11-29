@@ -115,7 +115,11 @@ void test_round_trip() {
     counts[3] = 10;
     counts[1] = 5;
     const auto path = temp_file("roundtrip");
+    std::string csv;
     std::string error;
+    require(format_expert_placement_csv(kLayers, kExperts, table, ram, counts, &csv, &error),
+            "the CSV export formats: " + error);
+    require(csv.find("# infernix expert placement v1\n") == 0, "the CSV export opens with the header");
     require(write_expert_placement_file(path, kLayers, kExperts, table, ram, counts, &error),
             "the export writes: " + error);
     const ExpertPlacementSpec spec = parse_expert_placement_file(path, kLayers, kExperts);

@@ -240,8 +240,8 @@ public:
 
     // The placement the Program serves now.
     [[nodiscard]] ExpertPlacementStatus placement_status() const;
-    // Writes the current placement in the load format. Returns false when it cannot; `error` why.
-    [[nodiscard]] bool export_placement(const std::filesystem::path& path, std::string* error);
+    // Formats the current placement in the load format. Returns false when it cannot; `error` why.
+    [[nodiscard]] bool export_placement_csv(std::string* csv, std::string* error);
     // True when the placement has drifted from its named counts (empty frames, tier shadows or
     // free slots) and the engine idles.
     [[nodiscard]] bool placement_drifted() const;

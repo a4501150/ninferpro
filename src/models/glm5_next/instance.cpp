@@ -453,8 +453,8 @@ bool Glm5NextInstance::request_expert_placement(const ExpertPlacementSwitch& req
     return program->request_expert_count(request.vram_experts, request.ram_experts, error);
 }
 
-bool Glm5NextInstance::export_expert_placement(const std::filesystem::path& path, std::string* error) {
-    return program->export_expert_placement(path, error);
+bool Glm5NextInstance::export_expert_placement_csv(std::string* csv, std::string* error) {
+    return program->export_expert_placement_csv(csv, error);
 }
 
 ExpertPlacementPreview Glm5NextInstance::preview_expert_placement(const std::string& experts_spec,

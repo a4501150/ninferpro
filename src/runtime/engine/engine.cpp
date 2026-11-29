@@ -538,9 +538,9 @@ bool Engine::request_expert_placement(const ExpertPlacementSwitch& request, std:
     return impl_->backend->request_expert_placement(request, error);
 }
 
-bool Engine::export_expert_placement(const std::filesystem::path& path, std::string* error) {
+bool Engine::export_expert_placement_csv(std::string* csv, std::string* error) {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
-    return impl_->backend->export_expert_placement(path, error);
+    return impl_->backend->export_expert_placement_csv(csv, error);
 }
 
 ExpertPlacementPreview Engine::preview_expert_placement(const std::string& experts_spec) const {

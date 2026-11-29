@@ -112,13 +112,13 @@ public:
 
     void reset_memory_peaks() noexcept;
 
-    // /admin/expert-placement (Qwen3.8-Flash-Next): the runtime expert-placement switch. The
+    // /admin/expert-placement (offloaded MoE families): the runtime expert-placement switch. The
     // request is validated synchronously and applied at the next round boundary; requests keep
     // running. False + `error` for a model without an expert cache or a target it cannot hold.
     [[nodiscard]] ExpertPlacementReport expert_placement_status() const;
     [[nodiscard]] bool request_expert_placement(const ExpertPlacementSwitch& request, std::string* error = nullptr);
-    // Writes the current placement and ranking to `path`, loadable by --expert-placement.
-    [[nodiscard]] bool export_expert_placement(const std::filesystem::path& path, std::string* error = nullptr);
+    // Formats the current placement and ranking as CSV, loadable by --expert-placement.
+    [[nodiscard]] bool export_expert_placement_csv(std::string* csv, std::string* error = nullptr);
     // What a counts switch to `experts_spec` (--experts' grammar) would take; applies nothing.
     // Throws std::invalid_argument for a malformed spec, one the placement cannot take, or a
     // model without an expert cache.

@@ -161,9 +161,13 @@ ExpertPlacementSpec parse_expert_placement_file(const std::filesystem::path& pat
     return spec;
 }
 
-bool write_expert_placement_file(const std::filesystem::path& path, std::uint32_t layers, std::uint32_t experts,
+bool format_expert_placement_csv(std::uint32_t layers, std::uint32_t experts,
                                  std::span<const std::int32_t> frame_table, std::span<const std::uint32_t> ram_keys,
-                                 std::span<const std::uint32_t> counts, std::string* error) {
+                                 std::span<const std::uint32_t> counts, std::string* csv, std::string* error) {
+    if (csv == nullptr) {
+        if (error != nullptr) { *error = "placement CSV destination is null"; }
+        return false;
+    }
     const std::uint32_t keys = layers * experts;
     if (frame_table.size() != keys) {
         if (error != nullptr) { *error = "the frame table has " + std::to_string(frame_table.size()) + " entries"; }
@@ -188,11 +192,7 @@ bool write_expert_placement_file(const std::filesystem::path& path, std::uint32_
     } else {
         order = spread_order(layers, experts);
     }
-    std::ofstream out(path, std::ios::trunc);
-    if (!out) {
-        if (error != nullptr) { *error = "cannot open " + path.string() + " for writing"; }
-        return false;
-    }
+    std::ostringstream out;
     out << "# infernix expert placement v1\n";
     out << "# tier is vram, ram or ssd; rows are ordered by use count, best first\n";
     out << "layer,expert,tier,uses\n";
@@ -202,6 +202,21 @@ bool write_expert_placement_file(const std::filesystem::path& path, std::uint32_
         if (counts.size() == keys) { out << ',' << counts[key]; }
         out << '\n';
     }
+    *csv = out.str();
+    return true;
+}
+
+bool write_expert_placement_file(const std::filesystem::path& path, std::uint32_t layers, std::uint32_t experts,
+                                 std::span<const std::int32_t> frame_table, std::span<const std::uint32_t> ram_keys,
+                                 std::span<const std::uint32_t> counts, std::string* error) {
+    std::string csv;
+    if (!format_expert_placement_csv(layers, experts, frame_table, ram_keys, counts, &csv, error)) { return false; }
+    std::ofstream out(path, std::ios::trunc);
+    if (!out) {
+        if (error != nullptr) { *error = "cannot open " + path.string() + " for writing"; }
+        return false;
+    }
+    out << csv;
     if (!out.good()) {
         if (error != nullptr) { *error = "failed writing " + path.string(); }
         return false;

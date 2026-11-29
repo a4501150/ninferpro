@@ -255,6 +255,50 @@ int main() {
         failures += check(created, "a --max-http-clients below admission must be raised, not rejected");
     }
 
+    // Mutating /admin/expert-placement guard: loopback non-browser / same-origin requests pass
+    // without --api-key; remote peers and cross-origin browser requests are refused unless
+    // --api-key authenticated them.
+    {
+        using infernix::serve::expert_placement_post_allowed;
+        std::string reason;
+        httplib::Request loopback_curl;
+        loopback_curl.remote_addr = "127.0.0.1";
+        failures += check(expert_placement_post_allowed(loopback_curl, false, &reason),
+                          "loopback POST without Origin must be allowed");
+
+        httplib::Request ipv6_loopback;
+        ipv6_loopback.remote_addr = "::1";
+        ipv6_loopback.set_header("Origin", "http://[::1]:8090");
+        ipv6_loopback.set_header("Sec-Fetch-Site", "same-origin");
+        failures += check(expert_placement_post_allowed(ipv6_loopback, false, &reason),
+                          "IPv6 loopback same-origin POST must be allowed");
+
+        httplib::Request remote_lan;
+        remote_lan.remote_addr = "192.168.1.42";
+        failures += check(!expert_placement_post_allowed(remote_lan, false, &reason),
+                          "non-loopback POST without --api-key must be refused");
+        failures += check(expert_placement_post_allowed(remote_lan, true, &reason),
+                          "non-loopback POST with verified --api-key must be allowed");
+
+        httplib::Request csrf_origin;
+        csrf_origin.remote_addr = "127.0.0.1";
+        csrf_origin.set_header("Origin", "https://evil.example");
+        failures += check(!expert_placement_post_allowed(csrf_origin, false, &reason),
+                          "cross-origin Origin header must be refused without --api-key");
+
+        httplib::Request spoofed_localhost;
+        spoofed_localhost.remote_addr = "127.0.0.1";
+        spoofed_localhost.set_header("Origin", "http://localhost.evil.example");
+        failures += check(!expert_placement_post_allowed(spoofed_localhost, false, &reason),
+                          "lookalike localhost Origin must be refused");
+
+        httplib::Request csrf_fetch_site;
+        csrf_fetch_site.remote_addr = "127.0.0.1";
+        csrf_fetch_site.set_header("Sec-Fetch-Site", "cross-site");
+        failures += check(!expert_placement_post_allowed(csrf_fetch_site, false, &reason),
+                          "Sec-Fetch-Site: cross-site must be refused without --api-key");
+    }
+
     if (failures == 0) { std::cout << "http routes tests passed\n"; }
     return failures == 0 ? 0 : 1;
 }

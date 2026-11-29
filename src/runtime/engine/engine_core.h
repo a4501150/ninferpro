@@ -409,11 +409,11 @@ public:
         }
     }
 
-    [[nodiscard]] bool export_expert_placement(const std::filesystem::path& path, std::string* error = nullptr) {
-        if constexpr (requires { instance_.export_expert_placement(path, error); }) {
+    [[nodiscard]] bool export_expert_placement_csv(std::string* csv, std::string* error = nullptr) {
+        if constexpr (requires { instance_.export_expert_placement_csv(csv, error); }) {
             try {
                 const auto lock = lock_between_steps();
-                return instance_.export_expert_placement(path, error);
+                return instance_.export_expert_placement_csv(csv, error);
             } catch (const std::exception& failure) {
                 if (error != nullptr) { *error = failure.what(); }
                 return false;

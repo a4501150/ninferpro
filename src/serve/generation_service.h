@@ -160,8 +160,8 @@ public:
 
     [[nodiscard]] bool is_available() const { return engine_->is_available(); }
 
-    // /admin/expert-placement (Qwen3.8-Flash-Next): the runtime expert-placement switch, applied
-    // between rounds, and the current placement's report or export.
+    // /admin/expert-placement (offloaded MoE families): the runtime expert-placement switch,
+    // applied between rounds, and the current placement's report or CSV export.
     [[nodiscard]] infernix::ExpertPlacementReport expert_placement_status() const {
         return engine_->expert_placement_status();
     }
@@ -169,8 +169,8 @@ public:
                                                 std::string* error = nullptr) {
         return engine_->request_expert_placement(request, error);
     }
-    [[nodiscard]] bool export_expert_placement(const std::filesystem::path& path, std::string* error = nullptr) {
-        return engine_->export_expert_placement(path, error);
+    [[nodiscard]] bool export_expert_placement_csv(std::string* csv, std::string* error = nullptr) {
+        return engine_->export_expert_placement_csv(csv, error);
     }
 
     [[nodiscard]] infernix::ExpertPlacementPreview

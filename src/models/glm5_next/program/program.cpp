@@ -42,8 +42,8 @@ bool Program::request_expert_count(std::uint32_t vram_experts, std::uint32_t ram
     return impl_->request_count_placement(vram_experts, ram_experts, error);
 }
 
-bool Program::export_expert_placement(const std::filesystem::path& path, std::string* error) {
-    return impl_->export_placement(path, error);
+bool Program::export_expert_placement_csv(std::string* csv, std::string* error) {
+    return impl_->export_placement_csv(csv, error);
 }
 
 RequestBasePlan Program::plan_request(PreparedPrompt&& prompt, const runtime::ResolvedExecutionOptions& options) {

@@ -42,7 +42,7 @@ struct Glm5NextInstance {
     // dense_layers + l).
     [[nodiscard]] ExpertPlacementReport expert_placement_status() const;
     [[nodiscard]] bool request_expert_placement(const ExpertPlacementSwitch& request, std::string* error = nullptr);
-    [[nodiscard]] bool export_expert_placement(const std::filesystem::path& path, std::string* error = nullptr);
+    [[nodiscard]] bool export_expert_placement_csv(std::string* csv, std::string* error = nullptr);
     [[nodiscard]] ExpertPlacementPreview preview_expert_placement(const std::string& experts_spec,
                                                                   const ExpertPlacementReport& now) const;
 };

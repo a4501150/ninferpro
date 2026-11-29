@@ -582,9 +582,9 @@ public:
     // M 0 releases the tier once every expert is back in VRAM. The session's ranking seeds both.
     [[nodiscard]] bool request_expert_count(std::uint32_t vram_experts, std::uint32_t ram_experts,
                                             std::string* error = nullptr);
-    // Writes the current placement and its ranking to `path` (write_expert_placement_file's
-    // format, loadable by --expert-placement). False + `error` when it cannot be written.
-    [[nodiscard]] bool export_expert_placement(const std::filesystem::path& path, std::string* error = nullptr);
+    // Formats the current placement and its ranking as CSV (`format_expert_placement_csv`,
+    // loadable by --expert-placement). False + `error` when unavailable.
+    [[nodiscard]] bool export_expert_placement_csv(std::string* csv, std::string* error = nullptr);
 
     // Expert-cache resizing outside rounds (design §9.6). The VRAM monitor calls the waker from
     // its own thread when the cache should resize; the engine then calls maintain() from its
