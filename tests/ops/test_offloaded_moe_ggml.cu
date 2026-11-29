@@ -24,6 +24,7 @@
 #include "infernix/ops/offloaded_sparse_moe.h"
 #include "core/ggml_format.h"
 #include "ops/ggml/ggml_exact.h"
+#include "ops/host_parallel.h"
 #include "ops/offloaded_sparse_moe/cpu/miss_service.h"
 #include "ops/op_tester.h"
 
@@ -77,7 +78,13 @@ enum class Spread { kMixed, kModel, kEdge, kWide };
 
 void random_rows(QType q, int rows, int k, std::mt19937& rng, std::uint8_t* out, Spread spread = Spread::kMixed) {
     const int blocks = k / static_cast<int>(infernix::ggml_block_elems(q)), size = static_cast<int>(infernix::ggml_block_bytes(q));
-    for (int i = 0; i < rows * blocks * size; ++i) { out[i] = static_cast<std::uint8_t>(rng()); }
+    const std::size_t bytes = static_cast<std::size_t>(rows) * blocks * size;
+    std::size_t pos         = 0;
+    for (; pos + sizeof(std::uint32_t) <= bytes; pos += sizeof(std::uint32_t)) {
+        const std::uint32_t word = rng();
+        std::memcpy(out + pos, &word, sizeof(word));
+    }
+    for (; pos < bytes; ++pos) { out[pos] = static_cast<std::uint8_t>(rng() & 0xFFU); }
     // The block's binary16 words: d (and the K-quants' dmin).
     const int words[2] = {q == QType::GGML_Q2_K ? 80 : q == QType::GGML_Q3_K ? 108 : 0,
                           q == QType::GGML_Q2_K ? 82 : q == QType::GGML_Q4_K ? 2 : -1};
@@ -158,11 +165,17 @@ void run(QType gu, QType down, int columns, std::mt19937& rng, Spread spread = S
     std::uint8_t* host = nullptr;
     cuda_check(cudaHostAlloc(reinterpret_cast<void**>(&host), stride * experts, cudaHostAllocMapped), "cudaHostAlloc");
     std::memset(host, 0, stride * experts);
-    for (int e = 0; e < experts; ++e) {
-        std::uint8_t* r = host + e * stride;
-        random_rows(gu, 2 * I, H, rng, r, spread);
-        random_rows(down, H, I, rng, r + 2ULL * I * row_bytes(gu, H), spread);
-    }
+    std::vector<std::uint32_t> expert_seeds(static_cast<std::size_t>(experts));
+    for (auto& s : expert_seeds) { s = rng(); }
+    infernix::test::parallel_ranges(
+        experts, infernix::test::host_thread_count(), [&](std::int64_t begin, std::int64_t end) {
+            for (std::int64_t e = begin; e < end; ++e) {
+                std::mt19937 erng(expert_seeds[static_cast<std::size_t>(e)]);
+                std::uint8_t* r = host + static_cast<std::size_t>(e) * stride;
+                random_rows(gu, 2 * I, H, erng, r, spread);
+                random_rows(down, H, I, erng, r + 2ULL * I * row_bytes(gu, H), spread);
+            }
+        });
     std::uint8_t* host_device = nullptr;
     cuda_check(cudaHostGetDevicePointer(reinterpret_cast<void**>(&host_device), host, 0), "cudaHostGetDevicePointer");
     // Every third expert is resident in a frame.
@@ -227,7 +240,8 @@ void run(QType gu, QType down, int columns, std::mt19937& rng, Spread spread = S
             }
         };
         std::vector<std::thread> threads;
-        for (unsigned w = 0; w < std::max(1U, std::thread::hardware_concurrency()); ++w) { threads.emplace_back(work); }
+        const auto workers = static_cast<unsigned>(infernix::test::host_thread_count());
+        for (unsigned w = 0; w < workers; ++w) { threads.emplace_back(work); }
         for (auto& th : threads) { th.join(); }
     }
 
@@ -402,10 +416,16 @@ void run_bf16(QType gu, QType down, int columns, std::mt19937& rng, const moe::G
     std::uint8_t* host = nullptr;
     cuda_check(cudaHostAlloc(reinterpret_cast<void**>(&host), stride * experts, cudaHostAllocMapped), "cudaHostAlloc");
     std::memset(host, 0, stride * experts);
-    for (int e = 0; e < experts; ++e) {
-        random_rows(gu, 2 * I, H, rng, host + e * stride, Spread::kModel);
-        random_rows(down, H, I, rng, host + e * stride + 2ULL * I * gr, Spread::kModel);
-    }
+    std::vector<std::uint32_t> expert_seeds(static_cast<std::size_t>(experts));
+    for (auto& s : expert_seeds) { s = rng(); }
+    infernix::test::parallel_ranges(
+        experts, infernix::test::host_thread_count(), [&](std::int64_t begin, std::int64_t end) {
+            for (std::int64_t e = begin; e < end; ++e) {
+                std::mt19937 erng(expert_seeds[static_cast<std::size_t>(e)]);
+                random_rows(gu, 2 * I, H, erng, host + static_cast<std::size_t>(e) * stride, Spread::kModel);
+                random_rows(down, H, I, erng, host + static_cast<std::size_t>(e) * stride + 2ULL * I * gr, Spread::kModel);
+            }
+        });
     std::uint8_t* host_device = nullptr;
     cuda_check(cudaHostGetDevicePointer(reinterpret_cast<void**>(&host_device), host, 0), "cudaHostGetDevicePointer");
     std::vector<std::int32_t> frames(experts, -1);
@@ -506,42 +526,52 @@ void run_bf16(QType gu, QType down, int columns, std::mt19937& rng, const moe::G
                     static_cast<int>(gu), static_cast<int>(down), columns, slots, 100.0 * static_cast<double>(same) / outputs, worst);
         if (slots != 0) { continue; }
         // The binary64 chain on a sample of (token, slot) pairs.
-        std::vector<double> wg(static_cast<std::size_t>(H)), wu(static_cast<std::size_t>(H)), wd(static_cast<std::size_t>(I));
-        std::size_t sample_bad = 0;
         const int samples = geometry.hidden == moe::kHidden ? 48 : 16;
-        for (int s = 0; s < samples; ++s) {
-            const int pair = static_cast<int>(rng() % static_cast<unsigned>(top_k * columns));
-            const int t = pair / top_k, e = ids[static_cast<std::size_t>(pair)];
-            const std::uint8_t* rec = host + e * stride;
-            std::vector<std::uint16_t> h(static_cast<std::size_t>(I));
-            for (int i = 0; i < I; ++i) {
-                decode_row(gu, rec + static_cast<std::size_t>(i) * gr, H, wg.data());
-                decode_row(gu, rec + static_cast<std::size_t>(I + i) * gr, H, wu.data());
-                double g = 0, u = 0;
-                for (int j = 0; j < H; ++j) {
-                    const double xv = bf16_value(x[static_cast<std::size_t>(t) * H + j]);
-                    g += wg[static_cast<std::size_t>(j)] * xv;
-                    u += wu[static_cast<std::size_t>(j)] * xv;
+        std::vector<int> sample_pairs(static_cast<std::size_t>(samples));
+        for (int& pair : sample_pairs) { pair = static_cast<int>(rng() % static_cast<unsigned>(top_k * columns)); }
+        std::atomic<std::size_t> sample_bad{0};
+        infernix::test::parallel_ranges(
+            samples, infernix::test::host_thread_count(), [&](std::int64_t begin, std::int64_t end) {
+                std::vector<double> wg(static_cast<std::size_t>(H)), wu(static_cast<std::size_t>(H)),
+                    wd(static_cast<std::size_t>(I));
+                std::vector<std::uint16_t> h(static_cast<std::size_t>(I));
+                std::size_t local_bad = 0;
+                for (std::int64_t s = begin; s < end; ++s) {
+                    const int pair = sample_pairs[static_cast<std::size_t>(s)];
+                    const int t = pair / top_k, e = ids[static_cast<std::size_t>(pair)];
+                    const std::uint8_t* rec = host + e * stride;
+                    for (int i = 0; i < I; ++i) {
+                        decode_row(gu, rec + static_cast<std::size_t>(i) * gr, H, wg.data());
+                        decode_row(gu, rec + static_cast<std::size_t>(I + i) * gr, H, wu.data());
+                        double g = 0, u = 0;
+                        for (int j = 0; j < H; ++j) {
+                            const double xv = bf16_value(x[static_cast<std::size_t>(t) * H + j]);
+                            g += wg[static_cast<std::size_t>(j)] * xv;
+                            u += wu[static_cast<std::size_t>(j)] * xv;
+                        }
+                        h[static_cast<std::size_t>(i)] =
+                            geometry.swiglu_limit > 0.0F
+                                ? canon::swiglu_bf16_clamped(bf16_round(g), bf16_round(u), geometry.swiglu_limit)
+                                : canon::swiglu_bf16(bf16_round(g), bf16_round(u));
+                    }
+                    for (int r = 0; r < H; ++r) {
+                        decode_row(down, rec + 2ULL * I * gr + static_cast<std::size_t>(r) * dr, I, wd.data());
+                        double y = 0, mag = 0;
+                        for (int i = 0; i < I; ++i) {
+                            const double p = wd[static_cast<std::size_t>(i)] * bf16_value(h[static_cast<std::size_t>(i)]);
+                            y += p;
+                            mag += std::fabs(p);
+                        }
+                        const double got = bf16_value(fast[static_cast<std::size_t>(pair) * H + r]);
+                        local_bad += !(std::fabs(got - y) <= mag / 128 + std::ldexp(std::fabs(y), -8));
+                    }
                 }
-                h[static_cast<std::size_t>(i)] = geometry.swiglu_limit > 0.0F
-                                                     ? canon::swiglu_bf16_clamped(bf16_round(g), bf16_round(u), geometry.swiglu_limit)
-                                                     : canon::swiglu_bf16(bf16_round(g), bf16_round(u));
-            }
-            for (int r = 0; r < H; ++r) {
-                decode_row(down, rec + 2ULL * I * gr + static_cast<std::size_t>(r) * dr, I, wd.data());
-                double y = 0, mag = 0;
-                for (int i = 0; i < I; ++i) {
-                    const double p = wd[static_cast<std::size_t>(i)] * bf16_value(h[static_cast<std::size_t>(i)]);
-                    y += p;
-                    mag += std::fabs(p);
-                }
-                const double got = bf16_value(fast[static_cast<std::size_t>(pair) * H + r]);
-                sample_bad += !(std::fabs(got - y) <= mag / 128 + std::ldexp(std::fabs(y), -8));
-            }
-        }
+                sample_bad.fetch_add(local_bad);
+            });
+        const std::size_t total_bad = sample_bad.load();
         std::snprintf(what, sizeof what, "ggml bf16 experts (%d, %d) x %d columns: %zu sampled outputs beyond the binary64 chain's bound",
-                      static_cast<int>(gu), static_cast<int>(down), columns, sample_bad);
-        check(sample_bad == 0, what);
+                      static_cast<int>(gu), static_cast<int>(down), columns, total_bad);
+        check(total_bad == 0, what);
     }
     cudaFree(d_out);
     cudaFree(d_scales);

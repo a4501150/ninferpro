@@ -68,8 +68,13 @@ struct Expert {
 Expert random_a16_expert(std::mt19937& rng) {
     Expert e;
     e.record.resize(kGeo.record_bytes());
-    std::uniform_int_distribution<int> byte(0, 255), scale(40, 80);
-    for (auto& b : e.record) { b = static_cast<std::uint8_t>(byte(rng)); }
+    std::size_t i = 0;
+    for (; i + sizeof(std::uint32_t) <= e.record.size(); i += sizeof(std::uint32_t)) {
+        const std::uint32_t word = rng();
+        std::memcpy(e.record.data() + i, &word, sizeof(word));
+    }
+    for (; i < e.record.size(); ++i) { e.record[i] = static_cast<std::uint8_t>(rng() & 0xFFU); }
+    std::uniform_int_distribution<int> scale(40, 80);
     auto fix_scales = [&](std::size_t begin, int units) {
         for (int u = 0; u < units; ++u) {
             std::uint8_t* s =

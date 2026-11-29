@@ -3,6 +3,7 @@
 #include "core/decode_graph.h"
 
 #include "ops/direct_bf16_weight.h"
+#include "ops/host_parallel.h"
 #include "ops/op_tester.h"
 
 #include <algorithm>
@@ -144,9 +145,8 @@ Reference compute_reference(const std::vector<std::uint16_t>& residual,
 
     std::vector<double> coefficients(static_cast<std::size_t>(g_rows) * kMaximumTokens,
                                      0.0);
-    const unsigned available_threads = std::max(1U, std::thread::hardware_concurrency());
     const std::int32_t thread_count =
-        std::min<std::int32_t>(g_rows, static_cast<std::int32_t>(available_threads));
+        static_cast<std::int32_t>(std::min<std::int64_t>(g_rows, host_thread_count()));
     std::vector<std::thread> workers;
     workers.reserve(static_cast<std::size_t>(thread_count));
     for (std::int32_t thread = 0; thread < thread_count; ++thread) {

@@ -19,6 +19,7 @@ infernix_add_op_test(infernix_linear_q6_a16_test
 infernix_add_op_test(infernix_linear_q8_a16_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_q8_a16.cpp"
   LIBRARIES infernix_linear_test_support)
+set_tests_properties(infernix_linear_q8_a16_test PROPERTIES COST 20)
 
 infernix_add_op_test(infernix_linear_nvfp4_a16_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_nvfp4_a16.cpp"
@@ -45,6 +46,7 @@ infernix_add_op_test(infernix_linear_fp8_a8_test
 infernix_add_op_test(infernix_linear_bf16_a16_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_bf16_a16.cpp"
   LIBRARIES infernix_linear_test_support)
+set_tests_properties(infernix_linear_bf16_a16_test PROPERTIES COST 40)
 
 # The two families' tuned (n, k) sets per dtype stay disjoint, so the dispatch's ordered family
 # table scan cannot shadow one family's tuning with the other's (the former single closed table
@@ -67,6 +69,7 @@ infernix_add_op_test(infernix_resident_moe_test
 infernix_add_op_test(infernix_fp8_moe_overlap_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_fp8_moe_overlap.cu"
   LIBRARIES infernix_linear_test_support)
+set_tests_properties(infernix_fp8_moe_overlap_test PROPERTIES COST 20)
 
 # The TMA-staged FP8 A8 route on its own stream beside the offloaded routed experts: every output equals
 # the serialized run's bits (the consumers' proxy fence; unfenced it fails here, the other TMA routes

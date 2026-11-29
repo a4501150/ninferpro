@@ -16,6 +16,7 @@
 
 #include "infernix/ops/offloaded_sparse_moe.h"
 #include "ops/fp8_block/fp8_exact.h"
+#include "ops/host_parallel.h"
 #include "ops/offloaded_sparse_moe/cpu/miss_service.h"
 #include "ops/op_tester.h"
 
@@ -265,7 +266,8 @@ void run(int columns, std::mt19937& rng) {
             }
         };
         std::vector<std::thread> threads;
-        for (unsigned w = 0; w < std::max(1U, std::thread::hardware_concurrency()); ++w) { threads.emplace_back(work); }
+        const auto workers = static_cast<unsigned>(infernix::test::host_thread_count());
+        for (unsigned w = 0; w < workers; ++w) { threads.emplace_back(work); }
         for (auto& th : threads) { th.join(); }
     }
 

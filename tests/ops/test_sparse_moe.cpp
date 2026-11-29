@@ -1,6 +1,7 @@
 #include "core/weight.h"
 #include "infernix/ops/sparse_moe.h"
 
+#include "ops/host_parallel.h"
 #include "ops/op_tester.h"
 #include "ops/quantized_weight.h"
 
@@ -340,20 +341,9 @@ const HostExpert& find_expert(const std::vector<HostExpert>& experts, int id) {
 
 template <class Function>
 void parallel_rows(std::int32_t rows, Function&& function) {
-    const unsigned available   = std::max(1U, std::thread::hardware_concurrency());
-    const std::int32_t threads = std::min(rows, static_cast<std::int32_t>(available));
-    std::vector<std::thread> workers;
-    workers.reserve(static_cast<std::size_t>(threads));
-    for (std::int32_t thread = 0; thread < threads; ++thread) {
-        const std::int32_t begin =
-            static_cast<std::int32_t>((static_cast<std::int64_t>(rows) * thread) / threads);
-        const std::int32_t end =
-            static_cast<std::int32_t>((static_cast<std::int64_t>(rows) * (thread + 1)) / threads);
-        workers.emplace_back([&, begin, end] {
-            for (std::int32_t row = begin; row < end; ++row) { function(row); }
-        });
-    }
-    for (std::thread& worker : workers) { worker.join(); }
+    parallel_ranges(rows, host_thread_count(), [&](std::int64_t begin, std::int64_t end) {
+        for (std::int64_t row = begin; row < end; ++row) { function(static_cast<std::int32_t>(row)); }
+    });
 }
 
 double dot_fp64(const std::vector<float>& matrix, std::int32_t row, std::int32_t columns,

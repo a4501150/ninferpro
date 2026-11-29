@@ -43,6 +43,7 @@ endforeach()
 infernix_add_op_test(infernix_offloaded_moe_ggml_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_offloaded_moe_ggml.cu"
   LIBRARIES infernix_ops)
+set_tests_properties(infernix_offloaded_moe_ggml_test PROPERTIES COST 50)
 # Block-FP8 expert banks (Qwen's official FP8 experts) through the layer route and the CPU route
 # against the exact host expert, bit for bit; that reference against a bignum sum.
 infernix_add_op_test(infernix_offloaded_moe_fp8_test
@@ -72,13 +73,15 @@ infernix_add_op_test(infernix_softmax_attention_test
 foreach(kv_dtype bf16 int8 fp8 nvfp4 k8v4)
   add_test(NAME infernix_softmax_attention_${kv_dtype}_test
     COMMAND infernix_softmax_attention_test --kv-dtype ${kv_dtype})
-  set_tests_properties(infernix_softmax_attention_${kv_dtype}_test PROPERTIES SKIP_RETURN_CODE 77)
+  set_tests_properties(infernix_softmax_attention_${kv_dtype}_test PROPERTIES SKIP_RETURN_CODE 77 COST 65)
 endforeach()
+set_tests_properties(infernix_softmax_attention_nvfp4_test PROPERTIES COST 120)
+set_tests_properties(infernix_softmax_attention_k8v4_test PROPERTIES COST 100)
 
 # Beyond the native 262,144 visible keys that --rope-yarn-factor opens (up to 1,048,576).
 add_test(NAME infernix_softmax_attention_extended_test
   COMMAND infernix_softmax_attention_test --extended)
-set_tests_properties(infernix_softmax_attention_extended_test PROPERTIES SKIP_RETURN_CODE 77)
+set_tests_properties(infernix_softmax_attention_extended_test PROPERTIES SKIP_RETURN_CODE 77 COST 25)
 
 infernix_add_op_test(infernix_sliding_window_attention_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_sliding_window_attention.cpp"
@@ -95,6 +98,7 @@ infernix_add_op_test(infernix_kv_cache_vq_test
 infernix_add_op_test(infernix_vq_attention_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_vq_attention.cu"
   LIBRARIES infernix_ops)
+set_tests_properties(infernix_vq_attention_test PROPERTIES COST 20)
 
 infernix_add_op_test(infernix_rmsnorm_rope_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_rmsnorm_rope.cpp"
@@ -103,6 +107,7 @@ infernix_add_op_test(infernix_rmsnorm_rope_test
 infernix_add_op_test(infernix_context_kv_materialize_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_context_kv_materialize.cpp"
   LIBRARIES infernix_ops)
+set_tests_properties(infernix_context_kv_materialize_test PROPERTIES COST 80)
 
 add_test(NAME infernix_kv_cache_append_nvfp4_test
   COMMAND infernix_kv_cache_append_test --nvfp4-only)
@@ -134,6 +139,7 @@ infernix_add_op_test(infernix_mtp_round_test
 infernix_add_op_test(infernix_speculative_round_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_speculative_round.cpp"
   LIBRARIES infernix_ops)
+set_tests_properties(infernix_speculative_round_test PROPERTIES COST 45)
 
 infernix_add_op_test(infernix_speculative_tree_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_speculative_tree.cpp"
@@ -145,6 +151,7 @@ set_tests_properties(infernix_speculative_tree_fp32_test PROPERTIES SKIP_RETURN_
 infernix_add_op_test(infernix_attn_input_proj_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_attn_input_proj.cpp"
   LIBRARIES infernix_ops)
+set_tests_properties(infernix_attn_input_proj_test PROPERTIES COST 25)
 
 # LinearPolicy::A16ColumnInvariant: a column's bits do not depend on the call's other columns.
 infernix_add_op_test(infernix_column_invariant_projections_test
@@ -201,7 +208,7 @@ foreach(kv_dtype bf16 int8 fp8 nvfp4 k8v4)
   add_test(NAME infernix_softmax_attention_wide_${kv_dtype}_test
     COMMAND infernix_softmax_attention_test --wide-only --kv-dtype ${kv_dtype})
   set_tests_properties(infernix_softmax_attention_wide_${kv_dtype}_test
-    PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800)
+    PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800 COST 25)
 endforeach()
 
 add_test(NAME infernix_sparse_moe_wide_test
@@ -216,10 +223,10 @@ foreach(mode IN ITEMS ngram-only onehot-distribution mtp-onehot mtp-distribution
   set_tests_properties(infernix_speculative_${test_suffix}_test
     PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 240)
 endforeach()
-set_tests_properties(infernix_speculative_wide_accept_test PROPERTIES TIMEOUT 600)
+set_tests_properties(infernix_speculative_wide_accept_test PROPERTIES TIMEOUT 600 COST 25)
 # The acceptance suites on FP32 verification logits (every vocabulary head writes FP32).
 add_test(NAME infernix_speculative_round_fp32_test COMMAND infernix_speculative_round_test --fp32-logits)
-set_tests_properties(infernix_speculative_round_fp32_test PROPERTIES SKIP_RETURN_CODE 77)
+set_tests_properties(infernix_speculative_round_fp32_test PROPERTIES SKIP_RETURN_CODE 77 COST 50)
 foreach(mode IN ITEMS ngram-only mtp-onehot onehot-distribution mtp-distribution)
   string(REPLACE "-" "_" test_suffix "${mode}")
   add_test(NAME infernix_speculative_${test_suffix}_fp32_test
@@ -236,13 +243,13 @@ foreach(width 33 48 64)
     add_test(NAME infernix_gdn_replay_fold_wide_w${width}_l${layers}_test
       COMMAND infernix_gdn_replay_fold_test --wide-only --width ${width} --layers ${layers})
     set_tests_properties(infernix_gdn_replay_fold_wide_w${width}_l${layers}_test
-      PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+      PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600 COST 20)
   endforeach()
 endforeach()
 add_test(NAME infernix_gdn_replay_fold_wide_batched_test
   COMMAND infernix_gdn_replay_fold_test --wide-only --batched)
 set_tests_properties(infernix_gdn_replay_fold_wide_batched_test
-  PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+  PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600 COST 20)
 
 # hyper_connection_mix against the FP64 closed formula: fused Q8 route (T <= 16) and composed route.
 infernix_add_op_test(infernix_hyper_connection_test
@@ -317,12 +324,17 @@ infernix_add_op_test(infernix_qsa_select_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_qsa_select.cu"
   LIBRARIES infernix_ops)
 
+# The layer correctness cases run concurrently (`--no-idle`); only the idle-wake latency check
+# (`--idle-only`, bounding idle CPU miss service wake-up to < 10 ms) needs RUN_SERIAL.
 infernix_add_op_test(infernix_offloaded_moe_layer_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_offloaded_moe_layer.cu"
-  LIBRARIES infernix_ops)
-# It bounds the latency an idle CPU miss service adds to a call (10 ms), which tests sharing the
-# CPUs and the GPU exceed.
-set_tests_properties(infernix_offloaded_moe_layer_test PROPERTIES RUN_SERIAL TRUE)
+  LIBRARIES infernix_ops
+  ARGS --no-idle)
+set_tests_properties(infernix_offloaded_moe_layer_test PROPERTIES COST 75)
+add_test(NAME infernix_offloaded_moe_layer_idle_test
+  COMMAND infernix_offloaded_moe_layer_test --idle-only)
+set_tests_properties(infernix_offloaded_moe_layer_idle_test PROPERTIES
+  SKIP_RETURN_CODE 77 RUN_SERIAL TRUE ENVIRONMENT "INFERNIX_TEST_THREADS=0")
 
 # The wide route (experts with more than eight columns) against its FP64 W4A4 oracle.
 infernix_add_op_test(infernix_offloaded_moe_wide_test
@@ -345,4 +357,4 @@ infernix_add_op_test(infernix_width_equality_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_width_equality.cpp"
   LIBRARIES infernix_ops infernix_linear_test_support
   ARGS --invariant --strict)
-set_tests_properties(infernix_width_equality_test PROPERTIES TIMEOUT 1800)
+set_tests_properties(infernix_width_equality_test PROPERTIES TIMEOUT 1800 COST 20)

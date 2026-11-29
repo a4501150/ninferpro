@@ -20,6 +20,7 @@
 #include "infernix/ops/linear.h"
 #include "infernix/ops/offloaded_sparse_moe.h"
 #include "ops/linear/linear_test_common.h"
+#include "ops/host_parallel.h"
 #include "ops/offloaded_moe_fixtures.h"
 #include "ops/op_tester.h"
 #include "ops/quantized_weight.h"
@@ -91,12 +92,19 @@ Routed make_routed(moe::ExpertActivation activation, std::uint32_t seed) {
     std::mt19937 rng(seed);
     const bool a16           = activation == moe::ExpertActivation::kA16;
     const std::size_t stride = moe::kRecordBytes;
-    std::vector<fixtures::Expert> bank;
-    std::vector<moe::ExpertScales> scales;
-    for (int e = 0; e < kExperts; ++e) {
-        bank.push_back(a16 ? fixtures::random_a16_expert(rng) : fixtures::random_expert(rng, e % 3 == 0));
-        scales.push_back(bank.back().scales);
-    }
+    std::vector<fixtures::Expert> bank(static_cast<std::size_t>(kExperts));
+    std::vector<moe::ExpertScales> scales(static_cast<std::size_t>(kExperts));
+    std::vector<std::uint32_t> expert_seeds(static_cast<std::size_t>(kExperts));
+    for (auto& s : expert_seeds) { s = rng(); }
+    infernix::test::parallel_ranges(
+        kExperts, infernix::test::host_thread_count(), [&](std::int64_t begin, std::int64_t end) {
+            for (std::int64_t e = begin; e < end; ++e) {
+                std::mt19937 erng(expert_seeds[static_cast<std::size_t>(e)]);
+                bank[static_cast<std::size_t>(e)] =
+                    a16 ? fixtures::random_a16_expert(erng) : fixtures::random_expert(erng, e % 3 == 0);
+                scales[static_cast<std::size_t>(e)] = bank[static_cast<std::size_t>(e)].scales;
+            }
+        });
     std::uint8_t* host = nullptr;
     cuda_check(cudaHostAlloc(reinterpret_cast<void**>(&host), stride * kExperts, cudaHostAllocMapped), "cudaHostAlloc");
     for (int e = 0; e < kExperts; ++e) { std::memcpy(host + stride * e, bank[e].record.data(), stride); }

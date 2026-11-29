@@ -4,6 +4,7 @@
 #include "core/decode_graph.h"
 #include "core/device.h"
 #include "ops/direct_bf16_weight.h"
+#include "ops/host_parallel.h"
 #include "ops/op_tester.h"
 #include "ops/linear/linear_test_common.h"
 
@@ -58,22 +59,12 @@ std::vector<float> materialize(std::span<const std::uint16_t> bits) {
 
 std::vector<double> oracle_all_rows(const HostWeight& weight, std::span<const float> activation) {
     std::vector<double> result(static_cast<std::size_t>(weight.n));
-    const unsigned available   = std::max(1U, std::thread::hardware_concurrency());
-    const std::int32_t threads = std::min(weight.n, static_cast<std::int32_t>(available));
-    std::vector<std::thread> workers;
-    workers.reserve(static_cast<std::size_t>(threads));
-    for (std::int32_t thread = 0; thread < threads; ++thread) {
-        const std::int32_t begin =
-            static_cast<std::int32_t>((static_cast<std::int64_t>(weight.n) * thread) / threads);
-        const std::int32_t end = static_cast<std::int32_t>(
-            (static_cast<std::int64_t>(weight.n) * (thread + 1)) / threads);
-        workers.emplace_back([&, begin, end] {
-            for (std::int32_t row = begin; row < end; ++row) {
-                result[static_cast<std::size_t>(row)] = dot_fp64(weight, row, activation);
-            }
-        });
-    }
-    for (std::thread& worker : workers) { worker.join(); }
+    parallel_ranges(weight.n, host_thread_count(), [&](std::int64_t begin, std::int64_t end) {
+        for (std::int64_t row = begin; row < end; ++row) {
+            result[static_cast<std::size_t>(row)] =
+                dot_fp64(weight, static_cast<std::int32_t>(row), activation);
+        }
+    });
     return result;
 }
 
@@ -194,7 +185,7 @@ int run_selector_linear() {
     const auto activation = materialize(bits);
     std::vector<double> oracle(n * max_t);
     std::vector<std::thread> workers;
-    const int threads = std::min(32U, std::max(1U, std::thread::hardware_concurrency()));
+    const int threads = static_cast<int>(std::min<std::int64_t>(32, host_thread_count()));
     for (int worker = 0; worker < threads; ++worker)
         workers.emplace_back([&, worker] {
             for (int index = worker; index < n * max_t; index += threads) {
@@ -314,7 +305,7 @@ std::vector<double> oracle_tokens(const HostWeight& weight, std::span<const std:
         }
     };
     std::vector<std::thread> workers;
-    const unsigned threads = std::max(1U, std::thread::hardware_concurrency());
+    const auto threads = static_cast<unsigned>(host_thread_count());
     for (unsigned thread = 0; thread < threads; ++thread) workers.emplace_back(work);
     for (std::thread& worker : workers) worker.join();
     std::vector<double> expanded(requested.size() * static_cast<std::size_t>(n));

@@ -57,7 +57,11 @@ every registered entry after all registrations: an entry whose name contains `_r
 real artifact and holds most of the device and its pinned host memory) gets `RUN_SERIAL`, the
 `gpu;real` labels and skip code 77, and every entry without its own `TIMEOUT` gets one (900 s, or
 3600 s for `_real` entries), so a hung wait fails its entry instead of stalling the run.
-`ctest -LE real` runs everything else. Tests that need a scratch file name it with
+`ctest -LE real` runs everything else. Set `INFERNIX_TEST_THREADS=N` (as `make t0` does via
+`T0_THREADS`) to cap per-test host oracle threads under parallel CTest (`0` or unset uses all
+hardware threads); `infernix_offloaded_moe_layer_test` runs its correctness suite concurrently
+(`--no-idle`) and isolates its `< 10 ms` idle-wake latency check into `RUN_SERIAL` entry
+`infernix_offloaded_moe_layer_idle_test` (`--idle-only`). Tests that need a scratch file name it with
 `unique_temp_path()` (`tests/test_temp_path.h`, the process id in the name), so concurrent runs from
 other build trees or worktrees never share one. Assertions about elapsed time wait for the observed
 event with a generous bound rather than assuming a fixed sleep is enough on a loaded machine.

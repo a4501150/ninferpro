@@ -16,6 +16,7 @@
 // wide route is exact as well).
 #include "infernix/ops/hyper_connection.h"
 #include "infernix/ops/offloaded_sparse_moe.h"
+#include "ops/host_parallel.h"
 #include "ops/offloaded_moe_fixtures.h"
 #include "ops/offloaded_sparse_moe/cpu/fetch_channel.h"
 #include "ops/offloaded_sparse_moe/cpu/miss_service.h"
@@ -34,6 +35,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <optional>
 #include <random>
 #include <thread>
 #include <vector>
@@ -46,7 +48,10 @@ using infernix::test::cuda_check;
 
 namespace {
 
-int g_failures = 0;
+enum class IdleMode { kAll, kNoIdle, kIdleOnly };
+
+int g_failures       = 0;
+IdleMode g_idle_mode = IdleMode::kAll;
 
 // Live hosts get production's bound (kHeartbeatTimeoutNs, 10 s): under a loaded machine a 1 s bound
 // mistook OS scheduling stalls for dead hosts. The silent-host cases wait their whole bound, so they
@@ -185,34 +190,51 @@ void test_layer(int experts, int columns, int top_k, std::uint32_t seed,
     if (a16) { std::printf("--- W4A16 experts (%s workspace)\n", wide_a16 == moe::WideA16::kA4Residual ? "A4 residual" : "exact"); }
     std::mt19937 rng(seed);
     const std::size_t stride = moe::kRecordBytes;
-    std::vector<fixtures::Expert> bank;
-    std::vector<moe::ExpertScales> scales;
-    for (int e = 0; e < experts; ++e) {
-        bank.push_back(a16 ? fixtures::random_a16_expert(rng) : fixtures::random_expert(rng, e % 3 == 0));
-        scales.push_back(bank.back().scales);
-    }
+    std::vector<fixtures::Expert> bank(static_cast<std::size_t>(experts));
+    std::vector<moe::ExpertScales> scales(static_cast<std::size_t>(experts));
+    std::vector<std::uint32_t> expert_seeds(static_cast<std::size_t>(experts));
+    for (auto& s : expert_seeds) { s = rng(); }
+    infernix::test::parallel_ranges(
+        experts, infernix::test::host_thread_count(), [&](std::int64_t begin, std::int64_t end) {
+            for (std::int64_t e = begin; e < end; ++e) {
+                std::mt19937 erng(expert_seeds[static_cast<std::size_t>(e)]);
+                bank[static_cast<std::size_t>(e)] =
+                    a16 ? fixtures::random_a16_expert(erng) : fixtures::random_expert(erng, e % 3 == 0);
+                scales[static_cast<std::size_t>(e)] = bank[static_cast<std::size_t>(e)].scales;
+            }
+        });
     // Pinned host bank of every record; every third expert also resident in a device frame.
     std::uint8_t* host = nullptr;
     cuda_check(cudaHostAlloc(reinterpret_cast<void**>(&host), stride * experts, cudaHostAllocMapped), "cudaHostAlloc");
     for (int e = 0; e < experts; ++e) { std::memcpy(host + stride * e, bank[e].record.data(), moe::kRecordBytes); }
     std::uint8_t* host_device = nullptr;
     cuda_check(cudaHostGetDevicePointer(reinterpret_cast<void**>(&host_device), host, 0), "cudaHostGetDevicePointer");
+    const bool idle_only = g_idle_mode == IdleMode::kIdleOnly;
+    const bool run_idle  = g_idle_mode != IdleMode::kNoIdle;
     // The same records in shuffled host slots, reached through a host-pointer table (the SSD tier's
     // RAM slots, design §9.5): every route must read identical bits through it.
     std::uint8_t* shuffled = nullptr;
-    cuda_check(cudaHostAlloc(reinterpret_cast<void**>(&shuffled), stride * experts, cudaHostAllocMapped), "cudaHostAlloc");
-    std::vector<int> slot_of(experts);
-    for (int e = 0; e < experts; ++e) { slot_of[e] = e; }
-    std::shuffle(slot_of.begin(), slot_of.end(), rng);
-    std::vector<const std::uint8_t*> table(experts);
-    for (int e = 0; e < experts; ++e) {
-        std::memcpy(shuffled + stride * slot_of[e], bank[e].record.data(), moe::kRecordBytes);
-        std::uint8_t* mapped = nullptr;
-        cuda_check(cudaHostGetDevicePointer(reinterpret_cast<void**>(&mapped), shuffled + stride * slot_of[e], 0),
-                   "cudaHostGetDevicePointer");
-        table[e] = mapped;
+    std::vector<const std::uint8_t*> table(experts, nullptr);
+    const std::uint8_t** d_table = nullptr;
+    if (!idle_only) {
+        cuda_check(cudaHostAlloc(reinterpret_cast<void**>(&shuffled), stride * experts, cudaHostAllocMapped), "cudaHostAlloc");
+        std::vector<int> slot_of(experts);
+        for (int e = 0; e < experts; ++e) { slot_of[e] = e; }
+        std::shuffle(slot_of.begin(), slot_of.end(), rng);
+        for (int e = 0; e < experts; ++e) {
+            std::memcpy(shuffled + stride * slot_of[e], bank[e].record.data(), moe::kRecordBytes);
+            std::uint8_t* mapped = nullptr;
+            cuda_check(cudaHostGetDevicePointer(reinterpret_cast<void**>(&mapped), shuffled + stride * slot_of[e], 0),
+                       "cudaHostGetDevicePointer");
+            table[e] = mapped;
+        }
+        d_table = device_copy(table);
+    } else {
+        // Keep the RNG stream identical to the unsharded run.
+        std::vector<int> slot_of(experts);
+        for (int e = 0; e < experts; ++e) { slot_of[e] = e; }
+        std::shuffle(slot_of.begin(), slot_of.end(), rng);
     }
-    auto* d_table = device_copy(table);
     std::vector<std::int32_t> frames(experts, -1);
     std::vector<std::uint8_t> frame_bytes;
     int resident = 0;
@@ -225,22 +247,26 @@ void test_layer(int experts, int columns, int top_k, std::uint32_t seed,
     const std::vector<std::int32_t> landing{resident, -1, resident + 1, resident + 2};
     frame_bytes.resize(frame_bytes.size() + 3 * stride, 0);
     auto* d_frame_base = device_copy(frame_bytes);
-    auto* d_landing    = device_copy(landing);
-    auto* d_landed     = device_copy(std::vector<std::int32_t>(landing.size(), -1));
+    auto* d_landing    = idle_only ? nullptr : device_copy(landing);
+    auto* d_landed     = idle_only ? nullptr : device_copy(std::vector<std::int32_t>(landing.size(), -1));
     auto* d_frames     = device_copy(frames);
     // Streamed records (F2): every second non-resident expert sits in a slot of its own, in reverse
     // order, as a ring the caller filled before the call.
     std::vector<std::int32_t> prefetched(experts, -1);
-    std::vector<std::uint8_t> slot_bytes;
-    for (int e = experts - 1, slot = 0; e >= 0; --e) {
-        if (frames[e] >= 0 || e % 2 != 1) { continue; }
-        prefetched[e] = slot++;
-        slot_bytes.insert(slot_bytes.end(), bank[e].record.begin(), bank[e].record.end());
+    std::int32_t* d_prefetched    = nullptr;
+    std::uint8_t* d_prefetch_base = nullptr;
+    if (!idle_only) {
+        std::vector<std::uint8_t> slot_bytes;
+        for (int e = experts - 1, slot = 0; e >= 0; --e) {
+            if (frames[e] >= 0 || e % 2 != 1) { continue; }
+            prefetched[e] = slot++;
+            slot_bytes.insert(slot_bytes.end(), bank[e].record.begin(), bank[e].record.end());
+        }
+        if (slot_bytes.empty()) { slot_bytes.resize(stride, 0); }
+        d_prefetched    = device_copy(prefetched);
+        d_prefetch_base = device_copy(slot_bytes);
     }
-    if (slot_bytes.empty()) { slot_bytes.resize(stride, 0); }
-    auto* d_prefetched    = device_copy(prefetched);
-    auto* d_prefetch_base = device_copy(slot_bytes);
-    auto* d_scales     = device_copy(scales);
+    auto* d_scales = device_copy(scales);
 
     // Routing from random FP32 logits.
     std::normal_distribution<float> n(0.0F, 1.0F);
@@ -267,16 +293,30 @@ void test_layer(int experts, int columns, int top_k, std::uint32_t seed,
     std::vector<std::int32_t> ids(static_cast<std::size_t>(top_k) * columns);
     cuda_check(cudaMemcpy(ids.data(), d_ids, ids.size() * sizeof(std::int32_t), cudaMemcpyDeviceToHost), "cudaMemcpy");
 
-    // Expected outputs: column t * k + slot = expert ids[slot, t] applied to x[:, t].
-    std::vector<std::uint16_t> expected(static_cast<std::size_t>(moe::kHidden) * top_k * columns);
-    for (int t = 0; t < columns; ++t) {
-        for (int s = 0; s < top_k; ++s) {
-            const auto y = cpu_column(bank[ids[static_cast<std::size_t>(t) * top_k + s]],
-                                      &x[static_cast<std::size_t>(t) * moe::kHidden], activation);
-            std::memcpy(&expected[(static_cast<std::size_t>(t) * top_k + s) * moe::kHidden], y.data(),
-                        moe::kHidden * sizeof(std::uint16_t));
-        }
+    std::vector<int> expert_columns(experts, 0);
+    for (const std::int32_t id : ids) { ++expert_columns[id]; }
+    // Outputs with the CPU engine's bits: every W4A16 output (its wide route is exact too), and the
+    // W4A4 narrow route's (design §8.5): an expert with at most eight columns, or one whose gate and
+    // up projections keep separate input scales (the fixture's every third expert).
+    std::vector<std::uint8_t> narrow(static_cast<std::size_t>(top_k) * columns);
+    for (std::size_t i = 0; i < narrow.size(); ++i) {
+        narrow[i] = a16 || expert_columns[ids[i]] <= moe::kMaxCpuColumns || ids[i] % 3 == 0;
     }
+
+    // Expected outputs: column t * k + slot = expert ids[slot, t] applied to x[:, t] (narrow outputs).
+    const std::int64_t total_entries = static_cast<std::int64_t>(columns) * top_k;
+    std::vector<std::uint16_t> expected(static_cast<std::size_t>(moe::kHidden) * total_entries, 0);
+    infernix::test::parallel_ranges(
+        total_entries, infernix::test::host_thread_count(), [&](std::int64_t begin, std::int64_t end) {
+            for (std::int64_t idx = begin; idx < end; ++idx) {
+                if (!narrow[static_cast<std::size_t>(idx)]) { continue; }
+                const int t  = static_cast<int>(idx / top_k);
+                const auto y = cpu_column(bank[ids[static_cast<std::size_t>(idx)]],
+                                          &x[static_cast<std::size_t>(t) * moe::kHidden], activation);
+                std::memcpy(&expected[static_cast<std::size_t>(idx) * moe::kHidden], y.data(),
+                            moe::kHidden * sizeof(std::uint16_t));
+            }
+        });
 
     const int max_jobs = std::min(experts, top_k * columns);
     std::uint8_t* d_staging = nullptr;
@@ -288,37 +328,41 @@ void test_layer(int experts, int columns, int top_k, std::uint32_t seed,
     std::uint16_t* d_out = nullptr;
     cuda_check(cudaMalloc(&d_out, expected.size() * sizeof(std::uint16_t)), "cudaMalloc");
     std::vector<moe::CpuMissService::Layer> layers{{.records = host, .record_stride = stride, .scales = scales.data()}};
-    moe::CpuMissService service_two(layers, {.workers = 2, .max_jobs = 2, .max_columns = 64, .cpus = {}, .activation = activation});
     moe::CpuMissService service_eight(layers, {.workers = 4, .max_jobs = 8, .max_columns = 64, .cpus = {}, .activation = activation});
-    // The largest cap with every miss offered to the CPU, and a cap whose jobs are limited to two columns.
-    moe::CpuMissService service_all(layers, {.workers = 6, .max_jobs = moe::kMaxCpuJobs, .max_columns = 64,
-                                             .pcie_divisor = 0, .cpus = {}, .activation = activation});
-    moe::CpuMissService service_narrow(layers, {.workers = 6, .max_jobs = 24, .max_columns = 64, .pcie_divisor = 2,
-                                                .max_job_columns = 2, .cpus = {}, .activation = activation});
-    // A GGUF import's decode split: one-column calls keep every miss on the link (d = 1), wider calls d = 2.
-    moe::CpuMissService service_one(layers, {.workers = 6, .max_jobs = 16, .max_columns = 64, .pcie_divisor = 2,
-                                             .one_column_divisor = 1, .cpus = {}, .activation = activation});
-    // The share-form decode split (design §5.6): 67/256 of a call's misses stay on the link, calls
-    // of at least eight columns 51/256.
-    moe::CpuMissService service_share(layers, {.workers = 6, .max_jobs = 16, .max_columns = 64, .pcie_divisor = 3,
-                                                .pcie_share = 67, .wide_share = 51,
-                                                .wide_share_from = moe::kMaxColumns, .cpus = {}, .activation = activation});
-    // Prefill CPU assist (P7): calls of at least 9 columns take up to 256 CPU-served misses.
-    moe::CpuMissService service_assist(layers, {.workers = 6, .max_jobs = 8, .max_columns = 255, .pcie_divisor = 4,
-                                                .wide_from = 9, .wide_jobs = moe::kMaxCpuJobs, .cpus = {}, .activation = activation});
-    // A prefill call's CPU share (design §10.6): calls up to a chunk of 4,096 columns, every narrow
-    // miss offered (no PCIe share), up to every expert of the layer.
-    moe::CpuMissService service_wide(layers, {.workers = 6, .max_jobs = 8, .max_columns = moe::kMaxCpuCallColumns,
-                                              .pcie_divisor = 0, .wide_from = 256, .wide_jobs = moe::kMaxCpuJobs,
-                                              .cpus = {}, .activation = activation});
-    // SSD tier (design §9.5): services that read SSD-only records through a provider.
     CopiedRecords copied;
     copied.bank   = host;
     copied.stride = stride;
-    moe::CpuMissService service_ssd_all(layers, {.workers = 6, .max_jobs = moe::kMaxCpuJobs, .max_columns = 64,
-                                                 .pcie_divisor = 0, .cpus = {}, .activation = activation, .records = &copied});
-    moe::CpuMissService service_ssd8(layers, {.workers = 4, .max_jobs = 8, .max_columns = 64, .cpus = {}, .activation = activation,
-                                              .records = &copied});
+    std::optional<moe::CpuMissService> service_two, service_all, service_narrow, service_one, service_share,
+        service_assist, service_wide, service_ssd_all, service_ssd8;
+    if (!idle_only) {
+        service_two.emplace(layers, moe::CpuMissService::Options{.workers = 2, .max_jobs = 2, .max_columns = 64, .cpus = {}, .activation = activation});
+        // The largest cap with every miss offered to the CPU, and a cap whose jobs are limited to two columns.
+        service_all.emplace(layers, moe::CpuMissService::Options{.workers = 6, .max_jobs = moe::kMaxCpuJobs, .max_columns = 64,
+                                                                 .pcie_divisor = 0, .cpus = {}, .activation = activation});
+        service_narrow.emplace(layers, moe::CpuMissService::Options{.workers = 6, .max_jobs = 24, .max_columns = 64, .pcie_divisor = 2,
+                                                                    .max_job_columns = 2, .cpus = {}, .activation = activation});
+        // A GGUF import's decode split: one-column calls keep every miss on the link (d = 1), wider calls d = 2.
+        service_one.emplace(layers, moe::CpuMissService::Options{.workers = 6, .max_jobs = 16, .max_columns = 64, .pcie_divisor = 2,
+                                                                 .one_column_divisor = 1, .cpus = {}, .activation = activation});
+        // The share-form decode split (design §5.6): 67/256 of a call's misses stay on the link, calls
+        // of at least eight columns 51/256.
+        service_share.emplace(layers, moe::CpuMissService::Options{.workers = 6, .max_jobs = 16, .max_columns = 64, .pcie_divisor = 3,
+                                                                   .pcie_share = 67, .wide_share = 51,
+                                                                   .wide_share_from = moe::kMaxColumns, .cpus = {}, .activation = activation});
+        // Prefill CPU assist (P7): calls of at least 9 columns take up to 256 CPU-served misses.
+        service_assist.emplace(layers, moe::CpuMissService::Options{.workers = 6, .max_jobs = 8, .max_columns = 255, .pcie_divisor = 4,
+                                                                    .wide_from = 9, .wide_jobs = moe::kMaxCpuJobs, .cpus = {}, .activation = activation});
+        // A prefill call's CPU share (design §10.6): calls up to a chunk of 4,096 columns, every narrow
+        // miss offered (no PCIe share), up to every expert of the layer.
+        service_wide.emplace(layers, moe::CpuMissService::Options{.workers = 6, .max_jobs = 8, .max_columns = moe::kMaxCpuCallColumns,
+                                                                  .pcie_divisor = 0, .wide_from = 256, .wide_jobs = moe::kMaxCpuJobs,
+                                                                  .cpus = {}, .activation = activation});
+        // SSD tier (design §9.5): services that read SSD-only records through a provider.
+        service_ssd_all.emplace(layers, moe::CpuMissService::Options{.workers = 6, .max_jobs = moe::kMaxCpuJobs, .max_columns = 64,
+                                                                     .pcie_divisor = 0, .cpus = {}, .activation = activation, .records = &copied});
+        service_ssd8.emplace(layers, moe::CpuMissService::Options{.workers = 4, .max_jobs = 8, .max_columns = 64, .cpus = {}, .activation = activation,
+                                                                  .records = &copied});
+    }
     // The CPU's share of the misses (design §8.6): want = min(cap, M - kept) of the misses
     // with at most max_job_columns columns, so the number served is min(want, eligible misses).
     // The link keeps kept = M / one_column_divisor in a one-column call (when set), else
@@ -333,30 +377,33 @@ void test_layer(int experts, int columns, int top_k, std::uint32_t seed,
                : channel.pcie_divisor > 0 ? misses / channel.pcie_divisor
                                        : 0;
     };
-    std::vector<int> expert_columns(experts, 0);
-    for (const std::int32_t id : ids) { ++expert_columns[id]; }
     // SSD-only experts have no host record in the table. Narrow set: every third non-resident
     // expert of at most kMaxCpuColumns columns (CPU jobs can take every one). Full set: every third
     // non-resident expert, wide ones too (only the fetch channel can serve those).
     std::vector<std::uint8_t> ssd_narrow(experts, 0), ssd_full(experts, 0);
-    std::vector<const std::uint8_t*> narrow_table = table, full_table = table;
-    for (int e = 0; e < experts; ++e) {
-        if (frames[e] >= 0 || e % 3 != 1) { continue; }
-        ssd_full[e]   = 1;
-        full_table[e] = nullptr;
-        if (expert_columns[e] >= 1 && expert_columns[e] <= moe::kMaxCpuColumns) {
-            ssd_narrow[e]   = 1;
-            narrow_table[e] = nullptr;
-        }
-    }
-    auto* d_narrow_table = device_copy(narrow_table);
-    auto* d_full_table   = device_copy(full_table);
-    Responder responder(host, stride);
-    // The overlap route (prefill passes staged on a side stream) and its five events.
+    const std::uint8_t** d_narrow_table = nullptr;
+    const std::uint8_t** d_full_table   = nullptr;
+    std::optional<Responder> responder;
     cudaStream_t overlap_stream = nullptr;
     cudaEvent_t overlap_events[5] = {};
-    cuda_check(cudaStreamCreateWithFlags(&overlap_stream, cudaStreamNonBlocking), "cudaStreamCreate");
-    for (auto& event : overlap_events) { cuda_check(cudaEventCreateWithFlags(&event, cudaEventDisableTiming), "event"); }
+    if (!idle_only) {
+        std::vector<const std::uint8_t*> narrow_table = table, full_table = table;
+        for (int e = 0; e < experts; ++e) {
+            if (frames[e] >= 0 || e % 3 != 1) { continue; }
+            ssd_full[e]   = 1;
+            full_table[e] = nullptr;
+            if (expert_columns[e] >= 1 && expert_columns[e] <= moe::kMaxCpuColumns) {
+                ssd_narrow[e]   = 1;
+                narrow_table[e] = nullptr;
+            }
+        }
+        d_narrow_table = device_copy(narrow_table);
+        d_full_table   = device_copy(full_table);
+        responder.emplace(host, stride);
+        // The overlap route (prefill passes staged on a side stream) and its five events.
+        cuda_check(cudaStreamCreateWithFlags(&overlap_stream, cudaStreamNonBlocking), "cudaStreamCreate");
+        for (auto& event : overlap_events) { cuda_check(cudaEventCreateWithFlags(&event, cudaEventDisableTiming), "event"); }
+    }
     std::uint32_t* error_host = nullptr;
     cuda_check(cudaHostAlloc(reinterpret_cast<void**>(&error_host), 64, cudaHostAllocMapped), "cudaHostAlloc");
     std::uint32_t* error_device = nullptr;
@@ -429,68 +476,69 @@ void test_layer(int experts, int columns, int top_k, std::uint32_t seed,
         }
         return chosen;
     };
-    // Outputs with the CPU engine's bits: every W4A16 output (its wide route is exact too), and the
-    // W4A4 narrow route's (design §8.5): an expert with at most eight columns, or one whose gate and
-    // up projections keep separate input scales (the fixture's every third expert).
-    std::vector<std::uint8_t> narrow(static_cast<std::size_t>(top_k) * columns);
-    for (std::size_t i = 0; i < narrow.size(); ++i) {
-        narrow[i] = a16 || expert_columns[ids[i]] <= moe::kMaxCpuColumns || ids[i] % 3 == 0;
-    }
     std::vector<std::uint16_t> placed;
     // The fork stream and its events, for the one-pass decode/verification route.
     cudaStream_t fork_stream = nullptr;
     cudaEvent_t fork_events[2] = {};
-    cuda_check(cudaStreamCreateWithFlags(&fork_stream, cudaStreamNonBlocking), "cudaStreamCreate");
-    for (auto& event : fork_events) { cuda_check(cudaEventCreateWithFlags(&event, cudaEventDisableTiming), "event"); }
+    if (!idle_only) {
+        cuda_check(cudaStreamCreateWithFlags(&fork_stream, cudaStreamNonBlocking), "cudaStreamCreate");
+        for (auto& event : fork_events) { cuda_check(cudaEventCreateWithFlags(&event, cudaEventDisableTiming), "event"); }
+    }
     double gpu_idle_extra = 0.0; // what 60 ms of idle adds to a call without the CPU service (the GPU's own wake-up)
-    for (const Config config : {Config{0, nullptr}, Config{1, nullptr}, Config{3, nullptr}, Config{64, nullptr},
-                                Config{3, &service_two}, Config{64, &service_eight}, Config{0, &service_eight},
-                                Config{64, nullptr, true}, Config{64, &service_two, true}, Config{3, nullptr, true},
-                                Config{3, &service_all}, Config{64, &service_all, true}, Config{64, &service_narrow},
-                                Config{64, &service_narrow, true}, Config{64, &service_one}, Config{64, &service_one, true},
-                                Config{64, &service_share}, Config{3, &service_share}, Config{0, &service_share},
-                                Config{64, &service_share, true},
-                                Config{64, nullptr, true, true},
-                                Config{64, &service_narrow, true, true}, Config{3, nullptr, false, true},
-                                Config{64, &service_assist}, Config{3, &service_assist}, Config{0, &service_assist},
-                                Config{64, &service_assist, true}, Config{0, nullptr, false, false, true},
-                                Config{3, nullptr, false, false, true}, Config{64, nullptr, false, false, true},
-                                Config{64, nullptr, true, false, true}, Config{64, &service_wide},
-                                Config{0, &service_wide}, Config{64, &service_wide, false, false, true},
-                                Config{0, nullptr, false, false, false, true},
-                                Config{3, nullptr, false, false, false, true}, Config{64, nullptr, true, false, false, true},
-                                Config{64, &service_two, true, false, false, true}, Config{3, &service_all, false, false, false, true},
-                                Config{64, &service_assist, false, false, false, true},
-                                Config{3, &service_ssd_all, false, false, false, true, true},
-                                Config{64, &service_ssd_all, true, false, false, true, true},
-                                Config{0, &service_ssd_all, false, false, false, true, true},
-                                Config{3, &service_ssd8, false, false, false, true, true},
-                                Config{64, &service_ssd8, true, false, false, true, true},
-                                Config{3, nullptr, false, false, false, true, true},
-                                // Fetch channel: serial passes, overlap, fork, landing, with CPU jobs, failures.
-                                Config{.slots = 3, .service = nullptr, .table = true, .ssd = 2, .fetched = true},
-                                Config{.slots = 1, .service = nullptr, .table = true, .ssd = 2, .fetched = true},
-                                Config{.slots = 16, .service = nullptr, .table = true, .ssd = 2, .fetched = true,
-                                       .overlap = true},
-                                Config{.slots = 64, .service = nullptr, .fork = true, .table = true, .ssd = 2,
-                                       .fetched = true},
-                                Config{.slots = 64, .service = nullptr, .fork = true, .land = true, .table = true,
-                                       .ssd = 2, .fetched = true},
-                                Config{.slots = 3, .service = &service_ssd8, .table = true, .ssd = 2, .fetched = true},
-                                Config{.slots = 64, .service = &service_ssd8, .fork = true, .table = true, .ssd = 2,
-                                       .fetched = true},
-                                Config{.slots = 16, .service = &service_ssd_all, .table = true, .ssd = 2,
-                                       .fetched = true, .overlap = true},
-                                Config{.slots = 3, .service = nullptr, .table = true, .ssd = 2,
-                                       .fetch = Responder::Mode::kFail, .fetched = true},
-                                Config{.slots = 3, .service = nullptr, .table = true, .ssd = 2,
-                                       .fetch = Responder::Mode::kSilent, .fetched = true},
-                                // An idle service answers its first request promptly (Windows: no 15.6 ms
-                                // timer-tick sleep): through its short idle wait, and at once after wake().
-                                // The first call, without the service, measures the GPU's own idle cost.
-                                Config{.slots = 64, .service = nullptr, .idle = 1},
-                                Config{.slots = 64, .service = &service_eight, .idle = 1},
-                                Config{.slots = 64, .service = &service_eight, .idle = 2}}) {
+    std::vector<Config> configs;
+    if (!idle_only) {
+        configs = {Config{0, nullptr}, Config{1, nullptr}, Config{3, nullptr}, Config{64, nullptr},
+                   Config{3, &*service_two}, Config{64, &service_eight}, Config{0, &service_eight},
+                   Config{64, nullptr, true}, Config{64, &*service_two, true}, Config{3, nullptr, true},
+                   Config{3, &*service_all}, Config{64, &*service_all, true}, Config{64, &*service_narrow},
+                   Config{64, &*service_narrow, true}, Config{64, &*service_one}, Config{64, &*service_one, true},
+                   Config{64, &*service_share}, Config{3, &*service_share}, Config{0, &*service_share},
+                   Config{64, &*service_share, true},
+                   Config{64, nullptr, true, true},
+                   Config{64, &*service_narrow, true, true}, Config{3, nullptr, false, true},
+                   Config{64, &*service_assist}, Config{3, &*service_assist}, Config{0, &*service_assist},
+                   Config{64, &*service_assist, true}, Config{0, nullptr, false, false, true},
+                   Config{3, nullptr, false, false, true}, Config{64, nullptr, false, false, true},
+                   Config{64, nullptr, true, false, true}, Config{64, &*service_wide},
+                   Config{0, &*service_wide}, Config{64, &*service_wide, false, false, true},
+                   Config{0, nullptr, false, false, false, true},
+                   Config{3, nullptr, false, false, false, true}, Config{64, nullptr, true, false, false, true},
+                   Config{64, &*service_two, true, false, false, true}, Config{3, &*service_all, false, false, false, true},
+                   Config{64, &*service_assist, false, false, false, true},
+                   Config{3, &*service_ssd_all, false, false, false, true, true},
+                   Config{64, &*service_ssd_all, true, false, false, true, true},
+                   Config{0, &*service_ssd_all, false, false, false, true, true},
+                   Config{3, &*service_ssd8, false, false, false, true, true},
+                   Config{64, &*service_ssd8, true, false, false, true, true},
+                   Config{3, nullptr, false, false, false, true, true},
+                   // Fetch channel: serial passes, overlap, fork, landing, with CPU jobs, failures.
+                   Config{.slots = 3, .service = nullptr, .table = true, .ssd = 2, .fetched = true},
+                   Config{.slots = 1, .service = nullptr, .table = true, .ssd = 2, .fetched = true},
+                   Config{.slots = 16, .service = nullptr, .table = true, .ssd = 2, .fetched = true,
+                          .overlap = true},
+                   Config{.slots = 64, .service = nullptr, .fork = true, .table = true, .ssd = 2,
+                          .fetched = true},
+                   Config{.slots = 64, .service = nullptr, .fork = true, .land = true, .table = true,
+                          .ssd = 2, .fetched = true},
+                   Config{.slots = 3, .service = &*service_ssd8, .table = true, .ssd = 2, .fetched = true},
+                   Config{.slots = 64, .service = &*service_ssd8, .fork = true, .table = true, .ssd = 2,
+                          .fetched = true},
+                   Config{.slots = 16, .service = &*service_ssd_all, .table = true, .ssd = 2,
+                          .fetched = true, .overlap = true},
+                   Config{.slots = 3, .service = nullptr, .table = true, .ssd = 2,
+                          .fetch = Responder::Mode::kFail, .fetched = true},
+                   Config{.slots = 3, .service = nullptr, .table = true, .ssd = 2,
+                          .fetch = Responder::Mode::kSilent, .fetched = true}};
+    }
+    if (run_idle) {
+        // An idle service answers its first request promptly (Windows: no 15.6 ms
+        // timer-tick sleep): through its short idle wait, and at once after wake().
+        // The first call, without the service, measures the GPU's own idle cost.
+        configs.push_back(Config{.slots = 64, .service = nullptr, .idle = 1});
+        configs.push_back(Config{.slots = 64, .service = &service_eight, .idle = 1});
+        configs.push_back(Config{.slots = 64, .service = &service_eight, .idle = 2});
+    }
+    for (const Config config : configs) {
         const int slots = config.slots;
         // A fresh dispatch: a fetch call reorders its jobs (fetch-served last).
         infernix::ops::moe_dispatch(routing, experts, dispatch, nullptr, nullptr);
@@ -541,10 +589,10 @@ void test_layer(int experts, int columns, int top_k, std::uint32_t seed,
         }
         constexpr int kFetchLayer = 5; // names the call in its error word
         if (config.fetched) {
-            responder.set(config.fetch, 5);
-            source.fetch = responder.channel(kFetchLayer);
+            responder->set(config.fetch, 5);
+            source.fetch = responder->channel(kFetchLayer);
         }
-        const std::uint64_t requests_before = responder.requests();
+        const std::uint64_t requests_before = responder ? responder->requests() : 0;
         *reinterpret_cast<volatile std::uint32_t*>(error_host) = 0;
         source.error = error_device;
         Tensor tx(d_x, DType::BF16, {moe::kHidden, columns});
@@ -631,8 +679,8 @@ void test_layer(int experts, int columns, int top_k, std::uint32_t seed,
         }
         if (config.fetched) {
             // Every fetch-served expert: SSD-only, routed, not taken by a CPU job.
-            const bool published = responder.requests() > requests_before;
-            const std::uint32_t count = published ? responder.count() : 0;
+            const bool published = responder->requests() > requests_before;
+            const std::uint32_t count = published ? responder->count() : 0;
             if (config.fetch != Responder::Mode::kAnswer) {
                 // The wait ends without a trap; the word names the layer and the host's errno or the silence.
                 const std::uint32_t want = config.fetch == Responder::Mode::kFail ? EIO : moe::kErrorFetchSilent;
@@ -645,14 +693,14 @@ void test_layer(int experts, int columns, int top_k, std::uint32_t seed,
                 } else {
                     check(error == 0, "a request that fails after its last record (or no request) fails no copy");
                 }
-                responder.set(Responder::Mode::kAnswer);
+                responder->set(Responder::Mode::kAnswer);
                 if (error != 0) { continue; }
             } else if (published) {
                 // The device consumed every record it was sent (the last pass stores the total).
                 const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-                while (responder.consumed() != count && std::chrono::steady_clock::now() < until) { std::this_thread::yield(); }
-                std::printf("  fetch: %u records requested, %u consumed\n", count, responder.consumed());
-                check(responder.consumed() == count, "the device reports every fetched record consumed");
+                while (responder->consumed() != count && std::chrono::steady_clock::now() < until) { std::this_thread::yield(); }
+                std::printf("  fetch: %u records requested, %u consumed\n", count, responder->consumed());
+                check(responder->consumed() == count, "the device reports every fetched record consumed");
             }
         }
         check(error == 0, "a call that serves every expert leaves its error word clear");
@@ -714,7 +762,7 @@ void test_layer(int experts, int columns, int top_k, std::uint32_t seed,
         }
     }
     for (const bool heartbeat : {true, false}) {
-        if (experts != 12) { break; }
+        if (idle_only || experts != 12) { break; }
         // A CPU channel whose host never answers and whose heartbeat stands still (or which has none:
         // then the wait is bounded at 2 s): the wait gives up and reports it in the error word instead
         // of trapping, and the device stays usable.
@@ -775,7 +823,7 @@ void test_layer(int experts, int columns, int top_k, std::uint32_t seed,
     // gate/up job can complete a count within one tick of a clock a poll already found incomplete —
     // fires at once; production's default (kRowsWaitTimeoutNs, 2 s) dwarfs the microseconds one
     // gate/up job takes.
-    if (a16 && experts <= 6 && columns >= 8) {
+    if (!idle_only && a16 && experts <= 6 && columns >= 8) {
         cudaStream_t stream = nullptr;
         cudaGraph_t graph   = nullptr;
         cudaGraphExec_t exec = nullptr;
@@ -813,10 +861,14 @@ void test_layer(int experts, int columns, int top_k, std::uint32_t seed,
         cudaGraphDestroy(graph);
         cudaStreamDestroy(stream);
     }
-    for (auto event : fork_events) { cudaEventDestroy(event); }
-    cudaStreamDestroy(fork_stream);
-    for (auto event : overlap_events) { cudaEventDestroy(event); }
-    cudaStreamDestroy(overlap_stream);
+    if (fork_stream != nullptr) {
+        for (auto event : fork_events) { cudaEventDestroy(event); }
+        cudaStreamDestroy(fork_stream);
+    }
+    if (overlap_stream != nullptr) {
+        for (auto event : overlap_events) { cudaEventDestroy(event); }
+        cudaStreamDestroy(overlap_stream);
+    }
     cudaFree(d_out);
     cudaFree(d_workspace);
     cudaFree(d_staging);
@@ -913,14 +965,24 @@ void test_tail_skip(int experts, int columns, int top_k, int rank, std::uint32_t
             const int e = ids[static_cast<std::size_t>(t) * top_k + s];
             if (skipped(e)) {
                 ++skipped_entries;
-                continue;
+            } else {
+                computed_misses += frames[e] < 0 ? 1 : 0;
             }
-            computed_misses += frames[e] < 0 ? 1 : 0;
-            const auto y = cpu_column(bank[e], &x[static_cast<std::size_t>(t) * moe::kHidden], moe::ExpertActivation::kA4);
-            std::memcpy(&expected[(static_cast<std::size_t>(t) * top_k + s) * moe::kHidden], y.data(),
-                        moe::kHidden * sizeof(std::uint16_t));
         }
     }
+    const std::int64_t total_entries = static_cast<std::int64_t>(columns) * top_k;
+    infernix::test::parallel_ranges(
+        total_entries, infernix::test::host_thread_count(), [&](std::int64_t begin, std::int64_t end) {
+            for (std::int64_t idx = begin; idx < end; ++idx) {
+                const int e = ids[static_cast<std::size_t>(idx)];
+                if (skipped(e)) { continue; }
+                const int t  = static_cast<int>(idx / top_k);
+                const auto y = cpu_column(bank[e], &x[static_cast<std::size_t>(t) * moe::kHidden],
+                                          moe::ExpertActivation::kA4);
+                std::memcpy(&expected[static_cast<std::size_t>(idx) * moe::kHidden], y.data(),
+                            moe::kHidden * sizeof(std::uint16_t));
+            }
+        });
     check(skipped_entries > 0 && computed_misses > 0, "the tail-skip case skips some misses and computes others");
 
     const int max_jobs = std::min(experts, top_k * columns);
@@ -1356,20 +1418,32 @@ void test_service_column_bound() {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--no-idle") == 0) {
+            g_idle_mode = IdleMode::kNoIdle;
+        } else if (std::strcmp(argv[i], "--idle-only") == 0) {
+            g_idle_mode = IdleMode::kIdleOnly;
+        } else {
+            std::fprintf(stderr, "usage: %s [--no-idle | --idle-only]\n", argv[0]);
+            return 2;
+        }
+    }
     if (infernix::test::cuda_unavailable()) {
         std::printf("SKIP: no usable CUDA device\n");
         return 77;
     }
     try {
-        for (const int entries : {1, 10, 1024, 1025, 40960}) { test_dispatch(512, entries, 100U + entries); }
-        test_dispatch(1024, 1024, 31); // every expert slot of the one-CTA kernel
-        test_dispatch(3, 1000, 37);    // few experts, long runs per expert
-        for (const int columns : {1, 5, 32, 33}) { test_route_dispatch(512, columns, 10, 200U + columns); }
-        test_route_dispatch(512, 64, 16, 233); // 1024 entries past the one-kernel column count
-        test_route_dispatch(9, 3, 3, 239);     // few experts: lanes past E in every selection
-        for (const int columns : {1, 5}) { test_combine_inject(columns, 10, 4, 300U + columns); }
-        test_service_column_bound();
+        if (g_idle_mode != IdleMode::kIdleOnly) {
+            for (const int entries : {1, 10, 1024, 1025, 40960}) { test_dispatch(512, entries, 100U + entries); }
+            test_dispatch(1024, 1024, 31); // every expert slot of the one-CTA kernel
+            test_dispatch(3, 1000, 37);    // few experts, long runs per expert
+            for (const int columns : {1, 5, 32, 33}) { test_route_dispatch(512, columns, 10, 200U + columns); }
+            test_route_dispatch(512, 64, 16, 233); // 1024 entries past the one-kernel column count
+            test_route_dispatch(9, 3, 3, 239);     // few experts: lanes past E in every selection
+            for (const int columns : {1, 5}) { test_combine_inject(columns, 10, 4, 300U + columns); }
+            test_service_column_bound();
+        }
         test_layer(12, 1, 10, 7);  // decode: one column, ten experts
         test_layer(24, 8, 10, 11); // the widest forked call: more jobs than one 3-slot pass
         test_layer(9, 5, 3, 13);   // several columns per expert: several passes per job
@@ -1379,9 +1453,11 @@ int main() {
         test_layer(400, 64, 10, 23); // more than 256 jobs: the plan ranks in several chunks
         test_layer(512, 512, 10, 29);  // a short prompt's call: ~10 columns per expert, hundreds of narrow jobs
         test_layer(512, 2048, 10, 31); // a wider call: x published from thousands of columns
-        test_tail_skip(48, 1, 10, 7, 401);  // decode: one column, Strata's default rank
-        test_tail_skip(48, 6, 10, 5, 403);  // MTP verification width: an expert skips only if every column ranks it low
-        test_tail_skip(96, 16, 10, 8, 409); // two verify rows: past the fork route, wide experts never skipped
+        if (g_idle_mode != IdleMode::kIdleOnly) {
+            test_tail_skip(48, 1, 10, 7, 401);  // decode: one column, Strata's default rank
+            test_tail_skip(48, 6, 10, 5, 403);  // MTP verification width: an expert skips only if every column ranks it low
+            test_tail_skip(96, 16, 10, 8, 409); // two verify rows: past the fork route, wide experts never skipped
+        }
         // W4A16 experts (§17.3): decode, verification, several columns per expert, many misses, and
         // a short prompt's call. A call of at most kA16RowsMaxColumns (moe_layer.cu) columns runs
         // the dp4a rows kernels, a wider one the tensor-core kernels: the routing boundary is

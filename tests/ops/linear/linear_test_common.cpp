@@ -4,6 +4,7 @@
 #include "core/arena.h"
 #include "core/decode_graph.h"
 #include "core/device.h"
+#include "ops/host_parallel.h"
 #include "ops/op_tester.h"
 #include "ops/direct_bf16_weight.h"
 
@@ -266,8 +267,8 @@ void cpu_linear_gemm_fp64(const float* weight, const float* activation, double* 
         throw std::invalid_argument("linear test: invalid FP64 GEMM argument");
     }
 
-    const unsigned hardware_threads = std::max(1U, std::thread::hardware_concurrency());
-    const std::int32_t thread_count = std::min(n, static_cast<std::int32_t>(hardware_threads));
+    const std::int32_t thread_count =
+        static_cast<std::int32_t>(std::min<std::int64_t>(n, infernix::test::host_thread_count()));
     std::vector<std::thread> workers;
     workers.reserve(static_cast<std::size_t>(thread_count));
     for (std::int32_t thread = 0; thread < thread_count; ++thread) {

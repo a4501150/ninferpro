@@ -3,7 +3,8 @@
 # selects the model family: its benches and bench/models/$(FAMILY)/tiers.mk (artifacts, golden
 # shapes; docs/maintainer/round-bench.md).
 #
-#   make t0 [R=regex]            unit and Op tests (ctest, everything but the real-artifact entries)
+#   make t0 [R=regex]            unit and Op tests (ctest, everything but the real-artifact entries;
+#                                T0_JOBS and T0_THREADS control test concurrency separately from JOBS)
 #   make t1 [SHAPE=6x1,6x2]      one round per shape on the real artifact: time, speed of light and
 #                                golden hashes
 #   make t1 SWEEP=1 [CONTEXTS="1024 131072,1024"]  the same against context length, skewed lane
@@ -25,12 +26,17 @@
 #                                mixed-length traffic, throughput against per-user decode speed
 
 BUILD     ?= build
-# The machine's 16 cores are the job count (SMT threads add little to compiles). MEM scales with
-# it: a compile job peaks near 1.75 GiB and a debug-info link several GiB more (an unbounded nvcc
-# build has run the host out of memory). While production serves, `JOBS=8` leaves half the cores
-# to its host threads.
-JOBS      ?= 16
-MEM       ?= $(shell expr $(JOBS) \* 2 + 16)G
+# The machine's 16 physical cores are the compile job count (SMT adds little to nvcc while doubling
+# peak RAM, and 16 SMT sibling threads stay free for the OS). MEM scales with JOBS: a compile job
+# peaks near 1.75 GiB and a debug-info link several GiB more (an unbounded nvcc build has run the
+# host out of memory). While production serves, `JOBS=8` leaves half the cores to its host threads.
+JOBS       ?= 16
+# Test concurrency is separate from compile JOBS: overlap single-threaded/GPU phases across T0_JOBS
+# tests while capping per-test host oracle threads (INFERNIX_TEST_THREADS) so concurrent FP64
+# oracles do not thrash the 16 cores. Focused `R=` runs default to 0 (unbounded hardware threads).
+T0_JOBS    ?= 14
+T0_THREADS ?= $(if $(R),0,6)
+MEM        ?= $(shell expr $(JOBS) \* 2 + 16)G
 ARGS      ?=
 R         ?=
 LOCKS     := $(HOME)/.cache/ninferpro
@@ -64,7 +70,7 @@ T3_FRONTIER_OUT ?= results/infernix_frontier_$(shell git rev-parse --short HEAD)
 
 t0:
 	$(BUILD_CMD)
-	$(GPU) ctest --test-dir $(BUILD) -LE real -j $(JOBS) --output-on-failure $(if $(R),-R '$(R)')
+	$(GPU) env INFERNIX_TEST_THREADS=$(T0_THREADS) ctest --test-dir $(BUILD) -LE real -j $(T0_JOBS) --output-on-failure $(if $(R),-R '$(R)')
 
 t1:
 	$(BUILD_CMD) --target $(ROUND_TARGET)

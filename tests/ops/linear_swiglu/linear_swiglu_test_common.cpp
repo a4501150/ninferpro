@@ -5,6 +5,7 @@
 #include "core/device.h"
 #include "core/decode_graph.h"
 #include "infernix/ops/linear_swiglu.h"
+#include "ops/host_parallel.h"
 #include "ops/op_tester.h"
 #include "ops/quantized_weight.h"
 
@@ -214,9 +215,8 @@ std::vector<double> linear_swiglu_oracle_fp64(const Profile& profile,
     const auto active_by_column = index_nonzero_activations(activation, profile.input_rows, tokens);
     std::vector<double> output(checked_elements(profile.output_rows, tokens, "oracle output size"));
 
-    const unsigned hardware_threads = std::max(1U, std::thread::hardware_concurrency());
-    const std::int32_t thread_count =
-        std::min(profile.output_rows, static_cast<std::int32_t>(hardware_threads));
+    const std::int32_t thread_count = static_cast<std::int32_t>(
+        std::min<std::int64_t>(profile.output_rows, infernix::test::host_thread_count()));
     std::vector<std::thread> workers;
     workers.reserve(static_cast<std::size_t>(thread_count));
     for (std::int32_t thread = 0; thread < thread_count; ++thread) {

@@ -2,6 +2,7 @@
 
 #include "core/decode_graph.h"
 #include "core/device.h"
+#include "ops/host_parallel.h"
 #include "ops/op_tester.h"
 #include "ops/softmax_attention/oracle.h"
 
@@ -114,10 +115,9 @@ std::vector<double> oracle(const Cache& cache, int width, int batch, const std::
                            const std::vector<int>& positions, const std::vector<int>& valid,
                            const std::vector<int>& lanes) {
     std::vector<double> out(static_cast<std::size_t>(D) * Hq * width * batch, 0.0);
-    std::vector<std::thread> workers;
-    for (int b = 0; b < batch; ++b)
-        workers.emplace_back([&, b] {
-            if (valid[b] == 0) return;
+    parallel_ranges(batch, batch, [&](std::int64_t begin, std::int64_t end) {
+        for (auto b = static_cast<int>(begin); b < end; ++b) {
+            if (valid[b] == 0) continue;
             const int length        = positions[b * width];
             const int start         = std::max(0, length - cache.window);
             const int context_count = length - start;
@@ -162,8 +162,8 @@ std::vector<double> oracle(const Cache& cache, int width, int batch, const std::
                             value;
                     });
             }
-        });
-    for (auto& worker : workers) worker.join();
+        }
+    });
     return out;
 }
 

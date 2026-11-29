@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <random>
 #include <vector>
 
@@ -28,8 +29,12 @@ struct Expert {
 inline Expert random_expert(std::mt19937& rng, bool split_input_scales) {
     Expert e;
     e.record.resize(moe::kRecordBytes);
-    std::uniform_int_distribution<int> byte(0, 255);
-    for (std::size_t i = 0; i < e.record.size(); ++i) { e.record[i] = static_cast<std::uint8_t>(byte(rng)); }
+    std::size_t i = 0;
+    for (; i + sizeof(std::uint32_t) <= e.record.size(); i += sizeof(std::uint32_t)) {
+        const std::uint32_t word = rng();
+        std::memcpy(e.record.data() + i, &word, sizeof(word));
+    }
+    for (; i < e.record.size(); ++i) { e.record[i] = static_cast<std::uint8_t>(rng() & 0xFFU); }
     std::uniform_int_distribution<int> scale(40, 80), rare(0, 99);
     auto fix_scales = [&](std::size_t begin, int row_groups, int blocks) {
         for (int u = 0; u < row_groups * blocks; ++u) {

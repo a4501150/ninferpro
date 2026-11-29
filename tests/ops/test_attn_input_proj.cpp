@@ -5,6 +5,7 @@
 #include "core/device.h"
 #include "core/decode_graph.h"
 #include "ops/direct_bf16_weight.h"
+#include "ops/host_parallel.h"
 #include "ops/input_projection_test_common.h"
 
 #include <cuda_runtime.h>
@@ -196,22 +197,12 @@ int run_q4_q5() {
 std::vector<double> bf16_attention_oracle(const HostWeight& weight,
                                           std::span<const float> activation) {
     std::vector<double> result(static_cast<std::size_t>(weight.n));
-    const unsigned available   = std::max(1U, std::thread::hardware_concurrency());
-    const std::int32_t threads = std::min(weight.n, static_cast<std::int32_t>(available));
-    std::vector<std::thread> workers;
-    workers.reserve(static_cast<std::size_t>(threads));
-    for (std::int32_t thread = 0; thread < threads; ++thread) {
-        const std::int32_t begin =
-            static_cast<std::int32_t>((static_cast<std::int64_t>(weight.n) * thread) / threads);
-        const std::int32_t end = static_cast<std::int32_t>(
-            (static_cast<std::int64_t>(weight.n) * (thread + 1)) / threads);
-        workers.emplace_back([&, begin, end] {
-            for (std::int32_t row = begin; row < end; ++row) {
-                result[static_cast<std::size_t>(row)] = dot_fp64(weight, row, activation);
-            }
-        });
-    }
-    for (std::thread& worker : workers) { worker.join(); }
+    parallel_ranges(weight.n, host_thread_count(), [&](std::int64_t begin, std::int64_t end) {
+        for (std::int64_t row = begin; row < end; ++row) {
+            result[static_cast<std::size_t>(row)] =
+                dot_fp64(weight, static_cast<std::int32_t>(row), activation);
+        }
+    });
     return result;
 }
 
