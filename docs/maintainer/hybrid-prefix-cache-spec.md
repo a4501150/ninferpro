@@ -1258,10 +1258,13 @@ nonzero value is rejected.
 
 ## 17. Multi-tier residency and zero-token resume
 
-Offloaded MoE families (`qwen4_exp`, `glm5_next`) own family-local copies of the prefix index so
-they can pair Host-born snapshots, value-gated prompt-end zero-token resume, and (on Linux
-`qwen4_exp`) a persistent Disk tier with the shared tree, matching, GDSF, and queue-hold rules of
-§5–§9.
+Every model family composes the single shared `runtime::prefix_cache::PrefixCacheIndex`
+(`src/runtime/prefix_cache/prefix_index.{h,cpp}`) and `call_plan`
+(`src/runtime/prefix_cache/call_plan.{h,cpp}`), keeping physical storage (`state_image`,
+`prefix_cache` / `hybrid_cache`, optional Disk tier or file save) and model-specific admission
+rules per family. Offloaded MoE families (`qwen4_exp`, `glm5_next`) enable Host-born snapshots,
+value-gated prompt-end zero-token resume, and (on Linux `qwen4_exp`) a persistent Disk tier on top
+of the shared tree, matching, GDSF, and queue-hold rules of §5–§9.
 
 ### 17.1 Tiers: VRAM, RAM and Disk
 
@@ -1296,12 +1299,17 @@ decisions.
 
 ### 17.2 Zero-token resume (prompt-end capture)
 
-At the prefill→decode transition of a fresh span, offloaded MoE families capture a `Boundary`
-snapshot at prompt frontier `n` carrying the pre-LM-head residual (`head_residual`). An exact
-repeat matches it (`computed_prefill_tokens = 0`) and regenerates its first token directly from the
-stored residual. The capture does not raise the lane's `deepest` (so finish endpoints still
-publish), and is **value-gated**: skipped when within one tap separation (64 tokens) of the path's
-deepest published frontier (counted in `hybrid_prompt_end_gated` / `hybrid_prompt_end_failed`).
+At the prefill→decode transition of a fresh span, offloaded MoE families capture a snapshot at
+prompt frontier `n` carrying the pre-LM-head residual (`head_residual`). An exact repeat matches it
+(`computed_prefill_tokens = 0`) and regenerates its first token directly from the stored residual.
+On free-resume models (`qwen4_exp`), this snapshot is a `Boundary` usable by continuations as well.
+On chunk-grid models (`glm5_next`), an off-grid prompt end (`n % chunk != 0`) cannot resume a
+follow-up turn and is marked `exact_only` `Endpoint`: `match()` exposes it only on exact repeats
+(or paused-request Replay), GDSF skips it as a continuation ancestor, it never supersedes the
+chunk-grid tap the turn resumed from, and `supersede_passed` supersedes stale unhit `exact_only`
+captures as the conversation advances. The capture is **value-gated**: skipped when within one tap
+separation (64 tokens) of the path's deepest published frontier (counted in
+`hybrid_prompt_end_gated` / `hybrid_prompt_end_failed`).
 
 ---
 
@@ -1313,5 +1321,5 @@ rules and measurements live in the family's design doc:
 | Family | Tiers & Host default | Snapshot & tap rules | Preemption & special rules | Authority |
 |---|---|---|---|---|
 | **Qwen3.5 (`qwen3_5`)** | Device + Host (`8192 MiB`, `0` = Device-only); optional `--prefix-cache-file`; Device snapshot slots, tool-call holds (30 s), packed Host state (`fp32\|fp24\|bf16`) | Exact + flexible ladder taps + finish endpoints; shared `runtime/prefix_cache` index | Replay recovery (no pause snapshots); `cache-host-state` non-`fp32` refused under `--disable-fast-paths` | §4–§15 above, [Qwen3.5 model](qwen3_5-model.md) |
-| **Qwen3.8-Flash-Next (`qwen4_exp`)** | Device + Host (`8192 MiB`; `0` allowed only with Disk) + optional cuFile Disk tier (`--prefix-cache-disk`, Linux); no Device snapshot slots, file save, packed state, or tool-call holds | Own index (§17.1); branch taps (`>= 1024`), fresh one-call tail tap, prompt-end zero-token resume (§17.2), finish endpoints; captures do not supersede earlier taps of the same prompt | Pause snapshots (§17.1 rule 7); MTP cell rules MR1–MR9; construction-exact recipe C resumes at any position | [Qwen3.8-Flash-Next §15](qwen3_8-flash-next-design.md#15-prefix-cache-preemption-and-scheduling) |
-| **GLM-5.3-Flash (`glm5_next`)** | Device + Host only (`0`, Disk, file save, Device slots, packed state, tool-call holds refused); omitted `--host-context-mib` auto-sizes to 1–3 `max-context` lines (floor 2 GiB, clamped to spare Host RAM after RAM experts) | Own index; chunk-grid taps only (projection routes are width-keyed); no finish endpoints; prompt-end zero-token resume (§17.2); mixed rounds refused when publishing | Incremental KV reservation with pause/Replay recovery (reuses snapshots up to paused frontier) | [GLM-5.3-Flash §12](glm5_3-flash-design.md#12-prefix-cache) |
+| **Qwen3.8-Flash-Next (`qwen4_exp`)** | Device + Host (`8192 MiB`; `0` allowed only with Disk) + optional cuFile Disk tier (`--prefix-cache-disk`, Linux); no Device snapshot slots, file save, packed state, or tool-call holds | Shared `runtime/prefix_cache` index + `call_plan` (§17.1); branch taps (`>= 1024`), fresh one-call tail tap, prompt-end zero-token resume (§17.2), finish endpoints; captures do not supersede earlier taps of the same prompt | Pause snapshots (§17.1 rule 7); MTP cell rules MR1–MR9; construction-exact recipe C resumes at any position | [Qwen3.8-Flash-Next §15](qwen3_8-flash-next-design.md#15-prefix-cache-preemption-and-scheduling) |
+| **GLM-5.3-Flash (`glm5_next`)** | Device + Host only (`0`, Disk, file save, Device slots, packed state, tool-call holds refused); omitted `--host-context-mib` auto-sizes to 1–3 `max-context` lines (floor 2 GiB, clamped to spare Host RAM after RAM experts) | Shared `runtime/prefix_cache` index + `call_plan`; chunk-grid taps only (projection routes are width-keyed); no finish endpoints; off-grid prompt-end captures are `exact_only` (§17.2); mixed rounds refused when publishing | Incremental KV reservation with pause/Replay recovery (reuses snapshots up to paused frontier) | [GLM-5.3-Flash §12](glm5_3-flash-design.md#12-prefix-cache) |

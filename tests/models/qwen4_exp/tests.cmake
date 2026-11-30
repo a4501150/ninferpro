@@ -76,11 +76,6 @@ infernix_add_test(infernix_qwen4_exp_vision_window_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_vision_window.cpp"
   LIBRARIES infernix_model_runtime)
 
-# The prefix cache's prefill call planner: coverage, grids, exact-tap admission (host only).
-infernix_add_test(infernix_qwen4_exp_call_plan_test
-  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_call_plan.cpp"
-  LIBRARIES infernix_model_runtime)
-
 # RoPE staging of a lane: prompt M-RoPE, later tokens, block starts, MTP sub-chunks (host only).
 infernix_add_test(infernix_qwen4_exp_rope_positions_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_rope_positions.cpp"
@@ -95,12 +90,6 @@ infernix_add_test(infernix_qwen4_exp_expert_placement_test
 # The SSD tier's host level (design §9.5, R10 host part): slots, read agent, admission. CPU and disk.
 infernix_add_test(infernix_qwen4_exp_host_expert_tier_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_host_expert_tier.cpp"
-  LIBRARIES infernix_model_runtime)
-
-# Qwen4Exp's prefix index (prefix/prefix_index.h): tree, choice and the VRAM/RAM/Disk residency
-# rules of hybrid-prefix-cache-spec §17.1, CPU only.
-infernix_add_test(infernix_qwen4_exp_prefix_index_test
-  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_prefix_index.cpp"
   LIBRARIES infernix_model_runtime)
 
 # Prefix-cache state images and page records on synthetic Device pools (no model; skips without a GPU).

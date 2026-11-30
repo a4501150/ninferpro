@@ -148,9 +148,37 @@ int main() {
             check(a.reused == 0 && a.tokens.size() == kTokens,
                   "drafting: the first prompt prefills from the root");
             const Run b = run(engine, kSecond, true, "drafting: second prompt, after the first");
-            check(b.reused % 1024 == 0, "drafting: the second prompt resumes on the chunk grid");
+            check(b.reused > 0 && b.reused % 1024 == 0,
+                  "drafting: the second prompt resumes on the chunk grid");
             check(b.tokens == cold.tokens,
                   "drafting: the resumed prompt generates its cold drafting tokens");
+
+            // Regression: under a tight Host pool (~2-3 snapshots), several follow-up turns
+            // capturing off-grid prompt-end snapshots plus an unrelated short prompt must not
+            // supersede or evict the active chunk-grid tap (`b.reused`).
+            for (int turn = 0; turn < 3; ++turn) {
+                const Run t = run(engine,
+                                  "Question " + std::to_string(turn) + ": reply in one word.",
+                                  true, "drafting: follow-up turn");
+                check(t.reused >= b.reused,
+                      "drafting: follow-up turn keeps reusing the deepest chunk-grid tap");
+            }
+            {
+                infernix::PromptInput noise;
+                noise.messages.push_back(
+                    {.role  = infernix::ChatRole::User,
+                     .parts = {{.kind = infernix::MessagePartKind::Text,
+                                .text = "Count from one to forty in words, separated by commas, "
+                                        "and then stop immediately without adding extra text."}}});
+                const auto nr = engine.generate(engine.prepare(std::move(noise)), greedy(true));
+                check(nr.generated_token_ids.size() == kTokens,
+                      "drafting: unrelated short prompt completes");
+            }
+            const Run after_noise =
+                run(engine, "Question after noise: which word ends line 400?", true,
+                    "drafting: follow-up after unrelated short prompt");
+            check(after_noise.reused >= b.reused,
+                  "drafting: active chunk-grid tap survives unrelated short prompt under Host pressure");
         }
         // Oversubscribed unified KV pool: max_context = 4096, max_concurrency = 4, explicit
         // kv_capacity = 4096 (64 pages shared across 4 lanes). Tests both incremental KV growth

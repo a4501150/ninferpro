@@ -18,7 +18,7 @@
 
 namespace infernix::models::qwen4_exp::prefix {
 
-namespace pc = infernix::models::qwen4_exp::prefix::cache_index;
+namespace pc = runtime::prefix_cache;
 
 #ifdef _WIN32
 

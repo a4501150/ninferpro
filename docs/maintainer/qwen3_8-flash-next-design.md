@@ -324,8 +324,9 @@ Shared index, multi-tier residency rules 1–7, and prompt-end zero-token resume
 [Resource scheduling](resource-scheduling-and-context-cache.md). Code:
 `src/models/qwen4_exp/program/prefix/`.
 
-- **Index & binding (§15.1):** family-owned `prefix_index` (Host-born snapshots, no Device snapshot
-  slots, Disk tier, lane-resident endpoint shortcut skipping image restore). Captures copy per layer
+- **Index & binding (§15.1):** composes shared `runtime/prefix_cache` (`PrefixCacheIndex` and
+  `call_plan`) with family storage (Host-born snapshots, no Device snapshot slots, Disk tier,
+  lane-resident endpoint shortcut skipping image restore). Captures copy per layer
   group on the transfer stream; restores wait per layer (`ForwardBatch::layer_waits`). Captures
   never supersede earlier taps of the same prompt (only the first capture supersedes the resume
   snapshot).

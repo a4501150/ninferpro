@@ -10,6 +10,10 @@ infernix_add_test(infernix_prefix_cache_index_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_prefix_cache_index.cpp"
   LIBRARIES infernix_runtime_support)
 
+infernix_add_test(infernix_prefix_call_plan_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_call_plan.cpp"
+  LIBRARIES infernix_runtime_support)
+
 infernix_add_test(infernix_hybrid_cache_defaults_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_hybrid_cache_defaults.cpp"
   LIBRARIES infernix_engine infernix_model_runtime infernix_core infernix::json)

@@ -22,7 +22,7 @@
 
 namespace infernix::models::glm5_next::detail {
 
-namespace pc = infernix::models::glm5_next::prefix::cache_index;
+namespace pc = runtime::prefix_cache;
 
 namespace {
 
@@ -145,7 +145,8 @@ std::optional<PrefixSelection> ProgramImpl::prefix_select(const PreparedPromptDa
     root.need = E;
     if (n > 1) {
         prefix_->poll();
-        pc::MatchResult match = index.match(prompt.token_ids, prompt.block_hashes, prompt.block_extras, n);
+        pc::MatchResult match =
+            index.match(prompt.token_ids, prompt.block_hashes, prompt.block_extras, n, allow_off_grid);
         if (prefetch_ticket_ && !prefix_->restore_events(*prefetch_ticket_).empty() &&
             std::any_of(match.candidates.begin(), match.candidates.end(),
                         [](const pc::MatchCandidate& c) { return c.filling_blocks != 0; })) {
@@ -153,7 +154,8 @@ std::optional<PrefixSelection> ProgramImpl::prefix_select(const PreparedPromptDa
             // copy time, and skipping them would pick a shallower source.
             prefix_->await_restore(*prefetch_ticket_);
             prefetch_ticket_.reset();
-            match = index.match(prompt.token_ids, prompt.block_hashes, prompt.block_extras, n);
+            match =
+                index.match(prompt.token_ids, prompt.block_hashes, prompt.block_extras, n, allow_off_grid);
         }
         cached_tokens = static_cast<std::uint32_t>(match.path.size()) * kBlock;
         // Every resume keeps the publishing run's call grid: a candidate's frontier is a multiple
@@ -436,9 +438,9 @@ void ProgramImpl::prefix_activate(Lane& lane, std::uint32_t index, const PrefixS
 // grid the publishing run used and splits nothing (the phase-aligned chunking). A branch tap (a
 // cached path the prompt leaves well past its resume frontier) is exact there — it becomes the
 // next chunk-grid boundary at or past it.
-prefix::CallPlan ProgramImpl::plan_prefill(const PreparedPromptData& prompt, std::uint32_t frontier,
-                                           std::span<const std::uint32_t> existing, bool taps,
-                                           std::uint32_t branch) const {
+runtime::prefix_cache::CallPlan ProgramImpl::plan_prefill(const PreparedPromptData& prompt, std::uint32_t frontier,
+                                                          std::span<const std::uint32_t> existing, bool taps,
+                                                          std::uint32_t branch) const {
     const auto n = static_cast<std::uint32_t>(prompt.token_ids.size());
     const std::uint32_t chunk = static_cast<std::uint32_t>(chunk_);
     std::vector<pc::PlannedTap> planned;
@@ -456,18 +458,29 @@ prefix::CallPlan ProgramImpl::plan_prefill(const PreparedPromptData& prompt, std
             }
         }
         // Every tap to the chunk-grid position at or before it: it cuts no call and a resume from
-        // it keeps the publishing run's call grid.
+        // it keeps the publishing run's call grid. Merge duplicates at the same grid point so a
+        // non-boundary tap (e.g. PromptTail or GenerationOpener) never strips `boundary = true`
+        // from a Structural, Explicit or branch tap that floored to the same chunk.
         for (pc::PlannedTap& tap : planned) { tap.position = tap.position / chunk * chunk; }
         std::erase_if(planned, [&](const pc::PlannedTap& tap) { return tap.position <= frontier; });
-        planned.erase(std::unique(planned.begin(), planned.end(),
-                                  [](const pc::PlannedTap& a, const pc::PlannedTap& b) {
-                                      return a.position == b.position;
-                                  }),
-                      planned.end());
-        // The prompt's last chunk-grid boundary: a snapshot there covers every fork and repeat
-        // that shares the prompt's body but changes its tail, which the prompt-end capture (only
-        // an exact repeat resumes from) leaves stranded. The boundary needs a block below it and
-        // the ladder's separation from the frontier.
+        std::vector<pc::PlannedTap> merged;
+        merged.reserve(planned.size());
+        for (const pc::PlannedTap& tap : planned) {
+            if (!merged.empty() && merged.back().position == tap.position) {
+                merged.back().boundary = merged.back().boundary || tap.boundary;
+                if (tap.placement == pc::TapPlacement::Exact) {
+                    merged.back().placement = pc::TapPlacement::Exact;
+                }
+            } else {
+                merged.push_back(tap);
+            }
+        }
+        planned.swap(merged);
+        // The prompt's last chunk-grid position: a Tap there covers every fork and follow-up turn
+        // that shares the prompt's body but changes its tail, which the off-grid prompt-end
+        // capture (exact repeats only) cannot serve. Leaving `boundary = false` lets passed
+        // prompt-end captures below it supersede as the conversation advances, while explicit and
+        // structural boundaries merged above still stay `boundary = true`.
         const std::uint32_t tail = (n - 1U) / chunk * chunk;
         if (tail > frontier && tail >= frontier + kBlock && tail % kBlock == 0 &&
             !std::any_of(planned.begin(), planned.end(),
@@ -476,15 +489,15 @@ prefix::CallPlan ProgramImpl::plan_prefill(const PreparedPromptData& prompt, std
                          [&](std::uint32_t f) { return f + pc::kMinimumTapSeparation > tail; })) {
             planned.push_back(pc::PlannedTap{.position  = tail,
                                              .placement = pc::TapPlacement::Exact,
-                                             .boundary  = true});
+                                             .boundary  = false});
         }
         planned.shrink_to_fit();
     }
-    return prefix::plan_calls(frontier, n, chunk, planned, call_cost());
+    return pc::plan_calls(frontier, n, chunk, planned, call_cost());
 }
 
-prefix::CallCost ProgramImpl::call_cost() const {
-    prefix::CallCost cost;
+runtime::prefix_cache::CallCost ProgramImpl::call_cost() const {
+    pc::CallCost cost;
     cost.model               = options_.prefix_cost;
     cost.served_columns      = 8;      // calls this narrow promote at the decode rate (execution.cpp)
     cost.served_call_seconds = 0.035;  // their fixed cost, estimated
@@ -678,12 +691,16 @@ void ProgramImpl::prefix_prompt_end_capture(Lane& lane, std::uint32_t index) {
         fresh = pool_->materialize_one(*reservation);
         pool_->copy_page(lane.pages.at(k - lane.prefix.page_base).handle(), fresh->handle(), device_.stream);
     }
-    // The prompt's end is the divergence point of repeats and forks: a Boundary. The estimate
-    // values it against the lineage's deepest snapshot (the gate above already held the distance
-    // to it to at least the separation; the tap spacing rule does not apply beyond that).
-    prefix::PrefixCache::Capture c =
-        prefix_capture_at(lane, n, pc::SnapshotKind::Boundary, false, fresh ? &*fresh : nullptr);
+    // An off-grid prompt-end capture can only serve an exact repeat (frontier == n) on this
+    // chunk-grid family, never a follow-up turn. Mark it exact_only Endpoint so it does not
+    // supersede the chunk-grid tap the turn resumed from and supersedes cleanly once the
+    // conversation moves past it. An on-grid prompt end can serve continuations as well.
+    const bool exact_only = n % static_cast<std::uint32_t>(chunk_) != 0;
+    prefix::PrefixCache::Capture c = prefix_capture_at(
+        lane, n, exact_only ? pc::SnapshotKind::Endpoint : pc::SnapshotKind::Boundary, false,
+        fresh ? &*fresh : nullptr);
     c.meta.head_residual = true;
+    c.exact_only         = exact_only;
     const std::uint64_t id = c.id;
     if (prefix_->capture_prompt_end(index, std::move(c), device_.stream)) {
         prefix_captured(lane, id, n);

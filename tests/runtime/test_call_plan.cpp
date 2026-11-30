@@ -1,5 +1,5 @@
-// The prefill call planner of Qwen4Exp's prefix cache (program/prefix/call_plan.h; design §15.3,
-// test U2), host only. Checks: the cold grid for F = 0 and the shifted grid after a resume; calls
+// The prefix cache's prefill call planner (runtime/prefix_cache/call_plan.h), host only. Checks:
+// the cold grid for F = 0 and the shifted grid after a resume; calls
 // cover [F, n) in order without overlap or gaps and never exceed the chunk; kept exact taps end a
 // call; boundary taps are kept at any cost; an automatic tap is kept when the call it starts is
 // CPU-served and it adds at most the split budget (the generation opener's tail) and demoted to
@@ -11,7 +11,7 @@
 // random plans re-derives the calls from the kept taps with a plain loop and re-runs the admission
 // rule with its own cost sum.
 
-#include "models/qwen4_exp/program/prefix/call_plan.h"
+#include "runtime/prefix_cache/call_plan.h"
 
 #include <algorithm>
 #include <cmath>
@@ -23,7 +23,6 @@
 #include <vector>
 
 namespace pc = infernix::runtime::prefix_cache;
-namespace q4 = infernix::models::qwen4_exp::prefix;
 
 namespace {
 
@@ -36,8 +35,8 @@ void check(bool ok, const std::string& what) {
     }
 }
 
-q4::CallCost production_cost(std::uint32_t chunk) {
-    q4::CallCost cost;
+pc::CallCost production_cost(std::uint32_t chunk) {
+    pc::CallCost cost;
     cost.model.chunk_seconds       = 1.28;
     cost.model.chunk_tokens        = chunk;
     cost.model.token_seconds       = 1.17e-3;
@@ -64,7 +63,7 @@ std::vector<std::uint32_t> oracle_ends(std::uint32_t F, std::uint32_t n, std::ui
     return out;
 }
 
-double oracle_seconds(std::uint32_t F, const std::vector<std::uint32_t>& ends, const q4::CallCost& cost) {
+double oracle_seconds(std::uint32_t F, const std::vector<std::uint32_t>& ends, const pc::CallCost& cost) {
     double total = 0;
     for (std::size_t i = 0; i < ends.size(); ++i) {
         const std::uint32_t w = ends[i] - (i == 0 ? F : ends[i - 1]);
@@ -79,22 +78,22 @@ bool contains(const std::vector<std::uint32_t>& v, std::uint32_t x) { return std
 
 int main() {
     try {
-        const q4::CallCost cost = production_cost(4096);
+        const pc::CallCost cost = production_cost(4096);
         // Cold grid and a resume's shifted grid, no taps.
-        check(q4::plan_calls(0, 10000, 4096, {}, cost).ends == std::vector<std::uint32_t>{4096, 8192, 10000},
+        check(pc::plan_calls(0, 10000, 4096, {}, cost).ends == std::vector<std::uint32_t>{4096, 8192, 10000},
               "F = 0 without taps is today's grid");
-        check(q4::plan_calls(300, 10000, 4096, {}, cost).ends == std::vector<std::uint32_t>{4396, 8492, 10000},
+        check(pc::plan_calls(300, 10000, 4096, {}, cost).ends == std::vector<std::uint32_t>{4396, 8492, 10000},
               "a resume steps by the chunk from its frontier");
-        check(q4::plan_calls(9999, 10000, 4096, {}, cost).ends == std::vector<std::uint32_t>{10000}, "a one-token suffix");
+        check(pc::plan_calls(9999, 10000, 4096, {}, cost).ends == std::vector<std::uint32_t>{10000}, "a one-token suffix");
 
         // The generation opener 5 tokens before the end: one CPU-served call more, kept.
         {
             const pc::PlannedTap taps[] = {exact(9995)};
-            const q4::CallPlan plan = q4::plan_calls(0, 10000, 4096, taps, cost);
+            const pc::CallPlan plan = pc::plan_calls(0, 10000, 4096, taps, cost);
             check(plan.ends == std::vector<std::uint32_t>{4096, 8192, 9995, 10000} &&
                       plan.taps[0].placement == pc::TapPlacement::Exact,
                   "the opener splits off a 5-token call");
-            const double delta = plan.seconds - q4::plan_calls(0, 10000, 4096, {}, cost).seconds;
+            const double delta = plan.seconds - pc::plan_calls(0, 10000, 4096, {}, cost).seconds;
             check(delta > 0 && delta <= cost.split_budget, "the opener's Δ is within the split budget (" +
                                                                 std::to_string(delta) + " s)");
         }
@@ -102,25 +101,25 @@ int main() {
         // call count); a boundary tap there is kept and the next segment's grid starts at it.
         {
             const pc::PlannedTap taps[] = {exact(2000)};
-            const q4::CallPlan plan = q4::plan_calls(0, 10000, 4096, taps, cost);
+            const pc::CallPlan plan = pc::plan_calls(0, 10000, 4096, taps, cost);
             check(plan.ends == std::vector<std::uint32_t>{4096, 8192, 10000} &&
                       plan.taps[0].placement == pc::TapPlacement::Flexible,
                   "an automatic split before a GPU-staged call is demoted");
             const pc::PlannedTap boundary[] = {exact(2000, true)};
-            check(q4::plan_calls(0, 10000, 4096, boundary, cost).ends == std::vector<std::uint32_t>{2000, 6096, 10000},
+            check(pc::plan_calls(0, 10000, 4096, boundary, cost).ends == std::vector<std::uint32_t>{2000, 6096, 10000},
                   "a boundary split starts the next segment's grid");
         }
         // A mid-chunk automatic tap of a one-call suffix costs a whole call: demoted to flexible.
         {
             const pc::PlannedTap taps[] = {exact(2000)};
-            const q4::CallPlan plan = q4::plan_calls(0, 4096, 4096, taps, cost);
+            const pc::CallPlan plan = pc::plan_calls(0, 4096, 4096, taps, cost);
             check(plan.ends == std::vector<std::uint32_t>{4096} && plan.taps[0].placement == pc::TapPlacement::Flexible,
                   "an expensive automatic split is demoted");
         }
         // Explicit and structural taps (boundary) are kept at any cost.
         {
             const pc::PlannedTap taps[] = {exact(2000, true)};
-            const q4::CallPlan plan = q4::plan_calls(0, 4096, 4096, taps, cost);
+            const pc::CallPlan plan = pc::plan_calls(0, 4096, 4096, taps, cost);
             check(plan.ends == std::vector<std::uint32_t>{2000, 4096} && plan.taps[0].placement == pc::TapPlacement::Exact,
                   "a boundary tap splits regardless of cost");
         }
@@ -129,19 +128,19 @@ int main() {
         // span, a cut that leaves a narrower call inside the walk costs one, and the opener's cut
         // before a CPU-served tail costs none.
         {
-            q4::CallCost spans = cost;
+            pc::CallCost spans = cost;
             spans.span_seconds = 1.67;
             const auto extra   = [&](std::uint32_t n, std::span<const pc::PlannedTap> taps) {
-                return q4::plan_calls(0, n, 4096, taps, spans).seconds - q4::plan_calls(0, n, 4096, taps, cost).seconds;
+                return pc::plan_calls(0, n, 4096, taps, spans).seconds - pc::plan_calls(0, n, 4096, taps, cost).seconds;
             };
             const pc::PlannedTap shift[] = {exact(2000, true)};
             check(std::fabs(extra(10000, shift) - 1.67) < 1e-9, "a boundary split between walk-eligible calls keeps the span");
             const pc::PlannedTap opener[] = {exact(9995)};
-            check(q4::plan_calls(0, 10000, 4096, opener, spans).taps[0].placement == pc::TapPlacement::Exact &&
+            check(pc::plan_calls(0, 10000, 4096, opener, spans).taps[0].placement == pc::TapPlacement::Exact &&
                       std::fabs(extra(10000, opener) - 1.67) < 1e-9,
                   "a cut before a CPU-served call costs no span");
             const pc::PlannedTap narrow[] = {exact(4196)};
-            check(q4::plan_calls(0, 10000, 4096, narrow, spans).taps[0].placement == pc::TapPlacement::Flexible,
+            check(pc::plan_calls(0, 10000, 4096, narrow, spans).taps[0].placement == pc::TapPlacement::Flexible,
                   "a cut that leaves a 100-column call inside the walk is demoted");
             const pc::PlannedTap narrow_boundary[] = {exact(4196, true)};
             check(std::fabs(extra(10000, narrow_boundary) - 2 * 1.67) < 1e-9,
@@ -151,7 +150,7 @@ int main() {
         // Flexible taps never cut.
         {
             const pc::PlannedTap taps[] = {flexible(1000), flexible(9000)};
-            check(q4::plan_calls(0, 10000, 4096, taps, cost).ends == std::vector<std::uint32_t>{4096, 8192, 10000},
+            check(pc::plan_calls(0, 10000, 4096, taps, cost).ends == std::vector<std::uint32_t>{4096, 8192, 10000},
                   "flexible taps leave the calls unchanged");
         }
 
@@ -162,13 +161,13 @@ int main() {
             const std::uint32_t c = std::uniform_int_distribution<std::uint32_t>(1, 4)(rng) == 1 ? 7U : 4096U;
             const std::uint32_t n = std::uniform_int_distribution<std::uint32_t>(2, 30000)(rng);
             const std::uint32_t F = std::uniform_int_distribution<std::uint32_t>(0, n - 1)(rng);
-            const q4::CallCost cc = production_cost(c);
+            const pc::CallCost cc = production_cost(c);
             std::vector<pc::PlannedTap> taps;
             for (std::uint32_t p = F + 1; p < n; p += std::uniform_int_distribution<std::uint32_t>(1, 6000)(rng)) {
                 const int kind = std::uniform_int_distribution<int>(0, 2)(rng);
                 taps.push_back(kind == 0 ? flexible(p) : exact(p, kind == 2));
             }
-            const q4::CallPlan plan = q4::plan_calls(F, n, c, taps, cc);
+            const pc::CallPlan plan = pc::plan_calls(F, n, c, taps, cc);
             // Admission re-run with the oracle's costs.
             std::vector<std::uint32_t> cuts;
             for (const auto& t : taps) {
@@ -210,8 +209,8 @@ int main() {
                 ok = ok && end > at && end - at <= c;
                 at = end;
             }
-            ok = ok && at == n && plan.seconds == q4::plan_calls(F, n, c, taps, cc).seconds &&
-                 plan.ends == q4::plan_calls(F, n, c, taps, cc).ends;
+            ok = ok && at == n && plan.seconds == pc::plan_calls(F, n, c, taps, cc).seconds &&
+                 plan.ends == pc::plan_calls(F, n, c, taps, cc).ends;
             if (!ok) {
                 ++bad;
                 check(false, "random plan F=" + std::to_string(F) + " n=" + std::to_string(n) + " c=" +
@@ -229,21 +228,21 @@ int main() {
         const pc::PlannedTap unsorted[] = {exact(50), exact(40)};
         const pc::PlannedTap at_frontier[] = {exact(10)};
         const pc::PlannedTap at_end[] = {exact(100)};
-        check(refuses([&] { (void)q4::plan_calls(0, 100, 64, unsorted, cost); }), "unsorted taps are refused");
-        check(refuses([&] { (void)q4::plan_calls(10, 100, 64, at_frontier, cost); }), "a tap at the frontier is refused");
-        check(refuses([&] { (void)q4::plan_calls(0, 100, 64, at_end, cost); }), "a tap at the prompt end is refused");
-        check(refuses([&] { (void)q4::plan_calls(100, 100, 64, {}, cost); }), "an empty suffix is refused");
-        check(refuses([&] { (void)q4::plan_calls(0, 100, 0, {}, cost); }), "a zero chunk is refused");
+        check(refuses([&] { (void)pc::plan_calls(0, 100, 64, unsorted, cost); }), "unsorted taps are refused");
+        check(refuses([&] { (void)pc::plan_calls(10, 100, 64, at_frontier, cost); }), "a tap at the frontier is refused");
+        check(refuses([&] { (void)pc::plan_calls(0, 100, 64, at_end, cost); }), "a tap at the prompt end is refused");
+        check(refuses([&] { (void)pc::plan_calls(100, 100, 64, {}, cost); }), "an empty suffix is refused");
+        check(refuses([&] { (void)pc::plan_calls(0, 100, 0, {}, cost); }), "a zero chunk is refused");
 
         // Vision spans: only frontiers strictly inside are excluded.
         const pc::TapExclusion spans[] = {{10, 74}, {100, 164}};
-        check(!q4::inside_exclusion(10, spans) && q4::inside_exclusion(11, spans) && q4::inside_exclusion(73, spans) &&
-                  !q4::inside_exclusion(74, spans) && !q4::inside_exclusion(99, spans) && q4::inside_exclusion(163, spans),
+        check(!pc::inside_exclusion(10, spans) && pc::inside_exclusion(11, spans) && pc::inside_exclusion(73, spans) &&
+                  !pc::inside_exclusion(74, spans) && !pc::inside_exclusion(99, spans) && pc::inside_exclusion(163, spans),
               "a frontier at an item's first or end token is outside it");
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL: %s\n", error.what());
         ++failures;
     }
-    std::printf(failures == 0 ? "qwen4_exp call plan checks passed\n" : "FAIL: %d checks failed\n", failures);
+    std::printf(failures == 0 ? "prefix call plan checks passed\n" : "FAIL: %d checks failed\n", failures);
     return failures == 0 ? 0 : 1;
 }

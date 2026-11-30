@@ -328,8 +328,8 @@ void ProgramImpl::run_rows_behind(Lane& lane, std::int32_t begin, std::int32_t w
     if (failed) { std::rethrow_exception(failed); }
 }
 
-prefix::CallCost ProgramImpl::call_cost() const {
-    return prefix::CallCost{.model            = options_.prefix_cost,
+runtime::prefix_cache::CallCost ProgramImpl::call_cost() const {
+    return runtime::prefix_cache::CallCost{.model            = options_.prefix_cost,
                             .span_seconds     = options_.prefix_span_seconds,
                             .walk_min_columns = static_cast<std::uint32_t>(kStreamMinColumns),
                             .walk_max_tokens  = kWalkMaxTokens};

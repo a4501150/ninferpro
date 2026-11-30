@@ -6,6 +6,7 @@ add_library(infernix_runtime_support ${INFERNIX_LIB_TYPE}
   engine/kv_capacity.cpp
   engine/public_types.cpp
   prefix_cache/block_hash.cpp
+  prefix_cache/call_plan.cpp
   prefix_cache/prefix_index.cpp
   prefix_cache/tap_planner.cpp
 )

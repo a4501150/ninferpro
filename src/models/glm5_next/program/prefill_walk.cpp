@@ -107,7 +107,7 @@ std::size_t ProgramImpl::walk_span_end(Lane& lane) {
         total += width;
         from = lane.calls[end];
         ++end;
-        if (end < lane.calls.size() && from % prefix::cache_index::kBlockTokens != 0 &&
+        if (end < lane.calls.size() && from % runtime::prefix_cache::kBlockTokens != 0 &&
             tap_due(lane, from, end)) {
             break;
         }
@@ -200,7 +200,7 @@ void ProgramImpl::walk_plan_taps(Lane& lane) {
     walk_.taps.assign(n, {});
     if (!prefix_ || !lane.prefix.reuse) { return; }
     // As prefix_after_prefill_call after each inner call of a chunk-major prefill.
-    constexpr std::uint32_t kBlock = prefix::cache_index::kBlockTokens;
+    constexpr std::uint32_t kBlock = runtime::prefix_cache::kBlockTokens;
     std::uint32_t deepest          = lane.prefix.deepest;
     for (std::size_t c = 0; c + 1 < n; ++c) {
         const std::uint32_t B = lane.calls[walk_.first_call + c];
@@ -213,8 +213,8 @@ void ProgramImpl::walk_plan_taps(Lane& lane) {
             prefix_->open_staged(prefix_->index().estimate_priority(deepest, B, false));
         if (!staged) { continue; }
         walk_.taps[c] = {.frontier = B,
-                         .kind     = boundary ? prefix::cache_index::SnapshotKind::Boundary
-                                              : prefix::cache_index::SnapshotKind::Tap,
+                         .kind     = boundary ? runtime::prefix_cache::SnapshotKind::Boundary
+                                              : runtime::prefix_cache::SnapshotKind::Tap,
                          .staged   = *staged};
         deepest       = B;
     }
@@ -226,7 +226,7 @@ void ProgramImpl::walk_commit_taps(Lane& lane) {
         const std::uint64_t staged = std::exchange(tap.staged, 0);
         // The blocks up to the tap first, as after its chunk-major call (its anchor is the last).
         prefix_publish(lane, tap.frontier);
-        if (lane.prefix.path.size() < tap.frontier / prefix::cache_index::kBlockTokens) {
+        if (lane.prefix.path.size() < tap.frontier / runtime::prefix_cache::kBlockTokens) {
             prefix_->abandon_staged(staged);
             continue;
         }

@@ -59,8 +59,8 @@ std::uint32_t ProgramImpl::binding_pages(const BasePlanImpl& base, std::uint32_t
     return (positions + kPagedKVPageSize - 1) / kPagedKVPageSize;
 }
 
-PrefixReusePath ProgramImpl::reuse_path_for(prefix::cache_index::SnapshotKind kind) noexcept {
-    return kind == prefix::cache_index::SnapshotKind::Endpoint ? PrefixReusePath::HybridEndpoint
+PrefixReusePath ProgramImpl::reuse_path_for(runtime::prefix_cache::SnapshotKind kind) noexcept {
+    return kind == runtime::prefix_cache::SnapshotKind::Endpoint ? PrefixReusePath::HybridEndpoint
                                                                  : PrefixReusePath::HybridSnapshot;
 }
 
@@ -318,9 +318,9 @@ runtime::ResourceReservation ProgramImpl::bind_replay(const BasePlanImpl& b, std
         }
         // A state cached at the paused frontier itself leaves nothing to replay.
         selection->plan = selection->frontier < r.target
-                              ? prefix::plan_calls(selection->frontier, r.target, static_cast<std::uint32_t>(chunk_), {},
+                              ? runtime::prefix_cache::plan_calls(selection->frontier, r.target, static_cast<std::uint32_t>(chunk_), {},
                                                    call_cost())
-                              : prefix::CallPlan{};
+                              : runtime::prefix_cache::CallPlan{};
         prefix_pin(*selection);
     }
     lane.history       = r.history;
@@ -382,7 +382,7 @@ runtime::ResourceReservation ProgramImpl::bind_replay(const BasePlanImpl& b, std
         lane.reservation = std::move(*reservation);
         tables_->publish(lane.row.handle(), 0, std::span<const DeviceKVPageLease>(lane.pages), device_.stream);
         reset_slot(index);
-        lane.calls = prefix::plan_calls(0, r.target, static_cast<std::uint32_t>(chunk_), {}, call_cost()).ends;
+        lane.calls = runtime::prefix_cache::plan_calls(0, r.target, static_cast<std::uint32_t>(chunk_), {}, call_cost()).ends;
     }
     lane.next_call = 0;
     clear_prompt_uses(lane);

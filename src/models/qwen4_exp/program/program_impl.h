@@ -128,7 +128,7 @@ public:
     // it, within the request's extent.
     std::uint32_t binding_pages(const BasePlanImpl& base, std::uint32_t end) const noexcept;
 
-    static PrefixReusePath reuse_path_for(prefix::cache_index::SnapshotKind kind) noexcept;
+    static PrefixReusePath reuse_path_for(runtime::prefix_cache::SnapshotKind kind) noexcept;
 
     // A source over `selection` (absent: a root start without a prefix cache).
     SourceCandidate make_source(const BasePlanImpl& base, const qwen_common::PreparedPromptData& data,
@@ -698,7 +698,7 @@ private:
     static constexpr std::uint32_t kStreamHalfMin   = 16;
 
     // The call planner's costs: the fitted call costs, and the walk's spans as walk_span_end forms them.
-    [[nodiscard]] prefix::CallCost call_cost() const;
+    [[nodiscard]] runtime::prefix_cache::CallCost call_cost() const;
 
     // Whether this chunk streams; lends the ring first when none is held. With `walk_bytes`, the
     // lease also holds a layer walk's area after the ring (stream_walk_bytes_; zero when the
@@ -1033,12 +1033,12 @@ private:
                          DeviceKVPageReservation& reservation, std::uint32_t pages);
     [[nodiscard]] std::uint32_t prefix_frontier(const Lane& lane, bool finishing) const noexcept;
     void prefix_publish(Lane& lane, std::uint32_t frontier);
-    void prefix_capture(Lane& lane, std::uint32_t index, prefix::cache_index::SnapshotKind kind, bool hand_over_tail);
+    void prefix_capture(Lane& lane, std::uint32_t index, runtime::prefix_cache::SnapshotKind kind, bool hand_over_tail);
     // The capture of the lane's state at frontier F (the lane's published path reaches F's anchor);
     // `mtp_written`: the MTP cell F - 1 is final. `fresh_tail`: the prompt-end capture's private
     // copy of the lane's tail page, which the snapshot takes instead of the lane's.
     [[nodiscard]] prefix::PrefixCache::Capture prefix_capture_at(Lane& lane, std::uint32_t F,
-                                                                 prefix::cache_index::SnapshotKind kind,
+                                                                 runtime::prefix_cache::SnapshotKind kind,
                                                                  bool hand_over_tail, bool mtp_written,
                                                                  DeviceKVPageLease* fresh_tail = nullptr);
     // The zero-token resume's prompt-end capture: a snapshot at the prompt's own frontier whose
@@ -1058,7 +1058,7 @@ private:
     // Every Vision item's token span: no tap and no resume lies strictly inside one.
     [[nodiscard]] static std::vector<runtime::prefix_cache::TapExclusion>
     prefix_exclusions(const qwen_common::PreparedPromptData& prompt);
-    [[nodiscard]] std::optional<prefix::cache_index::SnapshotRef> prefix_resident(const Lane& lane) const;
+    [[nodiscard]] std::optional<runtime::prefix_cache::SnapshotRef> prefix_resident(const Lane& lane) const;
     [[nodiscard]] std::array<std::span<const cudaEvent_t>, 2> prefix_waits(const Lane& lane) const noexcept;
     void mtp_flush_cell(Lane& lane, std::uint32_t index);
 
@@ -1069,8 +1069,8 @@ private:
     [[nodiscard]] bool prefix_disk_pending(const qwen_common::PreparedPromptData& prompt, std::uint32_t maximum_frontier);
     // Credits a lane-resident image and a landed fetch's bytes, then drops candidates that still
     // need a Disk read.
-    void prefix_credit(std::vector<prefix::cache_index::MatchCandidate>& candidates,
-                       std::optional<prefix::cache_index::SnapshotRef> resident) const;
+    void prefix_credit(std::vector<runtime::prefix_cache::MatchCandidate>& candidates,
+                       std::optional<runtime::prefix_cache::SnapshotRef> resident) const;
 
 public:
     // The Disk tier (--prefix-cache-disk).
@@ -1089,7 +1089,7 @@ private:
     // The prompt's prefill calls from `frontier`, and with `taps` the prefix taps they realize. A
     // nonzero `branch` (past the frontier) adds an exact boundary tap there: where the prompt leaves
     // a cached path (prefix_select).
-    [[nodiscard]] prefix::CallPlan plan_prefill(const qwen_common::PreparedPromptData& prompt, std::uint32_t frontier,
+    [[nodiscard]] runtime::prefix_cache::CallPlan plan_prefill(const qwen_common::PreparedPromptData& prompt, std::uint32_t frontier,
                                                 std::span<const std::uint32_t> existing, bool taps,
                                                 std::uint32_t branch = 0) const;
     // A branch tap (prefix_select) needs the prompt to share at least this many cached tokens past
@@ -1365,7 +1365,7 @@ private:
         // committed after the span; the next chunk's layers wait on its events.
         struct Tap {
             std::uint32_t frontier = 0;
-            prefix::cache_index::SnapshotKind kind = prefix::cache_index::SnapshotKind::Tap;
+            runtime::prefix_cache::SnapshotKind kind = runtime::prefix_cache::SnapshotKind::Tap;
             std::uint64_t staged = 0;
         };
         std::vector<Tap> taps; // per chunk

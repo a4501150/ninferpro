@@ -320,10 +320,10 @@ runtime::ResourceReservation ProgramImpl::bind_replay(const BasePlanImpl& b, std
             return out;
         }
         selection->plan = selection->frontier < r.target
-                              ? prefix::plan_calls(selection->frontier, r.target,
-                                                   static_cast<std::uint32_t>(chunk_), {},
-                                                   call_cost())
-                              : prefix::CallPlan{};
+                              ? runtime::prefix_cache::plan_calls(selection->frontier, r.target,
+                                                                  static_cast<std::uint32_t>(chunk_), {},
+                                                                  call_cost())
+                              : runtime::prefix_cache::CallPlan{};
         prefix_pin(*selection);
     }
     lane.history       = r.history;

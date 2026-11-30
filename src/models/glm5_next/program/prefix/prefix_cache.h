@@ -19,7 +19,7 @@
 #include "core/paged_kv_cache.h"
 #include "core/startup.h"
 #include "infernix/types.h"
-#include "models/glm5_next/program/prefix/prefix_index.h"
+#include "runtime/prefix_cache/prefix_index.h"
 #include "models/glm5_next/program/prefix/state_image.h"
 #include "runtime/prefix_cache/tap_planner.h"
 
@@ -75,7 +75,7 @@ struct PrefixHostLayout {
                                                        std::uint64_t host_bytes);
 
 struct PrefixCacheConfig {
-    prefix::cache_index::PrefixIndexConfig index; // capacities filled by the cache from the layouts
+    runtime::prefix_cache::PrefixIndexConfig index; // capacities filled by the cache from the layouts
     runtime::prefix_cache::TapPlannerConfig taps;
     std::uint32_t kv_pages = 0; // Device page groups of the pool
 };
@@ -86,7 +86,7 @@ struct RestoreTicket {
     std::uint64_t id = 0;
 };
 
-class PrefixCache final : public prefix::cache_index::PrefixIndexBackend {
+class PrefixCache final : public runtime::prefix_cache::PrefixIndexBackend {
 public:
     // `host_bytes` sizes the Host tier (it is needed: snapshots are born there).
     PrefixCache(const PrefixCacheConfig& config, DeviceKVPagePool& pool, const KvPageGeometry& pages,
@@ -96,8 +96,8 @@ public:
     PrefixCache(const PrefixCache&)            = delete;
     PrefixCache& operator=(const PrefixCache&) = delete;
 
-    [[nodiscard]] prefix::cache_index::PrefixCacheIndex& index() noexcept { return *index_; }
-    [[nodiscard]] const prefix::cache_index::PrefixCacheIndex& index() const noexcept { return *index_; }
+    [[nodiscard]] runtime::prefix_cache::PrefixCacheIndex& index() noexcept { return *index_; }
+    [[nodiscard]] const runtime::prefix_cache::PrefixCacheIndex& index() const noexcept { return *index_; }
     [[nodiscard]] const runtime::prefix_cache::TapPlannerConfig& taps() const noexcept { return taps_; }
     [[nodiscard]] PrefixCacheCounters& counters() noexcept { return counters_; }
     [[nodiscard]] const PrefixCacheCounters& counters() const noexcept { return counters_; }
@@ -111,7 +111,7 @@ public:
     // Inserts a committed full block whose page is `lease`. When the index keeps it (a new node,
     // or a Host-only node adopting it), the lease moves into the cache and the result reports
     // device_attached; otherwise `lease` is left with the caller.
-    [[nodiscard]] prefix::cache_index::InsertResult insert_block(prefix::cache_index::NodeRef parent,
+    [[nodiscard]] runtime::prefix_cache::InsertResult insert_block(runtime::prefix_cache::NodeRef parent,
                                                                  std::uint64_t lookup_hash,
                                                                  std::span<const TokenId> tokens,
                                                                  std::uint64_t extra, DeviceKVPageLease& lease,
@@ -122,7 +122,7 @@ public:
     [[nodiscard]] std::uint32_t adopt_tail(DeviceKVPageLease&& lease);
 
     // ---- snapshot meta -----------------------------------------------------------------------
-    [[nodiscard]] const StateImageHeader& meta(prefix::cache_index::SnapshotRef snapshot) const;
+    [[nodiscard]] const StateImageHeader& meta(runtime::prefix_cache::SnapshotRef snapshot) const;
 
     // ---- Host-born captures ------------------------------------------------------------------
     // Copies lane `lane`'s state image (and, with a tail, the partial page `tail_page`) to reserved
@@ -131,15 +131,18 @@ public:
     // layer's planes of `tail_page`, wait on that layer's event (capture_events).
     struct Capture {
         std::uint64_t id = 0; // the caller's name for capture_result
-        prefix::cache_index::NodeRef anchor;
+        runtime::prefix_cache::NodeRef anchor;
         std::uint32_t frontier = 0;
         std::vector<TokenId> tail;
         std::optional<DeviceKVPageHandle> tail_page;
         std::optional<DeviceKVPageLease> tail_lease; // handed over as the Device tail when present
-        prefix::cache_index::SnapshotKind kind = prefix::cache_index::SnapshotKind::Tap;
+        runtime::prefix_cache::SnapshotKind kind = runtime::prefix_cache::SnapshotKind::Tap;
+        // Serves exact repeats only (frontier == prompt_tokens), never continuations; skips
+        // superseding `supersedes` and instead only supersedes passed endpoints below it.
+        bool exact_only = false;
         double claim = 0.0; // the new snapshot's estimate_priority
         StateImageHeader meta;
-        std::optional<prefix::cache_index::SnapshotRef> supersedes;
+        std::optional<runtime::prefix_cache::SnapshotRef> supersedes;
         // When `supersedes` is the snapshot the lane resumed from: the lane's tokens from its frontier
         // on, so the snapshots the lineage went past are superseded too (PrefixCacheIndex::supersede).
         std::vector<TokenId> continuation;
@@ -183,7 +186,7 @@ public:
     // would put another request's KV into the snapshot. Free once the copies have landed.
     void order_page_reuse(std::span<const DeviceKVPageLease> pages) const;
     // Copies every Device-only node of `nodes` to a Host slab, after `producer`'s queued work.
-    void write_blocks(std::span<const prefix::cache_index::NodeRef> nodes, cudaStream_t producer);
+    void write_blocks(std::span<const runtime::prefix_cache::NodeRef> nodes, cudaStream_t producer);
     // Publishes landed captures and writes and retires landed restores. Non-blocking.
     void poll();
     // Waits for every capture copy, Host write and restore in flight and publishes them.
@@ -192,20 +195,20 @@ public:
         return !captures_.empty() || !writes_.empty() || !landing_.empty();
     }
     // The publication of a landed capture (absent while it is in flight); forget it when done.
-    [[nodiscard]] std::optional<prefix::cache_index::PublishResult> capture_result(std::uint64_t id) const;
+    [[nodiscard]] std::optional<runtime::prefix_cache::PublishResult> capture_result(std::uint64_t id) const;
     void forget_capture(std::uint64_t id) noexcept;
 
     // ---- restores (one admission staged at a time) --------------------------------------------
     void open_restore(cudaStream_t producer);
     // A Host-only block into a new cache page (the lease moves into the cache; node Filling).
-    void restore_block(prefix::cache_index::NodeRef node, DeviceKVPageLease&& destination);
+    void restore_block(runtime::prefix_cache::NodeRef node, DeviceKVPageLease&& destination);
     // A block's Host page into a lane's private page (a copy-on-write anchor), the block pinned
     // until the batch lands.
-    void restore_node_page(prefix::cache_index::NodeRef node, DeviceKVPageHandle destination);
+    void restore_node_page(runtime::prefix_cache::NodeRef node, DeviceKVPageHandle destination);
     // A snapshot's Host tail page into a lane's private page.
-    void restore_tail_page(prefix::cache_index::SnapshotRef snapshot, DeviceKVPageHandle destination);
+    void restore_tail_page(runtime::prefix_cache::SnapshotRef snapshot, DeviceKVPageHandle destination);
     // A snapshot's Host image into a lane.
-    void restore_image(prefix::cache_index::SnapshotRef snapshot, std::uint32_t lane);
+    void restore_image(runtime::prefix_cache::SnapshotRef snapshot, std::uint32_t lane);
     // Enqueues the batch per decoder layer (that layer's page planes or state parts), then the
     // drafter group, recording one event after each. Returns the ticket the lane's calls wait with.
     [[nodiscard]] RestoreTicket submit_restore();
@@ -223,14 +226,14 @@ public:
 
     // PrefixIndexBackend
     void release_device_block(std::uint32_t device_id) noexcept override;
-    void release_snapshot(prefix::cache_index::SnapshotRef snapshot) noexcept override;
-    void drop_snapshot_device_image(prefix::cache_index::SnapshotRef snapshot) noexcept override;
+    void release_snapshot(runtime::prefix_cache::SnapshotRef snapshot) noexcept override;
+    void drop_snapshot_device_image(runtime::prefix_cache::SnapshotRef snapshot) noexcept override;
     void release_disk_record(std::span<const std::uint32_t> slots) noexcept override;
-    void disk_record_replaced(prefix::cache_index::NodeRef node) noexcept override;
+    void disk_record_replaced(runtime::prefix_cache::NodeRef node) noexcept override;
 
 private:
     struct ImageTarget {
-        prefix::cache_index::HostImageReservation host;
+        runtime::prefix_cache::HostImageReservation host;
     };
     struct PendingCapture {
         Capture capture;
@@ -258,7 +261,7 @@ private:
     // Copies a prompt-end capture's slot into its image on the transfer stream, after `after`.
     void copy_prompt_end(PendingCapture& c, cudaEvent_t after);
     struct PendingWrite {
-        std::vector<prefix::cache_index::NodeRef> nodes;
+        std::vector<runtime::prefix_cache::NodeRef> nodes;
         cudaEvent_t done = nullptr;
     };
     struct PageCopy {
@@ -269,11 +272,11 @@ private:
     struct RestoreBatch {
         bool open = false;
         RestoreTicket ticket;
-        std::vector<prefix::cache_index::NodeRef> nodes; // Filling until the batch lands
-        std::vector<prefix::cache_index::NodeRef> pins;
-        std::vector<prefix::cache_index::SnapshotRef> snapshot_pins;
+        std::vector<runtime::prefix_cache::NodeRef> nodes; // Filling until the batch lands
+        std::vector<runtime::prefix_cache::NodeRef> pins;
+        std::vector<runtime::prefix_cache::SnapshotRef> snapshot_pins;
         std::vector<PageCopy> pages;
-        std::optional<prefix::cache_index::SnapshotRef> image;
+        std::optional<runtime::prefix_cache::SnapshotRef> image;
         std::uint32_t image_lane = 0;
         std::vector<cudaEvent_t> events; // decoder layers, then drafter
     };
@@ -312,7 +315,7 @@ private:
     std::vector<StagedCapture> staged_;
     std::uint64_t next_staged_ = 0;
     std::deque<PendingWrite> writes_;
-    std::unordered_map<std::uint64_t, prefix::cache_index::PublishResult> published_;
+    std::unordered_map<std::uint64_t, runtime::prefix_cache::PublishResult> published_;
     RestoreBatch restore_;
     std::deque<RestoreBatch> landing_;
     std::uint64_t next_ticket_ = 1;
@@ -321,7 +324,7 @@ private:
     std::vector<PinnedHostBuffer> prompt_end_headers_; // one pinned header per slot, its capture's own
     PrefixCacheCounters counters_;
 
-    std::optional<prefix::cache_index::PrefixCacheIndex> index_;
+    std::optional<runtime::prefix_cache::PrefixCacheIndex> index_;
 };
 
 } // namespace infernix::models::glm5_next::prefix

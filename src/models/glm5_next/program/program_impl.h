@@ -24,7 +24,7 @@
 #include "models/glm5_next/execution/forward.h"
 #include "models/glm5_next/execution/parameters.h"
 #include "models/glm5_next/program/draft_length.h"
-#include "models/glm5_next/program/prefix/call_plan.h"
+#include "runtime/prefix_cache/call_plan.h"
 #include "models/glm5_next/program/prefix/prefix_cache.h"
 #include "models/offload/expert_residency.h"
 #include "models/offload/host_expert_tier.h"
@@ -81,17 +81,17 @@ struct BasePlanImpl {
 // One admission's prefix-cache source: the snapshot it resumes from, the blocks it maps, the
 // copy-on-write tail it takes, and the suffix's prefill calls.
 struct PrefixSelection {
-    std::optional<prefix::cache_index::SnapshotRef> snapshot;
+    std::optional<runtime::prefix_cache::SnapshotRef> snapshot;
     std::uint32_t frontier = 0;
     // The full blocks below the frontier (the anchor included).
-    std::vector<prefix::cache_index::NodeRef> path;
+    std::vector<runtime::prefix_cache::NodeRef> path;
     std::uint32_t shared = 0;     // leading blocks mapped from the cache
     bool cow_tail        = false; // a non-block-aligned frontier: the snapshot's tail is copied
     std::uint32_t need   = 0;     // pages the admission newly takes (private + restored)
     bool image_restore   = false;
     std::vector<std::uint32_t> existing; // frontiers of every matched snapshot (tap spacing)
     std::uint32_t cached_tokens = 0;     // the prompt prefix held as cached blocks (diagnostics)
-    prefix::CallPlan plan;               // the suffix's prefill calls and taps from `frontier`
+    runtime::prefix_cache::CallPlan plan;               // the suffix's prefill calls and taps from `frontier`
 };
 
 struct QuoteImpl {
@@ -103,7 +103,7 @@ struct QuoteImpl {
 // One lane's prefix-cache state.
 struct LanePrefix {
     bool reuse = false;
-    std::vector<prefix::cache_index::NodeRef>
+    std::vector<runtime::prefix_cache::NodeRef>
         path;                    // pinned once each: mapped, then published blocks
     std::uint32_t page_base = 0; // logical block of lane.pages[0]
     std::uint32_t deepest   = 0; // frontier of the lineage's deepest snapshot
@@ -111,7 +111,7 @@ struct LanePrefix {
     // The zero-token resume: the lane's state is the prompt's own end snapshot, whose head
     // residual is saved (the first token regenerates from it without prefill).
     bool head_resume = false;
-    std::optional<prefix::cache_index::SnapshotRef> resume;
+    std::optional<runtime::prefix_cache::SnapshotRef> resume;
     std::optional<prefix::RestoreTicket> restore; // the first call waits on it
     std::uint64_t capture = 0;                    // its copy-out gates the next call
     // The current request has captured (its first capture superseded the resume snapshot).
@@ -469,7 +469,7 @@ private:
         // layer in place and committed after the span.
         struct Tap {
             std::uint32_t frontier = 0;
-            prefix::cache_index::SnapshotKind kind{};
+            runtime::prefix_cache::SnapshotKind kind{};
             std::uint64_t staged = 0; // 0: none at this chunk's end
         };
 
@@ -650,12 +650,12 @@ private:
     // The prompt's prefill calls from `frontier`, and with `taps` the prefix taps they realize: a
     // tap lands on the chunk grid, so every snapshot a resume takes keeps the publishing run's call
     // boundaries (the phase-aligned chunking of the exactness contract).
-    [[nodiscard]] prefix::CallPlan plan_prefill(const PreparedPromptData& prompt,
+    [[nodiscard]] runtime::prefix_cache::CallPlan plan_prefill(const PreparedPromptData& prompt,
                                                 std::uint32_t frontier,
                                                 std::span<const std::uint32_t> existing, bool taps,
                                                 std::uint32_t branch = 0) const;
     // What a call costs beyond its tokens, for the call planner's tap admission.
-    [[nodiscard]] prefix::CallCost call_cost() const;
+    [[nodiscard]] runtime::prefix_cache::CallCost call_cost() const;
     // Pins what a selection reads before room is made for it, so making room cannot evict it.
     void prefix_pin(const PrefixSelection& selection);
     void prefix_unpin(const PrefixSelection& selection) noexcept;
@@ -667,9 +667,9 @@ private:
     // due at this call boundary; after the last one, the prompt-end capture.
     void prefix_after_prefill_call(Lane& lane, std::uint32_t index, bool last);
     void prefix_publish(Lane& lane, std::uint32_t frontier);
-    void prefix_capture(Lane& lane, std::uint32_t index, prefix::cache_index::SnapshotKind kind);
+    void prefix_capture(Lane& lane, std::uint32_t index, runtime::prefix_cache::SnapshotKind kind);
     [[nodiscard]] prefix::PrefixCache::Capture
-    prefix_capture_at(Lane& lane, std::uint32_t F, prefix::cache_index::SnapshotKind kind,
+    prefix_capture_at(Lane& lane, std::uint32_t F, runtime::prefix_cache::SnapshotKind kind,
                       bool hand_over_tail, DeviceKVPageLease* fresh_tail = nullptr);
     void prefix_captured(Lane& lane, std::uint64_t id, std::uint32_t F);
     bool prefix_take_taps(Lane& lane, std::uint32_t B, std::size_t next_call, bool& boundary);
@@ -684,11 +684,11 @@ private:
     // lane's next call waits on them before it runs.
     [[nodiscard]] std::span<const cudaEvent_t> prefix_capture_wait(const Lane& lane) const noexcept;
     [[nodiscard]] std::span<const cudaEvent_t> prefix_restore_wait(const Lane& lane) const noexcept;
-    [[nodiscard]] std::optional<prefix::cache_index::SnapshotRef>
+    [[nodiscard]] std::optional<runtime::prefix_cache::SnapshotRef>
     prefix_resident(const Lane& lane) const;
     // Credits what needs no transfer, then leaves only sources restorable now.
-    void prefix_credit(std::vector<prefix::cache_index::MatchCandidate>& candidates,
-                       std::optional<prefix::cache_index::SnapshotRef> resident) const;
+    void prefix_credit(std::vector<runtime::prefix_cache::MatchCandidate>& candidates,
+                       std::optional<runtime::prefix_cache::SnapshotRef> resident) const;
 
     static constexpr std::uint32_t kNoLane = UINT32_MAX;
 

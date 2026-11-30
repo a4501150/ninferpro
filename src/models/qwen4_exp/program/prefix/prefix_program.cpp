@@ -12,7 +12,7 @@
 
 namespace infernix::models::qwen4_exp::detail {
 
-namespace pc = infernix::models::qwen4_exp::prefix::cache_index;
+namespace pc = runtime::prefix_cache;
 
 namespace {
 
@@ -237,7 +237,7 @@ std::optional<PrefixSelection> ProgramImpl::prefix_select(const qwen_common::Pre
         // 16-token grid: a tap, never an endpoint (its state is decode's).
         const bool grid = !options_.free_cache_resume;
         std::erase_if(match.candidates, [&](const pc::MatchCandidate& c) {
-            return c.filling_blocks != 0 || prefix::inside_exclusion(c.frontier, spans) ||
+            return c.filling_blocks != 0 || pc::inside_exclusion(c.frontier, spans) ||
                    (grid && (c.frontier % kResumeGrid != 0 ||
                              index.snapshot(c.snapshot).kind == pc::SnapshotKind::Endpoint));
         });
@@ -329,7 +329,7 @@ std::optional<std::uint32_t> ProgramImpl::hybrid_prefetch(const RequestBasePlan&
     pc::MatchResult match       = index.match(prompt.token_ids, prompt.block_hashes, prompt.block_extras, n);
     const std::vector<pc::TapExclusion> spans = prefix_exclusions(prompt);
     std::erase_if(match.candidates, [&](const pc::MatchCandidate& c) {
-        return c.filling_blocks != 0 || prefix::inside_exclusion(c.frontier, spans);
+        return c.filling_blocks != 0 || pc::inside_exclusion(c.frontier, spans);
     });
     const pc::AdmissionChoice choice = index.choose(match, n);
     if (!choice.candidate || match.candidates[*choice.candidate].host_only_blocks == 0) { return 0U; }
@@ -420,7 +420,7 @@ bool ProgramImpl::prefix_disk_pending(const qwen_common::PreparedPromptData& pro
     const std::vector<pc::TapExclusion> spans = prefix_exclusions(prompt);
     const bool grid                           = !options_.free_cache_resume;
     std::erase_if(match.candidates, [&](const pc::MatchCandidate& c) {
-        return c.filling_blocks != 0 || prefix::inside_exclusion(c.frontier, spans) ||
+        return c.filling_blocks != 0 || pc::inside_exclusion(c.frontier, spans) ||
                prefix_->disk_unreadable(c.snapshot) ||
                (grid && (c.frontier % kResumeGrid != 0 || index.snapshot(c.snapshot).kind == pc::SnapshotKind::Endpoint)) ||
                (c.frontier == n && !c.head_residual) || c.frontier > maximum_frontier;
@@ -455,7 +455,7 @@ void ProgramImpl::hybrid_hold_queue(std::span<const RequestBasePlan* const> queu
         pc::MatchResult match = index.match(prompt.token_ids, prompt.block_hashes, prompt.block_extras, n);
         const std::vector<pc::TapExclusion> spans = prefix_exclusions(prompt);
         std::erase_if(match.candidates,
-                      [&](const pc::MatchCandidate& c) { return prefix::inside_exclusion(c.frontier, spans); });
+                      [&](const pc::MatchCandidate& c) { return pc::inside_exclusion(c.frontier, spans); });
         const pc::AdmissionChoice choice = index.choose(match, n);
         if (choice.candidate) { holds.push_back(match.candidates[*choice.candidate].snapshot); }
     }
@@ -535,7 +535,7 @@ bool ProgramImpl::prefix_await_sibling(const qwen_common::PreparedPromptData& pr
                 wait = Wait{.lane = i, .target = tap.position, .plan_tap = false};
             }
         }
-        if (!wait || prefix::inside_exclusion(wait->target, lane.prefix.exclusions) ||
+        if (!wait || pc::inside_exclusion(wait->target, lane.prefix.exclusions) ||
             wait->target < lane.prefix.deepest + kBlock) {
             continue;
         }
@@ -718,7 +718,7 @@ void ProgramImpl::prefix_activate(Lane& lane, std::uint32_t index, const PrefixS
 
 // The prompt's prefill calls from `frontier` (design §15.3, "Prefill integration"): with `taps`, the
 // prefix taps beyond the frontier (no tap inside a Vision item), exact ones admitted by their cost.
-prefix::CallPlan ProgramImpl::plan_prefill(const qwen_common::PreparedPromptData& prompt, std::uint32_t frontier,
+runtime::prefix_cache::CallPlan ProgramImpl::plan_prefill(const qwen_common::PreparedPromptData& prompt, std::uint32_t frontier,
                                            std::span<const std::uint32_t> existing, bool taps,
                                            std::uint32_t branch) const {
     const auto n = static_cast<std::uint32_t>(prompt.token_ids.size());
@@ -726,7 +726,7 @@ prefix::CallPlan ProgramImpl::plan_prefill(const qwen_common::PreparedPromptData
     if (taps && prefix_) {
         const std::vector<pc::TapExclusion> spans = prefix_exclusions(prompt);
         planned = pc::plan_taps(n, frontier, prompt.tap_hints.hints, existing, spans, prefix_->taps());
-        if (branch > frontier && branch < n && !prefix::inside_exclusion(branch, spans)) {
+        if (branch > frontier && branch < n && !pc::inside_exclusion(branch, spans)) {
             const auto at = std::lower_bound(planned.begin(), planned.end(), branch,
                                              [](const pc::PlannedTap& tap, std::uint32_t p) { return tap.position < p; });
             if (at != planned.end() && at->position == branch) {
@@ -741,7 +741,7 @@ prefix::CallPlan ProgramImpl::plan_prefill(const qwen_common::PreparedPromptData
             // Each tap moves to the grid position at or before it, so it cuts a call on the grid.
             for (pc::PlannedTap& tap : planned) { tap.position = tap.position / kResumeGrid * kResumeGrid; }
             std::erase_if(planned, [&](const pc::PlannedTap& tap) {
-                return tap.position <= frontier || prefix::inside_exclusion(tap.position, spans);
+                return tap.position <= frontier || pc::inside_exclusion(tap.position, spans);
             });
             planned.erase(std::unique(planned.begin(), planned.end(),
                                       [](const pc::PlannedTap& a, const pc::PlannedTap& b) {
@@ -778,7 +778,7 @@ prefix::CallPlan ProgramImpl::plan_prefill(const qwen_common::PreparedPromptData
                    tap.position + pc::kMinimumTapSeparation > tail;
         };
         if ((!options_.free_cache_resume || (single_call && frontier == 0U)) && tail > frontier &&
-            tail >= frontier + kBlock && !prefix::inside_exclusion(tail, spans) &&
+            tail >= frontier + kBlock && !pc::inside_exclusion(tail, spans) &&
             !std::any_of(planned.begin(), planned.end(), tail_cut) &&
             !std::any_of(existing.begin(), existing.end(),
                          [&](std::uint32_t f) { return f + pc::kMinimumTapSeparation > tail; })) {
@@ -791,7 +791,7 @@ prefix::CallPlan ProgramImpl::plan_prefill(const qwen_common::PreparedPromptData
                                              .boundary  = true});
         }
     }
-    return prefix::plan_calls(frontier, n, static_cast<std::uint32_t>(chunk_), planned, call_cost());
+    return pc::plan_calls(frontier, n, static_cast<std::uint32_t>(chunk_), planned, call_cost());
 }
 
 HybridPrefixCacheStats ProgramImpl::prefix_stats() const noexcept {
@@ -1018,7 +1018,7 @@ prefix::PrefixCache::Capture ProgramImpl::prefix_capture_at(Lane& lane, std::uin
 bool ProgramImpl::prefix_take_taps(Lane& lane, std::uint32_t B, std::size_t next_call, bool& boundary) {
     if (lane.prefix.taps.empty()) { return false; }
     // A boundary inside a Vision item cannot be resumed from: its flexible taps wait for the next.
-    if (prefix::inside_exclusion(B, lane.prefix.exclusions)) { return false; }
+    if (pc::inside_exclusion(B, lane.prefix.exclusions)) { return false; }
     // An exact tap ends a call; a flexible one is realized at the first boundary at or past it, or
     // at the start of the prompt's final call.
     const bool final_next = next_call + 1U == lane.calls.size();
@@ -1075,7 +1075,7 @@ void ProgramImpl::prefix_prompt_end_capture(Lane& lane, std::uint32_t index) {
     // Under MTP the published blocks end at the cells: a block-aligned n's last block waits.
     const bool anchor_pending = mtp_ && k > 0 && lane.prefix.path.size() + 1U == k && lane.mtp_cells < n;
     if (n == 0 || !drafter || (lane.prefix.path.size() < k && !anchor_pending) ||
-        prefix::inside_exclusion(n, lane.prefix.exclusions) ||
+        pc::inside_exclusion(n, lane.prefix.exclusions) ||
         n - lane.prefix.deepest < pc::kMinimumTapSeparation) {
         ++prefix_->counters().prompt_end_gated;
         return;

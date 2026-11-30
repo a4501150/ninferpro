@@ -863,16 +863,17 @@ the family's specifics (`src/models/glm5_next/program/prefix/`):
 - **KV blocks:** 64-token content-addressed blocks of MLA latents (BF16, or INT8-G64 with their
   scales) and their BF16 pooled keys. Pools start at the sequence start, so a block holds exactly 16
   complete pools and is self-contained.
-- **State snapshots:** the KDA recurrence and convolutions, the indexer's raw key/gate rings and
-  the DFlash2 drafter's context ring, about 141 MiB each.
+- **State snapshots:** the KDA recurrence and convolutions, the indexer's raw key/gate rings
+  (~141 MiB plain) plus the DFlash2 drafter's 40 MiB context ring (~181 MiB with DFlash2).
 - **Taps on the chunk grid only.** The projection routes are chosen by call width, so a resume is
   exact only when its calls repeat the publishing run's call boundaries. Every tap lands on a
   multiple of the prefill chunk (which must be a multiple of 64): a tap splits nothing, and a resume
   from any tap replays the publishing run's call widths over the same restored state. The shared
-  spec's finish endpoints are not published. The prompt-end capture holds the prefill transition's
-  state with the target head's saved residual, so an exact repeat regenerates its first token with
-  no prefill (exact under DFlash2: the drafter's ring is in the image, and its proposal reads only
-  the ring).
+  spec's finish endpoints are not published. An off-grid prompt-end capture holds the prefill
+  transition's state with the target head's saved residual (`exact_only` `Endpoint`), so an exact
+  repeat regenerates its first token with no prefill (exact under DFlash2: the drafter's ring is in
+  the image, and its proposal reads only the ring), without superseding the chunk-grid tap the turn
+  resumed from.
 - **Host tier only,** configurable via `--host-context-mib`. When omitted, it auto-sizes from
   `max-context`, `--kv-dtype`, and KV pool oversubscription: at least 1 full `max-context` line
   plus 512 MiB snapshot headroom (floor 2 GiB) when all lanes fit in the KV pool, or 2–3 lines

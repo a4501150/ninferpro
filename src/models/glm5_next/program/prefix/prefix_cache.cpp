@@ -10,7 +10,7 @@
 
 namespace infernix::models::glm5_next::prefix {
 
-namespace pc = infernix::models::glm5_next::prefix::cache_index;
+namespace pc = runtime::prefix_cache;
 
 namespace {
 
@@ -508,14 +508,19 @@ void PrefixCache::publish_capture(PendingCapture& c) {
     std::optional<std::uint32_t> tail_device;
     if (c.capture.tail_lease) { tail_device = adopt_tail(std::move(*c.capture.tail_lease)); }
     result = index_->publish_host_snapshot(c.capture.anchor, c.capture.frontier, c.capture.tail, tail_device,
-                                           std::move(c.image.host), c.capture.kind, c.capture.meta.head_residual);
+                                           std::move(c.image.host), c.capture.kind, c.capture.meta.head_residual,
+                                           c.capture.exact_only);
     if (result.created) {
         snapshot_meta_[result.snapshot.index] = c.capture.meta;
         ++counters_.taps_created;
     }
     if (c.capture.supersedes && index_->valid(*c.capture.supersedes) &&
         (!result.snapshot.valid() || *c.capture.supersedes != result.snapshot)) {
-        index_->supersede(*c.capture.supersedes, c.capture.continuation);
+        if (c.capture.exact_only) {
+            index_->supersede_passed(*c.capture.supersedes, c.capture.continuation, result.snapshot);
+        } else {
+            index_->supersede(*c.capture.supersedes, c.capture.continuation);
+        }
     }
     if (c.capture.anchor.valid()) { index_->unpin_node(c.capture.anchor); }
     published_[c.capture.id] = result;

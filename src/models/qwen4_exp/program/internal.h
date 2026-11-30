@@ -43,7 +43,7 @@
 #include "models/qwen4_exp/calibrated_order.h"
 #include "models/offload/expert_state.h"
 #include "models/qwen4_exp/program/ngram_volume.h"
-#include "models/qwen4_exp/program/prefix/call_plan.h"
+#include "runtime/prefix_cache/call_plan.h"
 #include "models/qwen4_exp/program/prefix/prefix_cache.h"
 #include "models/qwen4_exp/program/prefix/state_image.h"
 #include "models/qwen4_exp/program/rope_positions.h"
@@ -125,8 +125,8 @@ enum class PrefixCow : std::uint8_t { None, Tail, Anchor };
 
 // A resume source chosen by the quote: a snapshot at `frontier` over `path`, or the root.
 struct PrefixSelection {
-    std::optional<prefix::cache_index::SnapshotRef> snapshot;
-    std::vector<prefix::cache_index::NodeRef> path; // matched blocks up to the snapshot's anchor
+    std::optional<runtime::prefix_cache::SnapshotRef> snapshot;
+    std::vector<runtime::prefix_cache::NodeRef> path; // matched blocks up to the snapshot's anchor
     std::uint32_t frontier = 0;
     std::uint32_t shared   = 0; // leading blocks mapped from the cache
     PrefixCow cow          = PrefixCow::None;
@@ -134,13 +134,13 @@ struct PrefixSelection {
     bool image_restore     = false;
     std::vector<std::uint32_t> existing; // frontiers of every matched snapshot (tap spacing)
     std::uint32_t cached_tokens = 0;     // the prompt prefix held as cached blocks (diagnostics)
-    prefix::CallPlan plan;               // the suffix's prefill calls and taps from `frontier`
+    runtime::prefix_cache::CallPlan plan;               // the suffix's prefill calls and taps from `frontier`
 };
 
 // One lane's prefix-cache state.
 struct LanePrefix {
     bool reuse = false;
-    std::vector<prefix::cache_index::NodeRef> path; // pinned once each: mapped, then published blocks
+    std::vector<runtime::prefix_cache::NodeRef> path; // pinned once each: mapped, then published blocks
     std::uint32_t page_base = 0;                       // logical block of lane.pages[0]
     std::uint32_t deepest   = 0;                       // frontier of the lineage's deepest snapshot
     std::uint32_t reused    = 0;
@@ -150,7 +150,7 @@ struct LanePrefix {
     // The prompt-end capture waiting for its anchor block (MTP, a block-aligned prompt end): the
     // lane resolves it when it publishes that block, or abandons it.
     std::uint64_t pending_anchor = 0;
-    std::optional<prefix::cache_index::SnapshotRef> resume;
+    std::optional<runtime::prefix_cache::SnapshotRef> resume;
     std::optional<prefix::RestoreTicket> restore;     // the first call waits on it per layer
     std::uint64_t capture          = 0;               // its copy-out gates the next call per layer
     // The current request has captured (its first capture superseded the resume snapshot). `capture`

@@ -39,6 +39,12 @@ public:
         live.erase(id);
     }
 
+    void release_disk_record(std::span<const std::uint32_t> slots) noexcept override {
+        disk_released.push_back(slots.front());
+    }
+
+    void disk_record_replaced(NodeRef node) noexcept override { disk_replaced.push_back(node); }
+
     std::uint32_t allocate() {
         const std::uint32_t id = next++;
         live.insert(id);
@@ -46,6 +52,8 @@ public:
     }
 
     std::vector<std::uint32_t> released;
+    std::vector<std::uint32_t> disk_released;
+    std::vector<NodeRef> disk_replaced;
     std::set<std::uint32_t> live;
     std::uint32_t next = 1;
 };
@@ -110,7 +118,7 @@ SnapshotRef publish_tap(PrefixCacheIndex& index, NodeRef anchor) {
 // a block takes its tail from that block's tokens.
 SnapshotRef publish_at(PrefixCacheIndex& index, RecordingBackend& backend,
                        const std::vector<NodeRef>& path, const std::vector<TokenId>& tokens,
-                       std::uint32_t frontier, SnapshotKind kind) {
+                       std::uint32_t frontier, SnapshotKind kind, bool head_residual = false) {
     const std::uint32_t full = frontier / kBlockTokens;
     const std::uint32_t tail = frontier % kBlockTokens;
     const auto slot          = index.acquire_device_slot();
@@ -121,15 +129,17 @@ SnapshotRef publish_at(PrefixCacheIndex& index, RecordingBackend& backend,
         full == 0 ? NodeRef{} : path[full - 1], frontier,
         std::span<const TokenId>(tokens.data() + static_cast<std::size_t>(full) * kBlockTokens,
                                  tail),
-        tail_id, *slot, kind);
+        tail_id, *slot, kind, head_residual);
     require(result.created, "snapshot not created");
     index.check_invariants();
     return result.snapshot;
 }
 
+constexpr double kAnyClaim = std::numeric_limits<double>::infinity();
+
 void backup_node(PrefixCacheIndex& index, NodeRef node) {
     index.pin_node(node);
-    const auto slab = index.begin_host_fill(node);
+    const auto slab = index.begin_host_fill(node, kAnyClaim);
     require(slab.has_value(), "no slab for a block backup");
     index.complete_host_fill(node);
     index.unpin_node(node);
@@ -142,6 +152,37 @@ void backup_snapshot(PrefixCacheIndex& index, SnapshotRef snapshot) {
     index.complete_snapshot_host_fill(snapshot);
     index.unpin_snapshot(snapshot);
     index.check_invariants();
+}
+
+PrefixIndexConfig disk_config(std::uint32_t host_slabs, std::uint32_t disk_slots) {
+    PrefixIndexConfig config = small_config(host_slabs, 0);
+    config.disk_slots        = disk_slots;
+    return config;
+}
+
+std::uint32_t disk_backup_node(PrefixCacheIndex& index, NodeRef node, double claim = kAnyClaim) {
+    index.pin_node(node);
+    const auto slot = index.begin_node_disk_fill(node, claim);
+    require(slot.has_value(), "no Disk slot for a block backup");
+    index.complete_node_disk_fill(node);
+    index.unpin_node(node);
+    index.check_invariants();
+    return *slot;
+}
+
+// Publishes a Disk-born snapshot at the end of `anchor`'s block, or `tail` tokens past it.
+SnapshotRef publish_on_disk(PrefixCacheIndex& index, NodeRef anchor, std::span<const TokenId> tail = {},
+                            double claim = kAnyClaim) {
+    auto image = index.reserve_disk_image(!tail.empty(), claim);
+    require(image.has_value(), "no Disk slots for a snapshot image");
+    const std::uint32_t frontier =
+        (anchor.valid() ? (index.node(anchor).depth + 1U) * kBlockTokens : 0U) +
+        static_cast<std::uint32_t>(tail.size());
+    const PublishResult result = index.publish_disk_snapshot(anchor, frontier, tail, std::nullopt,
+                                                             std::move(*image), SnapshotKind::Tap);
+    require(result.created, "Disk-born snapshot not created");
+    index.check_invariants();
+    return result.snapshot;
 }
 
 void test_hashes() {
@@ -208,6 +249,58 @@ void test_match_and_choice() {
     require(index.match(tokens, media_hashes, extras, static_cast<std::uint32_t>(tokens.size()))
                 .path.empty(),
             "different media must not match");
+}
+
+// A snapshot at the prompt's own end serves only the zero-token resume: it must be offered with
+// its head residual, and stay unexposed without one — a block-aligned end's anchor is the last
+// walked block's node.
+void test_prompt_end_head_residual() {
+    RecordingBackend backend;
+    PrefixCacheIndex index(small_config(), backend);
+    const auto tokens  = make_tokens(64 * 4 + 10, 5);
+    const auto blocks = std::vector<TokenId>(tokens.begin(), tokens.begin() + 64 * 4);
+    const auto path   = insert_sequence(index, backend, blocks);
+    const auto hashes = block_lookup_hashes(tokens, {});
+    const auto n       = static_cast<std::uint32_t>(tokens.size());
+    const SnapshotRef head =
+        publish_at(index, backend, path, tokens, n, SnapshotKind::Endpoint, true);
+    index.release_path(path);
+    index.check_invariants();
+
+    const MatchResult matched = index.match(tokens, hashes, {}, n);
+    require(matched.path.size() == 4, "match must walk the prompt's last full block");
+    require(matched.candidates.size() == 1 && matched.candidates[0].snapshot == head &&
+                matched.candidates[0].frontier == n && matched.candidates[0].head_residual &&
+                matched.candidates[0].tail,
+            "a prompt-end snapshot with its head residual must be offered");
+    require(index.choose(matched, n).candidate == 0U, "a zero-token resume beats every prefill");
+
+    // Without the residual the same end stays unexposed (the persisted-file check relies on it).
+    const std::vector<TokenId> plain_tokens = make_tokens(64 * 4, 6);
+    const auto plain_blocks = std::vector<TokenId>(plain_tokens.begin(), plain_tokens.end());
+    const auto plain_path   = insert_sequence(index, backend, plain_blocks);
+    (void)publish_at(index, backend, plain_path, plain_tokens, 256, SnapshotKind::Tap);
+    index.release_path(plain_path);
+    index.check_invariants();
+    const MatchResult plain_match =
+        index.match(plain_tokens, block_lookup_hashes(plain_tokens, {}), {}, 256);
+    require(plain_match.candidates.empty(), "a prompt-end snapshot without its head residual must stay unexposed");
+
+    // A block-aligned end with the residual: its anchor is the last block's node, which the
+    // raised block walk must reach.
+    const std::vector<TokenId> aligned_tokens = make_tokens(64 * 4, 7);
+    const auto aligned_blocks = std::vector<TokenId>(aligned_tokens.begin(), aligned_tokens.end());
+    const auto aligned_path   = insert_sequence(index, backend, aligned_blocks);
+    const SnapshotRef aligned =
+        publish_at(index, backend, aligned_path, aligned_tokens, 256, SnapshotKind::Endpoint, true);
+    index.release_path(aligned_path);
+    index.check_invariants();
+    const MatchResult aligned_match =
+        index.match(aligned_tokens, block_lookup_hashes(aligned_tokens, {}), {}, 256);
+    require(aligned_match.path.size() == 4 && aligned_match.candidates.size() == 1 &&
+                aligned_match.candidates[0].snapshot == aligned &&
+                aligned_match.candidates[0].head_residual && !aligned_match.candidates[0].tail,
+            "a block-aligned prompt end with its head residual must be offered");
 }
 
 void test_collisions_and_tails() {
@@ -869,6 +962,14 @@ void test_host_write_admission() {
     require(index.snapshot(valuable).host == CopyState::Resident &&
                 index.snapshot(cheap).host == CopyState::Absent,
             "the rejected snapshot stays Device-only and the valuable one keeps its Host copy");
+    // A fill for a request waiting on it (a read back from the Disk tier) passes no value gate.
+    index.pin_snapshot(cheap);
+    require(index.begin_snapshot_host_fill(cheap, std::numeric_limits<double>::infinity()),
+            "an unbounded claim displaces the snapshot worth more");
+    index.complete_snapshot_host_fill(cheap);
+    index.unpin_snapshot(cheap);
+    require(index.snapshot(cheap).host == CopyState::Resident && index.snapshot(valuable).host == CopyState::Absent,
+            "the claimed snapshot holds the slabs the valuable one gave up");
     index.release_path(path_a);
     index.release_path(path_b);
     index.check_invariants();
@@ -1017,7 +1118,7 @@ void test_image_only_host_tier() {
     const auto a      = make_tokens(64, 15);
     const auto path_a = insert_sequence(index, backend, a);
     index.pin_node(path_a[0]);
-    require(!index.begin_host_fill(path_a[0]).has_value(),
+    require(!index.begin_host_fill(path_a[0], kAnyClaim).has_value(),
             "an image-only host tier must not back KV blocks");
     index.unpin_node(path_a[0]);
 
@@ -1043,71 +1144,213 @@ void test_image_only_host_tier() {
     require(index.stats().host_free_slabs == 8, "the removed snapshot's image slab was leaked");
 }
 
+// Host-born snapshots (images copied straight to Host slabs) on an index without Device snapshot
+// slots: reservations, publication with and without a tail, duplicates, Device-tail eviction.
+void test_host_born_snapshots() {
+    RecordingBackend backend;
+    PrefixCacheIndex index(small_config(64, 0), backend);
+    require(!index.acquire_device_slot().has_value(), "no Device slot exists to acquire");
+    require(index.stats().free_device_slots == 0, "zero Device slots are configured");
+    const auto tokens = make_tokens(64 * 2, 50);
+    const auto path   = insert_sequence(index, backend, tokens);
+
+    auto image = index.reserve_host_image(false, std::numeric_limits<double>::infinity());
+    require(image.has_value() && image->slabs.size() == 4 && !image->tail,
+            "an image reservation takes the image's slabs");
+    require(index.stats().host_free_slabs == 60, "reserved slabs are not free");
+    index.check_invariants();
+    const PublishResult tap =
+        index.publish_host_snapshot(path[1], 128, {}, std::nullopt, std::move(*image), SnapshotKind::Tap);
+    require(tap.created && image->slabs.empty(), "a Host-born tap is published from its reservation");
+    const SnapshotView tap_view = index.snapshot(tap.snapshot);
+    require(tap_view.device_slot == kNoId && tap_view.host == CopyState::Resident &&
+                tap_view.host_slabs.size() == 4 && tap_view.tail_len == 0,
+            "a Host-born snapshot is Host-resident with no Device slot");
+    index.check_invariants();
+
+    // A duplicate returns the existing snapshot and its slabs to the free list.
+    auto again = index.reserve_host_image(false, std::numeric_limits<double>::infinity());
+    require(again.has_value() && index.stats().host_free_slabs == 56, "second reservation");
+    const PublishResult duplicate =
+        index.publish_host_snapshot(path[1], 128, {}, std::nullopt, std::move(*again), SnapshotKind::Tap);
+    require(!duplicate.created && duplicate.snapshot == tap.snapshot,
+            "a duplicate returns the existing snapshot");
+    require(index.stats().host_free_slabs == 60, "a duplicate frees its reserved slabs");
+    index.check_invariants();
+
+    // A reservation that does not match the publication stays reserved and can be released.
+    const auto tail_tokens = make_tokens(10, 51);
+    auto plain             = index.reserve_host_image(false, std::numeric_limits<double>::infinity());
+    require(plain.has_value(), "plain reservation");
+    require_throws(
+        [&] {
+            (void)index.publish_host_snapshot(path[1], 138, tail_tokens, std::nullopt, std::move(*plain),
+                                              SnapshotKind::Endpoint);
+        },
+        "a tail needs a reservation with a tail slab");
+    require(plain->slabs.size() == 4 && index.stats().host_free_slabs == 56,
+            "a refused publication leaves the reservation intact");
+    index.check_invariants();
+    index.release_host_image(std::move(*plain));
+    require(plain->slabs.empty() && index.stats().host_free_slabs == 60, "release frees the slabs");
+    index.release_host_image(std::move(*plain)); // already released: nothing to free
+    index.check_invariants();
+
+    // An endpoint with a tail and a Device tail copy: the tail slab is part of the reservation.
+    auto with_tail = index.reserve_host_image(true, std::numeric_limits<double>::infinity());
+    require(with_tail.has_value() && with_tail->slabs.size() == 5 && with_tail->tail,
+            "a tail reservation adds the tail slab");
+    const std::uint32_t tail_id = backend.allocate();
+    const PublishResult endpoint = index.publish_host_snapshot(path[1], 138, tail_tokens, tail_id,
+                                                               std::move(*with_tail), SnapshotKind::Endpoint);
+    require(endpoint.created, "Host-born endpoint not created");
+    const SnapshotView endpoint_view = index.snapshot(endpoint.snapshot);
+    require(endpoint_view.host_slabs.size() == 5 && endpoint_view.tail_len == 10 &&
+                endpoint_view.tail_device == tail_id && endpoint_view.tail_device_copy == CopyState::Resident,
+            "the endpoint keeps its tail on both tiers");
+    index.check_invariants();
+    index.release_path(path);
+
+    // Its Device tail is Host-backed: evicting it keeps the snapshot, and a match plans the
+    // tail's restore from its slab.
+    require(index.evict_backed_device_blocks(1) == 1 && backend.live.count(tail_id) == 0,
+            "the backed Device tail is evictable");
+    require(index.valid(endpoint.snapshot) &&
+                index.snapshot(endpoint.snapshot).tail_device_copy == CopyState::Absent,
+            "the endpoint survives on its Host tail");
+    index.check_invariants();
+    auto prompt = tokens;
+    prompt.insert(prompt.end(), tail_tokens.begin(), tail_tokens.end());
+    prompt.push_back(7);
+    const auto hashes = block_lookup_hashes(prompt, {});
+    const MatchResult match = index.match(prompt, hashes, {}, static_cast<std::uint32_t>(prompt.size()));
+    require(match.candidates.size() == 2 && match.candidates[0].snapshot == endpoint.snapshot &&
+                match.candidates[0].tail && !match.candidates[0].tail_on_device &&
+                !match.candidates[0].image_on_device,
+            "the endpoint is matched with its image and tail on the Host");
+
+    // A Host-born tail without a Device copy is valid from the start.
+    const auto other_tail = make_tokens(20, 52);
+    auto host_tail        = index.reserve_host_image(true, std::numeric_limits<double>::infinity());
+    require(host_tail.has_value(), "tail reservation");
+    const PublishResult host_only = index.publish_host_snapshot(path[1], 148, other_tail, std::nullopt,
+                                                                std::move(*host_tail), SnapshotKind::Endpoint);
+    require(host_only.created && index.snapshot(host_only.snapshot).tail_device_copy == CopyState::Absent,
+            "a Host-only tail is published");
+    index.check_invariants();
+
+    // Without Host blocks a snapshot's tail cannot live on the Host.
+    PrefixIndexConfig image_only = small_config(8, 0);
+    image_only.image_slabs       = 1;
+    image_only.host_blocks       = false;
+    RecordingBackend image_backend;
+    PrefixCacheIndex image_index(image_only, image_backend);
+    require_throws([&] { (void)image_index.reserve_host_image(true, 0.0); },
+                   "a Host-born tail requires Host blocks");
+    // And without a Host tier nothing can be reserved.
+    PrefixCacheIndex device_only(small_config(0, 1), image_backend);
+    require(!device_only.reserve_host_image(false, std::numeric_limits<double>::infinity()).has_value(),
+            "no Host tier: no reservation");
+}
+
+// Reservations evict like begin_snapshot_host_fill, never past their claim, and outstanding
+// reservations are never evicted.
+void test_host_image_claims() {
+    RecordingBackend backend;
+    PrefixCacheIndex index(small_config(12, 0), backend);
+    const auto a      = make_tokens(64, 60);
+    const auto path_a = insert_sequence(index, backend, a);
+    auto first        = index.reserve_host_image(false, std::numeric_limits<double>::infinity());
+    require(first.has_value(), "first reservation");
+    const PublishResult snap_a =
+        index.publish_host_snapshot(path_a[0], 64, {}, std::nullopt, std::move(*first), SnapshotKind::Tap);
+    require(snap_a.created, "snapshot a");
+    index.release_path(path_a);
+
+    auto held   = index.reserve_host_image(false, 0.0);
+    auto second = index.reserve_host_image(false, 0.0);
+    require(held.has_value() && second.has_value() && index.stats().host_free_slabs == 0,
+            "free slabs need no eviction");
+    index.check_invariants();
+    // Every slab is now owned or reserved: a claim below a's value evicts nothing.
+    const double value_a = index.estimate_priority(0, 64, false);
+    require(!index.reserve_host_image(false, value_a * 0.5).has_value() && index.valid(snap_a.snapshot),
+            "a reservation must not evict a snapshot worth more than its claim");
+    index.check_invariants();
+    // A worthy claim evicts a; the outstanding reservations keep their slabs.
+    auto third = index.reserve_host_image(false, std::numeric_limits<double>::infinity());
+    require(third.has_value() && !index.valid(snap_a.snapshot) &&
+                index.stats().host_snapshot_evictions == 1,
+            "the GDSF minimum yields its slabs to a worthy reservation");
+    index.check_invariants();
+    require(!index.reserve_host_image(false, std::numeric_limits<double>::infinity()).has_value(),
+            "reserved slabs are never evicted");
+    std::vector<std::uint32_t> all;
+    for (const auto* r : {&*held, &*second, &*third}) { all.insert(all.end(), r->slabs.begin(), r->slabs.end()); }
+    std::sort(all.begin(), all.end());
+    require(std::adjacent_find(all.begin(), all.end()) == all.end() && all.size() == 12,
+            "reservations hold distinct slabs");
+    index.release_host_image(std::move(*held));
+    index.release_host_image(std::move(*second));
+    index.release_host_image(std::move(*third));
+    require(index.stats().host_free_slabs == 12, "all slabs return");
+    index.check_invariants();
+}
+
 // Queue holds (§9.6): a held snapshot is never a Host victim, so a write that would need its slabs
 // is refused; its path's Device copies go after every unheld entry of the same kind, host-backed
 // before unbacked, the highest rank first.
 void test_queue_holds() {
+    constexpr double kAny = std::numeric_limits<double>::infinity();
     // Two conversations fill a 12-slab Host tier: 2 blocks and a 4-slab endpoint image each.
     const auto host_scenario = [&](RecordingBackend& backend, PrefixCacheIndex& index) {
         std::vector<SnapshotRef> out;
         for (const std::uint32_t seed : {70U, 71U}) {
             const auto path = insert_sequence(index, backend, make_tokens(128, seed));
             for (const NodeRef node : path) { backup_node(index, node); }
-            const SnapshotRef endpoint = publish_tap(index, path[1]);
-            backup_snapshot(index, endpoint);
-            out.push_back(endpoint);
+            auto image = index.reserve_host_image(false, kAny);
+            require(image.has_value(), "an endpoint image fits");
+            out.push_back(index.publish_host_snapshot(path[1], 128, {}, std::nullopt, std::move(*image),
+                                                      SnapshotKind::Endpoint)
+                              .snapshot);
             index.release_path(path);
         }
         require(index.stats().host_free_slabs == 0, "the Host tier is full");
         return out;
     };
-    // A new conversation's endpoint image is the Host write that needs the slabs. The fill is
-    // left open (its slabs held, the snapshot pinned) unless `complete` lands it.
-    const auto host_write = [&](RecordingBackend& backend, PrefixCacheIndex& index,
-                                std::uint32_t seed, bool complete) {
-        const auto path = insert_sequence(index, backend, make_tokens(128, seed));
-        const SnapshotRef endpoint = publish_tap(index, path[1]);
-        index.pin_snapshot(endpoint);
-        const bool began = index.begin_snapshot_host_fill(endpoint);
-        if (began && complete) { index.complete_snapshot_host_fill(endpoint); }
-        if (complete || !began) { index.unpin_snapshot(endpoint); }
-        index.release_path(path);
-        return began;
-    };
     {
-        // Control: without holds the older of two equal GDSF values yields its Host copy.
+        // Control: without holds the older of two equal GDSF values yields.
         RecordingBackend backend;
-        PrefixCacheIndex index(small_config(12, 6), backend);
+        PrefixCacheIndex index(small_config(12, 0), backend);
         const auto snaps = host_scenario(backend, index);
-        require(host_write(backend, index, 74U, true) && index.valid(snaps[0]) &&
-                    index.snapshot(snaps[0]).host == CopyState::Absent &&
-                    index.snapshot(snaps[1]).host == CopyState::Resident,
-                "the older endpoint yields");
+        auto image       = index.reserve_host_image(false, kAny);
+        require(image && !index.valid(snaps[0]) && index.valid(snaps[1]), "the older endpoint yields");
+        index.release_host_image(std::move(*image));
         index.check_invariants();
     }
     {
         RecordingBackend backend;
-        PrefixCacheIndex index(small_config(12, 6), backend);
+        PrefixCacheIndex index(small_config(12, 0), backend);
         const auto snaps = host_scenario(backend, index);
         index.set_queue_holds(std::vector<SnapshotRef>{snaps[0], snaps[0], SnapshotRef{}});
         index.check_invariants();
         require(index.stats().held_snapshots == 1, "a repeated or invalid hold takes no rank");
-        // The write stays in flight, holding the slabs it took from the unheld endpoint.
-        require(host_write(backend, index, 74U, false) && index.valid(snaps[0]) &&
-                    index.snapshot(snaps[0]).host == CopyState::Resident &&
-                    index.snapshot(snaps[1]).host == CopyState::Absent,
+        auto first = index.reserve_host_image(false, kAny);
+        require(first && index.valid(snaps[0]) && !index.valid(snaps[1]),
                 "an unheld snapshot yields before a held one");
         index.check_invariants();
-        require(!host_write(backend, index, 75U, true) && index.valid(snaps[0]) &&
-                    index.stats().held_host_refusals == 1,
+        // The 4 freed slabs went to `first`; b's 2 dead blocks remain, then only the held endpoint.
+        require(!index.reserve_host_image(false, kAny).has_value() && index.valid(snaps[0]) &&
+                    index.stats().held_host_refusals == 1 && index.stats().host_dead_reclaims == 2,
                 "a write is refused rather than evict a held snapshot");
         index.check_invariants();
         index.set_queue_holds({});
         require(index.stats().held_snapshots == 0, "an empty queue releases every hold");
         index.check_invariants();
-        require(host_write(backend, index, 76U, true) && index.valid(snaps[0]) &&
-                    index.snapshot(snaps[0]).host == CopyState::Absent,
-                "a released hold is an ordinary victim again");
+        auto second = index.reserve_host_image(false, kAny);
+        require(second && !index.valid(snaps[0]), "a released hold is an ordinary victim again");
+        index.release_host_image(std::move(*first));
+        index.release_host_image(std::move(*second));
         index.check_invariants();
     }
     // Device: b's blocks are older, so plain LRU would evict them first.
@@ -1253,14 +1496,307 @@ void test_cost_model() {
     require(cost.call_seconds(1) == cost.chunk_seconds, "rho >= 1 charges a full call for any width");
 }
 
-void test_random_stress() {
-    std::mt19937 rng(1234);
+// Disk copies back blocks and images: losing the Device copy keeps them, a match prices them at
+// the Disk rate, a Device fill restores from the Disk, and a recomputed page drops the record.
+void test_disk_backed_blocks() {
+    RecordingBackend backend;
+    PrefixCacheIndex index(disk_config(0, 32), backend);
+    const auto tokens = make_tokens(64 * 3, 300);
+    const auto path   = insert_sequence(index, backend, tokens);
+    std::vector<std::uint32_t> slots;
+    for (const NodeRef node : path) { slots.push_back(disk_backup_node(index, node)); }
+    const SnapshotRef tap = publish_on_disk(index, path[2]);
+    require(index.snapshot(tap).disk == CopyState::Resident && index.snapshot(tap).disk_slots.size() == 4 &&
+                index.snapshot(tap).host == CopyState::Absent && index.snapshot(tap).device_slot == kNoId,
+            "a Disk-born snapshot has only its Disk copy");
+    require(index.stats().disk_free_slots == 32 - 3 - 4, "blocks and the image take their slots");
+    index.release_path(path);
+
+    require(index.evict_device_blocks(3) == 3, "every Device copy is evictable");
+    require(index.stats().unbacked_node_losses == 0 && index.valid(path[2]) && index.valid(tap),
+            "Disk-backed blocks survive the loss of their Device copy");
+    for (const NodeRef node : path) {
+        require(index.node(node).device == CopyState::Absent && index.node(node).disk == CopyState::Resident,
+                "the block is Disk-only");
+    }
+    auto prompt = tokens;
+    prompt.push_back(5);
+    const auto hashes       = block_lookup_hashes(prompt, {});
+    const auto n            = static_cast<std::uint32_t>(prompt.size());
+    const MatchResult match = index.match(prompt, hashes, {}, n);
+    require(match.candidates.size() == 1, "the Disk snapshot is matched");
+    const MatchCandidate& candidate = match.candidates[0];
+    require(candidate.host_only_blocks == 3 && candidate.disk_only_blocks == 3 && candidate.image_on_disk_only &&
+                candidate.restore_bytes == 0 && candidate.disk_bytes == 3U * (1U << 20U) + (4U << 20U),
+            "a Disk-only candidate reads its blocks and image from the Disk");
+    const AdmissionChoice choice = index.choose(match, n);
+    require(choice.candidate == 0U, "a cheap Disk read beats recomputing the prefix");
+    PrefixIndexConfig slow_disk               = disk_config(0, 32);
+    slow_disk.cost.disk_bytes_per_second      = 1.0e6;
+    index.set_cost(slow_disk.cost);
+    require(!index.choose(match, n).candidate, "a Disk read slower than the prefill loses to the root");
+    index.set_cost(disk_config(0, 32).cost);
+
+    // Restore the path to the Device from its Disk copies.
+    index.acquire_path(match.path);
+    for (const NodeRef node : match.path) {
+        index.begin_device_fill(node, backend.allocate());
+        index.complete_device_fill(node);
+    }
+    index.release_path(match.path);
+    index.check_invariants();
+    require(index.node(path[0]).disk == CopyState::Resident, "a Device restore keeps the Disk copy");
+
+    // A recomputed page displaces the record: the Disk copy no longer describes the block.
+    require(index.evict_device_blocks(1) == 1, "one Device copy evicted");
+    const NodeRef last = path[2];
+    require(index.node(last).device == CopyState::Absent, "the deepest block went first");
+    index.acquire_path(std::span<const NodeRef>(path.data(), 2));
+    const std::uint32_t id = backend.allocate();
+    const InsertResult reinserted = index.insert_block(
+        path[1], hashes[2], std::span<const TokenId>(prompt.data() + 128, kBlockTokens), 0, id, true);
+    require(!reinserted.inserted && reinserted.device_attached && reinserted.node == last,
+            "the Disk-only block adopts the recomputed page");
+    require(index.node(last).disk == CopyState::Absent &&
+                std::count(backend.disk_released.begin(), backend.disk_released.end(), slots[2]) == 1,
+            "the displaced Disk record is released");
+    require(backend.disk_replaced.size() == 1 && backend.disk_replaced.front() == last,
+            "the backend learns which block lost its Disk record");
+    std::vector<NodeRef> below_blocks;
+    std::vector<SnapshotRef> below_snapshots;
+    index.disk_records_below(last, below_blocks, below_snapshots);
+    require(below_blocks.empty() && below_snapshots.size() == 1 && below_snapshots.front() == tap,
+            "the snapshot anchored at the block is a Disk record below it");
+    below_snapshots.clear();
+    index.disk_records_below(path[0], below_blocks, below_snapshots);
+    require(below_blocks.size() == 1 && below_blocks.front() == path[1] && below_snapshots.size() == 1,
+            "the Disk records below a block skip the ones without a Disk copy");
+    index.release_path(std::span<const NodeRef>(path.data(), 3));
+    index.check_invariants();
+
+    // A Disk write in flight from the Host record keeps a recomputed page private.
+    RecordingBackend host_backend;
+    PrefixCacheIndex host_index(disk_config(16, 8), host_backend);
+    const auto host_path = insert_sequence(host_index, host_backend, make_tokens(64, 301));
+    backup_node(host_index, host_path[0]);
+    host_index.release_path(host_path);
+    require(host_index.evict_device_blocks(1) == 1, "the Host-backed copy goes");
+    host_index.pin_node(host_path[0]);
+    require(host_index.begin_node_disk_fill(host_path[0], kAnyClaim).has_value(), "Disk fill from the Host");
+    const auto block = make_tokens(64, 301);
+    const InsertResult kept = host_index.insert_block(NodeRef{}, block_lookup_hashes(block, {})[0], block, 0,
+                                                      host_backend.allocate(), true);
+    require(!kept.device_attached, "no attach while the Host record is being written to the Disk");
+    host_backend.release_device_block(host_backend.next - 1);
+    host_index.complete_node_disk_fill(host_path[0]);
+    host_index.release_path(std::span<const NodeRef>(&kept.node, 1));
+    host_index.unpin_node(host_path[0]);
+    host_index.check_invariants();
+
+    // A Disk read in flight into the Host (a fetch) keeps a recomputed page private too: an attach
+    // would mark the Host copy valid with the bits read from the Disk after it, and would free the
+    // Disk slot the queued read still reads.
+    RecordingBackend fetch_backend;
+    PrefixCacheIndex fetch_index(disk_config(16, 8), fetch_backend);
+    const auto fetched_block = make_tokens(64, 302);
+    const auto fetch_path    = insert_sequence(fetch_index, fetch_backend, fetched_block);
+    const std::uint32_t fetch_slot = disk_backup_node(fetch_index, fetch_path[0]);
+    fetch_index.release_path(fetch_path);
+    require(fetch_index.evict_device_blocks(1) == 1 && fetch_index.node(fetch_path[0]).host == CopyState::Absent,
+            "the block is Disk-only");
+    fetch_index.pin_node(fetch_path[0]);
+    require(fetch_index.begin_host_fill(fetch_path[0], kAnyClaim).has_value() &&
+                fetch_index.node(fetch_path[0]).host == CopyState::Filling,
+            "a fetch reads the Disk record into the Host");
+    const InsertResult recomputed = fetch_index.insert_block(
+        NodeRef{}, block_lookup_hashes(fetched_block, {})[0], fetched_block, 0, fetch_backend.allocate(), true);
+    require(!recomputed.inserted && recomputed.node == fetch_path[0] && !recomputed.device_attached,
+            "no attach while the block's Host copy is being read from the Disk");
+    require(fetch_index.node(fetch_path[0]).disk == CopyState::Resident &&
+                std::count(fetch_backend.disk_released.begin(), fetch_backend.disk_released.end(), fetch_slot) == 0 &&
+                fetch_backend.disk_replaced.empty(),
+            "the Disk record the fetch reads stays allocated");
+    fetch_backend.release_device_block(fetch_backend.next - 1);
+    fetch_index.complete_host_fill(fetch_path[0]);
+    require(fetch_index.node(fetch_path[0]).host == CopyState::Resident, "the fetch lands");
+    fetch_index.release_path(std::span<const NodeRef>(&recomputed.node, 1));
+    fetch_index.unpin_node(fetch_path[0]);
+    fetch_index.check_invariants();
+}
+
+// A Host snapshot written to the Disk keeps that copy when the Host tier evicts it, and the writer
+// takes the most valuable snapshot first.
+void test_disk_spill_and_host_eviction() {
+    RecordingBackend backend;
+    PrefixCacheIndex index(disk_config(16, 32), backend);
+    const auto tokens = make_tokens(64 * 2, 310);
+    const auto path   = insert_sequence(index, backend, tokens);
+    for (const NodeRef node : path) { backup_node(index, node); }
+    auto shallow_image = index.reserve_host_image(false, kAnyClaim);
+    auto deep_image    = index.reserve_host_image(false, kAnyClaim);
+    require(shallow_image && deep_image, "two Host images fit");
+    const SnapshotRef shallow =
+        index.publish_host_snapshot(path[0], 64, {}, std::nullopt, std::move(*shallow_image), SnapshotKind::Tap)
+            .snapshot;
+    const SnapshotRef deep =
+        index.publish_host_snapshot(path[1], 128, {}, std::nullopt, std::move(*deep_image), SnapshotKind::Tap)
+            .snapshot;
+    index.release_path(path);
+    index.check_invariants();
+
+    const auto one  = index.disk_write_candidates(1);
+    const auto both = index.disk_write_candidates(8);
+    require(one.size() == 1 && both.size() == 2 && both[0] == one[0] &&
+                index.snapshot(both[0]).priority >= index.snapshot(both[1]).priority,
+            "the writer takes the most valuable snapshot first");
+
+    // Write both: the path blocks first, then the image.
+    for (const SnapshotRef snapshot : both) {
+        index.pin_snapshot(snapshot);
+        require(index.begin_snapshot_disk_fill(snapshot), "Disk slots for the image");
+        require(index.snapshot(snapshot).disk == CopyState::Filling, "the image is being written");
+        require(index.disk_write_candidates(8).size() == (snapshot == both[0] ? 1U : 0U),
+                "a snapshot being written is no candidate");
+        index.complete_snapshot_disk_fill(snapshot);
+        index.unpin_snapshot(snapshot);
+    }
+    for (const NodeRef node : path) { (void)disk_backup_node(index, node); }
+    require(index.disk_write_candidates(8).empty(), "written snapshots are no candidates");
+
+    // The Host tier needs every slab: both images give up their Host copies and stay on the Disk.
+    auto first  = index.reserve_host_image(false, kAnyClaim);
+    auto second = index.reserve_host_image(false, kAnyClaim);
+    auto third  = index.reserve_host_image(false, kAnyClaim);
+    require(first && second && third, "the Host tier is reclaimed for new images");
+    require(index.valid(shallow) && index.valid(deep) && index.snapshot(deep).host == CopyState::Absent &&
+                index.snapshot(deep).disk == CopyState::Resident,
+            "an evicted Host snapshot keeps its Disk copy");
+    index.check_invariants();
+    index.release_host_image(std::move(*first));
+    index.release_host_image(std::move(*second));
+    index.release_host_image(std::move(*third));
+
+    auto prompt = tokens;
+    prompt.push_back(9);
+    const auto hashes       = block_lookup_hashes(prompt, {});
+    const MatchResult match = index.match(prompt, hashes, {}, static_cast<std::uint32_t>(prompt.size()));
+    require(match.candidates.size() == 2 && match.candidates[0].snapshot == deep &&
+                match.candidates[0].image_on_disk_only,
+            "the deep snapshot is matched from the Disk");
+    index.check_invariants();
+}
+
+// The Disk tier evicts dead blocks, then superseded snapshots, then the GDSF minimum within the claim.
+void test_disk_eviction_order() {
+    RecordingBackend backend;
+    PrefixCacheIndex index(disk_config(0, 11), backend);
+    const auto a = insert_sequence(index, backend, make_tokens(64, 320));
+    const auto b = insert_sequence(index, backend, make_tokens(64, 321));
+    const auto c = insert_sequence(index, backend, make_tokens(64, 322));
+    (void)disk_backup_node(index, a[0]);
+    const SnapshotRef on_a = publish_on_disk(index, a[0]);
+    const SnapshotRef on_b = publish_on_disk(index, b[0]);
+    const std::uint32_t dead_slot = disk_backup_node(index, c[0]);
+    index.release_path(a);
+    index.release_path(b);
+    index.release_path(c);
+    require(index.stats().disk_free_slots == 1, "one slot is left");
+
+    // A claim below every retained snapshot only reclaims the dead block's Disk copy.
+    require(!index.reserve_disk_image(false, 0.0).has_value(), "no retained snapshot yields to a zero claim");
+    require(index.stats().disk_dead_reclaims == 1 && index.node(c[0]).disk == CopyState::Absent &&
+                index.node(c[0]).device == CopyState::Resident &&
+                std::count(backend.disk_released.begin(), backend.disk_released.end(), dead_slot) == 1,
+            "the dead block gives up its Disk copy and keeps its Device copy");
+    index.check_invariants();
+
+    // A superseded snapshot goes first, whatever the claim.
+    const std::uint32_t b_first = index.snapshot(on_b).disk_slots.front();
+    require(index.supersede(on_b), "the snapshot on b is superseded");
+    const auto image = index.reserve_disk_image(false, 0.0);
+    require(image.has_value() && !index.valid(on_b) && index.valid(on_a) &&
+                std::count(backend.disk_released.begin(), backend.disk_released.end(), b_first) == 1,
+            "the superseded Disk-only snapshot is evicted and its record released");
+    require(index.stats().disk_snapshot_evictions == 1, "one Disk snapshot eviction");
+    index.check_invariants();
+}
+
+// A Disk tier's records rebuild an empty index at their slots, with conflicts refused.
+void test_disk_rebuild() {
+    RecordingBackend backend;
+    const PrefixIndexConfig config = disk_config(0, 24);
+    PrefixCacheIndex source(config, backend);
+    const auto tokens = make_tokens(64 * 3, 330);
+    const auto path   = insert_sequence(source, backend, tokens);
+    for (const NodeRef node : path) { (void)disk_backup_node(source, node); }
+    const auto tail             = make_tokens(10, 331);
+    const SnapshotRef shallow   = publish_on_disk(source, path[0]);
+    const SnapshotRef with_tail = publish_on_disk(source, path[2], tail);
+    source.release_path(path);
+    require(source.snapshot(with_tail).disk_slots.size() == 5, "a tail takes its own slot");
+
+    RecordingBackend target_backend;
+    PrefixCacheIndex target(config, target_backend);
+    target.begin_disk_rebuild();
+    require_throws([&] { (void)target.reserve_disk_image(false, kAnyClaim); }, "no allocation during a rebuild");
+    std::vector<NodeRef> rebuilt;
+    for (const NodeRef node : path) {
+        const BlockIdentity identity = source.block_identity(node);
+        const auto restored = target.restore_disk_block(rebuilt.empty() ? NodeRef{} : rebuilt.back(),
+                                                        identity.lookup_hash, identity.tokens, identity.extra,
+                                                        source.node(node).disk_slot);
+        require(restored.has_value(), "a Disk block is rebuilt");
+        rebuilt.push_back(*restored);
+    }
+    const BlockIdentity first = source.block_identity(path[0]);
+    require(!target.restore_disk_block(NodeRef{}, first.lookup_hash, first.tokens, first.extra, 23).has_value(),
+            "a duplicate block is refused");
+    const auto taken = make_tokens(64, 332);
+    require(!target.restore_disk_block(NodeRef{}, block_lookup_hashes(taken, {})[0], taken, 0,
+                                       source.node(path[1]).disk_slot)
+                 .has_value(),
+            "a block at a slot already rebuilt is refused");
+    const SnapshotView shallow_view = source.snapshot(shallow);
+    const SnapshotView tail_view    = source.snapshot(with_tail);
+    require(target.restore_disk_snapshot(rebuilt[0], 64, {}, shallow_view.kind, 3, false, shallow_view.disk_slots)
+                .has_value(),
+            "the shallow snapshot is rebuilt");
+    require(!target.restore_disk_snapshot(rebuilt[1], 128, {}, SnapshotKind::Tap, 0, false, shallow_view.disk_slots)
+                 .has_value(),
+            "a snapshot at slots already rebuilt is refused");
+    const auto restored_tail =
+        target.restore_disk_snapshot(rebuilt[2], 202, tail, tail_view.kind, 0, false, tail_view.disk_slots);
+    require(restored_tail.has_value(), "the tail snapshot is rebuilt");
+    target.end_disk_rebuild();
+    target.check_invariants();
+    require(target.stats().disk_free_slots == source.stats().disk_free_slots &&
+                target.snapshot(*restored_tail).hits == 0 && target.stats().nodes == 3,
+            "the rebuilt index holds what the source held");
+
+    auto prompt = tokens;
+    prompt.insert(prompt.end(), tail.begin(), tail.end());
+    prompt.push_back(4);
+    const auto hashes       = block_lookup_hashes(prompt, {});
+    const auto n            = static_cast<std::uint32_t>(prompt.size());
+    const MatchResult match = target.match(prompt, hashes, {}, n);
+    require(match.candidates.size() == 2 && match.candidates[0].frontier == 202 && match.candidates[0].tail_on_disk_only &&
+                match.candidates[0].disk_bytes == 3U * (1U << 20U) + (4U << 20U) + (1U << 20U),
+            "a rebuilt tail snapshot is matched from the Disk");
+    // New allocations after the rebuild avoid the rebuilt slots.
+    (void)publish_on_disk(target, rebuilt[1]);
+    target.check_invariants();
+}
+
+void test_random_stress(bool disk) {
+    std::mt19937 rng(disk ? 4321 : 1234);
     for (int round = 0; round < 20; ++round) {
         RecordingBackend backend;
         PrefixIndexConfig config = small_config(40, 3);
         config.max_nodes         = 128;
         config.max_snapshots     = 16;
+        config.disk_slots        = disk ? 30U : 0U;
         PrefixCacheIndex index(config, backend);
+        const auto any_or_none = [&] { return rng() % 2U ? std::numeric_limits<double>::infinity() : 0.0; };
         // A small vocabulary of shared prefixes so paths overlap.
         std::vector<std::vector<TokenId>> prompts;
         for (int p = 0; p < 6; ++p) {
@@ -1313,12 +1849,30 @@ void test_random_stress() {
                     if (index.node(result.node).host == CopyState::Absent &&
                         index.node(result.node).device == CopyState::Resident && rng() % 2U) {
                         index.pin_node(result.node);
-                        if (index.begin_host_fill(result.node)) {
+                        if (index.begin_host_fill(result.node, kAnyClaim)) {
                             index.complete_host_fill(result.node);
                         }
                         index.unpin_node(result.node);
                     }
-                    if (rng() % 3U == 0) {
+                    if (disk && index.node(result.node).disk == CopyState::Absent && rng() % 2U) {
+                        index.pin_node(result.node);
+                        if (index.begin_node_disk_fill(result.node, any_or_none())) {
+                            if (rng() % 4U) {
+                                index.complete_node_disk_fill(result.node);
+                            } else {
+                                index.abort_node_disk_fill(result.node);
+                            }
+                        }
+                        index.unpin_node(result.node);
+                    }
+                    if (disk && rng() % 4U == 0) {
+                        if (auto image = index.reserve_disk_image(false, any_or_none())) {
+                            const PublishResult published = index.publish_disk_snapshot(
+                                result.node, (index.node(result.node).depth + 1U) * kBlockTokens, {},
+                                std::nullopt, std::move(*image), SnapshotKind::Tap);
+                            if (published.created) { published_snapshots.push_back(published.snapshot); }
+                        }
+                    } else if (rng() % 3U == 0) {
                         if (const auto slot = index.acquire_device_slot(
                                 rng() % 2U ? std::numeric_limits<double>::infinity() : 0.0)) {
                             const PublishResult published = index.publish_snapshot(
@@ -1332,6 +1886,17 @@ void test_random_stress() {
                                 index.pin_snapshot(published.snapshot);
                                 if (index.begin_snapshot_host_fill(published.snapshot)) {
                                     index.complete_snapshot_host_fill(published.snapshot);
+                                }
+                                index.unpin_snapshot(published.snapshot);
+                            }
+                            if (disk && published.created && index.valid(published.snapshot) && rng() % 2U) {
+                                index.pin_snapshot(published.snapshot);
+                                if (index.begin_snapshot_disk_fill(published.snapshot)) {
+                                    if (rng() % 4U) {
+                                        index.complete_snapshot_disk_fill(published.snapshot);
+                                    } else {
+                                        index.abort_snapshot_disk_fill(published.snapshot);
+                                    }
                                 }
                                 index.unpin_snapshot(published.snapshot);
                             }
@@ -1379,132 +1944,6 @@ void test_random_stress() {
                                 0U /* tails are never used in this test */,
                 "device pages leaked or double-released");
     }
-}
-
-void test_tap_planner() {
-    TapPlannerConfig config;
-    config.max_new_taps   = 8;
-    config.ladder_tokens  = 4096;
-    config.min_gap_tokens = 1024;
-    const std::vector<TapHint> hints{
-        {100, TapHintKind::Structural},        {5000, TapHintKind::MessageBoundary},
-        {9000, TapHintKind::MessageBoundary},  {21800, TapHintKind::MessageBoundary},
-        {29990, TapHintKind::MessageBoundary}, {30010, TapHintKind::GenerationOpener},
-        {12345, TapHintKind::Explicit},
-    };
-    const auto taps = plan_taps(30020, 0, hints, {}, {}, config);
-    require(std::is_sorted(
-                taps.begin(), taps.end(),
-                [](const PlannedTap& a, const PlannedTap& b) { return a.position < b.position; }),
-            "taps must be sorted");
-    for (const PlannedTap& tap : taps) {
-        require(tap.position > 0 && tap.position <= 30019, "tap outside the legal domain");
-    }
-    auto find = [&](const std::vector<PlannedTap>& planned,
-                    std::uint32_t position) -> std::optional<PlannedTap> {
-        for (const PlannedTap& tap : planned) {
-            if (tap.position == position) { return tap; }
-        }
-        return std::nullopt;
-    };
-    require(find(taps, 12345) && find(taps, 12345)->placement == TapPlacement::Exact,
-            "an explicit hint must be tapped exactly");
-    require(find(taps, 30010) && find(taps, 30010)->placement == TapPlacement::Exact,
-            "the generation opener must be tapped exactly");
-    require(find(taps, 100) && find(taps, 100)->placement == TapPlacement::Exact,
-            "a structural hint must be tapped exactly");
-    require(find(taps, 100)->boundary && find(taps, 12345)->boundary &&
-                !find(taps, 30010)->boundary,
-            "structural and explicit taps are boundaries, the generation opener is not");
-    require(!find(taps, 30019),
-            "the prompt tail next to the generation opener covers nothing and must be dropped");
-    // A protocol-automatic marker is planned like a structural boundary but marks the latest turn,
-    // so its snapshot is supersedable; clustered with a shared boundary it stays shared.
-    const std::vector<TapHint> automatic{{3000, TapHintKind::Automatic},
-                                         {5000, TapHintKind::Automatic},
-                                         {5030, TapHintKind::Structural}};
-    const auto automatic_taps = plan_taps(8000, 0, automatic, {}, {}, config);
-    require(find(automatic_taps, 3000) &&
-                find(automatic_taps, 3000)->placement == TapPlacement::Exact &&
-                !find(automatic_taps, 3000)->boundary,
-            "an automatic marker must be tapped exactly and stay supersedable");
-    require(find(automatic_taps, 5000) && find(automatic_taps, 5000)->boundary &&
-                !find(automatic_taps, 5030),
-            "a cluster keeps its earliest position, shared when any member is");
-    // n - 8192 = 21828: the boundary 28 tokens below is within the gap, so the ladder snaps.
-    require(find(taps, 21800) && find(taps, 21800)->placement == TapPlacement::Flexible,
-            "the ladder must snap to a nearby message boundary and stay flexible");
-    // n - 4096 = 25924 has no boundary within the gap: the ladder keeps its target.
-    require(find(taps, 25924) && find(taps, 25924)->placement == TapPlacement::Flexible,
-            "the ladder must keep its target without a nearby boundary");
-
-    // A short user turn puts the system-block end and the generation opener in one cluster: the
-    // earlier boundary is kept because a new conversation sharing the system block diverges
-    // there, and the prompt tail next to it is dropped.
-    const std::vector<TapHint> short_turn{{1085, TapHintKind::Structural},
-                                          {1098, TapHintKind::GenerationOpener}};
-    const auto clustered = plan_taps(1104, 0, short_turn, {}, {}, config);
-    require(clustered.size() == 1 && clustered[0].position == 1085 &&
-                clustered[0].placement == TapPlacement::Exact,
-            "a semantic cluster must keep its earliest boundary alone");
-
-    // An explicit breakpoint right after the system-block end does not replace it: only the
-    // earlier snapshot serves a new conversation diverging between the two.
-    const std::vector<TapHint> marked{{2109, TapHintKind::Structural},
-                                      {2115, TapHintKind::Explicit},
-                                      {2117, TapHintKind::GenerationOpener}};
-    const auto both = plan_taps(2124, 0, marked, {}, {}, config);
-    require(both.size() == 2 && both[0].position == 2109 && both[1].position == 2115,
-            "an explicit breakpoint must not displace an earlier semantic boundary");
-
-    // Without an opener near the end the prompt tail is a flexible tap.
-    const std::vector<TapHint> plain{{100, TapHintKind::Structural}};
-    const auto tail = plan_taps(3000, 0, plain, {}, {}, config);
-    require(find(tail, 2999) && find(tail, 2999)->placement == TapPlacement::Flexible,
-            "the prompt tail must be a flexible tap");
-
-    // Resume base and existing snapshots suppress taps at or near them.
-    const std::vector<std::uint32_t> existing{12345};
-    const auto resumed = plan_taps(30020, 10000, hints, existing, {}, config);
-    for (const PlannedTap& tap : resumed) {
-        require(tap.position > 10000 && tap.position != 12345,
-                "tap below base or duplicating an existing snapshot");
-    }
-    const std::vector<std::uint32_t> near_opener{30000};
-    require(!find(plan_taps(30020, 0, hints, near_opener, {}, config), 30010),
-            "a tap within the minimum separation of an existing snapshot must be dropped");
-
-    // Exclusions move taps to the start of the excluded span.
-    const std::vector<TapExclusion> exclusions{{12000, 13000}};
-    const auto excluded = plan_taps(30020, 0, hints, {}, exclusions, config);
-    for (const PlannedTap& tap : excluded) {
-        require(!(tap.position > 12000 && tap.position < 13000), "tap inside a Vision span");
-    }
-    require(find(excluded, 12000).has_value(), "an excluded explicit tap moves to the span start");
-
-    // A media item's exclusion reaches the end of the block it begins in: an item lying wholly in a
-    // snapshot's partial tail block is in no key (only full blocks carry media keys).
-    const auto same = [](TapExclusion a, TapExclusion b) { return a.begin == b.begin && a.end == b.end; };
-    require(same(media_exclusion(10, 30), TapExclusion{10, 64}) &&
-                same(media_exclusion(10, 200), TapExclusion{10, 200}) &&
-                same(media_exclusion(64, 70), TapExclusion{64, 128}) &&
-                same(media_exclusion(63, 64), TapExclusion{63, 64}),
-            "a media exclusion reaches at least the end of the item's first block");
-    const std::vector<TapHint> late{{12010, TapHintKind::Explicit}};
-    const std::vector<TapExclusion> short_item{media_exclusion(12000, 12005)};
-    require(find(plan_taps(30020, 0, late, {}, short_item, config), 12000).has_value(),
-            "a tap after a short media item in its own block did not move to the item's start");
-
-    // Budget: the highest-priority tap survives.
-    TapPlannerConfig one = config;
-    one.max_new_taps     = 1;
-    const auto single    = plan_taps(30020, 0, hints, {}, {}, one);
-    require(single.size() == 1 && single[0].position == 12345, "tap budget or priority ignored");
-
-    // Ladder size is logarithmic for a long prompt without hints.
-    const auto ladder = plan_taps(240000, 0, {}, {}, {}, config);
-    require(ladder.size() <= 7, "ladder must be logarithmic");
-    require(plan_taps(1, 0, hints, {}, {}, config).empty(), "no taps for a 1-token prompt");
 }
 
 // A Host tier smaller than a saved one restores whole snapshots with their paths, most valuable
@@ -1561,10 +2000,387 @@ void test_restore_plan() {
 
 } // namespace
 
+// §17.1 rule 1: a Host tier full of copies the Disk also holds gives them up for any claim, while
+// the same tier holding sole copies refuses a claim below their value (rule 2: write-back too).
+void test_host_backed_eviction() {
+    RecordingBackend backend;
+    PrefixCacheIndex index(disk_config(6, 32), backend);
+    const auto tokens = make_tokens(64 * 2, 330);
+    const auto path   = insert_sequence(index, backend, tokens);
+    for (const NodeRef node : path) { backup_node(index, node); }
+    auto image = index.reserve_host_image(false, kAnyClaim);
+    require(image.has_value(), "the image fits");
+    const SnapshotRef snapshot =
+        index.publish_host_snapshot(path[1], 128, {}, std::nullopt, std::move(*image), SnapshotKind::Tap).snapshot;
+    index.release_path(path);
+    require(index.stats().host_free_slabs == 0, "the Host tier is full");
+
+    // Sole copies: a claim below the snapshot's value is refused, a capture and a write-back alike.
+    require(!index.reserve_host_image(false, 0.0).has_value(), "a sole snapshot outvalues a zero claim");
+    const auto other = insert_sequence(index, backend, make_tokens(64, 331));
+    index.pin_node(other[0]);
+    require(!index.begin_host_fill(other[0], 0.0).has_value(), "a write-back claims a value too");
+    index.unpin_node(other[0]);
+    index.release_path(other);
+
+    // Written to the Disk, every Host copy is backed and goes for any claim, least recently used first.
+    for (const NodeRef node : path) { (void)disk_backup_node(index, node); }
+    index.pin_snapshot(snapshot);
+    require(index.begin_snapshot_disk_fill(snapshot), "Disk slots for the image");
+    index.complete_snapshot_disk_fill(snapshot);
+    index.unpin_snapshot(snapshot);
+    index.check_invariants();
+    require(index.stats().host_backed_slabs == 6, "every Host slab holds a Disk-backed copy");
+    auto fresh = index.reserve_host_image(false, 0.0);
+    require(fresh.has_value(), "backed copies give way to a new image whatever its value");
+    require(index.valid(snapshot) && index.snapshot(snapshot).disk == CopyState::Resident &&
+                index.stats().host_backed_evictions >= 1 && index.stats().host_snapshot_evictions == 0,
+            "the snapshot keeps its Disk copy and nothing was valued away");
+    index.check_invariants();
+    index.release_host_image(std::move(*fresh));
+}
+
+void test_tap_planner() {
+    TapPlannerConfig config;
+    config.max_new_taps   = 8;
+    config.ladder_tokens  = 4096;
+    config.min_gap_tokens = 1024;
+    const std::vector<TapHint> hints{
+        {100, TapHintKind::Structural},        {5000, TapHintKind::MessageBoundary},
+        {9000, TapHintKind::MessageBoundary},  {21800, TapHintKind::MessageBoundary},
+        {29990, TapHintKind::MessageBoundary}, {30010, TapHintKind::GenerationOpener},
+        {12345, TapHintKind::Explicit},
+    };
+    const auto taps = plan_taps(30020, 0, hints, {}, {}, config);
+    require(std::is_sorted(
+                taps.begin(), taps.end(),
+                [](const PlannedTap& a, const PlannedTap& b) { return a.position < b.position; }),
+            "taps must be sorted");
+    for (const PlannedTap& tap : taps) {
+        require(tap.position > 0 && tap.position <= 30019, "tap outside the legal domain");
+    }
+    auto find = [&](const std::vector<PlannedTap>& planned,
+                    std::uint32_t position) -> std::optional<PlannedTap> {
+        for (const PlannedTap& tap : planned) {
+            if (tap.position == position) { return tap; }
+        }
+        return std::nullopt;
+    };
+    require(find(taps, 12345) && find(taps, 12345)->placement == TapPlacement::Exact,
+            "an explicit hint must be tapped exactly");
+    require(find(taps, 30010) && find(taps, 30010)->placement == TapPlacement::Exact,
+            "the generation opener must be tapped exactly");
+    require(find(taps, 100) && find(taps, 100)->placement == TapPlacement::Exact,
+            "a structural hint must be tapped exactly");
+    require(find(taps, 100)->boundary && find(taps, 12345)->boundary &&
+                !find(taps, 30010)->boundary,
+            "structural and explicit taps are boundaries, the generation opener is not");
+    require(!find(taps, 30019),
+            "the prompt tail next to the generation opener covers nothing and must be dropped");
+    const std::vector<TapHint> automatic{{3000, TapHintKind::Automatic},
+                                         {5000, TapHintKind::Automatic},
+                                         {5030, TapHintKind::Structural}};
+    const auto automatic_taps = plan_taps(8000, 0, automatic, {}, {}, config);
+    require(find(automatic_taps, 3000) &&
+                find(automatic_taps, 3000)->placement == TapPlacement::Exact &&
+                !find(automatic_taps, 3000)->boundary,
+            "an automatic marker must be tapped exactly and stay supersedable");
+    require(find(automatic_taps, 5000) && find(automatic_taps, 5000)->boundary &&
+                !find(automatic_taps, 5030),
+            "a cluster keeps its earliest position, shared when any member is");
+    require(find(taps, 21800) && find(taps, 21800)->placement == TapPlacement::Flexible,
+            "the ladder must snap to a nearby message boundary and stay flexible");
+    require(find(taps, 25924) && find(taps, 25924)->placement == TapPlacement::Flexible,
+            "the ladder must keep its target without a nearby boundary");
+    const std::vector<TapHint> short_turn{{1085, TapHintKind::Structural},
+                                          {1098, TapHintKind::GenerationOpener}};
+    const auto clustered = plan_taps(1104, 0, short_turn, {}, {}, config);
+    require(clustered.size() == 1 && clustered[0].position == 1085 &&
+                clustered[0].placement == TapPlacement::Exact,
+            "a semantic cluster must keep its earliest boundary alone");
+    const std::vector<TapHint> marked{{2109, TapHintKind::Structural},
+                                      {2115, TapHintKind::Explicit},
+                                      {2117, TapHintKind::GenerationOpener}};
+    const auto both = plan_taps(2124, 0, marked, {}, {}, config);
+    require(both.size() == 2 && both[0].position == 2109 && both[1].position == 2115,
+            "an explicit breakpoint must not displace an earlier semantic boundary");
+    const std::vector<TapHint> plain{{100, TapHintKind::Structural}};
+    const auto tail = plan_taps(3000, 0, plain, {}, {}, config);
+    require(find(tail, 2999) && find(tail, 2999)->placement == TapPlacement::Flexible,
+            "the prompt tail must be a flexible tap");
+    const std::vector<std::uint32_t> existing{12345};
+    const auto resumed = plan_taps(30020, 10000, hints, existing, {}, config);
+    for (const PlannedTap& tap : resumed) {
+        require(tap.position > 10000 && tap.position != 12345,
+                "tap below base or duplicating an existing snapshot");
+    }
+    const std::vector<std::uint32_t> near_opener{30000};
+    require(!find(plan_taps(30020, 0, hints, near_opener, {}, config), 30010),
+            "a tap within the minimum separation of an existing snapshot must be dropped");
+    const std::vector<TapExclusion> exclusions{{12000, 13000}};
+    const auto excluded = plan_taps(30020, 0, hints, {}, exclusions, config);
+    for (const PlannedTap& tap : excluded) {
+        require(!(tap.position > 12000 && tap.position < 13000), "tap inside a Vision span");
+    }
+    require(find(excluded, 12000).has_value(), "an excluded explicit tap moves to the span start");
+    const auto same = [](TapExclusion a, TapExclusion b) { return a.begin == b.begin && a.end == b.end; };
+    require(same(media_exclusion(10, 30), TapExclusion{10, 64}) &&
+                same(media_exclusion(10, 200), TapExclusion{10, 200}) &&
+                same(media_exclusion(64, 70), TapExclusion{64, 128}) &&
+                same(media_exclusion(63, 64), TapExclusion{63, 64}),
+            "a media exclusion reaches at least the end of the item's first block");
+    const std::vector<TapHint> late{{12010, TapHintKind::Explicit}};
+    const std::vector<TapExclusion> short_item{media_exclusion(12000, 12005)};
+    require(find(plan_taps(30020, 0, late, {}, short_item, config), 12000).has_value(),
+            "a tap after a short media item in its own block did not move to the item's start");
+    TapPlannerConfig one = config;
+    one.max_new_taps     = 1;
+    const auto single    = plan_taps(30020, 0, hints, {}, {}, one);
+    require(single.size() == 1 && single[0].position == 12345, "tap budget or priority ignored");
+    const auto ladder = plan_taps(240000, 0, {}, {}, {}, config);
+    require(ladder.size() <= 7, "ladder must be logarithmic");
+    require(plan_taps(1, 0, hints, {}, {}, config).empty(), "no taps for a 1-token prompt");
+}
+
+// Helper: publishes a Host-born snapshot at `frontier` along `path`/`tokens`.
+std::optional<SnapshotRef> try_publish_host_at(PrefixCacheIndex& index,
+                                               const std::vector<NodeRef>& path,
+                                               const std::vector<TokenId>& tokens,
+                                               std::uint32_t frontier, SnapshotKind kind,
+                                               double claim, bool head_residual = false,
+                                               bool exact_only = false) {
+    const std::uint32_t full = frontier / kBlockTokens;
+    const std::uint32_t tail = frontier % kBlockTokens;
+    auto image               = index.reserve_host_image(tail != 0, claim);
+    if (!image) { return std::nullopt; }
+    const PublishResult result = index.publish_host_snapshot(
+        full == 0 ? NodeRef{} : path[full - 1], frontier,
+        std::span<const TokenId>(tokens.data() + static_cast<std::size_t>(full) * kBlockTokens,
+                                 tail),
+        std::nullopt, std::move(*image), kind, head_residual, exact_only);
+    require(result.created, "Host-born snapshot not created");
+    index.check_invariants();
+    return result.snapshot;
+}
+
+// Exact-only snapshots (off-grid prompt-end captures on chunk-grid models) require head_residual,
+// match only exact-length prompts by default, and stay visible to paused-request Replay when
+// allow_exact_only_prefix is true.
+void test_exact_only_match_and_replay() {
+    RecordingBackend backend;
+    PrefixCacheIndex index(small_config(32, 0), backend);
+    const auto tokens = make_tokens(64 * 6 + 20, 401);
+    const auto path   = insert_sequence(index, backend, tokens);
+
+    {
+        auto image = index.reserve_host_image(true, kAnyClaim);
+        require(image.has_value(), "image reserved");
+        require_throws(
+            [&] {
+                (void)index.publish_host_snapshot(
+                    path[2], 64 * 3 + 11,
+                    std::span<const TokenId>(tokens.data() + 64 * 3, 11), std::nullopt,
+                    std::move(*image), SnapshotKind::Endpoint, /*head_residual=*/false,
+                    /*exact_only=*/true);
+            },
+            "exact_only without head_residual must throw");
+        index.release_host_image(std::move(*image));
+    }
+
+    const auto tap = try_publish_host_at(index, path, tokens, 64 * 2, SnapshotKind::Tap, kAnyClaim);
+    const auto prompt_end =
+        try_publish_host_at(index, path, tokens, 64 * 3 + 11, SnapshotKind::Endpoint, kAnyClaim,
+                            /*head_residual=*/true, /*exact_only=*/true);
+    require(tap && prompt_end, "both snapshots published");
+    require(index.snapshot(*prompt_end).exact_only && index.snapshot(*prompt_end).head_residual,
+            "snapshot view exposes exact_only and head_residual");
+
+    const auto hashes       = block_lookup_hashes(tokens, {});
+    const MatchResult exact = index.match(tokens, hashes, {}, 64 * 3 + 11);
+    require(exact.candidates.size() == 2 && exact.candidates[0].snapshot == *prompt_end &&
+                exact.candidates[0].exact_only && exact.candidates[1].snapshot == *tap,
+            "exact repeat matches the exact_only prompt-end snapshot");
+
+    const MatchResult cont = index.match(tokens, hashes, {}, 64 * 5);
+    require(cont.candidates.size() == 1 && cont.candidates[0].snapshot == *tap,
+            "continuation admission must not return an exact_only snapshot");
+
+    const MatchResult replay =
+        index.match(tokens, hashes, {}, 64 * 5, /*allow_exact_only_prefix=*/true);
+    require(replay.candidates.size() == 2 && replay.candidates[0].snapshot == *prompt_end,
+            "Replay with allow_exact_only_prefix sees the prompt-end snapshot");
+
+    index.release_path(path);
+    index.check_invariants();
+}
+
+// GDSF valuation skips exact_only snapshots as continuation ancestors: a deeper continuation tap
+// values its full savings from the previous continuation tap, not from an intervening exact_only
+// prompt-end snapshot that later turns cannot resume from.
+void test_exact_only_gdsf_ancestry() {
+    RecordingBackend backend;
+    PrefixCacheIndex index(small_config(64, 0), backend);
+    const auto tokens = make_tokens(64 * 12, 402);
+    const auto path   = insert_sequence(index, backend, tokens);
+
+    const auto tap1 = try_publish_host_at(index, path, tokens, 64 * 2, SnapshotKind::Tap, kAnyClaim);
+    const auto tap2 = try_publish_host_at(index, path, tokens, 64 * 10, SnapshotKind::Tap, kAnyClaim);
+    require(tap1 && tap2, "continuation taps published");
+    const double baseline_priority = index.snapshot(*tap2).priority;
+
+    const auto exact_mid =
+        try_publish_host_at(index, path, tokens, 64 * 9 + 17, SnapshotKind::Endpoint, kAnyClaim,
+                            /*head_residual=*/true, /*exact_only=*/true);
+    require(exact_mid.has_value(), "exact_only snapshot published");
+    require(index.snapshot(*tap2).priority >= baseline_priority,
+            "an intervening exact_only snapshot must not reduce a continuation tap's saved prefill");
+
+    const double tap2_before      = index.snapshot(*tap2).priority;
+    const double exact_mid_before = index.snapshot(*exact_mid).priority;
+    require(index.supersede(*tap1), "tap1 superseded");
+    require(index.snapshot(*tap2).priority > tap2_before &&
+                index.snapshot(*exact_mid).priority > exact_mid_before,
+            "superseding tap1 revalues both exact_mid and continuation taps below exact_mid");
+
+    index.release_path(path);
+    index.check_invariants();
+}
+
+// supersede_passed clears stale unhit exact_only endpoints both on diverging turns (below a Tap)
+// and on strictly extending turns (even below a shared Boundary), while leaving hit endpoints and
+// another conversation's diverging endpoints under a Boundary untouched.
+void test_exact_only_passed_and_boundary() {
+    RecordingBackend backend;
+    PrefixCacheIndex index(small_config(64, 0), backend);
+
+    const auto base = make_tokens(64 * 8, 403);
+    const auto path = insert_sequence(index, backend, base);
+    const auto bnd =
+        try_publish_host_at(index, path, base, 64 * 2, SnapshotKind::Boundary, kAnyClaim);
+    const auto conv_a_turn1 =
+        try_publish_host_at(index, path, base, 64 * 3 + 5, SnapshotKind::Endpoint, kAnyClaim, true,
+                            true);
+    require(bnd && conv_a_turn1, "boundary and turn 1 published");
+
+    std::vector<TokenId> conv_b(base.begin(), base.begin() + 64 * 2);
+    const auto b_suffix = make_tokens(64 * 2, 404);
+    conv_b.insert(conv_b.end(), b_suffix.begin(), b_suffix.end());
+    const auto b_path = insert_sequence(index, backend, conv_b);
+    const auto conv_b_end =
+        try_publish_host_at(index, b_path, conv_b, 64 * 3 + 9, SnapshotKind::Endpoint, kAnyClaim,
+                            true, true);
+    require(conv_b_end.has_value(), "conv B prompt-end published");
+    index.supersede_passed(*bnd,
+                           std::span<const TokenId>(conv_b.data() + 64 * 2, conv_b.size() - 64 * 2),
+                           *conv_b_end);
+    require(!index.snapshot(*conv_a_turn1).superseded && !index.snapshot(*bnd).superseded,
+            "a diverging conversation under a Boundary must not supersede another's exact_only");
+
+    const auto conv_a_turn2 =
+        try_publish_host_at(index, path, base, 64 * 4 + 12, SnapshotKind::Endpoint, kAnyClaim, true,
+                            true);
+    require(conv_a_turn2.has_value(), "conv A turn 2 published");
+    index.supersede_passed(
+        *bnd, std::span<const TokenId>(base.data() + 64 * 2, (64 * 4 + 12) - 64 * 2),
+        *conv_a_turn2);
+    require(index.snapshot(*conv_a_turn1).superseded,
+            "extending straight through an unhit exact_only snapshot must supersede it");
+    require(!index.snapshot(*conv_a_turn2).superseded && !index.snapshot(*bnd).superseded &&
+                !index.snapshot(*conv_b_end).superseded,
+            "new turn, Boundary, and other conversation's exact_only must stay retained");
+
+    index.release_path(path);
+    index.release_path(b_path);
+    index.check_invariants();
+}
+
+// Reproduces the Host-only multi-turn + unrelated short prompt regression: a Host-only pool under
+// slab pressure runs a long conversation resuming from a deep chunk-grid Tap, capturing off-grid
+// exact_only prompt-end snapshots on each turn. When unrelated short prompts allocate prompt-end
+// snapshots, stale exact_only snapshots evict first, the active deep Tap stays retained and
+// Host-resident, and the next turn resumes from it instead of falling back to the early Boundary.
+void test_exact_only_host_pressure_lineage() {
+    RecordingBackend backend;
+    PrefixIndexConfig config = small_config(/*host_slabs=*/44, /*device_slots=*/0);
+    config.image_slabs       = 4;
+    PrefixCacheIndex index(config, backend);
+
+    const auto conv1      = make_tokens(64 * 4, 501);
+    const auto conv1_path = insert_sequence(index, backend, conv1);
+    const auto shared_bnd =
+        try_publish_host_at(index, conv1_path, conv1, 64 * 2, SnapshotKind::Boundary, kAnyClaim);
+    require(shared_bnd.has_value(), "shared boundary published");
+    index.release_path(conv1_path);
+
+    std::vector<TokenId> conv2(conv1.begin(), conv1.begin() + 64 * 2);
+    const auto body = make_tokens(64 * 22, 502);
+    conv2.insert(conv2.end(), body.begin(), body.end());
+    const auto conv2_path             = insert_sequence(index, backend, conv2);
+    const std::uint32_t deep_frontier = 64 * 20;
+    const auto deep_tap =
+        try_publish_host_at(index, conv2_path, conv2, deep_frontier, SnapshotKind::Tap, kAnyClaim);
+    require(deep_tap.has_value(), "deep chunk-grid tap published");
+    index.release_path(conv2_path);
+
+    for (std::uint32_t turn = 0; turn < 8; ++turn) {
+        std::vector<TokenId> turn_tokens(conv2.begin(), conv2.begin() + deep_frontier);
+        const auto suffix = make_tokens(64 * 2 + 13 + turn * 3, 600 + turn);
+        turn_tokens.insert(turn_tokens.end(), suffix.begin(), suffix.end());
+        const auto turn_hashes = block_lookup_hashes(turn_tokens, {});
+        const MatchResult m =
+            index.match(turn_tokens, turn_hashes, {}, static_cast<std::uint32_t>(turn_tokens.size()));
+        require(!m.candidates.empty() && m.candidates[0].snapshot == *deep_tap,
+                "each turn must resume from the deep chunk-grid tap");
+        index.note_hit(*deep_tap);
+
+        const auto turn_path = insert_sequence(index, backend, turn_tokens);
+        const auto n         = static_cast<std::uint32_t>(turn_tokens.size());
+        const double claim   = index.estimate_priority(deep_frontier, n, n % kBlockTokens != 0);
+        if (const auto pe = try_publish_host_at(index, turn_path, turn_tokens, n,
+                                                SnapshotKind::Endpoint, claim, true, true)) {
+            index.supersede_passed(
+                *deep_tap,
+                std::span<const TokenId>(turn_tokens.data() + deep_frontier, n - deep_frontier),
+                *pe);
+        }
+        index.release_path(turn_path);
+        require(index.valid(*deep_tap) && !index.snapshot(*deep_tap).superseded &&
+                    index.snapshot(*deep_tap).host == CopyState::Resident,
+                "deep tap must stay retained and Host-resident across exact_only turns");
+    }
+
+    for (std::uint32_t noise = 0; noise < 6; ++noise) {
+        const auto short_tokens = make_tokens(114, 700 + noise);
+        const auto short_path   = insert_sequence(index, backend, short_tokens);
+        const double claim      = index.estimate_priority(0, 114, true);
+        (void)try_publish_host_at(index, short_path, short_tokens, 114, SnapshotKind::Endpoint,
+                                  claim, true, true);
+        index.release_path(short_path);
+        require(index.valid(*deep_tap) && !index.snapshot(*deep_tap).superseded &&
+                    index.snapshot(*deep_tap).host == CopyState::Resident,
+                "an unrelated short prompt must never evict the active deep chunk-grid tap");
+    }
+
+    std::vector<TokenId> follow(conv2.begin(), conv2.begin() + deep_frontier);
+    const auto follow_suffix = make_tokens(64 * 2 + 37, 800);
+    follow.insert(follow.end(), follow_suffix.begin(), follow_suffix.end());
+    const auto follow_hashes = block_lookup_hashes(follow, {});
+    const MatchResult after =
+        index.match(follow, follow_hashes, {}, static_cast<std::uint32_t>(follow.size()));
+    require(!after.candidates.empty() && after.candidates[0].snapshot == *deep_tap,
+            "the follow-up turn after short unrelated traffic must still resume from deep_tap");
+    index.check_invariants();
+}
+
 int main() {
     try {
         test_hashes();
         test_match_and_choice();
+        test_prompt_end_head_residual();
+        test_exact_only_match_and_replay();
+        test_exact_only_gdsf_ancestry();
+        test_exact_only_passed_and_boundary();
+        test_exact_only_host_pressure_lineage();
         test_collisions_and_tails();
         test_device_lru_order();
         test_pinned_snapshot_keeps_anchor();
@@ -1586,10 +2402,18 @@ int main() {
         test_persistence_roundtrip();
         test_restore_plan();
         test_image_only_host_tier();
+        test_host_born_snapshots();
+        test_host_image_claims();
         test_queue_holds();
         test_insert_without_attach();
         test_cost_model();
-        test_random_stress();
+        test_disk_backed_blocks();
+        test_disk_spill_and_host_eviction();
+        test_host_backed_eviction();
+        test_disk_eviction_order();
+        test_disk_rebuild();
+        test_random_stress(false);
+        test_random_stress(true);
         test_tap_planner();
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';

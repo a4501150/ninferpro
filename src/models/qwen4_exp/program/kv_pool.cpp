@@ -70,7 +70,7 @@ bool ProgramImpl::grow_kv(std::uint32_t need) {
 void ProgramImpl::shrink_kv(bool evict) {
     if (!kv_vmm_ || pool_->backed_pages() <= plan_.kv_base_pages) { return; }
     if (evict && prefix_) {
-        prefix::cache_index::PrefixCacheIndex& index = prefix_->index();
+        runtime::prefix_cache::PrefixCacheIndex& index = prefix_->index();
         for (std::uint32_t budget = pool_->backed_pages() - plan_.kv_base_pages;
              budget != 0 && !pool_->can_back(plan_.kv_base_pages) && index.evict_backed_device_blocks(1) != 0; --budget) {}
     }

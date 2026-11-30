@@ -1,11 +1,9 @@
-#include "models/glm5_next/program/prefix/call_plan.h"
+#include "runtime/prefix_cache/call_plan.h"
 
 #include <algorithm>
 #include <stdexcept>
 
-namespace infernix::models::glm5_next::prefix {
-
-namespace pc = runtime::prefix_cache;
+namespace infernix::runtime::prefix_cache {
 
 double CallCost::call_seconds(std::uint32_t width) const noexcept {
     if (width == 0) { return 0.0; }
@@ -55,40 +53,39 @@ double seconds_of(std::uint32_t frontier, std::span<const std::uint32_t> ends, c
 } // namespace
 
 CallPlan plan_calls(std::uint32_t frontier, std::uint32_t prompt_tokens, std::uint32_t chunk,
-                    std::span<const pc::PlannedTap> taps, const CallCost& cost) {
+                    std::span<const PlannedTap> taps, const CallCost& cost) {
     if (chunk == 0 || frontier >= prompt_tokens) {
-        throw std::invalid_argument("Qwen4Exp call plan: an empty suffix or a zero chunk");
+        throw std::invalid_argument("prefix cache call plan: an empty suffix or a zero chunk");
     }
     CallPlan out;
     out.taps.assign(taps.begin(), taps.end());
     for (std::size_t i = 0; i < out.taps.size(); ++i) {
         const std::uint32_t p = out.taps[i].position;
         if (p <= frontier || p >= prompt_tokens || (i > 0 && p <= out.taps[i - 1].position)) {
-            throw std::invalid_argument("Qwen4Exp call plan: taps must be sorted inside the suffix");
+            throw std::invalid_argument("prefix cache call plan: taps must be sorted inside the suffix");
         }
     }
     std::vector<std::uint32_t> cuts;
-    for (const pc::PlannedTap& tap : out.taps) {
-        if (tap.placement == pc::TapPlacement::Exact && tap.boundary) { cuts.push_back(tap.position); }
+    for (const PlannedTap& tap : out.taps) {
+        if (tap.placement == TapPlacement::Exact && tap.boundary) { cuts.push_back(tap.position); }
     }
     double current = seconds_of(frontier, segment_ends(frontier, prompt_tokens, chunk, cuts), cost);
-    for (pc::PlannedTap& tap : out.taps) {
-        if (tap.placement != pc::TapPlacement::Exact || tap.boundary) { continue; }
+    for (PlannedTap& tap : out.taps) {
+        if (tap.placement != TapPlacement::Exact || tap.boundary) { continue; }
         std::vector<std::uint32_t> with = cuts;
         with.insert(std::upper_bound(with.begin(), with.end(), tap.position), tap.position);
         const std::vector<std::uint32_t> ends = segment_ends(frontier, prompt_tokens, chunk, with);
-        const double seconds                 = seconds_of(frontier, ends, cost);
-        // Only before a CPU-served call (the generation opener's tail): a split before a GPU-staged call
-        // adds that call, and its snapshot (an automatic marker's: the conversation's latest turn) is one
-        // the turn's endpoint makes redundant, which costs a snapshot slot under pressure. Keeping
-        // such splits measured strictly worse on the agentic replay (the measured costs are design
-        // §15.3).
+        const double seconds                  = seconds_of(frontier, ends, cost);
+        // Only before a CPU-served call (the generation opener's tail): a split before a GPU-staged
+        // call adds that call, and its snapshot (an automatic marker's: the conversation's latest
+        // turn) is one the turn's endpoint makes redundant, which costs a snapshot slot under
+        // pressure.
         const std::uint32_t next = *std::upper_bound(ends.begin(), ends.end(), tap.position);
         if (next - tap.position <= cost.served_columns && seconds - current <= cost.split_budget) {
             cuts    = std::move(with);
             current = seconds;
         } else {
-            tap.placement = pc::TapPlacement::Flexible;
+            tap.placement = TapPlacement::Flexible;
         }
     }
     out.ends    = segment_ends(frontier, prompt_tokens, chunk, cuts);
@@ -96,10 +93,10 @@ CallPlan plan_calls(std::uint32_t frontier, std::uint32_t prompt_tokens, std::ui
     return out;
 }
 
-bool inside_exclusion(std::uint32_t frontier, std::span<const pc::TapExclusion> exclusions) noexcept {
-    return std::any_of(exclusions.begin(), exclusions.end(), [&](const pc::TapExclusion& span) {
+bool inside_exclusion(std::uint32_t frontier, std::span<const TapExclusion> exclusions) noexcept {
+    return std::any_of(exclusions.begin(), exclusions.end(), [&](const TapExclusion& span) {
         return frontier > span.begin && frontier < span.end;
     });
 }
 
-} // namespace infernix::models::glm5_next::prefix
+} // namespace infernix::runtime::prefix_cache
