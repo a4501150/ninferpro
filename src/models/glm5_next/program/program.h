@@ -397,6 +397,8 @@ struct ProgramOptions {
     std::uint64_t prefix_host_bytes = 0;
     runtime::prefix_cache::TapPlannerConfig prefix_taps;
     runtime::prefix_cache::CacheCostModel prefix_cost;
+    double prefix_span_seconds   = 0.0; // excess H2D cost of one layer-walk span beyond compute
+    double link_bytes_per_second = 0.0; // 0: measure H2D PCIe bandwidth at startup
     std::filesystem::path route_trace;
     DiagnosticObserver diagnostics;
 };

@@ -69,9 +69,9 @@ struct Settings {
         "models/infernix/GLM-5.3-Flash-Uncensored-NVFP4-Infernix.infernix";
     std::filesystem::path draft;
     std::vector<Shape> shapes{{1, 1}, {4, 1}};
-    std::uint32_t context = 1024, chunk = 4096, rounds = 64, warm = 16, determinism = 1;
+    std::uint32_t context = 1024, chunk = 4096, rounds = 64, warm = 16, determinism = 2;
     KvCacheStorage kv   = KvCacheStorage::Int8Group64;
-    std::string experts = "vram=40%,ram=60%";
+    std::string experts = "vram=39%,ram=61%";
     std::filesystem::path check, record, report;
     bool profile = false;
 };

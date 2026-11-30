@@ -54,10 +54,26 @@ using common::ConstraintPlan;
 using common::RoundCostModel;
 using common::SelectorCalibration;
 
-// Warm-up prior for one-row round times in plain rounds, proposal included (calibrated from the
-// 2026-11-24 BF16-dense vram=42%,ram=58% essay sweep: 28 ms plain, 42..75 ms at K = 1..5).
+// Warm-up priors for one-row and multi-row DFlash2 round times in plain rounds, proposal included;
+// the online RoundCostModel replaces them once enough verify rounds settle (reset on placement
+// switches).
 inline constexpr std::array<double, RoundCostModel::kPriorSize> kRoundCost = {
-    1.07, 1.50, 1.79, 1.96, 2.29, 2.68, 3.07, 3.46};
+    1.07, 1.38, 1.65, 1.90, 2.15, 2.40, 2.65, 2.90};
+inline constexpr std::array<double, RoundCostModel::kPriorSize> kMultiRowRoundCost = {
+    1.07, 1.35, 1.65, 1.95, 2.25, 2.55, 2.85, 3.15};
+
+// Maximum columns served by the MoE fork route (staging beside resident experts, landing misses in
+// reserved frames). Multi-row DFlash2 speculation stays within this bound; one-row fixed
+// --draft-tokens may exceed it up to 15.
+inline constexpr std::int32_t kForkColumns = 8;
+
+[[nodiscard]] inline constexpr std::int32_t max_spec_drafts(std::int32_t batch,
+                                                            std::int32_t draft) noexcept {
+    if (draft <= 0 || batch <= 0) { return 0; }
+    if (batch == 1) { return draft; }
+    const std::int32_t max_width = kForkColumns / batch;
+    return max_width >= 2 ? std::min(draft, max_width - 1) : 0;
+}
 
 using Clock = std::chrono::steady_clock;
 
@@ -229,8 +245,8 @@ struct IoLayout {
 // copy) and the commit's counts; L lanes, W = K + 1.
 struct DFlash2Io {
     std::size_t anchors = 0, frontiers = 0, valid = 0, slots = 0, ids = 0, positions = 0,
-                drafts = 0, confidence = 0, candidates = 0, q = 0, context_positions = 0,
-                context_count = 0,
+                drafts = 0, confidence = 0, candidates = 0, q = 0, verify_drafts = 0,
+                verify_candidates = 0, verify_q = 0, context_positions = 0, context_count = 0,
                 context_slot = 0, ones = 0, target = 0, extents = 0, lengths = 0, round_anchors = 0,
                 licensed = 0, counts = 0, accepted = 0, commit = 0, words = 0;
 };
@@ -268,8 +284,8 @@ struct DeviceLayout {
     std::size_t score_residuals = 0, score_logits = 0, score_logits16 = 0, score_io = 0;
     // DFlash2 (ProgramOptions::draft_tokens): K drafts a round of width W = K + 1, the features of
     // a round's or a call's last window of columns, every lane's context ring and the KDA blocks'
-    // verify records of a round of every lane.
-    std::int32_t draft = 0, width = 1, feature_columns = 0;
+    // verify records sized to the widest speculative round (spec_columns, not lanes * width).
+    std::int32_t draft = 0, width = 1, spec_columns = 0, round_columns = 1, feature_columns = 0;
     std::size_t features = 0, ring = 0, records = 0;
     CyclicKVCacheLayout ring_layout;
     DFlash2Io dflash_io;
@@ -479,7 +495,7 @@ private:
     // Spans end at kWalkMaxTokens and at a call whose end an unaligned prefix tap is due at
     // (captured after the span, at the state the chunk-major run has there); aligned taps at inner
     // chunk ends are captured in place.
-    static constexpr std::uint32_t kWalkMaxTokens = 32768;
+    static constexpr std::uint32_t kWalkMaxTokens = 65536;
     [[nodiscard]] LayerWalk walk_layout(const Lane& lane, std::size_t end) const;
     // The exclusive end of the span starting at lane.next_call (lane.next_call: chunk-major),
     // lending the ring and the walk area.
@@ -583,11 +599,11 @@ private:
     void call_context(std::uint32_t lane, std::int32_t begin, std::int32_t width);
     // A plain decode round's columns into its rows' rings (inside the round's graph).
     void round_context(std::int32_t batch);
-    // A one-row round's drafts to verify after its proposal: the room, cut at the first draft below
+    // A round's drafts to verify after its proposal: the room, cut at the first draft below
     // draft_min_p, then with auto_draft_length the calibrated length (0: the round decodes plainly).
-    [[nodiscard]] std::int32_t verify_length(Lane& lane, std::int32_t room);
-    // A one-row round of `width` columns after its proposal: verifies the proposal's first
-    // width - 1 drafts and accepts.
+    [[nodiscard]] std::int32_t verify_length(std::span<const std::uint32_t> lanes, std::int32_t room);
+    // A round of `width` columns after its proposal: verifies the proposal's first width - 1
+    // drafts and accepts.
     [[nodiscard]] PendingBatch speculate(std::span<const SequenceHandle> sequences,
                                          std::span<const std::uint32_t> lanes,
                                          std::span<const std::int32_t> positions,
@@ -689,6 +705,9 @@ private:
     // ---- experts (experts.cpp)
     // Builds the frame cache and the RAM/SSD tier and fills `experts` with what the MoE reads.
     void create_experts(execution::ForwardExperts& experts, std::uint64_t& allocated);
+    // Measures host-to-device PCIe bandwidth once at startup and updates the prefix cost model.
+    void measure_link();
+    void update_prefix_cost();
 
     // The prefill expert stream's bindings for the tier as it is now: its records, stream slots
     // and bounce buffers, or the artifact banks' records without a tier. The callbacks capture
@@ -722,6 +741,7 @@ private:
     DeviceLayout plan_;
     std::int32_t token_domain_ = 0, vocab_ = 0, width_ = 0, chunk_ = 0, columns_ = 0;
     std::uint32_t beside_decode_chunk_ = 0;
+    double link_bytes_per_second_      = 57.5e9;
 
     std::vector<Lane> lanes_;
     std::uint64_t next_epoch_       = 0;
@@ -772,10 +792,19 @@ private:
     std::array<std::array<TokenId, 16>, kMaximumConcurrency> drafts_{};
     // Each draft's selector probability (temperature 1), read back with the drafts.
     std::array<std::array<float, 16>, kMaximumConcurrency> confidence_{};
-    RoundCostModel round_cost_{kRoundCost};
+    std::int32_t proposed_k_ = 0;
+    std::array<RoundCostModel, kMaximumConcurrency + 1> round_cost_{
+        RoundCostModel{kRoundCost},         RoundCostModel{kRoundCost},
+        RoundCostModel{kMultiRowRoundCost}, RoundCostModel{kMultiRowRoundCost},
+        RoundCostModel{kMultiRowRoundCost}, RoundCostModel{kMultiRowRoundCost},
+        RoundCostModel{kMultiRowRoundCost}, RoundCostModel{kMultiRowRoundCost},
+        RoundCostModel{kMultiRowRoundCost}};
+    std::array<std::uint64_t, kMaximumConcurrency + 1> batch_policy_rounds_{};
+    std::array<bool, kMaximumConcurrency + 1> batch_skip_propose_{};
     std::uint64_t round_cost_logs_ = 0;
-    static constexpr std::uint64_t kProbeInterval = 8;
-    static constexpr double kCalibrationWeight    = 0.1;
+    static constexpr std::uint64_t kProbeInterval      = 8;
+    static constexpr std::uint64_t kBatchProbeInterval = 16;
+    static constexpr double kCalibrationWeight         = 0.1;
 
     // The prefix cache: the index and its physical binding, the packed state image of a lane, the
     // prompt-end captures' staging slots and every lane's saved head residual.

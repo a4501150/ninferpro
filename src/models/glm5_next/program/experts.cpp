@@ -6,7 +6,10 @@
 
 #include "models/glm5_next/program/program_impl.h"
 
+#include "core/link_probe.h"
+
 #include <algorithm>
+#include <cstdio>
 #include <stdexcept>
 #include <system_error>
 
@@ -74,7 +77,9 @@ void ProgramImpl::create_experts(execution::ForwardExperts& experts, std::uint64
         }
     };
     hooks.on_switch_settled = [this](const char* reason) {
-        round_cost_.reset();
+        for (auto& rc : round_cost_) { rc.reset(); }
+        batch_skip_propose_.fill(false);
+        update_prefix_cost();
         diagnostic(std::string("DFlash2 round cost fit reset: ") + reason);
     };
     hooks.all_lanes_idle  = [this] {
@@ -146,8 +151,7 @@ void ProgramImpl::create_experts(execution::ForwardExperts& experts, std::uint64
                               .ggml          = ggml_format(bank)});
         }
         const int decode_columns =
-            std::max(ops::offloaded_moe::kMaxCpuColumns,
-                     static_cast<int>(options_.max_concurrency * (options_.draft_tokens + 1)));
+            std::max(ops::offloaded_moe::kMaxCpuColumns, static_cast<int>(plan_.round_columns));
         cpu_service_ = std::make_unique<ops::offloaded_moe::CpuMissService>(
             std::move(layers),
             ops::offloaded_moe::CpuMissService::Options{
@@ -188,6 +192,61 @@ void ProgramImpl::create_experts(execution::ForwardExperts& experts, std::uint64
 
     // The saved state's experts (or, without one, the tier's spread fill) before the first request.
     placement_->warm_start_experts();
+}
+
+void ProgramImpl::measure_link() {
+    double rate = options_.link_bytes_per_second;
+    if (rate <= 0.0 && staging_.p != nullptr && plan_.staging > 0) {
+        const void* source       = nullptr;
+        std::size_t source_bytes = 0;
+        if (tier_ != nullptr && tier_->pinned_slots() > 0) {
+            source       = tier_->slot_bytes(0);
+            source_bytes = tier_->first_chunk_bytes();
+        } else {
+            const auto& banks = parameters_.model.expert_banks();
+            if (!banks.empty() && banks.front().planes.records != nullptr) {
+                source       = banks.front().planes.records;
+                source_bytes = static_cast<std::size_t>(c_.moe.experts) * banks.front().planes.record_stride;
+            }
+        }
+        const std::size_t probe_bytes =
+            std::min({plan_.staging, source_bytes, std::size_t{128} << 20});
+        if (source != nullptr && probe_bytes >= (std::size_t{1} << 20)) {
+            rate = measure_h2d_bytes_per_second(source, staging_.p, probe_bytes, 3);
+        }
+    }
+    if (rate > 0.0) {
+        link_bytes_per_second_ = rate;
+        char text[160];
+        std::snprintf(text, sizeof(text), "PCIe link to the GPU: %.1f GB/s%s", rate / 1e9,
+                      options_.link_bytes_per_second > 0.0 ? " (fixed)" : " measured");
+        diagnostic(text);
+    }
+    update_prefix_cost();
+}
+
+void ProgramImpl::update_prefix_cost() {
+    if (!options_.prefix_cache || residency_ == nullptr) { return; }
+    const std::uint64_t total_keys  = residency_->frame_limit();
+    const std::uint64_t resident    = std::min<std::uint64_t>(total_keys, residency_->frames());
+    const std::uint64_t absent      = total_keys - resident;
+    std::uint64_t total_expert_bytes = 0;
+    for (const auto& bank : parameters_.model.expert_banks()) {
+        total_expert_bytes += static_cast<std::uint64_t>(c_.moe.experts) * bank.planes.record_stride;
+    }
+    const double non_resident_bytes =
+        total_keys > 0 ? static_cast<double>(total_expert_bytes) *
+                             (static_cast<double>(absent) / static_cast<double>(total_keys))
+                       : 0.0;
+    const double rate          = std::max(link_bytes_per_second_, 1.0e9);
+    const double pass_seconds  = non_resident_bytes / rate;
+    const double chunk_compute = static_cast<double>(chunk_) * options_.prefix_cost.token_seconds;
+    const double excess_dma    = std::max(0.0, pass_seconds - chunk_compute);
+    options_.prefix_cost.h2d_bytes_per_second = rate;
+    // Fixed per-chunk dispatch overhead plus walk-amortized excess expert-streaming DMA.
+    options_.prefix_cost.chunk_seconds = 0.04 + 0.25 * excess_dma;
+    options_.prefix_span_seconds       = std::max(0.04, excess_dma);
+    if (prefix_) { prefix_->index().set_cost(options_.prefix_cost); }
 }
 
 void ProgramImpl::before_call(bool decode_round) {

@@ -33,7 +33,7 @@ Policies such as "leave 32 GB of VRAM and 24 GB of RAM free for a game" live in 
   full VRAM residency and fails startup if it does not fit; shares and counts cannot be mixed.
 
   ```text
-  --experts vram=58%,ram=42%
+  --experts vram=59%,ram=41%
   --experts vram=60%,ram=25%,ssd=15%
   --experts vram=14745,ram=6144
   --experts vram=all

@@ -12,7 +12,9 @@
 namespace infernix::models::glm5_next {
 
 // The model's default prefill chunk, and its chunk while another request decodes (the engine runs
-// one decode round per prefill call). Both are starting points that no sweep has set yet (design §11).
+// one decode round per prefill call). Swept at 4096/8192/16384 on NVFP4 and GSQ-Q4: because layer
+// walk amortizes expert PCIe streaming across chunks at zero permanent VRAM cost, 8192 adds 1.10 GiB
+// of workspace (~85 fewer VRAM experts) for only +3-7% at >=16K and slows 4K-8K on NVFP4 (design §11).
 constexpr std::uint32_t kPrefillChunk             = 4096U;
 constexpr std::uint32_t kPrefillChunkBesideDecode = 1024U;
 

@@ -58,6 +58,7 @@ struct RoundCostModel {
     static constexpr double kMinSlope       = 0.05;
     static constexpr double kMaxSlope       = 0.80;
     static constexpr double kMaxProposal    = 0.50;
+    static constexpr double kMaxVerifyFx    = 0.50;
     static constexpr double kPriorVerifyFx  = 0.08; // verify/commit overhead over plain before k=0 settles
 
     std::array<double, kPriorSize> prior = {1.05, 1.45, 1.75, 2.05, 2.35, 2.65, 2.95, 3.25};
@@ -120,9 +121,25 @@ struct RoundCostModel {
         const double a_p =
             plain_n >= kMinPlain ? std::min(a_v, plain_t / plain_n) : (a_v / (1.0 + kPriorVerifyFx));
         if (!(a_p > 0.0)) { return false; }
-        fixed    = std::clamp((a_v - a_p) / a_p, kPriorVerifyFx, kMaxProposal);
+        fixed    = std::clamp((a_v - a_p) / a_p, kPriorVerifyFx, kMaxVerifyFx);
         slope    = std::clamp(b / a_p, kMinSlope, kMaxSlope);
         proposal = prop_n > 0.0 ? std::clamp((prop_t / prop_n) / a_p, 0.0, kMaxProposal) : (prior[0] - 1.0);
+        return true;
+    }
+
+    // Normalized proposal and single-draft (k = 1) verify ratio when only k = 1 rounds are
+    // observed (e.g. multi-row rounds capped at one draft).
+    [[nodiscard]] bool normalized_one(double& proposal, double& verify1) const noexcept {
+        if (n < 8.0 || plain_n < kMinPlain) { return false; }
+        const double mean_k = k / n;
+        if (mean_k < 0.95 || mean_k > 1.05) { return false; }
+        const double a_p    = plain_t / plain_n;
+        const double mean_t = t / n;
+        if (!(a_p > 0.0) || !(mean_t > 0.0)) { return false; }
+        proposal = prop_n > 0.0 ? std::clamp((prop_t / prop_n) / a_p, 0.0, kMaxProposal)
+                                : (prior[0] - 1.0);
+        verify1  = std::clamp(mean_t / a_p, 1.0 + kPriorVerifyFx + kMinSlope,
+                              1.0 + kMaxVerifyFx + kMaxSlope);
         return true;
     }
 
@@ -132,6 +149,10 @@ struct RoundCostModel {
         if (normalized(proposal, fixed, slope)) {
             if (drafts <= 0) { return 1.0 + proposal; }
             return (1.0 + proposal + fixed) + slope * static_cast<double>(drafts);
+        }
+        double verify1 = 0.0;
+        if (drafts <= 1 && normalized_one(proposal, verify1)) {
+            return drafts <= 0 ? (1.0 + proposal) : (proposal + verify1);
         }
         const auto u = static_cast<std::size_t>(std::max<std::int32_t>(0, drafts));
         if (u < prior.size()) { return prior[u]; }
@@ -170,9 +191,7 @@ struct RoundCostModel {
                                                           std::int32_t most) noexcept {
     std::int32_t best = 0;
     double best_score = 1.0 / round_cost.cost(0), reach = 1.0, tokens = 1.0;
-    const auto limit  = std::min<std::int32_t>(
-        {most, static_cast<std::int32_t>(probabilities.size()),
-         static_cast<std::int32_t>(RoundCostModel::kPriorSize) - 1});
+    const auto limit  = std::min<std::int32_t>(most, static_cast<std::int32_t>(probabilities.size()));
     for (std::int32_t k = 1; k <= limit; ++k) {
         reach *= calibration.accept[SelectorCalibration::bin(probabilities[static_cast<std::size_t>(k - 1)])];
         tokens += reach;
@@ -193,17 +212,51 @@ struct RoundCostModel {
                                                       std::int32_t plain_rows, std::int32_t most,
                                                       double per_draft, double fixed = 0.0,
                                                       double margin = 0.0) noexcept {
+    constexpr std::size_t kMaxRows = 8;
+    const std::size_t num_rows     = std::min(rows.size(), kMaxRows);
+    std::int32_t limit             = most;
+    for (std::size_t r = 0; r < num_rows; ++r) {
+        limit = std::min<std::int32_t>(limit, static_cast<std::int32_t>(rows[r].size()));
+    }
     std::int32_t best = 0;
-    const double base = static_cast<double>(plain_rows) + static_cast<double>(rows.size());
+    const double base = static_cast<double>(plain_rows) + static_cast<double>(num_rows);
     double best_score = base * (1.0 + margin), tokens = base;
-    const auto limit  = std::min<std::int32_t>(most, 8);
-    double reach[8]   = {1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0};
+    double reach[kMaxRows] = {1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0};
     for (std::int32_t k = 1; k <= limit; ++k) {
-        for (std::size_t r = 0; r < rows.size(); ++r) {
+        for (std::size_t r = 0; r < num_rows; ++r) {
             reach[r] *= rows[r][static_cast<std::size_t>(k - 1)];
             tokens += reach[r];
         }
         const double score = tokens / (1.0 + fixed + per_draft * static_cast<double>(k));
+        if (score > best_score) {
+            best_score = score;
+            best       = k;
+        }
+    }
+    return best;
+}
+
+// Multi-row shared draft length scored against a RoundCostModel (proposal already spent).
+[[nodiscard]] inline std::int32_t shared_draft_length(std::span<const std::span<const double>> rows,
+                                                      std::int32_t plain_rows, std::int32_t most,
+                                                      const RoundCostModel& round_cost,
+                                                      double margin = 0.0) noexcept {
+    constexpr std::size_t kMaxRows = 8;
+    const std::size_t num_rows     = std::min(rows.size(), kMaxRows);
+    std::int32_t limit             = most;
+    for (std::size_t r = 0; r < num_rows; ++r) {
+        limit = std::min<std::int32_t>(limit, static_cast<std::int32_t>(rows[r].size()));
+    }
+    std::int32_t best = 0;
+    const double base = static_cast<double>(plain_rows) + static_cast<double>(num_rows);
+    double best_score = (base * (1.0 + margin)) / round_cost.cost(0), tokens = base;
+    double reach[kMaxRows] = {1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0};
+    for (std::int32_t k = 1; k <= limit; ++k) {
+        for (std::size_t r = 0; r < num_rows; ++r) {
+            reach[r] *= rows[r][static_cast<std::size_t>(k - 1)];
+            tokens += reach[r];
+        }
+        const double score = tokens / round_cost.cost(k);
         if (score > best_score) {
             best_score = score;
             best       = k;

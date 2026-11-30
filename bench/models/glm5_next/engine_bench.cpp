@@ -1,8 +1,8 @@
 // The in-process speed check between T1 and T3 (AGENTS.md "Iteration tiers") for GLM-5.3-Flash:
 // the public Engine on the real artifacts with production's options
-// (configs/GLM-5.3-Flash.toml: INT8 KV, 4 x 262,144 tokens, DFlash2 with
-// three draft tokens, vram=40%,ram=60%), and bench_infernix.py's concurrent phase: C chat requests
-// at once (default 4) of N output tokens (default 256), greedy unless --temperature, thinking off, each prompt with a
+// (configs/GLM-5.3-Flash.toml: INT8 KV, 6 x 524,288 lanes sharing a 1,048,576-token KV pool,
+// DFlash2 auto, vram=39%,ram=61%), and bench_infernix.py's concurrent phase: C chat requests
+// at once (default 6) of N output tokens (default 256), greedy unless --temperature, thinking off, each prompt with a
 // unique prefix so the prefix cache serves none of it. One warm-up set, then --repeat sets
 // (default 3). Each set reports its aggregate speed as bench_infernix.py's C6_agg does (output
 // tokens over the time from the first submission to the last completion) and the DFlash2
@@ -12,8 +12,8 @@
 //   infernix_glm5_next_engine_bench [--concurrency C] [--tokens N] [--repeat R] [--experts SPEC]
 //       [--draft-tokens K|auto] [--temperature T] [--profile]
 //
-// --draft-tokens sets the DFlash2 draft length (default production's 3; 0 decodes without the
-// drafter; auto verifies the calibrated length of up to the family's most). --temperature samples
+// --draft-tokens sets the DFlash2 draft length (default production's auto; 0 decodes without the
+// drafter; K verifies K drafts on one-row rounds). --temperature samples
 // at T with the checkpoint's top-p 0.95 and a fixed seed per request.
 //
 // --profile brackets the measured sets (not the start-up or the warm-up) with
@@ -45,8 +45,8 @@ infernix::EngineOptions production_options(const char* artifact, const char* dra
     infernix::EngineOptions options;
     options.artifact_path            = artifact;
     options.kv_cache                 = infernix::KvCacheStorage::Int8Group64;
-    options.max_context              = 262144;
-    options.kv_capacity              = infernix::KvCapacityPolicy::automatic();
+    options.max_context              = 524288;
+    options.kv_capacity              = infernix::KvCapacityPolicy::explicit_capacity(1048576);
     options.max_concurrency          = lanes;
     options.max_pending_requests     = 2 * lanes;
     options.experts_spec             = experts;
@@ -145,10 +145,10 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "INFERNIX_GLM_ARTIFACT and INFERNIX_GLM_DRAFT must be set\n");
         return 2;
     }
-    std::uint32_t concurrency = 4, tokens = 256, repeat = 3, draft_tokens = 3;
-    bool draft_auto     = false;
+    std::uint32_t concurrency = 6, tokens = 256, repeat = 3, draft_tokens = 0;
+    bool draft_auto     = true;
     float temperature   = 0.0F;
-    std::string experts = "vram=40%,ram=60%";
+    std::string experts = "vram=39%,ram=61%";
     std::string route_trace;
     bool profile        = false;
     for (int i = 1; i < argc; ++i) {
@@ -186,6 +186,7 @@ int main(int argc, char** argv) {
         } else if (arg == "--repeat") {
             repeat = value;
         } else if (arg == "--draft-tokens") {
+            draft_auto   = false;
             draft_tokens = value;
         } else {
             std::fprintf(stderr, "unknown argument %s\n", arg.c_str());

@@ -30,7 +30,7 @@ void ProgramImpl::allocate_dflash2(std::uint64_t& allocated) {
     ring_ = std::make_unique<CyclicKVCache>(DeviceSpan{ring_backing_.p, ring_backing_.bytes},
                                             plan_.ring_layout);
     allocate(records_backing_, plan_.records, allocated);
-    const std::int32_t W = dim(c_.kda.width()), R = plan_.lanes * plan_.width;
+    const std::int32_t W = dim(c_.kda.width()), R = plan_.spec_columns;
     auto* at        = static_cast<std::byte*>(records_backing_.p);
     const auto take = [&](std::int32_t rows) {
         Tensor out(at, DType::BF16, {rows, R});
@@ -146,6 +146,7 @@ void ProgramImpl::propose(std::span<const std::uint32_t> lanes, std::int32_t wid
                                4ULL * (io.confidence - io.drafts + static_cast<std::size_t>(K) * batch),
                                cudaMemcpyDeviceToHost, s));
     device_.synchronize();
+    proposed_k_            = K;
     const auto* confidence = reinterpret_cast<const float*>(dflash_host(io.confidence));
     for (std::int32_t b = 0; b < batch; ++b) {
         for (std::int32_t j = 0; j < K; ++j) {
@@ -155,26 +156,59 @@ void ProgramImpl::propose(std::span<const std::uint32_t> lanes, std::int32_t wid
     }
 }
 
-std::int32_t ProgramImpl::verify_length(Lane& lane, std::int32_t room) {
-    const auto& confidence = confidence_[0];
-    std::int32_t k         = 0;
-    while (k < room && static_cast<double>(confidence[static_cast<std::size_t>(k)]) >= options_.draft_min_p) {
-        ++k;
+std::int32_t ProgramImpl::verify_length(std::span<const std::uint32_t> lanes, std::int32_t room) {
+    const auto batch = static_cast<std::int32_t>(lanes.size());
+    std::int32_t k   = room;
+    for (std::int32_t b = 0; b < batch; ++b) {
+        std::int32_t row_k = 0;
+        while (row_k < k &&
+               static_cast<double>(confidence_[static_cast<std::size_t>(b)][static_cast<std::size_t>(row_k)]) >=
+                   options_.draft_min_p) {
+            ++row_k;
+        }
+        k = row_k;
     }
     if (!options_.auto_draft_length || k == 0) { return k; }
-    std::int32_t best = calibrated_draft_length(
-        lane.calibration, round_cost_,
-        std::span<const float>(confidence.data(), static_cast<std::size_t>(k)), k);
-    // A probe keeps the longer drafts' deciles and round times measured.
-    if (++lane.policy_rounds % kProbeInterval == 0) { best = std::min(best + 1, k); }
+    auto& cost = round_cost_[static_cast<std::size_t>(batch)];
+    std::int32_t best = 0;
+    if (batch == 1) {
+        Lane& lane = lanes_[lanes[0]];
+        best       = calibrated_draft_length(
+            lane.calibration, cost,
+            std::span<const float>(confidence_[0].data(), static_cast<std::size_t>(k)), k);
+        // A probe keeps the longer drafts' deciles and round times measured.
+        if (++lane.policy_rounds % kProbeInterval == 0) { best = std::min(best + 1, k); }
+    } else {
+        std::array<std::array<double, 16>, kMaximumConcurrency> accept_storage{};
+        std::array<std::span<const double>, kMaximumConcurrency> rows{};
+        for (std::int32_t b = 0; b < batch; ++b) {
+            const Lane& lane = lanes_[lanes[static_cast<std::size_t>(b)]];
+            for (std::int32_t j = 0; j < k; ++j) {
+                accept_storage[static_cast<std::size_t>(b)][static_cast<std::size_t>(j)] =
+                    lane.calibration.accept[common::SelectorCalibration::bin(
+                        confidence_[static_cast<std::size_t>(b)][static_cast<std::size_t>(j)])];
+            }
+            rows[static_cast<std::size_t>(b)] = std::span<const double>(
+                accept_storage[static_cast<std::size_t>(b)].data(), static_cast<std::size_t>(k));
+        }
+        best = common::shared_draft_length(
+            std::span<const std::span<const double>>(rows.data(), static_cast<std::size_t>(batch)),
+            /*plain_rows=*/0, k, cost);
+        if (batch_policy_rounds_[static_cast<std::size_t>(batch)] % kProbeInterval == 0) {
+            best = std::min(best + 1, k);
+        }
+        double a = 0.0, b_slope = 0.0, prop = 0.0, v1 = 0.0;
+        const bool settled = cost.fit_step(a, b_slope) || cost.normalized_one(prop, v1);
+        batch_skip_propose_[static_cast<std::size_t>(batch)] = settled && best == 0;
+    }
     if ((round_cost_logs_++ & 127U) == 127U) {
         double a = 0.0, b = 0.0, proposal = 0.0, fixed = 0.0, slope = 0.0;
-        if (round_cost_.fit_step(a, b) && round_cost_.normalized(proposal, fixed, slope)) {
-            char line[224];
+        if (cost.fit_step(a, b) && cost.normalized(proposal, fixed, slope)) {
+            char line[256];
             std::snprintf(line, sizeof(line),
-                          "DFlash2 round cost fit: n=%.0f plain_n=%.0f a_v=%.1f ms b=%.2f ms/draft "
+                          "DFlash2 round cost fit (batch=%d): n=%.0f plain_n=%.0f a_v=%.1f ms b=%.2f ms/draft "
                           "-> proposal %.2f + fixed %.2f + slope %.2f plain rounds",
-                          round_cost_.n, round_cost_.plain_n, a * 1e3, b * 1e3, proposal, fixed, slope);
+                          batch, cost.n, cost.plain_n, a * 1e3, b * 1e3, proposal, fixed, slope);
             diagnostic(line, DiagnosticLevel::Debug);
         }
     }
@@ -189,8 +223,9 @@ PendingBatch ProgramImpl::speculate(std::span<const SequenceHandle> sequences,
     const auto& io       = plan_.dflash_io;
     const auto batch     = static_cast<std::int32_t>(lanes.size());
     const std::int32_t W = width, K = width - 1;
-    // One row: its first K drafts, candidates and laws are a prefix of the proposal's planes.
-    if (batch != 1) { throw std::logic_error("Glm5Next: only a one-row round speculates"); }
+    if (batch < 1 || batch * W > plan_.spec_columns || K > proposed_k_) {
+        throw std::logic_error("Glm5Next: speculative round geometry exceeds planned capacity");
+    }
 
     auto* ids     = reinterpret_cast<std::int32_t*>(host_io() + plan_.io.ids);
     auto* pos     = reinterpret_cast<std::int32_t*>(host_io() + plan_.io.positions);
@@ -239,7 +274,25 @@ PendingBatch ProgramImpl::speculate(std::span<const SequenceHandle> sequences,
     }
     upload_pinned(configs_.p, configs, sizeof(ops::SamplingConfig) * batch, s);
     const auto* device_configs = static_cast<const ops::SamplingConfig*>(configs_.p);
-    Tensor drafts(dflash_device(io.drafts), DType::I32, {K, batch});
+    constexpr std::int32_t C   = ops::kSparseSpeculativeCandidates;
+    const bool repack          = batch > 1 && K < proposed_k_;
+    if (repack) {
+        for (std::int32_t b = 0; b < batch; ++b) {
+            const std::size_t src = static_cast<std::size_t>(b) * static_cast<std::size_t>(proposed_k_);
+            const std::size_t dst = static_cast<std::size_t>(b) * static_cast<std::size_t>(K);
+            CUDA_CHECK(cudaMemcpyAsync(dflash_device(io.verify_drafts + dst), dflash_device(io.drafts + src),
+                                       4ULL * static_cast<std::size_t>(K), cudaMemcpyDeviceToDevice, s));
+            if (sampled) {
+                CUDA_CHECK(cudaMemcpyAsync(dflash_device(io.verify_candidates + dst * C),
+                                           dflash_device(io.candidates + src * C),
+                                           4ULL * static_cast<std::size_t>(K) * C, cudaMemcpyDeviceToDevice, s));
+                CUDA_CHECK(cudaMemcpyAsync(dflash_device(io.verify_q + dst * C),
+                                           dflash_device(io.q + src * C),
+                                           4ULL * static_cast<std::size_t>(K) * C, cudaMemcpyDeviceToDevice, s));
+            }
+        }
+    }
+    Tensor drafts(dflash_device(repack ? io.verify_drafts : io.drafts), DType::I32, {K, batch});
     Tensor extents(dflash_device(io.extents), DType::I32, {batch});
     Tensor lengths(dflash_device(io.lengths), DType::I32, {batch});
     Tensor anchors(dflash_device(io.round_anchors), DType::I32, {batch});
@@ -252,9 +305,9 @@ PendingBatch ProgramImpl::speculate(std::span<const SequenceHandle> sequences,
         if (sampled) {
             // A sampled row's drafts were drawn from the selector's laws (a greedy row's are
             // one-hot): sparse rejection sampling against them.
-            constexpr std::int32_t C = ops::kSparseSpeculativeCandidates;
-            Tensor candidates(dflash_device(io.candidates), DType::I32, {C, K, batch});
-            Tensor q(dflash_device(io.q), DType::FP32, {C, K, batch});
+            Tensor candidates(dflash_device(repack ? io.verify_candidates : io.candidates), DType::I32,
+                              {C, K, batch});
+            Tensor q(dflash_device(repack ? io.verify_q : io.q), DType::FP32, {C, K, batch});
             ops::speculative_accept_sparse_drafts(
                 target, view, drafts, candidates, q, extents, lengths, anchors, licensed, counts,
                 accepted, token_domain_, device_configs, ops::SpeculativeAcceptExecutionEnvelope{},
@@ -309,7 +362,8 @@ PendingBatch ProgramImpl::speculate(std::span<const SequenceHandle> sequences,
                offload::RouteTraceKind::Verify, batch, W, static_cast<std::uint32_t>(advanced),
                offload::RouteTrace::kUnknownPosition, verify_live_);
     const auto done = Clock::now();
-    round_cost_.observe_step(K, std::chrono::duration<double>(done - step_start).count());
+    round_cost_[static_cast<std::size_t>(batch)].observe_step(
+        K, std::chrono::duration<double>(done - step_start).count());
     round_width_ = W;
     runtime::ExecutionTiming timing;
     timing.submit_host_ns =

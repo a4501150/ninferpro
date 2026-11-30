@@ -21,7 +21,6 @@ namespace {
 // while its top_k x columns jobs fit the slots, and that route covers calls of at most
 // kForkColumns columns.
 constexpr std::int32_t kStagingSlots = 32;
-constexpr std::int32_t kForkColumns  = 8;
 
 } // namespace
 
@@ -54,8 +53,15 @@ DeviceLayout ProgramImpl::plan_device(const ProgramOptions& o, const Config& con
     d.chunk         = static_cast<std::int32_t>(std::min(o.prefill_chunk, o.max_context));
     d.draft         = static_cast<std::int32_t>(o.draft_tokens);
     d.width         = d.draft + 1;
-    // The widest call: a prefill chunk, a (verify) round of every lane or a scoring tile's head.
-    d.columns = std::max({d.chunk, d.lanes * d.width, o.causal_scoring ? kScoreTileColumns : 1});
+    std::int32_t spec_cols = 0;
+    for (std::int32_t b = 1; b <= d.lanes; ++b) {
+        const std::int32_t k = max_spec_drafts(b, d.draft);
+        if (k > 0) { spec_cols = std::max(spec_cols, b * (k + 1)); }
+    }
+    d.spec_columns  = spec_cols;
+    d.round_columns = std::max(d.lanes, d.spec_columns);
+    // The widest call: a prefill chunk, the widest decode/verify round or a scoring tile's head.
+    d.columns = std::max({d.chunk, d.round_columns, o.causal_scoring ? kScoreTileColumns : 1});
     d.pages_per_row = static_cast<std::int32_t>((o.max_context + kPagedKVPageSize - 1) / kPagedKVPageSize);
     d.kv_pages      = (o.kv_capacity_tokens + kPagedKVPageSize - 1) / kPagedKVPageSize;
     const auto lanes = static_cast<std::size_t>(d.lanes);
@@ -111,9 +117,9 @@ DeviceLayout ProgramImpl::plan_device(const ProgramOptions& o, const Config& con
     d.vision_io    = config.vision ? align(4 * columns) : 0; // a call's media columns
 
     const auto vocab = static_cast<std::size_t>(c.vocab_size);
-    const auto round     = lanes * static_cast<std::size_t>(d.width); // a round's logit columns
-    d.logits32           = align(4 * vocab * round);
-    d.logits16           = o.bf16_logits ? align(2 * vocab * round) : 0;
+    const auto round = static_cast<std::size_t>(d.round_columns); // a round's logit columns
+    d.logits32       = align(4 * vocab * round);
+    d.logits16       = o.bf16_logits ? align(2 * vocab * round) : 0;
     d.token_counts   = align(4 * static_cast<std::size_t>(d.token_domain) * lanes);
     d.constraint     = align(common::constraint_packed_bytes(d.lanes, 1));
     d.grammar        = align(common::grammar_mask_bytes(d.token_domain, d.lanes, d.width));
@@ -131,18 +137,18 @@ DeviceLayout ProgramImpl::plan_device(const ProgramOptions& o, const Config& con
                              ops::speculative_accept_sparse_drafts_workspace_capacity_bytes(
                                  d.token_domain, ops::SpeculativeAcceptExecutionEnvelope{}, 1,
                                  d.draft, 1, d.lanes)});
-        d.feature_columns = std::max(d.lanes * d.width, dim(f.window));
+        d.feature_columns = std::max(d.round_columns, dim(f.window));
         d.features        = align(2ULL * f.feature_width(c.hidden_size) *
                                   static_cast<std::size_t>(d.feature_columns));
         LayoutBuilder ring;
         d.ring_layout = plan_cyclic_kv_cache(ring, f.layers, f.window, dim(f.kv_heads),
                                              dim(f.head_dim), d.lanes);
         d.ring        = ring.finish(256);
-        // Per KDA block: the convolution input, k, v, g and beta of a round's columns.
-        const std::size_t W = c.kda.width();
-        d.records           = c.kda_layers * (align(2 * 3 * W * round) + 3 * align(2 * W * round) +
-                                              align(2ULL * c.kda.heads * round));
-        const std::size_t L = lanes, K = static_cast<std::size_t>(d.draft), R = round;
+        // Per KDA block: the convolution input, k, v, g and beta of the widest verifying round.
+        const std::size_t W = c.kda.width(), R = static_cast<std::size_t>(d.spec_columns);
+        d.records           = c.kda_layers * (align(2 * 3 * W * R) + 3 * align(2 * W * R) +
+                                              align(2ULL * c.kda.heads * R));
+        const std::size_t L = lanes;
         const std::size_t C = ops::kSparseSpeculativeCandidates;
         auto& io            = d.dflash_io;
         auto take           = [at = std::size_t{0}](std::size_t words) mutable {
@@ -156,10 +162,13 @@ DeviceLayout ProgramImpl::plan_device(const ProgramOptions& o, const Config& con
         io.slots             = take(L);
         io.ids               = take(R);
         io.positions         = take(R);
-        io.drafts            = take(K * L);
-        io.confidence        = take(K * L); // beside the drafts: one read-back copy
-        io.candidates        = take(C * K * L);
-        io.q                 = take(C * K * L);
+        io.drafts            = take(R);
+        io.confidence        = take(R); // beside the drafts: one read-back copy
+        io.candidates        = take(C * R);
+        io.q                 = take(C * R);
+        io.verify_drafts     = take(R);
+        io.verify_candidates = take(C * R);
+        io.verify_q          = take(C * R);
         io.context_positions = take(f.window + 2); // then the call's count and lane
         io.context_count     = io.context_positions + f.window;
         io.context_slot      = io.context_count + 1;
@@ -210,9 +219,8 @@ DeviceLayout ProgramImpl::plan_device(const ProgramOptions& o, const Config& con
         c.expert_frame_stride != 0 ? c.expert_frame_stride
                                    : weight_geometry(QType::NVFP4_MUL, QuantLayout::ExpertRg16, shape).record_stride;
     const std::uint64_t frame_bytes = c.expert_frame_bytes != 0 ? c.expert_frame_bytes : record_stride;
-    // The widest decode or verify call: a plain round of every lane, or a one-row verification
-    // (only one-row rounds draft, execution.cpp).
-    const std::int32_t round_columns = std::min(std::max(d.lanes, d.width), kForkColumns);
+    // The widest decode or verify call served by the fork route.
+    const std::int32_t round_columns = std::min(d.round_columns, kForkColumns);
     d.staging_slots =
         std::max(kStagingSlots, static_cast<std::int32_t>(c.moe.top_k) * round_columns);
     d.staging       = static_cast<std::size_t>(d.staging_slots) * record_stride;
@@ -232,9 +240,17 @@ DeviceLayout ProgramImpl::plan_device(const ProgramOptions& o, const Config& con
     b.expert_record_stride = record_stride;
     b.expert_frame_bytes   = frame_bytes;
     b.max_frames           = offload::ExpertResidency::max_frames(bank_geometry(c));
-    // One decode graph per batch size; with the drafter, a proposal, verify and context graph per
-    // batch size and verify width.
-    b.graph_bound = o.decode_graphs ? o.max_concurrency * (1U + 3U * o.draft_tokens) : 0U;
+    // One plain decode graph per batch size, plus proposal, verify and context graphs only for
+    // (batch, width) pairs that can actually speculate (max_spec_drafts).
+    if (o.decode_graphs) {
+        std::uint32_t spec_graphs = 0;
+        for (std::int32_t batch = 1; batch <= d.lanes; ++batch) {
+            spec_graphs += 3U * static_cast<std::uint32_t>(max_spec_drafts(batch, d.draft));
+        }
+        b.graph_bound = o.max_concurrency + spec_graphs;
+    } else {
+        b.graph_bound = 0U;
+    }
     return d;
 }
 
@@ -352,6 +368,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
             static_cast<std::uint32_t*>(device_error_.data()));
     }
     create_prefix_cache(allocated);
+    measure_link();
     if (allocated != plan_.bytes.fixed_bytes()) {
         throw std::logic_error("Glm5Next: the Program's device allocations (" +
                                std::to_string(allocated) + " bytes) differ from its device plan (" +

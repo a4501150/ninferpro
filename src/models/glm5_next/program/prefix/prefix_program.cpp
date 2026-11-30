@@ -499,9 +499,12 @@ runtime::prefix_cache::CallPlan ProgramImpl::plan_prefill(const PreparedPromptDa
 runtime::prefix_cache::CallCost ProgramImpl::call_cost() const {
     pc::CallCost cost;
     cost.model               = options_.prefix_cost;
-    cost.served_columns      = 8;      // calls this narrow promote at the decode rate (execution.cpp)
-    cost.served_call_seconds = 0.035;  // their fixed cost, estimated
-    cost.split_budget        = 0.1;    // the most an automatic exact tap may add
+    cost.span_seconds        = options_.prefix_span_seconds;
+    cost.walk_min_columns    = static_cast<std::uint32_t>(kStreamMinColumns);
+    cost.walk_max_tokens     = kWalkMaxTokens;
+    cost.served_columns      = 8;     // calls this narrow promote at the decode rate (execution.cpp)
+    cost.served_call_seconds = c_.ggml_experts ? 0.015 : 0.023; // 1x1 plain decode round
+    cost.split_budget        = 0.1;   // the most an automatic exact tap may add
     return cost;
 }
 

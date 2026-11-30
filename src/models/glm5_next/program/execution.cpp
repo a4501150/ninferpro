@@ -567,27 +567,40 @@ PendingBatch ProgramImpl::decode(std::span<const SequenceHandle> sequences,
     auto step_start        = start;
     bool observe_plain     = false;
     if (drafter_) {
-        // A one-row round proposes what its row has room for and verifies the drafts
-        // verify_length keeps (none: it decodes plainly). A round of several rows, or of a
-        // token-constrained row, decodes plainly: with experts beyond VRAM a verify column's routes
-        // cost more than its accepted tokens save (glm5_3-flash-design.md §10.3).
-        std::int32_t room = plan_.draft;
-        bool plain        = batch > 1 || budgets.size() != sequences.size();
+        // One-row rounds speculate up to plan_.draft; multi-row auto rounds speculate while
+        // batch * width fits the MoE fork route (kForkColumns) and the batch's online
+        // RoundCostModel justifies drafting (otherwise skipping propose between probes).
+        const std::int32_t cap = max_spec_drafts(batch, plan_.draft);
+        std::int32_t room      = cap;
+        bool plain             = cap == 0 || budgets.size() != sequences.size() ||
+                     (batch > 1 && !options_.auto_draft_length);
         for (std::int32_t b = 0; b < batch && !plain; ++b) {
             const Lane& lane = lanes_[lanes[static_cast<std::size_t>(b)]];
             plain            = lane.constraint != nullptr;
             room = std::min(room, draft_room(lane, budgets[static_cast<std::size_t>(b)]));
         }
-        if (!plain && room > 0) {
+        bool skip_propose = false;
+        if (!plain && room > 0 && batch > 1) {
+            const auto bidx       = static_cast<std::size_t>(batch);
+            const std::uint64_t r = ++batch_policy_rounds_[bidx];
+            // Seed plain_n for online ratio estimation, and skip propose between probes when
+            // the settled cost model prefers plain decode.
+            const bool need_plain_seed =
+                round_cost_[bidx].plain_n < common::RoundCostModel::kMinPlain && (r % 8 == 1);
+            skip_propose = need_plain_seed ||
+                           (batch_skip_propose_[bidx] && (r % kBatchProbeInterval != 0));
+        }
+        if (!plain && room > 0 && !skip_propose) {
             propose(round_lanes, room + 1);
             step_start = Clock::now();
-            round_cost_.observe_proposal(std::chrono::duration<double>(step_start - start).count());
-            const std::int32_t k = verify_length(lanes_[lanes[0]], room);
+            round_cost_[static_cast<std::size_t>(batch)].observe_proposal(
+                std::chrono::duration<double>(step_start - start).count());
+            const std::int32_t k = verify_length(round_lanes, room);
             if (k > 0) {
                 return speculate(sequences, round_lanes, round_positions, k + 1, start, step_start);
             }
         }
-        observe_plain = batch == 1 && lanes_[lanes[0]].constraint == nullptr;
+        observe_plain = cap > 0 && !plain;
         for (std::int32_t b = 0; b < batch; ++b) {
             ++lanes_[lanes[static_cast<std::size_t>(b)]].speculative.fallback_steps;
         }
@@ -602,7 +615,8 @@ PendingBatch ProgramImpl::decode(std::span<const SequenceHandle> sequences,
     after_call(batch, decode_budget(1), offload::RouteTraceKind::Decode, batch, 1, 1);
     const auto done = Clock::now();
     if (observe_plain) {
-        round_cost_.observe_step(0, std::chrono::duration<double>(done - step_start).count());
+        round_cost_[static_cast<std::size_t>(batch)].observe_step(
+            0, std::chrono::duration<double>(done - step_start).count());
     }
     runtime::ExecutionTiming timing;
     timing.submit_host_ns =

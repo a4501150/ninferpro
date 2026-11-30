@@ -16,6 +16,9 @@ max-context = 524288
 kv-capacity = 1048576
 max-concurrency = 6
 experts = "vram=39%,ram=61%"
+# Host prefix cache is auto-sized from spare RAM at startup (3 x 512K lines here).
+# Set host-context-mib explicitly to override the automatic cap (0 disables the Host tier).
+# host-context-mib = 12288
 tolerant-tool-calls = true
 host = "0.0.0.0"
 port = 8000

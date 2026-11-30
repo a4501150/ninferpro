@@ -14,8 +14,8 @@ Full architecture, mathematics, kernel details, and T3 benchmark tables live in
 
 | Profile / artifact | Weights | Serving split (96 GB card) | Measured GPU VRAM | Host RAM (experts + prefix) |
 |---|---|---|---|---|
-| **NVFP4 (default)** `configs/GLM-5.3-Flash.toml` | BF16 dense 15.44 GiB, NVFP4 experts 159.5 GiB | `vram=39%,ram=61%` (4,717 / 7,379 / 0) | 92,299 MiB | ~97.5 GiB experts + 11.25 GiB prefix |
-| **GSQ-Q4 GGUF** `configs/GLM-5.3-Flash-GSQ.toml` | Q8 dense 9.25 GiB, Q4_K/Q3_K/Q2_K experts 118.1 GiB | `vram=58%,ram=42%` (7,014 / 5,082 / 0) | 92,384 MiB | ~64.7 GiB experts + 11.25 GiB prefix |
+| **NVFP4 (default)** `configs/GLM-5.3-Flash.toml` | BF16 dense 15.44 GiB, NVFP4 experts 159.5 GiB | `vram=39%,ram=61%` (4,717 / 7,379 / 0) | 91,492 MiB | ~97.5 GiB experts + 11.25 GiB prefix |
+| **GSQ-Q4 GGUF** `configs/GLM-5.3-Flash-GSQ.toml` | Q8 dense 9.25 GiB, Q4_K/Q3_K/Q2_K experts 118.1 GiB | `vram=59%,ram=41%` (7,098 / 4,998 / 0) | 92,512 MiB | ~63.4 GiB experts + 11.25 GiB prefix |
 
 - **GPU.** One `sm_120a` card. Both serving profiles stay under the 95 % VRAM cap (92,993 MiB on
   an RTX PRO 6000 Blackwell) with 6 lanes up to 524,288 tokens sharing a 1,048,576-token INT8 KV
@@ -83,10 +83,12 @@ Key options specific to GLM-5.3-Flash:
   headroom (floor 2 GiB) when all lanes fit in the KV pool, 2 lines when
   `max-concurrency * max-context / kv-capacity <= 2`, and 3 lines above 2× (11.25 GiB at 6 × 524K
   over a 1M INT8 pool), clamped against spare Host RAM after RAM experts.
-- **Speculative decoding (`--spec dflash2 --draft-model FILE --draft-tokens auto`).** Drafts on
-  one-row rounds with an online cost fit over calibrated draft probabilities (0 drafts falls back
-  to plain decode); multi-row rounds decode plainly. Fixed `--draft-tokens 1..7` and
-  `--spec-min-p P` are supported.
+- **Speculative decoding (`--spec dflash2 --draft-model FILE --draft-tokens auto`).** Uses a
+  per-batch-size online `RoundCostModel` over calibrated draft probabilities: one-row rounds verify
+  0..5 drafts (0 falls back to plain decode), and multi-row rounds (batch 2..6) gate shared
+  drafting on measured per-batch verify cost vs plain decode (disabling automatically when
+  multi-row expert misses erase the gain). Fixed `--draft-tokens 1..7` and `--spec-min-p P` are
+  supported.
 - **Prefill (`--prefill-chunk`, `--prefill-expert-stream`).** Defaults to 4,096-token chunks with
   the streamed expert ring on; layer-major walks activate automatically on long prompts to avoid
   re-reading cold experts per chunk. Qualified fast paths (`expert-a4-residual` on NVFP4,

@@ -185,8 +185,8 @@ ConstructedGlm5Next construct_glm5_next(EngineOptions& options, DeviceContext& d
     program_options.route_trace       = options.route_trace_path;
     program_options.diagnostics       = options.diagnostic_observer;
     // The hybrid prefix cache (design §12). Snapshots are born in the pinned Host slab pool; the
-    // cost constants rate a resume's restore against a re-prefill of the same tokens, at the
-    // measured prefill and link rates of this family.
+    // cost constants are filled below once the artifact's expert format and fast paths are known,
+    // and Program::measure_link() replaces h2d_bytes_per_second and rescales the DMA terms at startup.
     if (options.context_cache.enabled) {
         const ContextCacheOptions& cache           = options.context_cache;
         program_options.prefix_cache               = true;
@@ -194,14 +194,12 @@ ConstructedGlm5Next construct_glm5_next(EngineOptions& options, DeviceContext& d
         program_options.prefix_taps.max_new_taps   = cache.hybrid.max_new_taps.value();
         program_options.prefix_taps.ladder_tokens  = cache.hybrid.tap_ladder_tokens.value();
         program_options.prefix_taps.min_gap_tokens = cache.hybrid.tap_min_gap_tokens.value();
-        const std::uint32_t chunk                  = options.prefill_chunk;
-        program_options.prefix_cost.chunk_seconds  = 0.1645 * (static_cast<double>(chunk) / 4096.0);
-        program_options.prefix_cost.chunk_tokens   = chunk;
-        program_options.prefix_cost.token_seconds  = 2.23e-5;
-        program_options.prefix_cost.attention_pair_seconds = 1.06e-9;
-        program_options.prefix_cost.call_route_fraction    = 10.0 / 512.0;
-        program_options.prefix_cost.h2d_bytes_per_second =
-            27.5e9; // the reference link, until measured
+        program_options.prefix_cost.chunk_tokens   = options.prefill_chunk;
+        program_options.prefix_cost.call_route_fraction =
+            static_cast<double>(plan.config().text.moe.top_k) /
+            static_cast<double>(plan.config().text.moe.experts);
+        program_options.prefix_cost.attention_pair_seconds = 9.5e-11; // 11-layer pooled DSA indexer
+        program_options.prefix_cost.h2d_bytes_per_second   = 57.5e9;  // PCIe 5.0 x16 reference until measured
         program_options.prefix_cost.transfer_batch_seconds = 20.0e-6;
     }
     // In automatic mode, hold every lane at max_context; explicit --kv-capacity sets a fixed
@@ -400,6 +398,14 @@ ConstructedGlm5Next construct_glm5_next(EngineOptions& options, DeviceContext& d
         (has_path(options.fast_path_candidates, FastPath::ExpertA4Residual) || (options.fast_paths && qualified));
     program_options.ggml_bf16_prefill  = ggml_bf16_prefill;
     program_options.expert_a4_residual = expert_a4_residual;
+    if (program_options.prefix_cache) {
+        // Measured compute-bound walk prefill slopes (glm5_3-flash-design.md §1, §11.1):
+        //   NVFP4: 5.75k tok/s fast (expert-a4-residual), 3.45k exact
+        //   GSQ-Q4: 4.46k tok/s fast (ggml-bf16-prefill), 1.57k exact
+        program_options.prefix_cost.token_seconds =
+            ggml_experts ? (ggml_bf16_prefill ? 2.24e-4 : 6.35e-4)
+                         : (expert_a4_residual ? 1.74e-4 : 2.90e-4);
+    }
 
     StartupPhaseScope frontend_phase(options.startup_observer, StartupPhase::FrontendInitialize);
     auto instance = std::make_unique<Glm5NextInstance>(std::move(model), options);

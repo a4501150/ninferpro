@@ -61,8 +61,8 @@ Measurements ran on the production machine — one RTX PRO 6000 Blackwell (96 GB
   DFlash2 `--draft-tokens auto` on one-row rounds (§10.2), the prefix cache with auto-sized Host
   tier (11.25 GiB = 3 × 512K lines, §12), and `--vision` with the tower streamed from pinned RAM.
 - **GSQ-Q4 GGUF (optional)** (`configs/GLM-5.3-Flash-GSQ.toml`): `GCSA-AiLab` RCO-GSQ Q4
-  GGUF (Q8 dense 9.25 GiB, Q4_K/Q3_K/Q2_K experts 118.1 GiB, §3.3), `--experts vram=58%,ram=42%`
-  (7,014 VRAM / 5,082 RAM / 0 SSD), same serving flags (`--vision` imports the tower from the
+  GGUF (Q8 dense 9.25 GiB, Q4_K/Q3_K/Q2_K experts 118.1 GiB, §3.3), `--experts vram=59%,ram=41%`
+  (7,098 VRAM / 4,998 RAM / 0 SSD), same serving flags (`--vision` imports the tower from the
   orcarouter checkpoint).
 
 Both configurations stay under the 95 % VRAM cap (92,993 MiB). Explicit `--kv-capacity` sizes one
@@ -494,8 +494,8 @@ subject is the 12,096 routed keys (42 × 288).
 
 ### 6.1 Placement
 
-The serving splits are `vram=39%,ram=61%` for NVFP4 (4,717 / 7,379 / 0) and `vram=58%,ram=42%`
-for GSQ-Q4 (7,014 / 5,082 / 0); the opt-in Q8-dense NVFP4 artifact fits `vram=44%` at 4 lanes.
+The serving splits are `vram=39%,ram=61%` for NVFP4 (4,717 / 7,379 / 0) and `vram=59%,ram=41%`
+for GSQ-Q4 (7,098 / 4,998 / 0); the opt-in Q8-dense NVFP4 artifact fits `vram=44%` at 4 lanes.
 Each is the largest VRAM share that stays under the 95 % cap (92,993 MiB) with the prefix cache
 on at 6 lanes × 524,288 sharing a unified 1,048,576-token INT8 KV pool and puts no expert on the
 SSD. Adding an SSD share measured slower under production's DFlash2 and prefix-cache settings
@@ -718,24 +718,21 @@ BF16 and resident; it never touches the expert tiers.
 
 ### 10.2 Draft policy
 
-Only one-row rounds draft; a round of several rows decodes plainly, since two rows of K = 3
-already reach 8 columns, the fork route's limit (§6.4). No trees. A one-row round proposes its
-block, then chooses how many of the drafts to verify:
+No trees. Both one-row and multi-row rounds (up to 6 lanes) can draft under `--draft-tokens auto`,
+each gated by its own per-batch-size online `RoundCostModel` (`batch_cost_[batch]`,
+`src/models/common/draft_length.h`):
 
-- `--draft-tokens N` (1-7) verifies all N, or with `--spec-min-p P` those before the first whose
-  selector probability (the candidate selector's temperature-1 softmax at the drafted rank) is
-  below P.
-- `--draft-tokens auto` proposes 5 (`kDraftTokensAuto`) and verifies the k in 0..5 that maximizes
-  (1 + sum over j ≤ k of the product of the first j drafts' calibrated acceptances) / T(k), where a
-  draft's acceptance is read from its probability's decile, learned per request (EWMA 0.1, one
-  draft more every 8 rounds keeps the longer deciles measured), and T(k) comes from an online
-  `RoundCostModel` (`src/models/common/draft_length.h`, exponentially weighted `kDecay = 0.97`, separating
-  plain `k = 0` EMA from `k >= 1` linear OLS so fixed verify/commit overhead `kPriorVerifyFx = 0.08`
-  is preserved, resetting on expert placement switches, RAM-tier rebuilds, and resident refills, and
-  falling back to the static `kRoundCost` prior `1.07 / 1.50 / 1.79 / 1.96 / 2.29 / 2.68` until
-  enough spread verify rounds settle). k = 0 decodes the round plainly. Not 7: a verify column's
-  routes miss on their own, so the length rarely pays past five, and each column more costs eight
-  staging slots.
+- `--draft-tokens N` (1-7) verifies all N on one-row rounds, or with `--spec-min-p P` those before
+  the first whose selector probability (the candidate selector's temperature-1 softmax at the
+  drafted rank) is below P.
+- `--draft-tokens auto` proposes up to 5 (`kDraftTokensAuto`) on one-row rounds and up to
+  `min(kDraftTokensAuto, 8 / batch - 1)` on multi-row rounds (so `batch * (k + 1) <= 8` or higher
+  within staging capacity; batch 2..6 verify 1..3 shared drafts when profitable), choosing `k` that
+  maximizes expected tokens / `T(k)` from the batch's `RoundCostModel` (`kDecay = 0.97`, separating
+  plain `k = 0` EMA from `k >= 1` linear OLS with fixed verify/commit overhead bounded by
+  `kMaxVerifyFx`, resetting on expert placement switches, RAM-tier rebuilds, and resident refills).
+  Multi-row rounds fall back to plain decode automatically (`k = 0`) whenever measured per-batch
+  verify cost exceeds the acceptance gain.
 
 Greedy output equals plain decoding either way; a sampled row's verification is the same sparse
 rejection sampling against the selector's laws on a prefix of its drafts.
@@ -745,11 +742,13 @@ decode).
 
 ### 10.3 Measurements
 
-- **Why only one-row rounds draft:** every verify column routes its own experts, cutting the
-  expert cache hit rate (≈ 84-86 % → 76-77 % on 2026-11-24 multi-row checks). Drafting every round
-  slowed 2- and 4-request aggregate decode by 15-25 % at K = 3 and > 40 % at K = 7; restricting
-  drafting to one-row rounds keeps multi-request throughput equal to plain decode. The drafter
-  adds 1.6 GiB of VRAM (weights, context ring, verify records) and ≤ 2 ms per round.
+- **Per-batch online multi-row DFlash2 (`auto`):** on 2026-11-30 with the per-batch
+  `RoundCostModel` (`infernix_glm5_next_engine_bench`, 6 lanes × 524K over 1M INT8 KV), multi-row
+  speculation gained **+14% to +26%** aggregate decode on GSQ-Q4 (`vram=59%`, C=2..6) and **+1% to
+  +15%** on NVFP4 (`vram=39%`, C=2..6) over plain multi-row decode, while falling back cleanly to
+  plain decode whenever verify misses outweigh acceptance. Reclaiming unused multi-row DFlash2
+  graph/staging allocations saved ~350 MiB of VRAM, bringing GSQ-Q4 `vram=59%,ram=41%` back under
+  the 95 % cap (`92,512 MiB`). The drafter adds ~1.3 GiB of VRAM and ≤ 2 ms per round.
 - **Why `--draft-tokens auto` replaced fixed lengths:** on fixed sweeps (`vram=42%`, 2026-11-24),
   fixed K = 4 and K = 5 lost to K = 3 because each verify column adds miss staging and CPU wait
   time even when draft confidence is low. With `auto` (0..5) and the online `RoundCostModel`
@@ -784,10 +783,13 @@ no-promotions rule are the shared prefill design (MoE §7).
 
 ### 11.1 Walk spans
 
-Consecutive streamed calls (at least 256 columns each) of one prompt form a span of up to 32,768
-tokens (`program/prefill_walk.cpp`); chunk c's layer l runs what the chunk-major call c runs there,
-so the bits equal the chunk-major prefill's (the Program test compares a 1,100-token prompt's
-greedy tokens both ways). The span's residual stream, mHC mix, post/comb weights, ids, positions
+Consecutive streamed calls (at least 256 columns each) of one prompt form a span of up to 65,536
+tokens (`kWalkMaxTokens = 65536`, matching `qwen4_exp`, dynamically bounded by `can_lend()` on
+smaller GPUs; `program/prefill_walk.cpp`); chunk c's layer l runs what the chunk-major call c runs
+there, so the bits equal the chunk-major prefill's (the Program test compares a 1,100-token prompt's
+greedy tokens both ways). `--prefill-chunk` stays at `4096` (a 4096/8192/16384 sweep on 2026-11-30
+confirmed that layer walks already amortize PCIe across chunks while 8192 costs ~85 VRAM experts for
+a minor >=16K gain and slows 4K–8K prompts). The span's residual stream, mHC mix, post/comb weights, ids, positions
 and per-chunk DFlash2 features live in a frame lease beside the ring; the Forward exposes
 `begin_call`/`embed`/`step`/`finish`, which `run()` composes. Each `advance_prefill` enqueues about
 one call's work of layers over every chunk (a beside-decode call's width while another lane
@@ -881,6 +883,10 @@ the family's specifics (`src/models/glm5_next/program/prefix/`):
   INT8 pool), clamped against spare Host RAM after RAM experts so smaller-RAM hosts do not spill
   experts to SSD (each GiB costs ≈ 78 RAM expert slots when RAM-constrained). The Disk tier,
   persistence, Device snapshot slots, packed Host state and tool-call holds are refused.
+- **Prefix cost model:** uses GLM-calibrated per-chunk and per-token prefill estimates scaled by
+  the live startup PCIe link probe (`measure_link()`) and non-resident expert bytes (updated on
+  expert-placement switches), paired with the compiled RTX PRO 6000 transfer preset in
+  `context_cost_defaults.cpp`.
 - Mixed rounds are refused for a lane that publishes, for the call-grid reason.
 
 Measured (`vram=42%,ram=58%`, chunk 1,024, `tests/models/glm5_next/test_prefix_real.cpp`): a
@@ -901,14 +907,14 @@ embedding stays host-resident (pinned, one row read per token). `vram=100%` is r
 The serving splits' ledgers (§1, six lanes up to 524,288 tokens sharing a unified 1,048,576-token
 INT8 KV pool with prefix cache, `--draft-tokens auto`, `--vision`, against the 92,993 MiB cap):
 
-- **NVFP4 (`vram=39%,ram=61%`):** model 16.70 GiB (dense BF16, drafter, workspace), KV 6.36 GiB
-  (unified 1M pool), expert cache 62.2 GiB (4,717 frames of 13.5 MiB, plus 48 staging slots);
-  measured total GPU memory **92,299 MiB** (headroom 694 MiB; prior 4 × 262K `vram=40%` was
-  92,666 MiB).
-- **GSQ-Q4 (`vram=58%,ram=42%`):** model 10.51 GiB (dense Q8, drafter, workspace), KV 6.36 GiB
-  (unified 1M pool), expert cache 68.5 GiB (7,014 frames across stride pools, plus 48 staging
-  slots); measured total GPU memory **92,373 MiB** (headroom 620 MiB; `vram=59%` at 6 lanes reached
-  93,204 MiB, +211 MiB over cap).
+- **NVFP4 (`vram=39%,ram=61%`):** model 16.35 GiB (dense BF16, drafter, workspace after dead
+  verify-graph reclamation), KV 6.36 GiB (unified 1M pool), expert cache 62.2 GiB (4,717 frames of
+  13.5 MiB, plus staging slots); measured total GPU memory **91,492 MiB** (headroom 1,501 MiB;
+  `vram=40%` reaches 93,156 MiB, +163 MiB over cap).
+- **GSQ-Q4 (`vram=59%,ram=41%`):** model 10.18 GiB (dense Q8, drafter, workspace after dead
+  verify-graph reclamation), KV 6.36 GiB (unified 1M pool), expert cache 69.3 GiB (7,098 frames
+  across stride pools, +84 VRAM experts over prior `vram=58%`); measured total GPU memory
+  **92,512 MiB** post-graph-capture (headroom 481 MiB under the 92,993 MiB cap).
 
 KV pool size is fixed by `--kv-capacity` (default `max-concurrency × max-context`), and each extra
 lane adds ≈ 185 MiB of state/rings plus graph reserve, so the VRAM share must be re-measured

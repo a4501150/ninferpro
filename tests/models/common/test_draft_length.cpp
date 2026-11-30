@@ -264,6 +264,49 @@ int main() {
                                          " vs " + std::to_string(want) + ")");
             }
         }
+
+        // Uncapped k > 7 exploration when RoundCostModel extrapolates or fitted slope is cheap.
+        RoundCostModel cheap_model;
+        cheap_model.observe_proposal(0.001);
+        for (int i = 0; i < 10; ++i) { cheap_model.observe_step(0, 0.020); }
+        for (int i = 0; i < 20; ++i) {
+            cheap_model.observe_step(1, 0.023);
+            cheap_model.observe_step(5, 0.028);
+        }
+        const std::vector<float> sure12(12, 0.97F);
+        require(calibrated_draft_length(c, cheap_model, sure12, 12) > 7,
+                "RoundCostModel calibrated_draft_length explores past k=7 when profitable");
+        const std::vector<double> hot12(12, 0.95);
+        const std::array<std::span<const double>, 2> hot12_rows{
+            std::span<const double>(hot12), std::span<const double>(hot12)};
+        require(shared_draft_length(std::span<const std::span<const double>>(hot12_rows), 0, 12,
+                                    0.05) > 8,
+                "shared_draft_length explores past k=8 when profitable");
+        require(shared_draft_length(std::span<const std::span<const double>>(hot12_rows), 0, 12,
+                                    cheap_model) > 7,
+                "RoundCostModel shared_draft_length explores past k=7 when profitable");
+        require(shared_draft_length(std::span<const std::span<const double>>(cold_rows), 0, 7,
+                                    cheap_model) == 0,
+                "RoundCostModel shared_draft_length stays plain on unlikely drafts");
+
+        // Single-draft (k=1 only) online ratio estimation for batch=3,4 rounds.
+        RoundCostModel one_draft;
+        one_draft.observe_proposal(0.002);
+        for (int i = 0; i < 6; ++i) { one_draft.observe_step(0, 0.020); }
+        for (int i = 0; i < 12; ++i) { one_draft.observe_step(1, 0.036); } // 1.8x plain
+        double prop1 = 0.0, verify1 = 0.0;
+        require(one_draft.normalized_one(prop1, verify1) && std::abs(verify1 - 1.8) < 1e-6,
+                "single-draft model learns exact k=1/k=0 ratio without k>=2 spread");
+        const std::vector<double> med1(1, 0.45); // 1.45 / 1.9 < 1.0 / 1.1 -> stays plain
+        const std::array<std::span<const double>, 4> med4{med1, med1, med1, med1};
+        require(shared_draft_length(std::span<const std::span<const double>>(med4), 0, 1,
+                                    one_draft) == 0,
+                "single-draft model skips k=1 when acceptance does not beat learned 1.8x cost");
+        const std::vector<double> hi1(1, 0.90); // 1.90 / 1.9 > 1.0 / 1.1 -> verifies k=1
+        const std::array<std::span<const double>, 4> hi4{hi1, hi1, hi1, hi1};
+        require(shared_draft_length(std::span<const std::span<const double>>(hi4), 0, 1,
+                                    one_draft) == 1,
+                "single-draft model verifies k=1 when acceptance beats learned 1.8x cost");
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL: %s\n", error.what());
         return 1;
