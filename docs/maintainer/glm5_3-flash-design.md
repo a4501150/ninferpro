@@ -729,7 +729,7 @@ block, then chooses how many of the drafts to verify:
   (1 + sum over j ≤ k of the product of the first j drafts' calibrated acceptances) / T(k), where a
   draft's acceptance is read from its probability's decile, learned per request (EWMA 0.1, one
   draft more every 8 rounds keeps the longer deciles measured), and T(k) comes from an online
-  `RoundCostModel` (`program/draft_length.h`, exponentially weighted `kDecay = 0.97`, separating
+  `RoundCostModel` (`src/models/common/draft_length.h`, exponentially weighted `kDecay = 0.97`, separating
   plain `k = 0` EMA from `k >= 1` linear OLS so fixed verify/commit overhead `kPriorVerifyFx = 0.08`
   is preserved, resetting on expert placement switches, RAM-tier rebuilds, and resident refills, and
   falling back to the static `kRoundCost` prior `1.07 / 1.50 / 1.79 / 1.96 / 2.29 / 2.68` until
@@ -822,9 +822,9 @@ serving splits leave zero SSD-only experts.
 ### 11.2 The streamed ring
 
 A prefill chunk of at least 256 columns streams its non-resident experts by copy-engine DMA two
-layers ahead of compute, the Flash-Next form (FN §13.3, MoE §7.1). `ExpertStream`
-(`src/models/glm5_next/execution/expert_stream.{h,cpp}`, specialized from Qwen3.8-Flash-Next's
-with per-layer record strides for GGUF banks and one-pass tier-mode streaming) copies each MoE
+layers ahead of compute, the Flash-Next form (FN §13.3, MoE §7.1). The shared `offload::ExpertStream`
+(`src/models/offload/expert_stream.{h,cpp}`, supporting per-layer record strides for GGUF banks,
+one-pass tier-mode streaming, and gated copies) copies each MoE
 layer's non-resident experts with a pinned host record, in ascending id, into half l % 2 of a ring
 of frames the expert cache lends for the prompt; runs of adjacent records of one bank coalesce into
 one copy, and a layer's copies enqueue as one `CopyBatch`. The MoE reads a streamed record like a

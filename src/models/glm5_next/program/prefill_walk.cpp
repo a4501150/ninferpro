@@ -191,7 +191,7 @@ void ProgramImpl::walk_stage(Lane& lane, std::uint32_t index) {
     if (fetch_channel_ && tier_ && !tier_->round_open()) {
         throw std::logic_error("Glm5Next: a layer walk began outside the tier's round");
     }
-    expert_stream_->begin(ring_span(), residency_->host_table(), s, /*ssd=*/true);
+    expert_stream_->begin(ring_span(), residency_->host_table(), s, {.gated = false, .ssd = true});
     set_expert_route();
 }
 

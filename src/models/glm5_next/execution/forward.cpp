@@ -678,7 +678,7 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t moe_l
 
     // A streamed prefill chunk (expert_stream.h): the layer's copied-ahead experts are read from
     // the ring like resident ones. An expert not in the ring stages or fetches as before.
-    ExpertStream* const streaming =
+    offload::ExpertStream* const streaming =
         eager_ && !experts_.resident && experts_.stream != nullptr && experts_.stream->active()
             ? experts_.stream
             : nullptr;

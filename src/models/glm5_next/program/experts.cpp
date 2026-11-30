@@ -57,7 +57,7 @@ void ProgramImpl::create_experts(execution::ForwardExperts& experts, std::uint64
             placement.stream_bounce_per_part = std::clamp<std::uint32_t>(
                 (static_cast<std::uint32_t>(std::ceil(share * store->experts())) + 15U) / 16U * 16U,
                 kStreamBounceMin, kStreamBounceMax);
-            placement.stream_bounce_parts = execution::ExpertStream::kBounceParts;
+            placement.stream_bounce_parts = offload::ExpertStream::kBounceParts;
         }
     }
     offload::ExpertPlacementRuntime::Hooks hooks;
@@ -110,7 +110,7 @@ void ProgramImpl::create_experts(execution::ForwardExperts& experts, std::uint64
         stream_strides.reserve(banks.size());
         for (const auto& bank : banks) { stream_strides.push_back(bank.planes.record_stride); }
         StreamBindings bindings = stream_bindings();
-        expert_stream_          = std::make_unique<execution::ExpertStream>(
+        expert_stream_          = std::make_unique<offload::ExpertStream>(
             c_.moe_layers(), c_.moe.experts, std::move(stream_strides), std::move(bindings.record_of),
             bindings.one_allocation, std::move(bindings.hold), std::move(bindings.ssd));
         expert_stream_->set_staging(std::move(bindings.staging));
@@ -276,7 +276,7 @@ ProgramImpl::StreamBindings ProgramImpl::stream_bindings() const {
     // Unpinned records stream through the tier's bounce slots, still two layers ahead; a rebuilt
     // tier holds none (its options clear the bounces), so its staging stays empty.
     if (tier->stream_bounce_slots() > 0) {
-        b.staging = execution::ExpertStream::Staging{
+        b.staging = offload::ExpertStream::Staging{
             .unpinned =
                 [tier](std::uint32_t layer, std::uint32_t expert) {
                     return tier->unpinned_record(tier->key(layer, expert));
@@ -286,7 +286,7 @@ ProgramImpl::StreamBindings ProgramImpl::stream_bindings() const {
                 [tier](std::span<const std::pair<std::uint8_t*, const std::uint8_t*>> copies) {
                     tier->copy_records(copies);
                 },
-            .per_part = tier->stream_bounce_slots() / execution::ExpertStream::kBounceParts};
+            .per_part = tier->stream_bounce_slots() / offload::ExpertStream::kBounceParts};
     }
     return b;
 }

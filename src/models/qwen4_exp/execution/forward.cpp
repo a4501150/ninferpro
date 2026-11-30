@@ -1259,7 +1259,7 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
         throw std::runtime_error("Qwen4Exp forward: route tap copy failed");
     }
     // A streamed prefill chunk: the layer's copied-ahead experts are read from the ring.
-    ExpertStream* const streaming = streamed_chunk ? experts_.stream : nullptr;
+    offload::ExpertStream* const streaming = streamed_chunk ? experts_.stream : nullptr;
     if (streaming != nullptr && streaming->gated()) {
         // A gated call (design §10.6): the layer's routing decides which experts the link copies
         // and which the CPU serves. The CPU takes exactly the experts the stream leaves out: every
@@ -1290,8 +1290,8 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
     if (streaming != nullptr) {
         streaming->before_experts(layer, s);
         source.prefetched      = streaming->slots(layer);
-        source.prefetch_base   = streaming->base();
-        source.prefetch_stride = streaming->pitch(); // the ring's slots: the largest record
+        source.prefetch_base   = streaming->base(layer);
+        source.prefetch_stride = streaming->pitch(layer);
         // Every expert not resident when the chunk began has a ring slot and every record is in RAM:
         // the call stages nothing, so it runs as one pass over every job instead of staging passes of
         // half the slots (13 for a 16,384-column call of the layer walk). An expert a decode round

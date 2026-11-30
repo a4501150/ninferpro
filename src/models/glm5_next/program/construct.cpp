@@ -115,8 +115,8 @@ DeviceLayout ProgramImpl::plan_device(const ProgramOptions& o, const Config& con
     d.logits32           = align(4 * vocab * round);
     d.logits16           = o.bf16_logits ? align(2 * vocab * round) : 0;
     d.token_counts   = align(4 * static_cast<std::size_t>(d.token_domain) * lanes);
-    d.constraint     = align(constraint_bytes(d.lanes));
-    d.grammar            = align(grammar_mask_bytes(d.token_domain, d.lanes, d.width));
+    d.constraint     = align(common::constraint_packed_bytes(d.lanes, 1));
+    d.grammar        = align(common::grammar_mask_bytes(d.token_domain, d.lanes, d.width));
     std::size_t sampling = ops::sampling_workspace_capacity_bytes(d.token_domain, 1, d.lanes);
     d.work               = execution::Forward::workspace_bytes(c, d.columns, dim(o.max_context));
     if (d.draft > 0) {
@@ -286,8 +286,9 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
     host_configs_ = PinnedHostBuffer(sizeof(ops::SamplingConfig) * lanes);
     allocate(constraint_, plan_.constraint, allocated);
     allocate(grammar_masks_, plan_.grammar, allocated);
-    grammar_host_ = PinnedHostBuffer(grammar_mask_bytes(token_domain_, plan_.lanes, plan_.width));
-    constraint_host_.assign(lanes, -1);
+    grammar_host_ =
+        PinnedHostBuffer(common::grammar_mask_bytes(token_domain_, plan_.lanes, plan_.width));
+    constraint_table_.reset(static_cast<std::size_t>(lanes), static_cast<std::size_t>(lanes));
     if (options_.causal_scoring) {
         allocate(score_residuals_, plan_.score_residuals, allocated);
         allocate(score_logits_, plan_.score_logits, allocated);

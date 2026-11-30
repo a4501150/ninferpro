@@ -444,18 +444,18 @@ no cached prefix that external requests could hit.
 | Request lifecycle, scheduling and observation | `src/runtime/engine/engine_core.h`, `request_record.h`, `scheduler.h`, `engine_metrics.inl` |
 | Shared artifact-free option checks, defaults and the hybrid-cache fingerprint | `src/runtime/engine/engine_options.*` |
 | The Engine's handle on a family (`EngineBackend`, `EngineBackendFor`) | `src/runtime/engine/engine_backend*.h` |
-| Family instance construction, Engine backend and option rules | `src/models/<family>/instance.*`, `options.*` (qwen3_5, qwen4_exp) |
+| Family instance construction, Engine backend and option rules | `src/models/<family>/instance.*`, `options.*` (`qwen3_5`, `qwen4_exp`, `glm5_next`) |
 | Artifact architecture detection and the family entry points (the only shared code that names families) | `src/models/registry.*` |
 | Engine connection to the prefix cache | `src/runtime/engine/context_cache/` |
-| Model-agnostic prefix index, tap planner and cost model | `src/runtime/prefix_cache/` |
+| Model-agnostic prefix index, call plan, tap planner and cost model | `src/runtime/prefix_cache/` |
 | Public request, execution and resource contracts | `src/runtime/contract/` |
 | Model config, binding and read-only data | `src/models/<family>/config.*`, `load*`, `model.*` |
 | Native parameters and fixed model calls | `src/models/<family>/execution/` |
 | Program planning, stores, context and model transactions | `src/models/<family>/program/` |
-| Model-independent pieces every family uses unchanged (frontend: tool-declaration contract, reasoning-loop guard, SHA-256; vision: the pinned tower's overlay layout and weight stream for `--vision-offload`); names and includes no family | `src/models/common/` |
-| Shared Qwen frontend, n-gram archive and vision pieces | `src/models/qwen_common/` |
-| Shared expert-offload tier (placement, store, host cache, host and SSD tiers, residency, route trace, VRAM monitor; the placement runtime, startup resolution and host/VRAM memory plans every offloaded family composes), parameterized by `ExpertBankGeometry` | `src/models/offload/` |
-| Model state layout | `src/models/<family>/state/` (qwen3_5); qwen4_exp keeps it in `program/` with the state image under `program/prefix/` |
+| Model-independent pieces shared across families (frontend: BPE tokenizer core, chat template driver, media preprocess cache, output session, reasoning-loop guard, SHA-256, tool contract/grammar/decoder; prefix block keys; constrained-generation table; speculative draft-length policy; vision overlay layout and weight stream for `--vision-offload`); names and includes no family | `src/models/common/` |
+| Shared Qwen frontend dialects, n-gram archive and vision pieces | `src/models/qwen_common/` |
+| Shared expert-offload tier (placement, store, host cache, host and SSD tiers, residency, prefill `ExpertStream`, route trace, VRAM monitor; the placement runtime, startup resolution and host/VRAM memory plans every offloaded family composes), parameterized by `ExpertBankGeometry` | `src/models/offload/` |
+| Model state layout | `src/models/<family>/state/` (`qwen3_5`); `qwen4_exp` and `glm5_next` keep it in `program/` with the state image under `program/prefix/` |
 | Family-owned linear shape tuning, registered with the Ops dispatch's neutral per-format registries by `src/models/shapes.cpp` | `src/models/<family>/shapes/` |
 | Tensors, arenas, graphs, physical KV and raw transfers | `src/core/` |
 | Generic artifact framing and materialization | `src/artifact/` |

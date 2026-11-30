@@ -5,14 +5,14 @@
 
 #include "models/glm5_next/frontend/chat_template.h"
 #include "models/glm5_next/frontend/encoding.h"
-#include "models/glm5_next/frontend/media_cache.h"
+#include "models/common/frontend/media_cache.h"
 #include "models/glm5_next/frontend/processor.h"
 #include "models/glm5_next/frontend/test_access.h"
 #include "models/glm5_next/frontend/tokenizer.h"
 #include "models/glm5_next/frontend/tool_call_parser.h"
 #include "models/common/frontend/tool_contract.h"
 #include "models/glm5_next/frontend/tool_grammar.h"
-#include "models/glm5_next/program/prefix/block_keys.h"
+#include "models/common/prefix/block_keys.h"
 #include "text/unicode.h"
 #include "text/grammar.h"
 #include <mutex>
@@ -468,14 +468,14 @@ PreparedTapHints prepare_tap_hints(const ContextCacheHints& hints,
 
 // The reasoning-end exclusion's tokens (OutputSession::reasoning_ban): the close marker as one
 // token, and the turn's end tokens, which take no probability while a reply's thinking is open.
-fi::OutputMarkerTokens output_marker_tokens(const fi::Tokenizer& tokenizer,
-                                            const std::vector<TokenId>& default_stops) {
+common::frontend::OutputMarkerTokens output_marker_tokens(const fi::Tokenizer& tokenizer,
+                                                          const std::vector<TokenId>& default_stops) {
     const std::vector<int> close = tokenizer.encode(kThinkClose);
     if (close.size() != 1) {
         throw std::invalid_argument(
             "GLM tokenizer must encode the reasoning close marker as one token");
     }
-    fi::OutputMarkerTokens markers;
+    common::frontend::OutputMarkerTokens markers;
     markers.reasoning_close = close.front();
     // A GLM turn ends at the next user turn or, after its calls, at the tool results; the third
     // default stop, <|endoftext|>, ends a document, not a chat turn.
@@ -590,7 +590,7 @@ public:
     std::shared_ptr<fi::MediaPreprocessCache> media_cache;
     bool vision_enabled = false;
     StopPolicy defaults;
-    fi::OutputMarkerTokens markers; // the reasoning-end exclusion's tokens (reasoning_ban)
+    common::frontend::OutputMarkerTokens markers; // the reasoning-end exclusion's tokens (reasoning_ban)
     ModelSamplingDefaults sampling;
     std::shared_ptr<const std::vector<TokenId>> thinking_control_tokens;
     std::uint32_t max_context       = 0;
@@ -786,7 +786,8 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
                                                  engine_tool_marker_index, leading_boundary,
                                                  result.identity.rewrite_checkpoint);
     validate_context_cache_hints(cache_hints, message_count, rendered_markers, cache_boundaries);
-    detail::prompt_block_keys(result, result.block_hashes, result.block_extras);
+    common::prefix::prompt_block_keys(result.token_ids, result.vision_items, result.block_hashes,
+                                      result.block_extras);
     result.prepare.seconds = std::chrono::duration<double>(Clock::now() - start).count();
     return PreparedPrompt(std::move(prepared));
 }
@@ -819,7 +820,7 @@ std::uint32_t Frontend::count_tokens(PromptInput input, const PreparationControl
 
 MediaCacheSummary Frontend::media_cache_summary() const {
     if (impl_ == nullptr || !impl_->media_cache) { return {}; }
-    const fi::MediaCacheStats stats = impl_->media_cache->stats();
+    const common::frontend::MediaCacheStats stats = impl_->media_cache->stats();
     return MediaCacheSummary{
         .capacity_bytes      = stats.capacity_bytes,
         .live_capacity_bytes = stats.live_capacity_bytes,
@@ -855,7 +856,8 @@ PreparedPrompt Frontend::prepare_tokens(std::vector<TokenId> token_ids,
     PreparedPromptData& result = *prepared;
     result.token_ids           = std::move(token_ids);
     assign_text_positions(result);
-    detail::prompt_block_keys(result, result.block_hashes, result.block_extras);
+    common::prefix::prompt_block_keys(result.token_ids, result.vision_items, result.block_hashes,
+                                      result.block_extras);
     result.identity.reusable = allow_prefix_identity;
     result.prepare.seconds = std::chrono::duration<double>(Clock::now() - start).count();
     return PreparedPrompt(std::move(prepared));
@@ -908,11 +910,8 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
                                    : std::string_view{};
             if (tool_constraint) {
                 for (const auto& tool : tool_contract->tools) {
-                    if (tool.name.size() > output.tool_name_max_length ||
-                        !std::all_of(tool.name.begin(), tool.name.end(), [](unsigned char c) {
-                            return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                                   (c >= '0' && c <= '9') || c == '_' || c == '-';
-                        }))
+                    if (!common::frontend::valid_function_name(tool.name,
+                                                               output.tool_name_max_length))
                         throw RequestError(RequestErrorKind::InvalidToolConstraint,
                                            "tool name is outside the output contract: " +
                                                tool.name);
@@ -929,11 +928,16 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
                                error.what());
         }
     }
-    return OutputSession(impl_->tokenizer, std::move(policy), output,
+    const common::frontend::OutputSessionDialect dialect{
+        .canonical_reasoning_close            = fi::kCanonicalReasoningCloseSerialization,
+        .tool_close                           = fi::kToolClose,
+        .line_break_delimited_reasoning_close = false,
+        .tool_call_syntax                     = &fi::tool_call_syntax(),
+    };
+    return OutputSession(dialect, impl_->tokenizer, std::move(policy), output,
                          prompt.data_->starts_in_reasoning, thinking,
-                         impl_->thinking_control_tokens, std::move(tool_contract),
-                         impl_->markers, std::move(matcher), prompt.data_->continuation_content,
-                         combined);
+                         impl_->thinking_control_tokens, std::move(tool_contract), impl_->markers,
+                         std::move(matcher), prompt.data_->continuation_content, combined);
 }
 
 const StopPolicy& Frontend::default_stop_policy() const noexcept { return impl_->defaults; }

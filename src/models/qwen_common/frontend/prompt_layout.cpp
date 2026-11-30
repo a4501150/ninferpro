@@ -11,57 +11,16 @@ constexpr std::string_view kEnd         = "<|im_end|>";
 constexpr std::string_view kVisionStart = "<|vision_start|>";
 constexpr std::string_view kVisionEnd   = "<|vision_end|>";
 
-bool template_bytes(const text::TemplateOutput& output, std::size_t begin, std::size_t end) {
-    return !text::overlaps(output.literal_spans, begin, end);
-}
-
-std::size_t find_marker(const text::TemplateOutput& output, std::string_view marker,
-                        std::size_t begin) {
-    for (auto pos = output.text.find(marker, begin); pos != std::string::npos;
-         pos      = output.text.find(marker, pos + marker.size())) {
-        if (template_bytes(output, pos, pos + marker.size())) return pos;
-    }
-    return std::string::npos;
-}
+using common::frontend::find_template_marker;
+using common::frontend::template_bytes;
 
 } // namespace
-
-std::optional<text::ByteSpan> unique_output_region(const text::TemplateOutput& output,
-                                                   std::uint32_t tag) {
-    std::optional<text::ByteSpan> result;
-    for (const auto& region : output.regions) {
-        if (region.tag != tag) continue;
-        if (result) return std::nullopt;
-        result = text::ByteSpan{region.begin, region.end};
-    }
-    return result;
-}
-
-std::optional<std::size_t> source_boundary(const text::TemplateOutput& output, std::uint32_t tag,
-                                           std::size_t offset) {
-    std::optional<std::size_t> result;
-    for (const auto& region : output.regions) {
-        if (region.tag != tag || !region.source_offset) continue;
-        const auto begin = *region.source_offset;
-        if (offset < begin || offset - begin > region.end - region.begin) continue;
-        const auto mapped = region.begin + offset - begin;
-        if (result && *result != mapped) return std::nullopt;
-        result = mapped;
-    }
-    for (const auto& mapping : output.boundary_mappings) {
-        if (mapping.tag != tag || offset < mapping.source_begin || offset > mapping.source_end)
-            continue;
-        if (result && *result != mapping.offset) return std::nullopt;
-        result = mapping.offset;
-    }
-    return result;
-}
 
 PromptLayout inspect_prompt_layout(const text::TemplateOutput& output,
                                    std::span<const Modality> media) {
     PromptLayout result;
     const std::string_view source = output.text;
-    for (auto pos = find_marker(output, kStart, 0); pos != std::string::npos;) {
+    for (auto pos = find_template_marker(output, kStart, 0); pos != std::string::npos;) {
         const auto header_end = source.find('\n', pos + kStart.size());
         if (header_end == std::string::npos) break;
         const auto role = source.substr(pos + kStart.size(), header_end - pos - kStart.size());
@@ -77,11 +36,11 @@ PromptLayout inspect_prompt_layout(const text::TemplateOutput& output,
         else if (role == "tool")
             parsed = ChatRole::Tool;
         else {
-            pos = find_marker(output, kStart, header_end + 1);
+            pos = find_template_marker(output, kStart, header_end + 1);
             continue;
         }
-        const auto next  = find_marker(output, kStart, header_end + 1);
-        const auto close = find_marker(output, kEnd, header_end + 1);
+        const auto next  = find_template_marker(output, kStart, header_end + 1);
+        const auto close = find_template_marker(output, kEnd, header_end + 1);
         const bool closed =
             close != std::string::npos && (next == std::string::npos || close < next);
         const auto content_end = closed ? close : next == std::string::npos ? source.size() : next;
@@ -95,7 +54,7 @@ PromptLayout inspect_prompt_layout(const text::TemplateOutput& output,
             if (body.starts_with(open) &&
                 template_bytes(output, header_end + 1, header_end + 1 + open.size())) {
                 result.execution_boundaries.push_back(header_end + 1 + open.size());
-                const auto reasoning_close = find_marker(
+                const auto reasoning_close = find_template_marker(
                     output, kCanonicalReasoningCloseSerialization, header_end + 1 + open.size());
                 if (reasoning_close != std::string::npos && reasoning_close < content_end) {
                     result.execution_boundaries.push_back(
@@ -111,7 +70,7 @@ PromptLayout inspect_prompt_layout(const text::TemplateOutput& output,
                         : std::string::npos;
                 const auto close_think = open_end == std::string::npos
                                              ? std::string::npos
-                                             : find_marker(output, "</think>", open_end);
+                                             : find_template_marker(output, "</think>", open_end);
                 result.starts_in_reasoning =
                     open_end != std::string::npos && close_think == std::string::npos;
             }
@@ -121,8 +80,8 @@ PromptLayout inspect_prompt_layout(const text::TemplateOutput& output,
 
     // Each media input contributes one complete Qwen placeholder in input order. The next pad of
     // each kind is searched again only once it is consumed, so the scan stays linear in the prompt.
-    std::size_t image = find_marker(output, "<|image_pad|>", 0);
-    std::size_t video = find_marker(output, "<|video_pad|>", 0);
+    std::size_t image = find_template_marker(output, "<|image_pad|>", 0);
+    std::size_t video = find_template_marker(output, "<|video_pad|>", 0);
     for (;;) {
         const auto pad = std::min(image, video);
         if (pad == std::string::npos) break;
@@ -144,9 +103,9 @@ PromptLayout inspect_prompt_layout(const text::TemplateOutput& output,
         }
         result.media_placeholders.push_back({{pad, pad + token.size()}, modality, index});
         if (modality == Modality::Image) {
-            image = find_marker(output, "<|image_pad|>", pad + token.size());
+            image = find_template_marker(output, "<|image_pad|>", pad + token.size());
         } else {
-            video = find_marker(output, "<|video_pad|>", pad + token.size());
+            video = find_template_marker(output, "<|video_pad|>", pad + token.size());
         }
     }
     if (result.media_placeholders.size() != media.size()) {

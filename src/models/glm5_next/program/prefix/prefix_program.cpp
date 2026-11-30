@@ -15,7 +15,7 @@
 // there (route by width), so a resume from one would not equal a cold run of the transcript.
 
 #include "models/glm5_next/program/program_impl.h"
-#include "models/glm5_next/program/prefix/block_keys.h"
+#include "models/common/prefix/block_keys.h"
 #include "runtime/prefix_cache/block_hash.h"
 
 #include <algorithm>
@@ -789,10 +789,7 @@ PreparedPromptData ProgramImpl::ledger_prompt(const PreparedPromptData& prompt,
     }
     out.token_ids.assign(r.history.begin(), r.history.end());
     out.token_types.resize(n, 0);
-    std::uint64_t trailing = 0;
-    for (const VisionTokenRange& range : vision_ranges(prompt)) {
-        trailing = accumulate_vision(trailing, range.key);
-    }
+    const std::uint64_t trailing = common::prefix::all_vision_key(prompt.vision_items);
     const bool extras = !prompt.block_extras.empty();
     for (std::size_t b = out.block_hashes.size(); b < n / kBlock; ++b) {
         const std::uint64_t previous = b == 0 ? pc::kRootLookupHash : out.block_hashes[b - 1];

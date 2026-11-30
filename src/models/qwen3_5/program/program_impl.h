@@ -7,6 +7,7 @@
 #include "infernix/ops/sampling.h"
 #include "infernix/ops/speculative_tree.h"
 #include "core/decode_graph.h"
+#include "models/common/constraint_table.h"
 #include "models/qwen_common/frontend/prepared_prompt.h"
 
 #include "models/qwen3_5/program/planning/startup.h"
@@ -54,20 +55,7 @@ struct PreparedNgramIndex {
     std::unique_ptr<qwen_common::detail::NgramProposer> index;
 };
 
-// A TokenConstraint compiled for ops::constrain_logits: its distinct multi-token sets (written
-// into the lane's set columns when the request binds) and each step's descriptor relative to
-// the lane (a set index, or the forced-token encoding -2 - token), and each step's observed
-// tokens (empty when the request observes nothing).
-struct RequestConstraintPlan {
-    std::vector<std::vector<TokenId>> sets;
-    std::vector<std::int32_t> step_descriptors;
-    std::vector<std::vector<TokenId>> observe;
-    // Unique per planned request, so a lane's uploaded sets are never mistaken for a later
-    // request's.
-    std::uint64_t serial = 0;
-
-    [[nodiscard]] bool empty() const noexcept { return step_descriptors.empty(); }
-};
+using RequestConstraintPlan = common::ConstraintPlan;
 
 struct RequestBasePlanImpl {
     std::shared_ptr<const qwen_common::PreparedPromptData> prompt;
@@ -485,10 +473,6 @@ public:
     std::optional<DFlashDraftHandoff> dflash_draft_handoff;
     std::array<std::uint64_t, kMaximumConcurrency> grammar_dead_positions{};
     ops::SamplingMask bind_grammar_mask(runtime::TokenMaskProvider*, std::size_t row);
-    // The row's end-of-turn exclusion while its thinking is open (runtime::ReasoningBan; none
-    // without a provider).
-    void bind_reasoning_ban(runtime::TokenMaskProvider*, std::size_t row,
-                            ops::SamplingConfig& config) const noexcept;
     ops::SamplingMask fill_grammar_mask(runtime::TokenMaskProvider*, std::size_t row,
                                         std::span<const TokenId> drafts);
     Tensor token_counts;
@@ -501,13 +485,8 @@ public:
 
     VisionHandoffState vision_handoff;
     std::array<SequenceState, kMaximumConcurrency> sequences;
-    // Constrained generation: the host mirror of the device descriptors, how many leading device
-    // columns may hold a constraint, and which plan each lane's set columns were written for.
-    std::vector<std::int32_t> constraint_descriptors_host_;
-    std::size_t constraint_device_columns_ = 0;
-    // The host mirror of the device observe lists (staged only for rounds that observe).
-    std::vector<std::int32_t> constraint_observe_host_;
-    std::array<std::uint64_t, kMaximumConcurrency> constraint_bound_serials_{};
+    // Constrained generation staging (models/common/constraint_table.h).
+    common::ConstraintTable constraint_table_;
     std::uint64_t next_constraint_serial_ = 1;
     std::array<RequestControl, kMaximumConcurrency> requests;
     std::array<std::uint64_t, kMaximumConcurrency> lane_epochs{};
@@ -672,18 +651,11 @@ public:
                                                      std::span<const TokenId> tokens);
 
     // ---- constrained generation (constraint.cpp) ----
-    // One row of a round: the lane, its request's compiled constraint (null when
-    // unconstrained) and the output step its first logits column samples.
-    struct ConstraintRow {
-        std::uint32_t lane                 = 0;
-        const RequestConstraintPlan* plan  = nullptr;
-        std::uint32_t first_step           = 0;
-    };
+    using ConstraintRow = common::ConstraintRowRef;
     // Writes the round's descriptors (row-major, `width` columns per row) for every
     // constrain_logits call the round makes, and resets columns an earlier round constrained.
     void stage_constraint_columns(std::span<const ConstraintRow> rows, std::uint32_t width);
-    void stage_constraint_observations(std::span<const ConstraintRow> rows, std::uint32_t width);
-    void bind_constraint_sets(std::uint32_t lane, const RequestConstraintPlan* plan);
+    [[nodiscard]] common::ConstraintDeviceViews constraint_device_views() const noexcept;
     // After the round completed: the draws of `tokens`, produced by consecutive columns from
     // `first_column` for output steps from `first_step`.
     [[nodiscard]] std::vector<ConstrainedDraw>
@@ -695,8 +667,8 @@ public:
     [[nodiscard]] ConstraintRow constraint_row(std::uint32_t lane) const {
         const RequestConstraintPlan* plan = constraint_plan(lane);
         return ConstraintRow{.lane       = lane,
-                             .plan       = plan,
-                             .first_step = plan != nullptr ? constraint_first_step(lane) : 0U};
+                             .first_step = plan != nullptr ? constraint_first_step(lane) : 0U,
+                             .plan       = plan};
     }
     void enqueue_dflash_context_append(std::span<const std::uint32_t> lanes,
                                        std::span<const std::uint32_t> starts,

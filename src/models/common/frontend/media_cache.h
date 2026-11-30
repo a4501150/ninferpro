@@ -1,15 +1,14 @@
 #pragma once
 
-#include "models/glm5_next/frontend/chat_template.h"
+#include "models/common/frontend/prompt_types.h"
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
-#include <string_view>
 
-namespace infernix::models::glm5_next::frontend {
+namespace infernix::models::common::frontend {
 
 struct MediaCacheKey {
     std::array<std::uint8_t, 32> digest{};
@@ -117,4 +116,4 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-} // namespace infernix::models::glm5_next::frontend
+} // namespace infernix::models::common::frontend

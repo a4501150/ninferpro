@@ -1,0 +1,170 @@
+#pragma once
+
+// Shared byte-level BPE tokenizer core parameterized by a model family's BpeDialect (expected
+// split regex, normalizer, pre-tokenizer rules, ignore_merges, added_tokens_decoder policy).
+
+#include "text/byte_span.h"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+namespace infernix::models::common::frontend {
+
+struct BpeDialect {
+    std::string_view label;
+    std::string_view split_regex;
+    bool normalize_nfc                 = true;
+    bool ignore_merges                 = false;
+    bool letter_with_mark              = true;
+    std::size_t max_digit_run          = 1;
+    bool require_added_tokens_decoder  = true;
+};
+
+struct EncodeOptions {
+    bool parse_added_tokens = true;
+    std::size_t max_tokens  = std::numeric_limits<std::size_t>::max();
+};
+
+struct DecodeOptions {
+    bool skip_special_tokens = false;
+    std::vector<int> stop_token_ids;
+};
+
+struct AddedToken {
+    int id = -1;
+    std::string content;
+    bool single_word = false;
+    bool lstrip      = false;
+    bool rstrip      = false;
+    bool normalized  = false;
+    bool special     = false;
+};
+
+struct DecodedTokenView {
+    std::string_view bytes;
+    bool special = false;
+};
+
+struct TokenizerResources {
+    std::string_view tokenizer_json;
+    std::string_view tokenizer_config_json;
+    std::string_view generation_config_json;
+};
+
+struct BpeMergeRule {
+    int rank   = 0;
+    int result = -1;
+};
+
+struct BpeMergeEntry {
+    std::uint64_t key = 0;
+    int rank          = 0;
+    int result        = -1;
+};
+
+// Merge table of the BPE encoder, open addressed with linear probing.
+//
+// Every adjacent symbol pair of every word is looked up here, and the lookup dominates
+// BpeTokenizer::encode, so the table is stored flat: one power-of-two array of 16-byte entries
+// instead of a bucket array plus one heap node per rule. The invariant that makes an empty slot
+// recognisable is result < 0.
+class BpeMergeTable {
+public:
+    void reset(std::size_t rule_count) {
+        std::size_t capacity = 1;
+        while (capacity < rule_count * 2U) { capacity <<= 1U; }
+        slots_.assign(capacity, BpeMergeEntry{});
+        mask_ = capacity - 1U;
+    }
+
+    bool insert(std::uint64_t key, BpeMergeRule rule) {
+        std::uint64_t index = mix(key) & mask_;
+        while (slots_[index].result >= 0) {
+            if (slots_[index].key == key) { return false; }
+            index = (index + 1U) & mask_;
+        }
+        slots_[index] = BpeMergeEntry{.key = key, .rank = rule.rank, .result = rule.result};
+        return true;
+    }
+
+    [[nodiscard]] const BpeMergeEntry* find(std::uint64_t key) const noexcept {
+        std::uint64_t index = mix(key) & mask_;
+        while (true) {
+            const BpeMergeEntry& entry = slots_[index];
+            if (entry.result < 0) { return nullptr; }
+            if (entry.key == key) { return &entry; }
+            index = (index + 1U) & mask_;
+        }
+    }
+
+private:
+    static std::uint64_t mix(std::uint64_t key) noexcept {
+        key += 0x9e3779b97f4a7c15ULL;
+        key = (key ^ (key >> 30U)) * 0xbf58476d1ce4e5b9ULL;
+        key = (key ^ (key >> 27U)) * 0x94d049bb133111ebULL;
+        return key ^ (key >> 31U);
+    }
+
+    std::vector<BpeMergeEntry> slots_ = std::vector<BpeMergeEntry>(1);
+    std::uint64_t mask_               = 0;
+};
+
+struct TokenBoundaryResult {
+    // exact_frontier is present when the byte marker is also a boundary in the complete token
+    // stream. stable_frontier retains only a normalization- and pre-tokenization-complete prefix.
+    std::optional<std::size_t> exact_frontier;
+    std::size_t stable_frontier = 0;
+};
+
+struct BoundaryEncodedText {
+    std::vector<int> input_ids;
+    std::vector<TokenBoundaryResult> boundaries;
+};
+
+class BpeTokenizer {
+public:
+    BpeTokenizer(TokenizerResources resources, BpeDialect dialect);
+
+    std::vector<int> encode(std::string_view text, EncodeOptions options = {}) const;
+    // Literal spans suppress added-token recognition without splitting ordinary BPE runs.
+    BoundaryEncodedText
+    encode_with_boundaries(std::string_view text, std::span<const std::size_t> byte_boundaries,
+                           EncodeOptions options                         = {},
+                           std::span<const text::ByteSpan> literal_spans = {}) const;
+    std::string decode(std::span<const int> ids, DecodeOptions options = {}) const;
+    [[nodiscard]] DecodedTokenView decoded_token(int id) const;
+    [[nodiscard]] std::string_view decode_token_bytes(int id,
+                                                      bool skip_special_tokens = false) const;
+
+    [[nodiscard]] const std::vector<int>& default_stop_token_ids() const noexcept {
+        return default_stop_token_ids_;
+    }
+
+    [[nodiscard]] std::size_t vocab_size() const noexcept { return decoded_token_bytes_.size(); }
+
+    [[nodiscard]] bool is_special_token(int id) const noexcept;
+    [[nodiscard]] bool is_valid_token(int id) const noexcept;
+    [[nodiscard]] bool has_exact_token_domain(std::size_t size) const noexcept;
+
+private:
+    BpeDialect dialect_;
+    std::vector<std::string> decoded_token_bytes_;
+    std::vector<bool> valid_token_ids_;
+    std::vector<bool> special_token_ids_;
+    std::unordered_map<std::string, int> vocab_token_to_id_;
+    BpeMergeTable bpe_merge_rules_;
+    std::array<int, 256> byte_token_ids_{};
+    std::vector<AddedToken> added_tokens_;
+    std::array<std::vector<std::size_t>, 256> added_token_candidates_;
+    std::vector<int> default_stop_token_ids_;
+};
+
+} // namespace infernix::models::common::frontend

@@ -3,6 +3,7 @@
 #include "runtime/contract/resources.h"
 #include "runtime/prefix_cache/tap_planner.h"
 
+#include "models/common/frontend/prompt_types.h"
 #include "models/qwen_common/frontend/frontend.h"
 #include "models/qwen_common/program/ngram_proposer.h"
 
@@ -32,88 +33,16 @@ inline constexpr std::uint64_t kMaximumVisionItemTokens = 16'384;
 inline constexpr std::uint64_t kMaximumVisionItemRawPatches =
     kMaximumVisionItemTokens * kRawPatchesPerVisionToken;
 
-struct PreparedMediaPayload {
-    // Exact row-major BF16 input consumed by the Vision patch projection.
-    std::unique_ptr<std::uint16_t[]> patches;
-    std::size_t patch_elements = 0;
-
-    [[nodiscard]] std::span<std::uint16_t> mutable_span() noexcept {
-        return {patches.get(), patch_elements};
-    }
-
-    [[nodiscard]] std::span<const std::uint16_t> span() const noexcept {
-        return {patches.get(), patch_elements};
-    }
-};
-
-enum class PromptModality : std::uint8_t {
-    Image = 1,
-    Video = 2,
-};
-
-struct VisionGrid {
-    std::int32_t temporal = 0;
-    std::int32_t height   = 0;
-    std::int32_t width    = 0;
-};
-
-struct TokenSpan {
-    std::size_t begin = 0;
-    std::size_t count = 0;
-};
-
-struct VisionItem {
-    PromptModality modality = PromptModality::Image;
-    VisionGrid grid;
-    // The submitted media's display size before Vision resizing (PromptSummary::media).
-    MediaGeometry source;
-    std::size_t patch_begin = 0;
-    std::size_t patch_count = 0;
-    // SHA-256 of the owned encoded media bytes. Grid/modality/span identity is carried
-    // separately so this digest binds the content without retaining the request payload.
-    std::array<std::uint8_t, 32> content_digest{};
-    std::vector<double> timestamps;
-    std::vector<TokenSpan> token_spans;
-};
-
-enum class RewriteCheckpointKind : std::uint8_t {
-    TurnClosure,
-    ResponseReplay,
-};
-
-struct RewriteCheckpointSpec {
-    RewriteCheckpointKind kind = RewriteCheckpointKind::TurnClosure;
-    std::uint32_t frontier     = 0;
-    // The actual state to retain; restoring it recomputes any closing structure before frontier.
-    std::uint32_t recovery_frontier = 0;
-};
-
-struct PromptIdentity {
-    bool reusable = true;
-    std::optional<RewriteCheckpointSpec> rewrite_checkpoint;
-    // Exact token frontiers at which this serialization can agree with a typed rewrite captured
-    // by an earlier turn. Prefill splits at these frontiers so resumed and root execution use the
-    // same GDN decomposition; they are not capture requests by themselves.
-    std::vector<std::uint32_t> rewrite_execution_frontiers;
-};
-
-struct PrepareStats {
-    double seconds                       = 0.0;
-    double media_preprocess_seconds      = 0.0;
-    double media_preprocess_work_seconds = 0.0;
-    double tokenize_seconds              = 0.0;
-    std::size_t media_items              = 0;
-    std::size_t media_bytes              = 0;
-    std::uint64_t raw_patches            = 0;
-    std::uint64_t vision_tokens          = 0;
-    std::uint64_t attention_pairs        = 0; // Informational; not enforced against any budget.
-    std::size_t patch_bytes              = 0;
-    std::size_t media_cache_hits         = 0;
-    std::size_t media_cache_misses       = 0;
-    std::size_t media_singleflight_waits = 0;
-    std::size_t built_patch_bytes        = 0;
-    std::size_t reused_patch_bytes       = 0;
-};
+using common::frontend::PreparedMediaPayload;
+using common::frontend::PreparedTapHints;
+using common::frontend::PrepareStats;
+using common::frontend::PromptIdentity;
+using common::frontend::PromptModality;
+using common::frontend::RewriteCheckpointKind;
+using common::frontend::RewriteCheckpointSpec;
+using common::frontend::TokenSpan;
+using common::frontend::VisionGrid;
+using common::frontend::VisionItem;
 
 // The one-shot ngram index of a prepared prompt. Planning moves the index out before the prompt is
 // ever copied, so a copy carries no index instead of sharing a mutable one.
@@ -131,12 +60,6 @@ struct PreparedNgramIndexSlot {
     ~PreparedNgramIndexSlot() = default;
 };
 
-// Prompt boundary facts for hybrid prefix-cache tap placement
-// (docs/maintainer/hybrid-prefix-cache-spec.md §7.1). Frontiers are exact token positions.
-struct PreparedTapHints {
-    std::vector<runtime::prefix_cache::TapHint> hints;
-};
-
 struct PreparedPromptData {
     // Proposal-only sources, never part of target tokens, positions or cache identity.
     std::vector<std::vector<TokenId>> ngram_sources;
@@ -146,7 +69,7 @@ struct PreparedPromptData {
     // The request's live ngram index over token_ids and ngram_sources, present whenever ngram
     // drafting is enabled. Preparation builds it so admission only moves it into the request.
     PreparedNgramIndexSlot ngram_index;
-    // Hybrid prefix-cache lookup keys over token_ids (program/prefix/block_keys.h): one chained
+    // Hybrid prefix-cache lookup keys over token_ids (models/common/prefix/block_keys.h): one chained
     // hash per full 64-token block and, with media, one cumulative Vision key per block.
     std::vector<std::uint64_t> block_hashes;
     std::vector<std::uint64_t> block_extras;

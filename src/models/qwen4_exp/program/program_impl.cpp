@@ -268,8 +268,9 @@ DeviceLayout ProgramImpl::plan_device(const ProgramOptions& o, const Config& con
     b.io = d.io.bytes + d.logits32 + d.logits16 + 4ULL * lanes + 4ULL * lanes +
            sizeof(ops::SamplingConfig) * lanes + d.token_counts + 4ULL * d.spec.words + d.mtp_ones +
            4ULL * d.mtp_io.words + 4ULL * d.dflash_io.words + kGateStatsBytes * lanes +
-           (o.ngram_table && o.ngram_table->fp8_scale ? sizeof(std::uint16_t) : 0) + constraint_bytes(lanes, W) +
-           grammar_mask_bytes(d.token_domain, lanes, W) + d.score_residuals + d.score_logits + d.score_io;
+           (o.ngram_table && o.ngram_table->fp8_scale ? sizeof(std::uint16_t) : 0) +
+           common::constraint_packed_bytes(lanes, W) +
+           common::grammar_mask_bytes(d.token_domain, lanes, W) + d.score_residuals + d.score_logits + d.score_io;
     b.residency            = offload::ExpertResidency::table_bytes(bank_geometry(c), d.columns);
     b.expert_record_stride = d.record_stride;
     b.expert_frame_bytes   = d.frame_bytes;
@@ -450,9 +451,9 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
         allocate(ngram_scale_, sizeof(*scale), allocated);
         ngram_scale_.copy_from_host(&*scale, sizeof(*scale), 0);
     }
-    allocate(constraint_, constraint_bytes(lanes, max_width_), allocated);
-    allocate(grammar_masks_, grammar_mask_bytes(token_domain_, lanes, max_width_), allocated);
-    grammar_host_ = PinnedHostBuffer(grammar_mask_bytes(token_domain_, lanes, max_width_));
+    allocate(constraint_, common::constraint_packed_bytes(lanes, max_width_), allocated);
+    allocate(grammar_masks_, common::grammar_mask_bytes(token_domain_, lanes, max_width_), allocated);
+    grammar_host_ = PinnedHostBuffer(common::grammar_mask_bytes(token_domain_, lanes, max_width_));
     if (options_.causal_scoring) {
         allocate(score_residuals_, plan_.score_residuals, allocated);
         allocate(score_logits_, plan_.score_logits, allocated);
@@ -460,7 +461,8 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
         allocate(score_io_, plan_.score_io, allocated);
         score_host_ = PinnedHostBuffer(plan_.score_io);
     }
-    constraint_host_.assign(static_cast<std::size_t>(lanes * max_width_), -1);
+    constraint_table_.reset(static_cast<std::size_t>(lanes),
+                            static_cast<std::size_t>(lanes * max_width_));
     publish_pinned_word(gate_ready(), 0); // pinned memory starts undefined; 0 is never a round's word
 
     execution::ForwardState state;
@@ -571,7 +573,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
             placement.stream_bounce_per_part = std::clamp<std::uint32_t>(
                 (static_cast<std::uint32_t>(std::ceil(share * store->experts())) + 15U) / 16U * 16U,
                 kStreamBounceMin, kStreamBounceMax);
-            placement.stream_bounce_parts = execution::ExpertStream::kBounceParts;
+            placement.stream_bounce_parts = offload::ExpertStream::kBounceParts;
         }
     }
     offload::ExpertPlacementRuntime::Hooks placement_hooks;
@@ -659,10 +661,9 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
     // banks keep their own (smaller) strides.
     if (options_.prefill_stream && options_.expert_cache) {
         StreamBindings bindings = stream_bindings();
-        expert_stream_ = std::make_unique<execution::ExpertStream>(c_.num_hidden_layers, c_.moe.experts, record_stride,
-                                                                   std::move(bindings.record_of), bindings.one_allocation,
-                                                                   std::move(bindings.hold), host_strides_,
-                                                                   std::move(bindings.ssd));
+        expert_stream_          = std::make_unique<offload::ExpertStream>(
+            c_.num_hidden_layers, c_.moe.experts, host_strides_, std::move(bindings.record_of),
+            bindings.one_allocation, std::move(bindings.hold), std::move(bindings.ssd));
         expert_stream_->set_staging(std::move(bindings.staging));
         experts.stream = expert_stream_.get();
     }

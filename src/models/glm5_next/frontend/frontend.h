@@ -1,7 +1,7 @@
 #pragma once
 
 #include "infernix/types.h"
-#include "models/glm5_next/frontend/output_session.h"
+#include "models/common/frontend/output_session.h"
 #include "runtime/contract/request.h"
 
 #include <array>
@@ -14,6 +14,9 @@
 #include <vector>
 
 namespace infernix::models::glm5_next {
+
+using common::frontend::OutputSession;
+using common::frontend::PublishedOutput;
 
 struct FrontendOptions {
     std::filesystem::path chat_template_path;

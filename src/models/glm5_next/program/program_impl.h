@@ -23,7 +23,8 @@
 #include "models/glm5_next/execution/dflash2.h"
 #include "models/glm5_next/execution/forward.h"
 #include "models/glm5_next/execution/parameters.h"
-#include "models/glm5_next/program/draft_length.h"
+#include "models/common/constraint_table.h"
+#include "models/common/draft_length.h"
 #include "runtime/prefix_cache/call_plan.h"
 #include "models/glm5_next/program/prefix/prefix_cache.h"
 #include "models/offload/expert_residency.h"
@@ -48,6 +49,16 @@
 
 namespace infernix::models::glm5_next::detail {
 
+using common::calibrated_draft_length;
+using common::ConstraintPlan;
+using common::RoundCostModel;
+using common::SelectorCalibration;
+
+// Warm-up prior for one-row round times in plain rounds, proposal included (calibrated from the
+// 2026-11-24 BF16-dense vram=42%,ram=58% essay sweep: 28 ms plain, 42..75 ms at K = 1..5).
+inline constexpr std::array<double, RoundCostModel::kPriorSize> kRoundCost = {
+    1.07, 1.50, 1.79, 1.96, 2.29, 2.68, 3.07, 3.46};
+
 using Clock = std::chrono::steady_clock;
 
 [[nodiscard]] inline std::uint64_t elapsed_ns(Clock::time_point start) {
@@ -55,17 +66,6 @@ using Clock = std::chrono::steady_clock;
 }
 [[nodiscard]] inline std::int32_t dim(std::uint64_t v) { return static_cast<std::int32_t>(v); }
 [[nodiscard]] inline std::size_t align(std::size_t v) { return (v + 255) / 256 * 256; }
-
-// A TokenConstraint compiled for ops::constrain_logits: its distinct multi-token sets (written into
-// the lane's set columns when it is first constrained), each output step's descriptor relative to
-// the lane (a set index, or the forced-token encoding -2 - token), and each step's observed tokens
-// (empty when the request observes nothing).
-struct ConstraintPlan {
-    std::vector<std::vector<TokenId>> sets;
-    std::vector<std::int32_t> steps;
-    std::vector<std::vector<TokenId>> observe;
-    std::uint64_t serial = 0; // unique per planned request: a lane's uploaded sets name their plan
-};
 
 struct BasePlanImpl {
     runtime::RequestPlanSummary summary;
@@ -550,15 +550,9 @@ private:
     void take_constraint_draws(Lane& lane, std::size_t column, TokenId token);
     void commit_constraint_draws(Lane& lane);
     [[nodiscard]] PromptReadout read_prompt_frontier(const Lane& lane);
-    [[nodiscard]] static std::size_t constraint_bytes(std::int32_t lanes) noexcept;
-    // Grammar masks of `lanes` rows of `width` positions each.
-    [[nodiscard]] static std::size_t
-    grammar_mask_bytes(std::int32_t token_domain, std::int32_t lanes, std::int32_t width) noexcept;
-    [[nodiscard]] std::size_t observe_offset() const noexcept;
     // Row `row`'s masks for its position and each draft's after it.
     [[nodiscard]] ops::SamplingMask grammar_mask(std::size_t row,
                                                  std::span<const TokenId> drafts = {});
-    void reasoning_ban(std::size_t row, ops::SamplingConfig& config) const noexcept;
     // `counts` (empty: one each) are the rows' licensed tokens, the positions a dead end fails at.
     void mark_row_failures(PendingBatch& pending,
                            std::span<const std::int32_t> counts = {}) noexcept;
@@ -701,10 +695,10 @@ private:
     // the tier object, so a tier rebuild (the placement runtime's) retargets the stream with a
     // fresh set.
     struct StreamBindings {
-        execution::ExpertStream::RecordOf record_of;
-        execution::ExpertStream::Hold hold;
-        execution::ExpertStream::SsdReads ssd;
-        execution::ExpertStream::Staging staging;
+        offload::ExpertStream::RecordOf record_of;
+        offload::ExpertStream::Hold hold;
+        offload::ExpertStream::SsdReads ssd;
+        offload::ExpertStream::Staging staging;
         bool one_allocation = true;
     };
 
@@ -778,7 +772,7 @@ private:
     std::array<std::array<TokenId, 16>, kMaximumConcurrency> drafts_{};
     // Each draft's selector probability (temperature 1), read back with the drafts.
     std::array<std::array<float, 16>, kMaximumConcurrency> confidence_{};
-    RoundCostModel round_cost_{};
+    RoundCostModel round_cost_{kRoundCost};
     std::uint64_t round_cost_logs_ = 0;
     static constexpr std::uint64_t kProbeInterval = 8;
     static constexpr double kCalibrationWeight    = 0.1;
@@ -806,10 +800,8 @@ private:
     // Constraints and grammar masks.
     runtime::TokenMaskProvider* grammar_ = nullptr;
     std::array<std::uint64_t, kMaximumConcurrency> grammar_dead_{};
-    std::vector<std::int32_t> constraint_host_;
-    std::array<std::uint64_t, kMaximumConcurrency> constraint_serials_{};
+    common::ConstraintTable constraint_table_;
     std::uint64_t next_constraint_serial_ = 1;
-    std::int32_t constraint_columns_      = 0;
 
     // The routed experts: the shared placement runtime owns the residency, the RAM tier and its
     // fetch channel (the pointers below are its); the budget source outlives it.
@@ -830,11 +822,11 @@ private:
     // The prefill stream's bounce per part: a chunk streams about a layer's unpinned share of its
     // experts.
     static constexpr std::uint32_t kStreamBounceMin = 64, kStreamBounceMax = 256;
-    std::unique_ptr<execution::ExpertStream> expert_stream_;
+    std::unique_ptr<offload::ExpertStream> expert_stream_;
     // The stream's lease: the ring, a run of one pool's frames.
     offload::ExpertResidency::FrameLease stream_lease_;
     std::size_t stream_ring_bytes_ = 0;
-    execution::ExpertStream::Stats stream_at_lease_;
+    offload::ExpertStream::Stats stream_at_lease_;
     LayerWalk walk_;
     offload::ExpertResidency::FrameLease walk_lease_; // the active span's area
     PinnedHostBuffer walk_host_{1};                   // the span's ids, positions and chunk words

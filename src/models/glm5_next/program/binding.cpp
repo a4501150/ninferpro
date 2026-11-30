@@ -4,7 +4,7 @@
 
 #include "models/glm5_next/program/program_impl.h"
 
-#include "models/glm5_next/program/prefix/block_keys.h"
+#include "models/common/prefix/block_keys.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -180,10 +180,7 @@ runtime::ResourceReservation ProgramImpl::start_binding(const RequestBasePlan& b
         lane.prefix.reuse          = b.summary.publish_continuation;
         lane.prefix.hashes         = data.block_hashes;
         // The key every block after the prompt carries: the prompt's every media item.
-        lane.prefix.trailing_extra = 0;
-        for (const VisionTokenRange& range : vision_ranges(data)) {
-            lane.prefix.trailing_extra = accumulate_vision(lane.prefix.trailing_extra, range.key);
-        }
+        lane.prefix.trailing_extra = common::prefix::all_vision_key(data.vision_items);
         lane.prefix.hints          = data.tap_hints.hints;
         // Make room from cached blocks before reserving; drain pending Host writes before failing.
         pc_make_room(selection->need);
@@ -339,10 +336,7 @@ runtime::ResourceReservation ProgramImpl::bind_replay(const BasePlanImpl& b, std
         // or decode tokens back into the prefix cache.
         lane.prefix.reuse          = false;
         lane.prefix.hashes         = ledger.block_hashes;
-        lane.prefix.trailing_extra = 0;
-        for (const VisionTokenRange& range : vision_ranges(prompt)) {
-            lane.prefix.trailing_extra = accumulate_vision(lane.prefix.trailing_extra, range.key);
-        }
+        lane.prefix.trailing_extra = common::prefix::all_vision_key(prompt.vision_items);
         lane.prefix.hints.clear();
         pc_make_room(selection->need);
         if (pool_->available_pages() < selection->need && prefix_->transfers_pending()) {

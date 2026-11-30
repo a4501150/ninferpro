@@ -3,7 +3,7 @@
 // and endpoints, and release. The binding (prefix_cache.h) moves the bytes.
 
 #include "models/qwen4_exp/program/program_impl.h"
-#include "models/qwen_common/program/prefix/block_keys.h"
+#include "models/common/prefix/block_keys.h"
 #include "runtime/prefix_cache/block_hash.h"
 
 #include <algorithm>
@@ -499,7 +499,8 @@ bool ProgramImpl::prefix_await_sibling(const qwen_common::PreparedPromptData& pr
                 .first -
             prompt.token_ids.begin());
         // A sibling encoding the same image saves this request the encode as well as the prefill.
-        const std::uint32_t shared = qwen_common::detail::media_agreed_prefix(prompt, sibling, equal);
+        const std::uint32_t shared =
+            common::prefix::media_agreed_prefix(prompt.vision_items, sibling.vision_items, equal);
         if (shared <= reuse) { continue; }
         // A capture of the lane's inside the shared prefix that has not landed publishes within a
         // copy time.
@@ -853,7 +854,7 @@ HybridPrefixCacheStats ProgramImpl::prefix_stats() const noexcept {
 std::vector<pc::TapExclusion> ProgramImpl::prefix_exclusions(const qwen_common::PreparedPromptData& prompt) {
     std::vector<pc::TapExclusion> out;
     if (prompt.vision_items.empty()) { return out; }
-    for (const auto& range : qwen_common::detail::vision_ranges(prompt)) {
+    for (const auto& range : common::prefix::vision_ranges(prompt.vision_items)) {
         out.push_back(pc::media_exclusion(range.begin, range.end));
     }
     return out;
@@ -884,7 +885,7 @@ qwen_common::PreparedPromptData ProgramImpl::ledger_prompt(const qwen_common::Pr
             out.positions[axis * n + token] = static_cast<std::int32_t>(static_cast<std::int64_t>(token) + prompt.rope_delta);
         }
     }
-    const std::uint64_t trailing = prefix_trailing_extra(prompt);
+    const std::uint64_t trailing = common::prefix::all_vision_key(prompt.vision_items);
     const bool extras            = !prompt.block_extras.empty();
     for (std::size_t b = out.block_hashes.size(); b < n / kBlock; ++b) {
         const std::uint64_t previous = b == 0 ? pc::kRootLookupHash : out.block_hashes[b - 1];
@@ -1159,14 +1160,6 @@ void ProgramImpl::prefix_finish(Lane& lane, std::uint32_t index) {
 
 // The endpoint this lane published at its last finish, while its slot still holds that image: only
 // a snapshot the capture created (a duplicate's image came from another lineage).
-std::uint64_t ProgramImpl::prefix_trailing_extra(const qwen_common::PreparedPromptData& prompt) {
-    std::uint64_t cumulative = 0;
-    for (const auto& range : qwen_common::detail::vision_ranges(prompt)) {
-        cumulative = qwen_common::detail::accumulate_vision(cumulative, range.key);
-    }
-    return cumulative;
-}
-
 std::optional<pc::SnapshotRef> ProgramImpl::prefix_resident(const Lane& lane) const {
     if (lane.prefix.resident_capture == 0) { return std::nullopt; }
     const auto result = prefix_->capture_result(lane.prefix.resident_capture);

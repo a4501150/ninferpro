@@ -1,8 +1,8 @@
 #pragma once
 
 #include "infernix/types.h"
+#include "models/common/frontend/output_session.h"
 #include "models/qwen_common/ngram.h"
-#include "models/qwen_common/frontend/output_session.h"
 #include "runtime/contract/request.h"
 
 #include <array>
@@ -15,6 +15,9 @@
 #include <vector>
 
 namespace infernix::models::qwen_common {
+
+using common::frontend::OutputSession;
+using common::frontend::PublishedOutput;
 
 struct FrontendOptions {
     std::filesystem::path chat_template_path;

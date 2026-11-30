@@ -324,7 +324,7 @@ void ProgramImpl::sample(std::span<const std::uint32_t> lanes, std::span<const s
     for (std::int32_t b = 0; b < batch; ++b) {
         configs[b]      = lanes_[lanes[b]].sampling;
         configs[b].mask = grammar_mask(static_cast<std::size_t>(b));
-        reasoning_ban(static_cast<std::size_t>(b), configs[b]);
+        common::apply_reasoning_ban(grammar_, static_cast<std::size_t>(b), configs[b]);
         logical[b] = positions[b];
     }
     upload_pinned(configs_.p, configs, sizeof(ops::SamplingConfig) * batch, s);

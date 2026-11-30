@@ -4,6 +4,7 @@
 // resize to whole 28-pixel merge blocks, content resize and zero padding, CLIP normalization,
 // 14-pixel patches in merge-block order) and Glm5NextProcessor's placeholder expansion.
 
+#include "models/common/frontend/media_cache.h"
 #include "models/glm5_next/frontend/chat_template.h"
 #include "models/glm5_next/frontend/encoding.h"
 #include "models/glm5_next/frontend/prepared_prompt.h"
@@ -23,7 +24,7 @@
 
 namespace infernix::models::glm5_next::frontend {
 
-class MediaPreprocessCache;
+using common::frontend::MediaPreprocessCache;
 
 enum class ProcessorErrorKind {
     BudgetExceeded,

@@ -121,10 +121,12 @@ live in `tools/convert/official_recipes.py` and `tools/convert/qwen4_exp_gguf.py
 
 ## 7. Ownership
 
-`src/models/qwen4_exp/` owns config, loader, `Forward`, `Program`, prefix index/cache, vision
-window, and linear shape tables. Shared offload runtime lives in `src/models/offload/`; shared Qwen
-frontend/vision tower in `src/models/qwen_common/`; shared vision weight stream in
-`src/models/common/vision/`.
+`src/models/qwen4_exp/` owns config, loader, `Forward`, `Program`, physical prefix storage, vision
+window, and linear shape tables. Shared offload runtime (including `ExpertStream`) lives in
+`src/models/offload/`; shared model-independent pieces (BPE tokenizer, chat template driver, media
+cache, output session, tool grammar/decoder, prefix block keys, constrained-generation table,
+draft-length policy, and vision weight stream) live in `src/models/common/`; shared Qwen frontend
+dialects, n-gram archive, and vision tower live in `src/models/qwen_common/`.
 
 ## 8. Decode pipeline
 

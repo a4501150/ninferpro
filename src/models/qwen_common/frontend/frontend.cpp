@@ -4,7 +4,7 @@
 #include "models/qwen_common/frontend/prepared_prompt.h"
 
 #include "models/qwen_common/frontend/chat_template.h"
-#include "models/qwen_common/frontend/media_cache.h"
+#include "models/common/frontend/media_cache.h"
 #include "models/qwen_common/frontend/processor.h"
 #include "models/qwen_common/frontend/test_access.h"
 #include "models/qwen_common/frontend/tokenizer.h"
@@ -12,7 +12,7 @@
 #include "models/qwen_common/frontend/tool_call_parser.h"
 #include "models/common/frontend/tool_contract.h"
 #include "models/qwen_common/frontend/tool_grammar.h"
-#include "models/qwen_common/program/prefix/block_keys.h"
+#include "models/common/prefix/block_keys.h"
 #include "text/unicode.h"
 #include "text/grammar.h"
 #include <mutex>
@@ -352,23 +352,6 @@ void assign_text_positions(PreparedPromptData& prompt) {
     prompt.rope_delta = 0;
 }
 
-VisionItem convert_vision_item(fi::VisionItem item) {
-    VisionItem result;
-    result.modality =
-        item.modality == fi::Modality::Image ? PromptModality::Image : PromptModality::Video;
-    result.grid = VisionGrid{.temporal = item.grid.t, .height = item.grid.h, .width = item.grid.w};
-    result.source         = MediaGeometry{.width = item.source.width, .height = item.source.height};
-    result.patch_begin    = item.patch_begin;
-    result.patch_count    = item.patch_count;
-    result.content_digest = item.content_digest;
-    result.timestamps     = std::move(item.timestamps);
-    result.token_spans.reserve(item.token_spans.size());
-    for (const fi::TokenSpan span : item.token_spans) {
-        result.token_spans.push_back(TokenSpan{.begin = span.begin, .count = span.count});
-    }
-    return result;
-}
-
 StopPolicy merge_stop_policy(const fi::Tokenizer& tokenizer, const StopPolicy& caller) {
     StopPolicy result;
     result.publish_stop_token = caller.publish_stop_token;
@@ -517,14 +500,14 @@ PreparedTapHints prepare_tap_hints(const ContextCacheHints& hints,
 // The reasoning-end exclusion's tokens (OutputSession::reasoning_ban): the close marker as one
 // token, and the model's default end-of-turn tokens (generation_config.json's first two), which
 // take no probability while a reply's thinking is open.
-fi::OutputMarkerTokens output_marker_tokens(const fi::Tokenizer& tokenizer,
-                                            const std::vector<TokenId>& default_stops) {
+common::frontend::OutputMarkerTokens output_marker_tokens(const fi::Tokenizer& tokenizer,
+                                                          const std::vector<TokenId>& default_stops) {
     const std::vector<int> close = tokenizer.encode(kThinkClose);
     if (close.size() != 1) {
         throw std::invalid_argument(
             "Qwen tokenizer must encode the reasoning close marker as one token");
     }
-    fi::OutputMarkerTokens markers;
+    common::frontend::OutputMarkerTokens markers;
     markers.reasoning_close = close.front();
     for (std::size_t index = 0; index < markers.turn_ends.size() && index < default_stops.size();
          ++index) {
@@ -635,7 +618,7 @@ public:
     fi::ProcessorOptions processor;
     std::shared_ptr<fi::MediaPreprocessCache> media_cache;
     StopPolicy defaults;
-    fi::OutputMarkerTokens markers; // the reasoning-end exclusion's tokens (reasoning_ban)
+    common::frontend::OutputMarkerTokens markers; // the reasoning-end exclusion's tokens (reasoning_ban)
     ModelSamplingDefaults sampling;
     std::shared_ptr<const std::vector<TokenId>> thinking_control_tokens;
     bool ngram_sources_enabled = false;
@@ -849,10 +832,7 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
         result.positions            = std::move(processed.positions);
         result.rope_delta           = processed.rope_delta;
         result.media_payloads       = std::move(processed.media_payloads);
-        result.vision_items.reserve(processed.vision_items.size());
-        for (fi::VisionItem& item : processed.vision_items) {
-            result.vision_items.push_back(convert_vision_item(std::move(item)));
-        }
+        result.vision_items         = std::move(processed.vision_items);
         result.prepare.media_items              = processed.stats.media_items;
         result.prepare.media_bytes              = processed.stats.media_bytes;
         result.prepare.raw_patches              = processed.stats.raw_patches;
@@ -956,7 +936,8 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
                                                  engine_tool_marker_index, leading_boundary,
                                                  result.identity.rewrite_checkpoint);
     validate_context_cache_hints(cache_hints, message_count, rendered_markers, cache_boundaries);
-    detail::prompt_block_keys(result, result.block_hashes, result.block_extras);
+    common::prefix::prompt_block_keys(result.token_ids, result.vision_items, result.block_hashes,
+                                      result.block_extras);
     if (impl_->ngram_sources_enabled) {
         fi::check_preparation_control(control, "ngram index");
         build_ngram_index(result);
@@ -994,7 +975,7 @@ std::uint32_t Frontend::count_tokens(PromptInput input, const PreparationControl
 
 MediaCacheSummary Frontend::media_cache_summary() const {
     if (impl_ == nullptr || !impl_->media_cache) { return {}; }
-    const fi::MediaCacheStats stats = impl_->media_cache->stats();
+    const common::frontend::MediaCacheStats stats = impl_->media_cache->stats();
     return MediaCacheSummary{
         .capacity_bytes      = stats.capacity_bytes,
         .live_capacity_bytes = stats.live_capacity_bytes,
@@ -1037,7 +1018,8 @@ PreparedPrompt Frontend::prepare_tokens(std::vector<TokenId> token_ids,
         result.ngram_archive_sources.push_back({result.token_ids, NgramSourceKind::Text});
     }
     assign_text_positions(result);
-    detail::prompt_block_keys(result, result.block_hashes, result.block_extras);
+    common::prefix::prompt_block_keys(result.token_ids, result.vision_items, result.block_hashes,
+                                      result.block_extras);
     result.identity.reusable = allow_prefix_identity;
     result.prepare.seconds = std::chrono::duration<double>(Clock::now() - start).count();
     return PreparedPrompt(std::move(prepared));
@@ -1090,11 +1072,8 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
                                    : std::string_view{};
             if (tool_constraint) {
                 for (const auto& tool : tool_contract->tools) {
-                    if (tool.name.size() > output.tool_name_max_length ||
-                        !std::all_of(tool.name.begin(), tool.name.end(), [](unsigned char c) {
-                            return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                                   (c >= '0' && c <= '9') || c == '_' || c == '-';
-                        }))
+                    if (!common::frontend::valid_function_name(tool.name,
+                                                               output.tool_name_max_length))
                         throw RequestError(RequestErrorKind::InvalidToolConstraint,
                                            "tool name is outside the output contract: " +
                                                tool.name);
@@ -1111,11 +1090,16 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
                                error.what());
         }
     }
-    return OutputSession(impl_->tokenizer, std::move(policy), output,
+    const common::frontend::OutputSessionDialect dialect{
+        .canonical_reasoning_close            = fi::kCanonicalReasoningCloseSerialization,
+        .tool_close                           = fi::kToolClose,
+        .line_break_delimited_reasoning_close = true,
+        .tool_call_syntax                     = &fi::tool_call_syntax(),
+    };
+    return OutputSession(dialect, impl_->tokenizer, std::move(policy), output,
                          prompt.data_->starts_in_reasoning, thinking,
-                         impl_->thinking_control_tokens, std::move(tool_contract),
-                         impl_->markers, std::move(matcher), prompt.data_->continuation_content,
-                         combined);
+                         impl_->thinking_control_tokens, std::move(tool_contract), impl_->markers,
+                         std::move(matcher), prompt.data_->continuation_content, combined);
 }
 
 const StopPolicy& Frontend::default_stop_policy() const noexcept { return impl_->defaults; }

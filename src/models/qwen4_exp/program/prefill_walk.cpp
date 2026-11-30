@@ -152,7 +152,7 @@ void ProgramImpl::walk_begin(Lane& lane, std::uint32_t index, std::size_t end) {
     if (cpu_service_) { cpu_service_->wake(); }
     settle_round(); // a deferred update precedes the next forward
     residency_->before_round(s, /*landing=*/false, /*walking=*/false, kStreamReadSlots);
-    expert_stream_->begin(ring_span(), residency_->host_table(), s, /*gated=*/false, /*ssd=*/true);
+    expert_stream_->begin(ring_span(), residency_->host_table(), s, {.gated = false, .ssd = true});
     for (std::size_t c = 0; c < n; ++c) {
         const std::int32_t b = walk_.begins[c], w = walk_.widths[c];
         // Rows the previous span prefetched already stand at this chunk's slot.

@@ -79,43 +79,9 @@ RequestBasePlan ProgramImpl::plan_request(qwen_common::PreparedPromptData&& prom
             throw std::invalid_argument("readout token is outside the public token domain");
         }
     }
-    RequestConstraintPlan constraint;
-    for (const std::vector<TokenId>& step : options.constraint.steps) {
-        if (step.empty() || step.size() > kMaximumConstraintChoices) {
-            throw std::invalid_argument("constraint step has an invalid token count");
-        }
-        for (const TokenId id : step) {
-            if (id < 0 ||
-                id >= execution::dimension(parameters.model.resources().public_token_count)) {
-                throw std::invalid_argument("constraint token is outside the public token domain");
-            }
-        }
-        if (step.size() == 1) {
-            constraint.step_descriptors.push_back(-2 - step.front());
-            continue;
-        }
-        auto set = std::find(constraint.sets.begin(), constraint.sets.end(), step);
-        if (set == constraint.sets.end()) {
-            if (constraint.sets.size() == kMaximumConstraintSets) {
-                throw std::invalid_argument("constraint uses too many distinct token sets");
-            }
-            set = constraint.sets.insert(constraint.sets.end(), step);
-        }
-        constraint.step_descriptors.push_back(
-            static_cast<std::int32_t>(set - constraint.sets.begin()));
-    }
-    for (const std::vector<TokenId>& observed : options.constraint.observe) {
-        if (observed.size() > ops::kTokenObserveTokens) {
-            throw std::invalid_argument("constraint step observes too many tokens");
-        }
-        for (const TokenId id : observed) {
-            if (id < 0 ||
-                id >= execution::dimension(parameters.model.resources().public_token_count)) {
-                throw std::invalid_argument("observed token is outside the public token domain");
-            }
-        }
-    }
-    constraint.observe = options.constraint.observe;
+    RequestConstraintPlan constraint = common::compile_constraint_plan(
+        options.constraint, execution::dimension(parameters.model.resources().public_token_count),
+        0U);
     if (const auto& rewrite = prompt.identity.rewrite_checkpoint;
         rewrite &&
         (rewrite->recovery_frontier == 0 || rewrite->recovery_frontier > rewrite->frontier ||

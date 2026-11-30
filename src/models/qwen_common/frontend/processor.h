@@ -1,5 +1,6 @@
 #pragma once
 
+#include "models/common/frontend/media_cache.h"
 #include "models/qwen_common/frontend/chat_template.h"
 #include "models/qwen_common/frontend/tokenizer.h"
 
@@ -21,7 +22,7 @@
 
 namespace infernix::models::qwen_common::frontend {
 
-class MediaPreprocessCache;
+using common::frontend::MediaPreprocessCache;
 
 enum class ProcessorErrorKind {
     BudgetExceeded,
@@ -67,33 +68,10 @@ private:
             .exact         = counted < limit};
 }
 
-struct VisionGrid {
-    int t = 0;
-    int h = 0;
-    int w = 0;
-};
-
-struct TokenSpan {
-    std::size_t begin = 0;
-    std::size_t count = 0;
-};
-
-// The submitted media's display size, before Vision resizing.
-struct VisionSource {
-    int width  = 0;
-    int height = 0;
-};
-
-struct VisionItem {
-    Modality modality = Modality::Image;
-    VisionGrid grid;
-    VisionSource source;
-    std::size_t patch_begin = 0;
-    std::size_t patch_count = 0;
-    std::array<std::uint8_t, 32> content_digest{};
-    std::vector<double> timestamps;
-    std::vector<TokenSpan> token_spans;
-};
+using common::frontend::TokenSpan;
+using common::frontend::VisionGrid;
+using common::frontend::VisionItem;
+using VisionSource = MediaGeometry;
 
 struct PreprocessStats {
     std::size_t media_items              = 0;

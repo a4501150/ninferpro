@@ -285,7 +285,7 @@ void ProgramImpl::run(std::int32_t batch, std::int32_t width, std::int32_t logit
     // The ring's copies queue on the copy engine behind the io upload above. A call the CPU can
     // share (design §10.6) gates the stream on each layer's routing.
     split_call_ = streamed && split_policy_ && batch * width <= split_columns();
-    if (streamed) { expert_stream_->begin(ring_span(), residency_->host_table(), s, split_call_); }
+    if (streamed) { expert_stream_->begin(ring_span(), residency_->host_table(), s, {.gated = split_call_}); }
     const WideWork wide(*this, batch * width);
     try {
         forward_call(batch, width, logit_columns, nullptr, chunk, vision, gate, streamed);

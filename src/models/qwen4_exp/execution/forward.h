@@ -10,7 +10,7 @@
 #include "infernix/ops/gdn_replay_records.h"
 #include "core/linear_attention_state.h"
 #include "core/tensor.h"
-#include "models/qwen4_exp/execution/expert_stream.h"
+#include "models/offload/expert_stream.h"
 #include "models/qwen4_exp/execution/parameters.h"
 #include "models/qwen4_exp/execution/fast_path_flags.h"
 #include "infernix/ops/offloaded_sparse_moe.h"
@@ -106,7 +106,7 @@ struct ForwardExperts {
     std::int32_t landing_slots  = 0;
     // Prefill chunks read the experts this stream copied ahead while it is active (design §13.3;
     // owned by the Program, which starts it per chunk).
-    ExpertStream* stream = nullptr;
+    offload::ExpertStream* stream = nullptr;
     // A gated stream's split of each layer's experts between the link and the CPU (§10.6).
     const CpuSplitPolicy* split = nullptr;
     // --expert-tail-skip (approximate, 0: off): the generation rounds' ops::MoeExpertSource::

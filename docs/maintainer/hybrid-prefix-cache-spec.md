@@ -1259,8 +1259,9 @@ nonzero value is rejected.
 ## 17. Multi-tier residency and zero-token resume
 
 Every model family composes the single shared `runtime::prefix_cache::PrefixCacheIndex`
-(`src/runtime/prefix_cache/prefix_index.{h,cpp}`) and `call_plan`
-(`src/runtime/prefix_cache/call_plan.{h,cpp}`), keeping physical storage (`state_image`,
+(`src/runtime/prefix_cache/prefix_index.{h,cpp}`), `call_plan`
+(`src/runtime/prefix_cache/call_plan.{h,cpp}`), and prompt block-key / media-prefix helpers
+(`src/models/common/prefix/block_keys.{h,cpp}`), keeping physical storage (`state_image`,
 `prefix_cache` / `hybrid_cache`, optional Disk tier or file save) and model-specific admission
 rules per family. Offloaded MoE families (`qwen4_exp`, `glm5_next`) enable Host-born snapshots,
 value-gated prompt-end zero-token resume, and (on Linux `qwen4_exp`) a persistent Disk tier on top

@@ -33,7 +33,8 @@
 #include "models/qwen_common/program/ngram_proposer.h"
 #include "models/qwen4_exp/execution/dflash2.h"
 #include "models/qwen4_exp/execution/forward.h"
-#include "models/qwen4_exp/program/draft_length.h"
+#include "models/common/constraint_table.h"
+#include "models/common/draft_length.h"
 #include "models/qwen4_exp/execution/parameters.h"
 #include "models/qwen4_exp/frontend/ngram_hash.h"
 #include "models/qwen4_exp/memory_plan.h"
@@ -89,21 +90,15 @@
 namespace infernix::models::qwen4_exp {
 namespace detail {
 
+using common::calibrated_draft_length;
+using common::ConstraintPlan;
+using common::SelectorCalibration;
+using common::shared_draft_length;
+
 // A prompt with media: its items' control plan and the encode window it needs (design §16.4).
 struct VisionAdmission {
     qwen_common::VisionControlPlan control;
     VisionWindowPlan window;
-};
-
-// A TokenConstraint compiled for ops::constrain_logits: its distinct multi-token sets (written into
-// the lane's set columns when it is first constrained) and each output step's descriptor relative to
-// the lane (a set index, or the forced-token encoding -2 - token), and each step's observed tokens
-// (empty when the request observes nothing).
-struct ConstraintPlan {
-    std::vector<std::vector<TokenId>> sets;
-    std::vector<std::int32_t> steps;
-    std::vector<std::vector<TokenId>> observe;
-    std::uint64_t serial = 0; // unique per planned request: a lane's uploaded sets name their plan
 };
 
 struct BasePlanImpl {

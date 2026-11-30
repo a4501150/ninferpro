@@ -234,7 +234,7 @@ PendingBatch ProgramImpl::speculate(std::span<const SequenceHandle> sequences,
         configs[b].mask =
             grammar_mask(static_cast<std::size_t>(b),
                          std::span<const TokenId>(drafts_[b].data(), static_cast<std::size_t>(K)));
-        reasoning_ban(static_cast<std::size_t>(b), configs[b]);
+        common::apply_reasoning_ban(grammar_, static_cast<std::size_t>(b), configs[b]);
         sampled = sampled || configs[b].temperature > 0.0F;
     }
     upload_pinned(configs_.p, configs, sizeof(ops::SamplingConfig) * batch, s);

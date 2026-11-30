@@ -1,4 +1,4 @@
-#include "models/qwen_common/frontend/media_cache.h"
+#include "models/common/frontend/media_cache.h"
 
 #include "core/host_worker_pool.h"
 
@@ -15,7 +15,7 @@
 #include <unordered_map>
 #include <utility>
 
-namespace infernix::models::qwen_common::frontend {
+namespace infernix::models::common::frontend {
 namespace {
 
 using Clock = std::chrono::steady_clock;
@@ -122,17 +122,6 @@ MediaPreparationPermit& MediaPreparationPermit::operator=(MediaPreparationPermit
     return *this;
 }
 
-void check_preparation_control(const PreparationControl& control, std::string_view stage) {
-    if (control.cancellation.requested()) {
-        throw RequestError(RequestErrorKind::Cancelled,
-                           "inference request was cancelled during " + std::string(stage));
-    }
-    if (control.deadline != Clock::time_point{} && Clock::now() >= control.deadline) {
-        throw RequestError(RequestErrorKind::QueueTimeout,
-                           "inference request expired during " + std::string(stage));
-    }
-}
-
 struct MediaPreprocessCache::Impl {
     struct Ready {
         PreparedMedia media;
@@ -193,7 +182,7 @@ struct MediaPreprocessCache::Impl {
         }
     }
 
-    [[nodiscard]] std::shared_ptr<qwen_common::PreparedMediaPayload>
+    [[nodiscard]] std::shared_ptr<PreparedMediaPayload>
     allocate_payload(std::size_t elements, const PreparationControl& control) {
         if (elements == 0) {
             throw std::invalid_argument("prepared media patch allocation must be nonzero");
@@ -220,9 +209,9 @@ struct MediaPreprocessCache::Impl {
             state->account->changed.wait_for(lock, std::chrono::milliseconds(10));
         }
 
-        qwen_common::PreparedMediaPayload* payload = nullptr;
+        PreparedMediaPayload* payload = nullptr;
         try {
-            payload                 = new qwen_common::PreparedMediaPayload();
+            payload                 = new PreparedMediaPayload();
             payload->patches        = std::make_unique<std::uint16_t[]>(elements);
             payload->patch_elements = elements;
         } catch (...) {
@@ -231,8 +220,8 @@ struct MediaPreprocessCache::Impl {
             throw;
         }
         auto account = state->account;
-        return std::shared_ptr<qwen_common::PreparedMediaPayload>(
-            payload, [account = std::move(account), bytes](qwen_common::PreparedMediaPayload* value) {
+        return std::shared_ptr<PreparedMediaPayload>(
+            payload, [account = std::move(account), bytes](PreparedMediaPayload* value) {
                 delete value;
                 account->release(bytes);
             });
@@ -253,7 +242,7 @@ MediaPreprocessCache::MediaPreprocessCache(std::size_t capacity_bytes,
 
 MediaPreprocessCache::~MediaPreprocessCache() = default;
 
-std::shared_ptr<qwen_common::PreparedMediaPayload>
+std::shared_ptr<PreparedMediaPayload>
 MediaPreprocessCache::allocate_payload(std::size_t elements, const PreparationControl& control) {
     return impl_->allocate_payload(elements, control);
 }
@@ -425,4 +414,4 @@ MediaCacheStats MediaPreprocessCache::stats() const {
     return out;
 }
 
-} // namespace infernix::models::qwen_common::frontend
+} // namespace infernix::models::common::frontend

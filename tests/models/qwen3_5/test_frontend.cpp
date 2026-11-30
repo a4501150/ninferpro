@@ -3,12 +3,12 @@
 
 #include "models/qwen_common/frontend/chat_template.h"
 #include "models/common/frontend/digest.h"
-#include "models/qwen_common/frontend/media_cache.h"
+#include "models/common/frontend/media_cache.h"
 #include "models/qwen_common/frontend/processor.h"
 #include "models/qwen_common/frontend/test_access.h"
 #include "models/qwen_common/frontend/tokenizer.h"
 #include "models/qwen_common/frontend/tool_call_parser.h"
-#include "models/qwen_common/program/prefix/block_keys.h"
+#include "models/common/prefix/block_keys.h"
 #include "runtime/contract/execution.h"
 #include "runtime/prefix_cache/block_hash.h"
 #include "text/json_input.h"
@@ -2009,16 +2009,18 @@ int test_prefix_block_keys(const Frontend& frontend) {
     }
     const auto full_len = static_cast<std::uint32_t>(first.token_ids.size());
     failures += check(
-        infernix::models::qwen_common::detail::media_agreed_prefix(first, second, full_len) ==
+        infernix::models::common::prefix::media_agreed_prefix(first.vision_items,
+                                                              second.vision_items, full_len) ==
             image_begin,
         "media_agreed_prefix must stop at differing vision items");
     auto no_vision = first;
     no_vision.vision_items.clear();
     failures += check(
-        infernix::models::qwen_common::detail::media_agreed_prefix(first, no_vision, full_len) ==
+        infernix::models::common::prefix::media_agreed_prefix(first.vision_items,
+                                                              no_vision.vision_items, full_len) ==
                 image_begin &&
-            infernix::models::qwen_common::detail::media_agreed_prefix(no_vision, first,
-                                                                       full_len) == image_begin,
+            infernix::models::common::prefix::media_agreed_prefix(
+                no_vision.vision_items, first.vision_items, full_len) == image_begin,
         "media_agreed_prefix must be symmetric when only one prompt carries a vision item");
     return failures;
 }
@@ -3305,7 +3307,8 @@ int test_media_payload_outlives_frontend_cache() {
 }
 
 int test_media_live_bytes_follow_last_payload_reference() {
-    fi::MediaPreprocessCache cache(0, 1ULL << 20, 1);
+    namespace cf = infernix::models::common::frontend;
+    cf::MediaPreprocessCache cache(0, 1ULL << 20, 1);
     auto payload = cache.allocate_payload(1536, {});
     int failures = check(cache.stats().live_bytes == 1536 * sizeof(std::uint16_t),
                          "media live-byte account did not charge the allocated payload");
@@ -3316,8 +3319,9 @@ int test_media_live_bytes_follow_last_payload_reference() {
 }
 
 int test_media_cache_singleflight() {
-    auto cache = std::make_shared<fi::MediaPreprocessCache>(1ULL << 20, 2ULL << 20);
-    fi::MediaCacheKey key;
+    namespace cf = infernix::models::common::frontend;
+    auto cache = std::make_shared<cf::MediaPreprocessCache>(1ULL << 20, 2ULL << 20);
+    cf::MediaCacheKey key;
     key.digest.front() = 0x5a;
 
     std::promise<void> producer_started;
@@ -3325,9 +3329,9 @@ int test_media_cache_singleflight() {
     std::promise<void> release_producer;
     std::shared_future<void> release_future = release_producer.get_future().share();
     std::atomic<int> builders{0};
-    std::array<fi::PreparedMedia, 2> results;
+    std::array<cf::PreparedMedia, 2> results;
     std::array<std::exception_ptr, 2> errors;
-    std::array<fi::MediaCacheRequestStats, 2> request_stats;
+    std::array<cf::MediaCacheRequestStats, 2> request_stats;
 
     const auto builder = [&]() {
         const int count = ++builders;
@@ -3335,9 +3339,9 @@ int test_media_cache_singleflight() {
         release_future.wait();
         auto payload                    = cache->allocate_payload(1536, {});
         payload->mutable_span().front() = 42;
-        fi::VisionItem item;
+        cf::VisionItem item;
         item.grid = {1, 1, 1};
-        return fi::PreparedMedia{std::move(item), std::move(payload)};
+        return cf::PreparedMedia{std::move(item), std::move(payload)};
     };
     const auto run = [&](std::size_t index) {
         try {
@@ -3364,14 +3368,15 @@ int test_media_cache_singleflight() {
 }
 
 int test_media_cache_runs_independent_misses_in_parallel() {
-    auto cache = std::make_shared<fi::MediaPreprocessCache>(1ULL << 20, 2ULL << 20, 4);
-    std::array<fi::PendingMedia, 4> pending;
+    namespace cf = infernix::models::common::frontend;
+    auto cache = std::make_shared<cf::MediaPreprocessCache>(1ULL << 20, 2ULL << 20, 4);
+    std::array<cf::PendingMedia, 4> pending;
     std::atomic<int> started{0};
     std::atomic<int> active{0};
     std::atomic<int> maximum_active{0};
 
     for (std::size_t index = 0; index < pending.size(); ++index) {
-        fi::MediaCacheKey key;
+        cf::MediaCacheKey key;
         key.digest.front() = static_cast<std::uint8_t>(index + 1);
         pending[index]     = cache->begin_prepare(key, {}, [&, index] {
             ++started;
@@ -3386,14 +3391,14 @@ int test_media_cache_runs_independent_misses_in_parallel() {
             auto payload                    = cache->allocate_payload(1536, {});
             payload->mutable_span().front() = static_cast<std::uint16_t>(index);
             --active;
-            fi::VisionItem item;
+            cf::VisionItem item;
             item.grid = {1, 1, 1};
-            return fi::PreparedMedia{std::move(item), std::move(payload)};
+            return cf::PreparedMedia{std::move(item), std::move(payload)};
         });
     }
 
-    fi::MediaCacheRequestStats request_stats;
-    std::array<fi::PreparedMedia, 4> results;
+    cf::MediaCacheRequestStats request_stats;
+    std::array<cf::PreparedMedia, 4> results;
     for (std::size_t index = 0; index < pending.size(); ++index) {
         results[index] = cache->await(pending[index], {}, request_stats);
     }

@@ -182,9 +182,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
                                    io.constraint->descriptors.bytes(), device.stream));
         CUDA_CHECK(cudaMemsetAsync(io.constraint->observe.data, 0xff,
                                    io.constraint->observe.bytes(), device.stream));
-        constraint_descriptors_host_.assign(kTokenConstraintColumns, -1);
-        constraint_observe_host_.assign(
-            static_cast<std::size_t>(ops::kTokenObserveTokens) * kTokenConstraintColumns, -1);
+        constraint_table_.reset(max_concurrency, kTokenConstraintColumns);
     }
     prefill_hidden = plan.persistent.prefill_hidden.bind(backing);
     if (plan.persistent.score_hidden) {

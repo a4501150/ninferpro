@@ -1,11 +1,12 @@
 #pragma once
 
-// Glm5Next's DFlash2 draft-length policy (--draft-tokens auto; glm5_3-flash-design.md §10.2). A
-// proposal drafts its whole block in one pass, so a round's choice is how many of its drafts to
-// verify, made after the proposal from each draft's selector probability (the candidate selector's
-// temperature-1 softmax at the drafted rank): the k that maximizes the expected tokens per round
-// time. A draft's acceptance given the earlier ones' is read from its probability's decile, learned
-// per request, since the selector's probability over its 16 candidates is not calibrated on its own.
+// Shared speculative draft-length policy (--draft-tokens auto; docs/maintainer/dflash.md).
+// A DFlash2 proposal drafts its whole block in one pass, so a round's choice is how many of its
+// drafts to verify, made after the proposal from each draft's selector probability (the candidate
+// selector's temperature-1 softmax at the drafted rank): the k that maximizes the expected tokens
+// per round time. A draft's acceptance given the earlier ones' is read from its probability's
+// decile, learned per request, since the selector's probability over its candidates is not
+// calibrated on its own.
 
 #include <algorithm>
 #include <array>
@@ -13,7 +14,7 @@
 #include <cstdint>
 #include <span>
 
-namespace infernix::models::glm5_next::detail {
+namespace infernix::models::common {
 
 struct SelectorCalibration {
     static constexpr std::size_t kBins = 10;
@@ -42,33 +43,38 @@ struct SelectorCalibration {
     }
 };
 
-// A one-row round's time by the drafts it verifies, in plain rounds, the proposal included
-// (calibrated from the 2026-11-24 BF16-dense vram=42%,ram=58% one-request essay sweep: 28 ms
-// plain, 42 / 50 / 55 / 64 / 75 ms at K = 1..5). Used as the warm-up prior before the online
-// RoundCostModel fit settles.
-inline constexpr std::array<double, 8> kRoundCost = {1.07, 1.50, 1.79, 1.96, 2.29, 2.68, 3.07, 3.46};
-
 // Online one-row round-time model: learns the proposal overhead, the plain-step time (k = 0), and
 // the verifying-step time t_verify(k) = a_v + b * k (k >= 1) by exponentially weighted least
 // squares. Keeping k = 0 separate from k >= 1 preserves the fixed verify/commit overhead (so k = 1
 // is not underpriced against k = 0 when b / a is low). Until enough spread verify rounds arrive
-// (or when the fit is non-positive), kRoundCost stands. Reset on expert placement switches.
+// (or when the fit is non-positive), the family's `prior` table stands. Reset on placement changes.
 struct RoundCostModel {
-    static constexpr double kDecay         = 0.97; // ~33-round window: smooths miss variance while shedding warmup
-    static constexpr double kMinRounds     = 14.0;
-    static constexpr double kMinPlain      = 4.0;
-    static constexpr double kMinSpread     = 0.25;
-    static constexpr double kGapRatio      = 3.0;
-    static constexpr double kMinSlope      = 0.05;
-    static constexpr double kMaxSlope      = 0.80;
-    static constexpr double kMaxProposal   = 0.50;
-    static constexpr double kPriorVerifyFx = 0.08; // verify/commit overhead over plain before k=0 settles
+    static constexpr std::size_t kPriorSize = 8;
+    static constexpr double kDecay          = 0.97; // ~33-round window: smooths miss variance while shedding warmup
+    static constexpr double kMinRounds      = 14.0;
+    static constexpr double kMinPlain       = 4.0;
+    static constexpr double kMinSpread      = 0.25;
+    static constexpr double kGapRatio       = 3.0;
+    static constexpr double kMinSlope       = 0.05;
+    static constexpr double kMaxSlope       = 0.80;
+    static constexpr double kMaxProposal    = 0.50;
+    static constexpr double kPriorVerifyFx  = 0.08; // verify/commit overhead over plain before k=0 settles
+
+    std::array<double, kPriorSize> prior = {1.05, 1.45, 1.75, 2.05, 2.35, 2.65, 2.95, 3.25};
 
     double n = 0.0, k = 0.0, kk = 0.0, t = 0.0, kt = 0.0; // k >= 1 verify steps
     double plain_n = 0.0, plain_t = 0.0;                  // k == 0 plain steps
     double prop_n = 0.0, prop_t = 0.0;                    // proposal + prior commit
 
-    void reset() noexcept { *this = {}; }
+    constexpr RoundCostModel() noexcept = default;
+    constexpr explicit RoundCostModel(std::array<double, kPriorSize> warmup_prior) noexcept
+        : prior(warmup_prior) {}
+
+    void reset() noexcept {
+        n = k = kk = t = kt = 0.0;
+        plain_n = plain_t = 0.0;
+        prop_n = prop_t = 0.0;
+    }
 
     void observe_proposal(double seconds) noexcept {
         if (!(seconds > 0.0)) { return; }
@@ -116,7 +122,7 @@ struct RoundCostModel {
         if (!(a_p > 0.0)) { return false; }
         fixed    = std::clamp((a_v - a_p) / a_p, kPriorVerifyFx, kMaxProposal);
         slope    = std::clamp(b / a_p, kMinSlope, kMaxSlope);
-        proposal = prop_n > 0.0 ? std::clamp((prop_t / prop_n) / a_p, 0.0, kMaxProposal) : (kRoundCost[0] - 1.0);
+        proposal = prop_n > 0.0 ? std::clamp((prop_t / prop_n) / a_p, 0.0, kMaxProposal) : (prior[0] - 1.0);
         return true;
     }
 
@@ -128,14 +134,36 @@ struct RoundCostModel {
             return (1.0 + proposal + fixed) + slope * static_cast<double>(drafts);
         }
         const auto u = static_cast<std::size_t>(std::max<std::int32_t>(0, drafts));
-        if (u < kRoundCost.size()) { return kRoundCost[u]; }
-        const double tail = kRoundCost.back() - kRoundCost[kRoundCost.size() - 2];
-        return kRoundCost.back() + tail * static_cast<double>(u + 1 - kRoundCost.size());
+        if (u < prior.size()) { return prior[u]; }
+        const double tail = prior.back() - prior[prior.size() - 2];
+        return prior.back() + tail * static_cast<double>(u + 1 - prior.size());
     }
 };
 
 // The number of drafts, in [0, most], a one-row round verifies: maximizing (1 + sum over j <= k of
-// the product of the first j drafts' calibrated acceptances) / round_cost.cost(k).
+// the product of the first j drafts' calibrated acceptances) / (1 + proposal + per_draft * k),
+// costs in plain one-row rounds. k = 0 verifies nothing: the proposal's cost is already spent, so a
+// draft is kept whenever it pays for its own verification column.
+[[nodiscard]] inline std::int32_t calibrated_draft_length(const SelectorCalibration& calibration,
+                                                          std::span<const float> probabilities,
+                                                          std::int32_t most, double per_draft,
+                                                          double proposal) noexcept {
+    std::int32_t best = 0;
+    double best_score = 1.0 / (1.0 + proposal), reach = 1.0, tokens = 1.0;
+    const auto limit = std::min<std::int32_t>(most, static_cast<std::int32_t>(probabilities.size()));
+    for (std::int32_t k = 1; k <= limit; ++k) {
+        reach *= calibration.accept[SelectorCalibration::bin(probabilities[static_cast<std::size_t>(k - 1)])];
+        tokens += reach;
+        const double score = tokens / (1.0 + proposal + per_draft * k);
+        if (score > best_score) {
+            best_score = score;
+            best       = k;
+        }
+    }
+    return best;
+}
+
+// One-row calibrated draft length scored against a RoundCostModel.
 [[nodiscard]] inline std::int32_t calibrated_draft_length(const SelectorCalibration& calibration,
                                                           const RoundCostModel& round_cost,
                                                           std::span<const float> probabilities,
@@ -143,7 +171,8 @@ struct RoundCostModel {
     std::int32_t best = 0;
     double best_score = 1.0 / round_cost.cost(0), reach = 1.0, tokens = 1.0;
     const auto limit  = std::min<std::int32_t>(
-        {most, static_cast<std::int32_t>(probabilities.size()), static_cast<std::int32_t>(kRoundCost.size()) - 1});
+        {most, static_cast<std::int32_t>(probabilities.size()),
+         static_cast<std::int32_t>(RoundCostModel::kPriorSize) - 1});
     for (std::int32_t k = 1; k <= limit; ++k) {
         reach *= calibration.accept[SelectorCalibration::bin(probabilities[static_cast<std::size_t>(k - 1)])];
         tokens += reach;
@@ -156,10 +185,31 @@ struct RoundCostModel {
     return best;
 }
 
-[[nodiscard]] inline std::int32_t calibrated_draft_length(const SelectorCalibration& calibration,
-                                                          std::span<const float> probabilities,
-                                                          std::int32_t most) noexcept {
-    return calibrated_draft_length(calibration, RoundCostModel{}, probabilities, most);
+// The shared number of drafts, in [0, most], a multi-row round verifies when every drafting row
+// takes the same length (a DFlash2 round of any size; a pair's rows share MTP's): maximizing
+// (every row's 1 token + sum over the drafting rows of sum over j <= k of the product of the row's
+// first j acceptances) / (1 + fixed + per_draft * k), the cost in plain rounds of the same size.
+[[nodiscard]] inline std::int32_t shared_draft_length(std::span<const std::span<const double>> rows,
+                                                      std::int32_t plain_rows, std::int32_t most,
+                                                      double per_draft, double fixed = 0.0,
+                                                      double margin = 0.0) noexcept {
+    std::int32_t best = 0;
+    const double base = static_cast<double>(plain_rows) + static_cast<double>(rows.size());
+    double best_score = base * (1.0 + margin), tokens = base;
+    const auto limit  = std::min<std::int32_t>(most, 8);
+    double reach[8]   = {1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0};
+    for (std::int32_t k = 1; k <= limit; ++k) {
+        for (std::size_t r = 0; r < rows.size(); ++r) {
+            reach[r] *= rows[r][static_cast<std::size_t>(k - 1)];
+            tokens += reach[r];
+        }
+        const double score = tokens / (1.0 + fixed + per_draft * static_cast<double>(k));
+        if (score > best_score) {
+            best_score = score;
+            best       = k;
+        }
+    }
+    return best;
 }
 
-} // namespace infernix::models::glm5_next::detail
+} // namespace infernix::models::common

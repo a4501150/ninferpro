@@ -474,10 +474,10 @@ public:
     // object, so a tier rebuild (the runtime's ensure_tier) retargets the stream with a fresh set;
     // the banks' record strides come from host_strides_.
     struct StreamBindings {
-        execution::ExpertStream::RecordOf record_of;
-        execution::ExpertStream::Hold hold;
-        execution::ExpertStream::SsdReads ssd;
-        execution::ExpertStream::Staging staging;
+        offload::ExpertStream::RecordOf record_of;
+        offload::ExpertStream::Hold hold;
+        offload::ExpertStream::SsdReads ssd;
+        offload::ExpertStream::Staging staging;
         bool one_allocation = true;
     };
     [[nodiscard]] StreamBindings stream_bindings() const;
@@ -1053,8 +1053,6 @@ private:
     void prefix_after_prefill_call(Lane& lane, std::uint32_t index, bool last);
     void prefix_finish(Lane& lane, std::uint32_t index);
     void prefix_release(Lane& lane) noexcept;
-    // The cumulative Vision key of every item of the prompt: the key of each block after it.
-    [[nodiscard]] static std::uint64_t prefix_trailing_extra(const qwen_common::PreparedPromptData& prompt);
     // Every Vision item's token span: no tap and no resume lies strictly inside one.
     [[nodiscard]] static std::vector<runtime::prefix_cache::TapExclusion>
     prefix_exclusions(const qwen_common::PreparedPromptData& prompt);
@@ -1245,17 +1243,11 @@ public:
     ScoreResult causal_score(PreparedPrompt&& prompt, std::uint32_t first_target, const ScoreOptions& options);
 
 private:
-    // ---- /v1/decide (constraint.cpp) ----
-    // The constraint controls: each lane's kMaximumConstraintSets sets of up to
-    // ops::kTokenConstraintChoices tokens and their counts, then one descriptor, one probability
-    // record, one observe list and one observation record per round column (lanes x max width).
-    static std::size_t constraint_bytes(std::int32_t lanes, std::int32_t width) noexcept;
+    // ---- /v1/decide & constrained decoding (constraint.cpp) ----
     [[nodiscard]] std::shared_ptr<const ConstraintPlan> compile_constraint(const TokenConstraint& constraint);
     // Writes the round's descriptors (`width` columns per row, rows in `lanes` order) and the
     // constrained lanes' sets; false (and nothing written) when no row is constrained.
     bool stage_constraints(std::span<const std::uint32_t> lanes, std::int32_t width);
-    // The word offset of the observe lists in constraint_ (the observation records follow them).
-    [[nodiscard]] std::size_t observe_offset() const noexcept;
     // Masks the staged round's columns of `logits` [vocab, columns] and rewrites `argmax` for them.
     void constrain(Tensor& logits, Tensor* argmax);
     // After the round synchronized: the draws of `tokens`, chosen by consecutive columns from
@@ -1265,19 +1257,9 @@ private:
     static void commit_constraint_draws(Lane& lane, std::size_t accepted);
     // The readout of the lane's prompt from its last prefill call's logits (column 0).
     [[nodiscard]] PromptReadout read_prompt_frontier(const Lane& lane);
-    // ---- Constrained decoding (GBNF, JSON, JSON Schema, choice, regex, tool calls; constraint.cpp) ----
-    // The Engine's grammar matchers fill packed vocabulary masks for a row's positions 0..drafts
-    // (TokenMaskProvider); the sampler and draft acceptance read them through the row's sampling
-    // config. Sampling and acceptance run on the host-launched path after each forward, where every
-    // row's drafts are known, so no graph split is needed.
-    static std::size_t grammar_mask_bytes(std::int32_t token_domain, std::int32_t lanes, std::int32_t width) noexcept;
     // Row `row`'s masks for positions 0..drafts.size(), uploaded; an empty mask when the row is
     // unconstrained. Records which positions are dead ends (no legal token).
     ops::SamplingMask grammar_mask(std::size_t row, std::span<const TokenId> drafts);
-    // Row `row`'s end-of-turn exclusion while its thinking is open (runtime::ReasoningBan; none
-    // without the round's provider), for its sampler and verification; the drafters propose
-    // without it, and a drafted end-of-turn is rejected.
-    void reasoning_ban(std::size_t row, ops::SamplingConfig& config) const noexcept;
     // After the round's synchronize. A row fails when its sampler found no finite logit (the lane's
     // flag, cleared here for its next round; its tokens are placeholders), or when the tokens it
     // emits reach a dead-end position (one mask position per token).
@@ -1300,9 +1282,7 @@ private:
     std::array<std::uint64_t, kMaximumConcurrency> grammar_dead_{};
 
     DeviceBuffer constraint_;
-    std::vector<std::int32_t> constraint_host_;
-    std::int32_t constraint_columns_ = 0; // the staged round's columns
-    std::array<std::uint64_t, kMaximumConcurrency> constraint_serials_{};
+    common::ConstraintTable constraint_table_;
     std::uint64_t next_constraint_serial_ = 1;
     PinnedHostBuffer io_host_{1}, host_sampled_{1}, host_configs_{1};
     IoLayout io_layout_;
@@ -1325,7 +1305,7 @@ private:
     // residency, the RAM tier and its fetch channel, the VRAM monitor, the warm start and the
     // saved state, the placement switches and their fills.
     std::unique_ptr<offload::ExpertPlacementRuntime> placement_runtime_;
-    std::unique_ptr<execution::ExpertStream> expert_stream_;
+    std::unique_ptr<offload::ExpertStream> expert_stream_;
     std::vector<std::uint64_t> host_strides_; // each bank's own record stride (a GGUF import's vary)
     // The stream's leases: the ring, the wide arena and a walk's area (each a run of one pool).
     offload::ExpertResidency::FrameLease stream_lease_, stream_wide_lease_, stream_walk_lease_;
@@ -1334,7 +1314,7 @@ private:
     offload::ExpertResidency::FrameLease work_lease_; // the wide arena lent alone (no stream lease)
     DeviceBuffer wide_fallback_;             // the wide arena when nothing could be lent
     std::unique_ptr<WorkspaceArena> wide_arena_; // the arena swapped with *work_ around a wide call
-    execution::ExpertStream::Stats stream_at_lease_;
+    offload::ExpertStream::Stats stream_at_lease_;
     execution::Forward::SplitStats split_at_lease_;
 
     // ---------------------------------------------------------------- layer walk (prefill_walk.cpp)

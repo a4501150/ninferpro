@@ -1,30 +1,18 @@
 #pragma once
 
-#include "models/glm5_next/frontend/chat_template.h"
+#include "models/common/frontend/chat_template.h"
 
 namespace infernix::models::glm5_next::frontend {
 
-struct MessageLayout {
-    ChatRole role             = ChatRole::User;
-    std::size_t begin         = 0;
-    std::size_t content_begin = 0;
-    std::size_t content_end   = 0;
-    std::size_t end           = 0;
-    bool closed               = false;
-};
+inline constexpr std::string_view kCanonicalReasoningCloseSerialization = "</think>";
 
-struct PromptLayout {
-    std::vector<MessageLayout> messages;
-    std::vector<MediaPlaceholderByteSpec> media_placeholders;
-    std::vector<std::size_t> execution_boundaries;
-    bool starts_in_reasoning = false;
-};
+using common::frontend::MessageLayout;
+using common::frontend::Modality;
+using common::frontend::PromptLayout;
+using common::frontend::source_boundary;
+using common::frontend::unique_output_region;
 
 [[nodiscard]] PromptLayout inspect_prompt_layout(const text::TemplateOutput& rendered,
                                                  std::span<const Modality> media);
-[[nodiscard]] std::optional<text::ByteSpan>
-unique_output_region(const text::TemplateOutput& rendered, std::uint32_t tag);
-[[nodiscard]] std::optional<std::size_t> source_boundary(const text::TemplateOutput& rendered,
-                                                         std::uint32_t tag, std::size_t offset);
 
 } // namespace infernix::models::glm5_next::frontend

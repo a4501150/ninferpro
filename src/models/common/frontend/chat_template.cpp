@@ -1,7 +1,5 @@
-#include "models/qwen_common/frontend/chat_template.h"
+#include "models/common/frontend/chat_template.h"
 
-#include "models/qwen_common/frontend/media_cache.h"
-#include "models/qwen_common/frontend/prompt_layout.h"
 #include "text/json_input.h"
 #include "text/unicode.h"
 
@@ -10,7 +8,7 @@
 #include <map>
 #include <stdexcept>
 
-namespace infernix::models::qwen_common::frontend {
+namespace infernix::models::common::frontend {
 namespace {
 
 using Json = nlohmann::ordered_json;
@@ -41,14 +39,9 @@ struct ContentSource {
     std::uint32_t reasoning_tag = 0;
 };
 
-// Thinking efforts in ascending order; bit i of an accepted-effort mask stands for entry i.
 constexpr std::array<std::string_view, 6> kThinkingEfforts = {"minimal", "low",   "medium",
                                                              "high",    "xhigh", "max"};
 
-// Templates accept different effort sets (the official Qwen3.8 template only low, medium and
-// xhigh), while clients send the standard values. A rejected effort becomes the nearest accepted
-// one, and a tie rounds up so the request thinks at least as much as it asked: high and max
-// become xhigh there. A template that accepts none keeps the request's value and its error.
 std::string_view accepted_effort(std::string_view requested, std::uint8_t accepted) {
     const auto found = std::find(kThinkingEfforts.begin(), kThinkingEfforts.end(), requested);
     if (found == kThinkingEfforts.end() || accepted == 0) return requested;
@@ -85,7 +78,6 @@ std::uint8_t probe_accepted_efforts(const text::JinjaTemplate& compiled,
         }
     };
     constexpr std::uint8_t kAll = (1U << kThinkingEfforts.size()) - 1U;
-    // A template that cannot render the probe at all says nothing about its efforts.
     if (!renders(std::nullopt)) return kAll;
     std::uint8_t accepted = 0;
     for (std::size_t i = 0; i < kThinkingEfforts.size(); ++i) {
@@ -147,8 +139,6 @@ Json template_parameters(const ChatRenderOptions& options, const Json& special_t
         if (context.contains("enable_thinking") && context["enable_thinking"] != thinking) {
             throw std::invalid_argument("reasoning_effort conflicts with enable_thinking");
         }
-        // The protocol's 'none' is an explicit disable. Other efforts retain template defaults and
-        // render as the nearest effort the template accepts.
         if (!thinking) {
             context["enable_thinking"] = false;
         } else {
@@ -168,7 +158,6 @@ std::optional<std::size_t> containing_message(const PromptLayout& layout, text::
     return std::nullopt;
 }
 
-// Equal text alone does not prove equal control-token interpretation.
 bool same_prefix(const text::TemplateOutput& lhs, const text::TemplateOutput& rhs,
                  std::size_t size) {
     if (lhs.text.size() < size || rhs.text.size() < size ||
@@ -197,22 +186,70 @@ bool real_user(const ChatMessage& message) {
 
 } // namespace
 
+bool template_bytes(const text::TemplateOutput& output, std::size_t begin,
+                    std::size_t end) noexcept {
+    return !text::overlaps(output.literal_spans, begin, end);
+}
+
+std::size_t find_template_marker(const text::TemplateOutput& output, std::string_view marker,
+                                 std::size_t begin) noexcept {
+    for (auto pos = output.text.find(marker, begin); pos != std::string::npos;
+         pos      = output.text.find(marker, pos + marker.size())) {
+        if (template_bytes(output, pos, pos + marker.size())) return pos;
+    }
+    return std::string::npos;
+}
+
+std::optional<text::ByteSpan> unique_output_region(const text::TemplateOutput& output,
+                                                   std::uint32_t tag) {
+    std::optional<text::ByteSpan> result;
+    for (const auto& region : output.regions) {
+        if (region.tag != tag) continue;
+        if (result) return std::nullopt;
+        result = text::ByteSpan{region.begin, region.end};
+    }
+    return result;
+}
+
+std::optional<std::size_t> source_boundary(const text::TemplateOutput& output, std::uint32_t tag,
+                                           std::size_t offset) {
+    std::optional<std::size_t> result;
+    for (const auto& region : output.regions) {
+        if (region.tag != tag || !region.source_offset) continue;
+        const auto begin = *region.source_offset;
+        if (offset < begin || offset - begin > region.end - region.begin) continue;
+        const auto mapped = region.begin + offset - begin;
+        if (result && *result != mapped) return std::nullopt;
+        result = mapped;
+    }
+    for (const auto& mapping : output.boundary_mappings) {
+        if (mapping.tag != tag || offset < mapping.source_begin || offset > mapping.source_end)
+            continue;
+        if (result && *result != mapping.offset) return std::nullopt;
+        result = mapping.offset;
+    }
+    return result;
+}
+
 bool ChatMessage::has_media() const noexcept {
     return std::any_of(parts.begin(), parts.end(),
                        [](const ChatPart& part) { return part.kind != ChatPartKind::Text; });
 }
 
-CompiledChatTemplate CompiledChatTemplate::resolve(std::string_view source, std::string source_name,
-                                                   Json special_tokens) {
-    CompiledChatTemplate result(text::JinjaTemplate(std::string(source), std::move(source_name)),
-                                std::move(special_tokens));
+ChatTemplate ChatTemplate::resolve(std::string_view source, ChatTemplateDialect dialect,
+                                   std::string source_name, Json special_tokens) {
+    if (dialect.inspect_layout == nullptr) {
+        throw std::invalid_argument("chat template dialect requires a layout inspector");
+    }
+    ChatTemplate result(text::JinjaTemplate(std::string(source), std::move(source_name)),
+                        std::move(special_tokens), dialect);
     result.accepted_efforts_ = probe_accepted_efforts(result.compiled_, result.special_tokens_);
     return result;
 }
 
-RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messages,
-                                          ChatRenderOptions options,
-                                          const PreparationControl& control) const {
+RenderedChat ChatTemplate::render(const std::vector<ChatMessage>& messages,
+                                  ChatRenderOptions options,
+                                  const PreparationControl& control) const {
     if (messages.empty()) throw std::invalid_argument("chat requires at least one message");
     check_preparation_control(control, "chat template");
     const bool continuation =
@@ -220,10 +257,6 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
     Json context = template_parameters(options, special_tokens_, accepted_efforts_);
     if (continuation) {
         const auto& final = messages.back();
-        // A final assistant turn may carry reasoning or tool calls: an agent client hands back the
-        // turn the output limit cut, and either part can be present. Thinking cannot be continued,
-        // because the template places the content inside an ambiguous reasoning opener, and media
-        // has no continuation position at all.
         if (final.role != ChatRole::Assistant || final.has_media() ||
             context.value("enable_thinking", false)) {
             throw std::invalid_argument("assistant continuation requires a final assistant message "
@@ -285,9 +318,6 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
         if (!message.tool_calls.empty()) {
             value["tool_calls"] = Json::array();
             for (const auto& call : message.tool_calls) {
-                // A tool call's arguments arrive as a JSON string inside the request body, outside
-                // the body parser's nesting bound; parse them under the same bound, because this
-                // context is walked recursively when it becomes template input.
                 value["tool_calls"].push_back(
                     {{"id", call.id},
                      {"type", "function"},
@@ -296,7 +326,8 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
                        {"arguments",
                         (call.arguments_json.empty() ? Json::object()
                                                      : text::parse_json_numbers(
-                                                           call.arguments_json).value)}}}});
+                                                           call.arguments_json)
+                                                           .value)}}}});
             }
         }
         if (!message.tool_call_id.empty()) value["tool_call_id"] = message.tool_call_id;
@@ -317,10 +348,20 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
         .regions           = regions,
         .control_variables = control_variables};
     auto output = compiled_.render(context, execution);
-    auto layout = inspect_prompt_layout(output, media);
+    auto layout = dialect_.inspect_layout(output, media);
     std::string continuation_content;
     if (continuation) {
-        const auto content = unique_output_region(output, sources.back().tag);
+        auto content = unique_output_region(output, sources.back().tag);
+        if (!content && dialect_.stripped_continuation_fallback && !layout.messages.empty()) {
+            std::string final_text;
+            for (const auto& part : messages.back().parts) final_text += part.text;
+            const auto kept = text::unicode_internal::trim_utf8(
+                final_text, true, true, text::unicode_internal::is_whitespace,
+                "assistant continuation");
+            const std::string_view stripped(final_text.data() + kept.begin, kept.end - kept.begin);
+            const auto at = stripped.empty() ? std::string::npos : output.text.rfind(stripped);
+            if (at != std::string::npos) content = text::ByteSpan{at, at + stripped.size()};
+        }
         if (!content || layout.messages.empty())
             throw std::invalid_argument(
                 "chat template does not expose the final assistant content for continuation");
@@ -340,7 +381,7 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
         if (!output.literal_spans.empty())
             output.literal_spans.back().end =
                 std::min(output.literal_spans.back().end, output.text.size());
-        layout = inspect_prompt_layout(output, media);
+        layout = dialect_.inspect_layout(output, media);
     }
     RenderedChat result;
     result.continuation_content         = std::move(continuation_content);
@@ -350,7 +391,6 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
     result.message_boundaries.resize(messages.size() + 1);
     result.cache_boundaries.resize(options.cache_markers.size());
 
-    // Only requested/structural boundaries need proof, independent of history length.
     std::map<std::size_t, std::optional<std::size_t>> prefix_cache;
     auto prefix = [&](std::size_t count) -> std::optional<std::size_t> {
         if (count > messages.size()) return std::nullopt;
@@ -366,14 +406,12 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
                 boundary = rendered.text.size();
         } catch (const RequestError&) {
             throw;
-        } catch (const std::invalid_argument&) { /* This subset has no independent serialization. */
+        } catch (const std::invalid_argument&) {
         }
         prefix_cache.emplace(count, boundary);
         result.message_boundaries[count] = boundary;
         return boundary;
     };
-    // Associate actual input regions with complete ChatML blocks. Several tool results may
-    // share one user block; their individual closing tags provide the intermediate boundaries.
     std::vector<std::optional<std::size_t>> message_blocks(messages.size());
     std::vector<std::optional<text::ByteSpan>> content_regions(messages.size());
     std::vector<std::size_t> block_users(layout.messages.size());
@@ -408,8 +446,8 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
         if (block.closed && block_users[*message_blocks[i]] == 1)
             result.message_boundaries[i + 1] = block.end;
         if (messages[i].role == ChatRole::Tool && content_regions[i]) {
-            constexpr std::string_view close = "\n</tool_response>";
-            const auto pos                   = output.text.find(close, content_regions[i]->end);
+            const std::string_view close = dialect_.tool_response_close;
+            const auto pos               = output.text.find(close, content_regions[i]->end);
             if (pos != std::string::npos && pos + close.size() <= block.content_end) {
                 const auto end = pos + close.size();
                 const bool sourced =
@@ -436,7 +474,6 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
                 query_message = i - 1;
                 break;
             }
-            // Imported history may begin with a tool result after its user turn was removed.
             if (!query_message && messages[i - 1].role == ChatRole::Tool) query_message = i - 1;
         }
         if (query_message && message_blocks[*query_message]) {
@@ -449,10 +486,6 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
             }
         }
     }
-    // Select a recovery point from the template's observed serialization. A single ordinary
-    // next-turn probe distinguishes retained history from a rewritten open turn, including
-    // templates whose defaults or aliases differ from the typed request hint. This only chooses
-    // the checkpoint to retain: subsequent requests still require exact token/state identity.
     bool retain_open_turn = context.value("preserve_thinking", false);
     if (first_tail_assistant && layout.messages[*first_tail_assistant].closed) {
         Json probe = context;
@@ -464,15 +497,17 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
             const auto next_turn     = compiled_.render(probe, probe_options);
             const auto history_bytes = generation_begin.value_or(output.text.size());
             retain_open_turn         = same_prefix(next_turn, output, history_bytes);
-        } catch (const RequestError&) { throw; } catch (const std::invalid_argument&) {
+        } catch (const RequestError&) {
+            throw;
+        } catch (const std::invalid_argument&) {
             retain_open_turn = false;
         }
     }
     if (generation_begin && *generation_begin > 0) {
         result.rewrite_checkpoint = RewriteCheckpointByteSpec{
-            .kind   = continuation || retain_open_turn ? RewriteCheckpointKind::ResponseReplay
-                                                       : RewriteCheckpointKind::TurnClosure,
-            .offset = *generation_begin,
+            .kind            = continuation || retain_open_turn ? RewriteCheckpointKind::ResponseReplay
+                                                                : RewriteCheckpointKind::TurnClosure,
+            .offset          = *generation_begin,
             .recovery_offset = *generation_begin};
     }
     if (!continuation && !retain_open_turn && first_tail_assistant) {
@@ -493,8 +528,11 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
                 if (const auto region = unique_output_region(output, origin.part_tags[part]))
                     return region->end;
             } else if (origin.part_media[part]) {
-                return layout.media_placeholders[*origin.part_media[part]].bytes.end +
-                       std::string_view("<|vision_end|>").size();
+                const auto& placeholder = layout.media_placeholders[*origin.part_media[part]];
+                const std::string_view close_tag = placeholder.modality == Modality::Image
+                                                       ? dialect_.image_end_tag
+                                                       : dialect_.video_end_tag;
+                return placeholder.bytes.end + close_tag.size();
             }
         }
         return std::nullopt;
@@ -536,8 +574,6 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
                     !has_shared_candidate_evidence(marker.evidence,
                                                    SharedCandidateEvidence::ExplicitBoundary);
                 if (!boundary && automatic && marker.after_message_count) {
-                    // Some templates have no independently serializable message closing.
-                    // An automatic hint can still retain the proven content prefix.
                     const auto message = marker.after_message_count - 1U;
                     if (!messages[message].parts.empty())
                         result.cache_boundaries[i] =
@@ -571,4 +607,4 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
     return result;
 }
 
-} // namespace infernix::models::qwen_common::frontend
+} // namespace infernix::models::common::frontend

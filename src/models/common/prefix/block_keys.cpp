@@ -1,4 +1,4 @@
-#include "models/qwen_common/program/prefix/block_keys.h"
+#include "models/common/prefix/block_keys.h"
 
 #include "runtime/prefix_cache/block_hash.h"
 
@@ -6,10 +6,12 @@
 #include <bit>
 #include <stdexcept>
 
-namespace infernix::models::qwen_common::detail {
+namespace infernix::models::common::prefix {
 namespace {
 
 namespace pc = runtime::prefix_cache;
+using frontend::TokenSpan;
+using frontend::VisionItem;
 
 constexpr std::uint64_t mix64(std::uint64_t state, std::uint64_t value) noexcept {
     state ^= value + 0x9e3779b97f4a7c15ULL + (state << 6U) + (state >> 2U);
@@ -19,12 +21,24 @@ constexpr std::uint64_t mix64(std::uint64_t state, std::uint64_t value) noexcept
 
 constexpr std::uint64_t kVisionExtraSeed = 0x6e696e666572ULL;
 
+bool same_vision_item(const VisionItem& lhs, const VisionItem& rhs) noexcept {
+    const auto same_span = [](const TokenSpan& a, const TokenSpan& b) {
+        return a.begin == b.begin && a.count == b.count;
+    };
+    return lhs.modality == rhs.modality && lhs.grid.temporal == rhs.grid.temporal &&
+           lhs.grid.height == rhs.grid.height && lhs.grid.width == rhs.grid.width &&
+           lhs.patch_begin == rhs.patch_begin && lhs.patch_count == rhs.patch_count &&
+           lhs.content_digest == rhs.content_digest && lhs.timestamps == rhs.timestamps &&
+           std::equal(lhs.token_spans.begin(), lhs.token_spans.end(), rhs.token_spans.begin(),
+                      rhs.token_spans.end(), same_span);
+}
+
 } // namespace
 
-std::vector<VisionTokenRange> vision_ranges(const PreparedPromptData& prompt) {
+std::vector<VisionTokenRange> vision_ranges(std::span<const VisionItem> vision_items) {
     std::vector<VisionTokenRange> ranges;
-    ranges.reserve(prompt.vision_items.size());
-    for (const VisionItem& item : prompt.vision_items) {
+    ranges.reserve(vision_items.size());
+    for (const VisionItem& item : vision_items) {
         if (item.token_spans.empty()) {
             throw std::logic_error("hybrid prefix cache: Vision item has no token span");
         }
@@ -61,12 +75,26 @@ std::uint64_t accumulate_vision(std::uint64_t cumulative, std::uint64_t key) noe
     return mix64(cumulative == 0 ? kVisionExtraSeed : cumulative, key);
 }
 
-void prompt_block_keys(const PreparedPromptData& prompt, std::vector<std::uint64_t>& hashes,
-                       std::vector<std::uint64_t>& extras) {
-    const std::size_t blocks = prompt.token_ids.size() / pc::kBlockTokens;
+std::uint64_t all_vision_key(std::span<const VisionTokenRange> ranges) noexcept {
+    std::uint64_t cumulative = 0;
+    for (const VisionTokenRange& range : ranges) {
+        cumulative = accumulate_vision(cumulative, range.key);
+    }
+    return cumulative;
+}
+
+std::uint64_t all_vision_key(std::span<const VisionItem> vision_items) {
+    if (vision_items.empty()) { return 0; }
+    return all_vision_key(vision_ranges(vision_items));
+}
+
+void prompt_block_keys(std::span<const TokenId> token_ids,
+                       std::span<const VisionItem> vision_items,
+                       std::vector<std::uint64_t>& hashes, std::vector<std::uint64_t>& extras) {
+    const std::size_t blocks = token_ids.size() / pc::kBlockTokens;
     extras.clear();
-    if (!prompt.vision_items.empty()) {
-        const std::vector<VisionTokenRange> ranges = vision_ranges(prompt);
+    if (!vision_items.empty()) {
+        const std::vector<VisionTokenRange> ranges = vision_ranges(vision_items);
         extras.resize(blocks);
         std::uint64_t cumulative = 0;
         std::size_t next         = 0;
@@ -79,49 +107,29 @@ void prompt_block_keys(const PreparedPromptData& prompt, std::vector<std::uint64
             extras[block] = cumulative;
         }
     }
-    hashes = pc::block_lookup_hashes(prompt.token_ids, extras);
+    hashes = pc::block_lookup_hashes(token_ids, extras);
 }
 
-namespace {
-
-bool same_vision_item(const VisionItem& lhs, const VisionItem& rhs) noexcept {
-    const auto same_span = [](const TokenSpan& a, const TokenSpan& b) {
-        return a.begin == b.begin && a.count == b.count;
-    };
-    return lhs.modality == rhs.modality && lhs.grid.temporal == rhs.grid.temporal &&
-           lhs.grid.height == rhs.grid.height && lhs.grid.width == rhs.grid.width &&
-           lhs.patch_begin == rhs.patch_begin && lhs.patch_count == rhs.patch_count &&
-           lhs.content_digest == rhs.content_digest && lhs.timestamps == rhs.timestamps &&
-           std::equal(lhs.token_spans.begin(), lhs.token_spans.end(), rhs.token_spans.begin(),
-                      rhs.token_spans.end(), same_span);
-}
-
-} // namespace
-
-// How much of `shared` equal leading tokens `waiting` really shares with `sibling`. Vision
-// placeholders are equal tokens for every image, so the agreement ends where the first media item
-// the two prompts do not carry identically (content, grid, timing, placement) begins.
-std::uint32_t media_agreed_prefix(const PreparedPromptData& waiting,
-                                  const PreparedPromptData& sibling,
+std::uint32_t media_agreed_prefix(std::span<const VisionItem> waiting,
+                                  std::span<const VisionItem> sibling,
                                   std::uint32_t shared) noexcept {
     const auto item_begin = [](const VisionItem& item) noexcept -> std::size_t {
         return item.token_spans.empty() ? 0 : item.token_spans.front().begin;
     };
-    const std::size_t common = std::min(waiting.vision_items.size(), sibling.vision_items.size());
+    const std::size_t common = std::min(waiting.size(), sibling.size());
     for (std::size_t item = 0; item < common; ++item) {
-        const VisionItem& own  = waiting.vision_items[item];
-        const VisionItem& peer = sibling.vision_items[item];
+        const VisionItem& own   = waiting[item];
+        const VisionItem& peer  = sibling[item];
         const std::size_t begin = std::min(item_begin(own), item_begin(peer));
         if (begin >= shared) { return shared; }
         if (!same_vision_item(own, peer)) { return static_cast<std::uint32_t>(begin); }
     }
-    if (waiting.vision_items.size() != sibling.vision_items.size()) {
-        const VisionItem& extra = waiting.vision_items.size() > common ? waiting.vision_items[common]
-                                                                       : sibling.vision_items[common];
+    if (waiting.size() != sibling.size()) {
+        const VisionItem& extra = waiting.size() > common ? waiting[common] : sibling[common];
         const std::size_t begin = item_begin(extra);
         if (begin < shared) { return static_cast<std::uint32_t>(begin); }
     }
     return shared;
 }
 
-} // namespace infernix::models::qwen_common::detail
+} // namespace infernix::models::common::prefix

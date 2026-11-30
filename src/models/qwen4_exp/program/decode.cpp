@@ -203,7 +203,7 @@ void ProgramImpl::run_mixed(std::int32_t batch, std::int32_t width, const execut
     const std::int32_t D = batch * width, P = mixed_.width, T = D + P;
     const bool streamed  = mixed_.streamed;
     split_call_          = streamed && split_policy_ && T <= split_columns();
-    if (streamed) { expert_stream_->begin(ring_span(), residency_->host_table(), s, split_call_); }
+    if (streamed) { expert_stream_->begin(ring_span(), residency_->host_table(), s, {.gated = split_call_}); }
     try {
         const WideWork wide(*this, T);
         require_tier_round();

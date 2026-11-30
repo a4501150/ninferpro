@@ -315,8 +315,9 @@ artifact's `target_config`:
   probability at its chosen rank. `--draft-tokens auto` proposes one fixed masked block per round
   and chooses verify length `k` maximizing
   `(1 + Σ_{j=1..k} Π_{m=1..j} p_acc(m)) / T(k)`, where `p_acc` is learned per request by
-  probability decile (EWMA, probing one extra draft periodically) and `T(k)` comes from a family's
-  online round-cost model (with `k = 0` falling back to plain decode). Fixed `--draft-tokens N`
+  probability decile (EWMA, probing one extra draft periodically) and `T(k)` comes from the shared
+  online `RoundCostModel` (`src/models/common/draft_length.h`, seeded with each family's prior;
+  `k = 0` falls back to plain decode). Fixed `--draft-tokens N`
   optionally stops before the first draft below `--spec-min-p P`. Greedy verification matches plain
   decode; sampled verification uses sparse rejection sampling against the selector's retained `q`.
 

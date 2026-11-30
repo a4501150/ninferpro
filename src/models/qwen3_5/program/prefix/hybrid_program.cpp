@@ -11,7 +11,7 @@
 #include "models/qwen3_5/execution/vision.h"
 #include "models/qwen_common/program/vision_control.h"
 #include "models/qwen3_5/program/vision_prefill.h"
-#include "models/qwen_common/program/prefix/block_keys.h"
+#include "models/common/prefix/block_keys.h"
 #include "models/qwen3_5/program/planning/idle_prefill.h"
 #include "core/device.h"
 #include "core/startup.h"
@@ -44,18 +44,10 @@ constexpr std::uint32_t kBlock = pc::kBlockTokens;
 // may wait for blocks it is about to resume over.
 constexpr std::uint32_t kPrefetchBatchBlocks = 256;
 
-std::uint64_t all_vision_key(std::span<const qwen_common::detail::VisionTokenRange> ranges) noexcept {
-    std::uint64_t cumulative = 0;
-    for (const qwen_common::detail::VisionTokenRange& range : ranges) {
-        cumulative = qwen_common::detail::accumulate_vision(cumulative, range.key);
-    }
-    return cumulative;
-}
-
 // A frontier inside an item's exclusion (pc::media_exclusion): inside its tokens, or past its start
 // in the block it begins in, where no key would cover it.
-bool inside_vision(std::uint32_t frontier, std::span<const qwen_common::detail::VisionTokenRange> ranges) noexcept {
-    return std::any_of(ranges.begin(), ranges.end(), [&](const qwen_common::detail::VisionTokenRange& range) {
+bool inside_vision(std::uint32_t frontier, std::span<const common::prefix::VisionTokenRange> ranges) noexcept {
+    return std::any_of(ranges.begin(), ranges.end(), [&](const common::prefix::VisionTokenRange& range) {
         const pc::TapExclusion span = pc::media_exclusion(range.begin, range.end);
         return span.begin < frontier && frontier < span.end;
     });
@@ -299,8 +291,9 @@ std::vector<SourceCandidate> ProgramImpl::hybrid_sources(const RequestBasePlan& 
     }
     const auto cached          = static_cast<std::uint32_t>(match.path.size()) * kBlock;
     root->cached_prefix_tokens = cached;
-    const std::vector<qwen_common::detail::VisionTokenRange> ranges =
-        prompt.vision_items.empty() ? std::vector<qwen_common::detail::VisionTokenRange>{} : qwen_common::detail::vision_ranges(prompt);
+    const std::vector<common::prefix::VisionTokenRange> ranges =
+        prompt.vision_items.empty() ? std::vector<common::prefix::VisionTokenRange>{}
+                                    : common::prefix::vision_ranges(prompt.vision_items);
     // A source keeps at least one prompt token to prefill, and a resumed request's source never
     // passes the frontier it replays to.
     std::erase_if(match.candidates, [&](const pc::MatchCandidate& candidate) {
@@ -364,8 +357,9 @@ std::optional<std::uint32_t> ProgramImpl::hybrid_prefetch(const RequestBasePlan&
     pc::PrefixCacheIndex& index = hybrid_->index();
     pc::MatchResult match =
         index.match(prompt.token_ids, prompt.block_hashes, prompt.block_extras, n);
-    const std::vector<qwen_common::detail::VisionTokenRange> ranges =
-        prompt.vision_items.empty() ? std::vector<qwen_common::detail::VisionTokenRange>{} : qwen_common::detail::vision_ranges(prompt);
+    const std::vector<common::prefix::VisionTokenRange> ranges =
+        prompt.vision_items.empty() ? std::vector<common::prefix::VisionTokenRange>{}
+                                    : common::prefix::vision_ranges(prompt.vision_items);
     std::erase_if(match.candidates, [&](const pc::MatchCandidate& candidate) {
         return candidate.filling_blocks != 0 || candidate.frontier >= n ||
                inside_vision(candidate.frontier, ranges);
@@ -456,8 +450,9 @@ void ProgramImpl::hybrid_hold_queue(std::span<const RequestBasePlan* const> queu
         if (n == 0 || prompt.block_hashes.size() != prompt.token_ids.size() / kBlock) { continue; }
         pc::MatchResult match =
             index.match(prompt.token_ids, prompt.block_hashes, prompt.block_extras, n);
-        const std::vector<qwen_common::detail::VisionTokenRange> ranges =
-            prompt.vision_items.empty() ? std::vector<qwen_common::detail::VisionTokenRange>{} : qwen_common::detail::vision_ranges(prompt);
+        const std::vector<common::prefix::VisionTokenRange> ranges =
+            prompt.vision_items.empty() ? std::vector<common::prefix::VisionTokenRange>{}
+                                        : common::prefix::vision_ranges(prompt.vision_items);
         std::erase_if(match.candidates, [&](const pc::MatchCandidate& candidate) {
             return candidate.frontier >= n || inside_vision(candidate.frontier, ranges);
         });
@@ -544,7 +539,8 @@ bool ProgramImpl::hybrid_await_sibling(const qwen_common::PreparedPromptData& pr
                 .first -
             prompt.token_ids.begin());
         // A sibling encoding the same image saves this request the encode as well as the prefill.
-        const std::uint32_t shared = qwen_common::detail::media_agreed_prefix(prompt, prefill.prompt, equal_tokens);
+        const std::uint32_t shared = common::prefix::media_agreed_prefix(
+            prompt.vision_items, prefill.prompt.vision_items, equal_tokens);
         if (shared <= reuse) { continue; }
         const auto consider = [&](const Wait& wait) {
             if (!best || wait.target > best->target) { best = wait; }
@@ -955,11 +951,12 @@ void ProgramImpl::complete_hybrid_binding(ContextTransaction& tx, ContextProgres
     pc::PrefixCacheIndex& index = hybrid_->index();
 
     // Taps are planned over the prompt the lane prefills, past its reuse frontier.
-    const std::vector<qwen_common::detail::VisionTokenRange> ranges = qwen_common::detail::vision_ranges(prompt);
+    const std::vector<common::prefix::VisionTokenRange> ranges =
+        common::prefix::vision_ranges(prompt.vision_items);
     const bool publish = base.summary.publish_continuation && prompt.identity.reusable;
     std::vector<pc::TapExclusion> exclusions;
     exclusions.reserve(ranges.size());
-    for (const qwen_common::detail::VisionTokenRange& range : ranges) {
+    for (const common::prefix::VisionTokenRange& range : ranges) {
         exclusions.push_back(pc::media_exclusion(range.begin, range.end));
     }
     std::vector<pc::PlannedTap> taps;
@@ -991,7 +988,7 @@ void ProgramImpl::complete_hybrid_binding(ContextTransaction& tx, ContextProgres
     lane_state.active           = true;
     lane_state.publish          = publish;
     lane_state.path_hash        = full == 0 ? pc::kRootLookupHash : prompt.block_hashes[full - 1U];
-    lane_state.trailing_extra   = all_vision_key(ranges);
+    lane_state.trailing_extra   = common::prefix::all_vision_key(ranges);
     lane_state.deepest_snapshot = reuse;
     lane_state.resume_snapshot  = reuse != 0 ? quote.snapshot : pc::SnapshotRef{};
     lane_state.resume_frontier  = reuse;

@@ -2,7 +2,7 @@
 
 #include "media/decode/decode.h"
 #include "models/common/frontend/digest.h"
-#include "models/glm5_next/frontend/media_cache.h"
+#include "models/common/frontend/media_cache.h"
 
 #include <algorithm>
 #include <array>
@@ -23,6 +23,11 @@
 #include <vector>
 
 namespace infernix::models::glm5_next::frontend {
+using common::frontend::MediaCacheKey;
+using common::frontend::MediaCacheRequestStats;
+using common::frontend::MediaPreparationPermit;
+using common::frontend::PendingMedia;
+using common::frontend::PreparedMedia;
 namespace {
 
 [[noreturn]] void throw_decode_error(const media::decode::Error& error) {

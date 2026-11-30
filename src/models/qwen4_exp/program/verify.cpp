@@ -131,7 +131,7 @@ PendingBatch ProgramImpl::verify(std::span<const SequenceHandle> sequences, std:
     for (std::int32_t b = 0; b < batch; ++b) {
         configs[b]      = lanes_[lanes[b]].sampling;
         configs[b].mask = grammar_mask(static_cast<std::size_t>(b), drafts_[b]);
-        reasoning_ban(static_cast<std::size_t>(b), configs[b]);
+        common::apply_reasoning_ban(grammar_, static_cast<std::size_t>(b), configs[b]);
     }
     upload_pinned(configs_.p, configs, sizeof(ops::SamplingConfig) * batch, s);
     Tensor drafts(spec_device(spec_layout_.drafts), DType::I32, {K, batch});

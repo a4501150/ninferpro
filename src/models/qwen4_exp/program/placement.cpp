@@ -23,7 +23,7 @@ void ProgramImpl::on_tier_changed(offload::HostExpertTier* tier, bool rebuilt) {
     if (rebuilt && expert_stream_ != nullptr) {
         StreamBindings bindings = stream_bindings();
         expert_stream_->retarget(std::move(bindings.record_of), bindings.one_allocation, std::move(bindings.hold),
-                                 host_strides_, std::move(bindings.ssd), std::move(bindings.staging));
+                                 std::move(bindings.ssd), std::move(bindings.staging));
     }
 }
 
@@ -60,7 +60,7 @@ ProgramImpl::StreamBindings ProgramImpl::stream_bindings() const {
     // Unpinned records stream through the tier's bounce slots, still two layers ahead; a
     // rebuilt tier holds none (its options clear the bounces), so its staging stays empty.
     if (tier->stream_bounce_slots() > 0) {
-        b.staging = execution::ExpertStream::Staging{
+        b.staging = offload::ExpertStream::Staging{
             .unpinned = [tier](std::uint32_t layer, std::uint32_t expert) {
                 return tier->unpinned_record(tier->key(layer, expert));
             },
@@ -68,7 +68,7 @@ ProgramImpl::StreamBindings ProgramImpl::stream_bindings() const {
             .copy     = [tier](std::span<const std::pair<std::uint8_t*, const std::uint8_t*>> copies) {
                 tier->copy_records(copies);
             },
-            .per_part = tier->stream_bounce_slots() / execution::ExpertStream::kBounceParts};
+            .per_part = tier->stream_bounce_slots() / offload::ExpertStream::kBounceParts};
     }
     return b;
 }

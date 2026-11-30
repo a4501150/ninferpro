@@ -41,6 +41,7 @@ One tier, owned by no family. What it is:
 | The host RAM ledger and the VRAM sizing (`HostMemoryDemand`, `HostMemoryLedger`, `plan_host_memory`, `pin_room`, `size_expert_frames`, `frame_target`, `display_headroom`) | `src/models/offload/memory_plan.*` |
 | The status's public conversions (the `GET` report, the switch's file form, the counts preview) | `src/models/offload/expert_placement_report.h` |
 | Route trace for offline replay | `src/models/offload/route_trace.*` |
+| Prefill expert streaming (`ExpertStream`: two-layer-ahead per-layer half-packed DMA ring, bounce staging, SSD stream reads, and gated per-layer copy mode) | `src/models/offload/expert_stream.*` |
 | VRAM monitor | `src/models/offload/vram_monitor.*` |
 | Routed-expert MoE op: routing, dispatch, narrow and wide GPU kernels, staging, CPU engine, miss and fetch channels | `include/infernix/ops/offloaded_sparse_moe.h`; `src/ops/offloaded_sparse_moe/` (`cuda/`, `cpu/`) |
 | Canonical expert arithmetic shared by CPU and GPU | `src/ops/common/canonical_math.h` |

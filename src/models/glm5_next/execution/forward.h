@@ -14,7 +14,7 @@
 #include "infernix/ops/dsa_indexer.h"
 #include "infernix/ops/mla_sparse_attention.h"
 #include "infernix/ops/offloaded_sparse_moe.h"
-#include "models/glm5_next/execution/expert_stream.h"
+#include "models/offload/expert_stream.h"
 #include "models/glm5_next/execution/parameters.h"
 
 #include <array>
@@ -93,7 +93,7 @@ struct ForwardExperts {
     bool expert_a4_residual = false;
     // The prefill expert stream (expert_stream.h): when it is active around a call, its ring
     // carries the chunk's non-resident experts, copied ahead by copy-engine DMA.
-    ExpertStream* stream = nullptr;
+    offload::ExpertStream* stream = nullptr;
 };
 
 // Speculative verification (docs/maintainer/dflash.md): a call of `batch` sequences of `width`

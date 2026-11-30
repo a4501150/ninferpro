@@ -7,14 +7,14 @@
 // recurrent state, sampling state and the one pending model unit, and the routed experts' VRAM
 // frames and RAM/SSD tier.
 //
-// Admission reserves a request's whole extent (prompt plus effective output), so no unit of it
-// grows and nothing pauses it; there is no prefix cache yet, so every request starts at the root.
-// With the DFlash2 drafter (docs/maintainer/dflash.md) every lane also keeps the drafter's context
-// ring, and decode rounds propose and verify drafts.
+// Admission reserves a request's prompt pages plus one round, later rounds grow the lane, and a
+// shortage pauses a younger request for Replay recovery; with the chunk-grid prefix cache (with
+// optional Host tier), admission resumes from the deepest affordable snapshot and maps cached
+// blocks below it. With the DFlash2 drafter (docs/maintainer/dflash.md) every lane also keeps the
+// drafter's context ring, and decode rounds propose and verify drafts.
 
 #include "models/glm5_next/config.h"
 #include "models/glm5_next/frontend/frontend.h"
-#include "models/glm5_next/frontend/output_session.h"
 #include "models/glm5_next/frontend/prepared_prompt.h"
 #include "models/offload/expert_placement.h"
 #include "models/offload/expert_placement_runtime.h"

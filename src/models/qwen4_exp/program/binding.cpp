@@ -3,6 +3,8 @@
 
 #include "models/qwen4_exp/program/program_impl.h"
 
+#include "models/common/prefix/block_keys.h"
+
 namespace infernix::models::qwen4_exp::detail {
 
 RequestBasePlan ProgramImpl::plan_request(PreparedPrompt&& prompt, const runtime::ResolvedExecutionOptions& options) {
@@ -165,7 +167,7 @@ runtime::ResourceReservation ProgramImpl::start_binding(const RequestBasePlan& b
         lane.prefix.reuse  = q.summary.publish_continuation;
         lane.prefix.hashes = data.block_hashes;
         lane.prefix.extras = data.block_extras;
-        lane.prefix.trailing_extra = prefix_trailing_extra(data);
+        lane.prefix.trailing_extra = common::prefix::all_vision_key(data.vision_items);
         lane.prefix.hints  = data.tap_hints.hints;
         lane.prefix.exclusions = prefix_exclusions(data);
         // Make room before reserving: an elastic pool grows only for what eviction cannot free, so
@@ -344,7 +346,7 @@ runtime::ResourceReservation ProgramImpl::bind_replay(const BasePlanImpl& b, std
         lane.prefix.reuse          = b.reuse;
         lane.prefix.hashes         = ledger.block_hashes;
         lane.prefix.extras         = prompt.block_extras;
-        lane.prefix.trailing_extra = prefix_trailing_extra(prompt);
+        lane.prefix.trailing_extra = common::prefix::all_vision_key(prompt.vision_items);
         lane.prefix.hints.clear();
         lane.prefix.exclusions = prefix_exclusions(prompt);
         pc_make_room(selection->need);

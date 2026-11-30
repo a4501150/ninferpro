@@ -1,48 +1,51 @@
 #pragma once
 
-// Prefill expert streaming (docs/maintainer/glm5_3-flash-design.md §11; the shared design
-// moe-offload-design.md §7.1-7.3, the Flash-Next variant it ports docs/maintainer/qwen3_8-flash-next-design.md
-// §13.3): the records of a prefill chunk's non-resident experts reach the device by copy-engine
-// DMA, two layers ahead, into a ring of borrowed device memory (frames lent by the expert cache),
-// instead of through the MoE's staging kernel, which reads pinned memory with the SMs at about two
-// thirds of the link rate and cannot start before the layer's router.
+// Prefill expert streaming (docs/maintainer/moe-offload-design.md): the records of a prefill
+// chunk's non-resident experts reach the device by copy-engine DMA, two layers ahead, into a ring
+// of borrowed device memory (frames lent by the expert cache), instead of through the MoE's staging
+// kernel, which reads pinned memory with the SMs at about two thirds of the link rate and cannot
+// start before the layer's router.
 //
 // A wide chunk routes nearly every expert of every layer, so a layer's copies do not wait for its
 // routing: they take the layer's non-resident experts in ascending id, up to one half of the ring.
-// Layer l uses half l % 2. Its copies wait until layer l - 2's experts finished reading that half,
-// and layer l's MoE waits for them (one event per layer each way). Experts beyond the half's
-// capacity stay with the MoE (staged as before). With the SSD tier an expert without a host copy
-// is streamed too when the tier has stream slots (SsdReads): its record is read from the artifact
-// into a stream slot kReadAhead layers before its copy, up to the slots' share per layer, and the
-// slot is given back once the copy has landed; a layer walk's span (not built here, §17.1) would
-// read each SSD-only expert once instead of once per call — a single call leaves SSD-only experts
-// to the MoE's fetch channel, which overlaps the drive with the call's work. Results are
-// unchanged: a streamed record is read exactly as a resident or staged one
-// (ops::MoeExpertSource::prefetched).
+// Layer l uses half l % 2, packed at layer_strides[l]. Its copies wait until layer l - 2's experts
+// finished reading that half, and layer l's MoE waits for them (one event per layer each way).
+// Experts beyond the half's capacity, and any the chunk does not route, stay with the MoE (staged
+// as before, or unused). With the SSD tier an expert without a host copy is streamed too when the
+// tier has stream slots (SsdReads): its record is read from the artifact into a stream slot
+// kReadAhead layers before its copy, up to the slots' share per layer, and the slot is given back
+// once the copy has landed.
 //
 // The ring's first bytes hold the chunk's slot tables (I32 [layers][experts]: slot or -1), so the
 // stream owns no device memory of its own.
 //
+// Gated chunks (a short prompt's CPU share) copy nothing ahead: once a layer's routing is known,
+// plan_layer copies only the experts the call routes that are neither resident nor left to the CPU,
+// and uploads the layer's slot table with them.
+//
 // Staging (set_staging; the SSD tier's unpinned records, which the copy engine cannot read without
-// the driver holding the host thread): up to per_part of a layer's streamed records may be
-// unpinned. When the layer's copies are enqueued, the host copies them into pinned bounce slots
-// (part l % 4, whose previous DMA, layer l - 4's, finished long before) and the DMA reads the
-// bounce, still two layers ahead. Four parts keep the host from waiting on layer l - 2's DMA,
-// which would hold it to the device's pace while it copies.
+// the driver holding the host thread): up to per_part of a layer's streamed records may be unpinned.
+// When the layer's copies are enqueued, the host copies them into pinned bounce slots (part l % 4,
+// whose previous DMA, layer l - 4's, finished long before) and the DMA reads the bounce, still two
+// layers ahead.
 
 #include "core/arena.h"
 
 #include <cuda_runtime.h>
 
-#include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <span>
 #include <functional>
+#include <span>
 #include <utility>
 #include <vector>
 
-namespace infernix::models::glm5_next::execution {
+namespace infernix::models::offload {
+
+struct ExpertStreamBeginOptions {
+    bool gated = false; // no copies ahead; plan_layer enqueues each layer after routing
+    bool ssd   = false; // stream SSD-only experts through SsdReads (layer walk spans)
+};
 
 class ExpertStream {
 public:
@@ -50,7 +53,7 @@ public:
     // the chunk: begin() is called after the round's boundary.
     using RecordOf = std::function<const std::uint8_t*(std::uint32_t layer, std::uint32_t expert)>;
     // Called for every record a chunk plans to copy, when it is planned: the SSD tier pins it, so
-    // the record stays in place until the copies of the chunk have landed.
+    // the record stays in place until the copies of the chunk (or a layer walk's span) have landed.
     using Hold = std::function<void(std::uint32_t layer, std::uint32_t expert)>;
     // The SSD tier's stream slots (HostExpertTier::stream_read, stream_wait, stream_release).
     struct SsdReads {
@@ -73,7 +76,7 @@ public:
     ExpertStream(const ExpertStream&)            = delete;
     ExpertStream& operator=(const ExpertStream&) = delete;
 
-    // Host-only records streamed through pinned bounce slots (see the file comment).
+    // Host-only records streamed through pinned bounce slots.
     struct Staging {
         RecordOf unpinned;                                // a non-resident expert's unpinned record, or null
         std::function<std::uint8_t*(std::uint32_t)> slot; // bounce slot i of kBounceParts * per_part (pinned)
@@ -91,18 +94,24 @@ public:
 
     // The stream that writes the ring (a writer for the lender to order after its promotions).
     [[nodiscard]] cudaStream_t stream() const noexcept { return stream_; }
-    // Records per ring of `bytes`: what is left after the slot tables, an even number.
+    // Records per ring of `bytes` for the widest layer: what is left after the slot tables, even.
     [[nodiscard]] std::uint32_t slots_in(std::size_t bytes) const noexcept;
 
     // Starts a chunk over `ring` with the frame tables `residency` (host I32 [layers][experts]:
-    // frame or -1, as the chunk's kernels see them). Uploads the slot tables; on the copy stream,
-    // behind `compute`'s work so far, the copies of layers 0 and 1. `ssd`: SSD-only experts are
-    // streamed too (a layer walk's span, which reads each once for all its calls; a single call
-    // leaves them to the fetch channel and passes false).
-    void begin(DeviceSpan ring, const std::int32_t* residency, cudaStream_t compute, bool ssd = false);
-    // Whether the active chunk copies every expert of `layer` that was not resident when it began:
-    // its MoE then has nothing to stage.
-    [[nodiscard]] bool complete(std::uint32_t layer) const noexcept { return active_ && complete_[layer] != 0; }
+    // frame or -1, as the chunk's kernels see them).
+    void begin(DeviceSpan ring, const std::int32_t* residency, cudaStream_t compute,
+               ExpertStreamBeginOptions options = {});
+    // A gated chunk's layer `layer`, in layer order: copies (and the slot table of) every expert
+    // with columns[e] > 0 that is not resident and has cpu[e] == 0, up to the layer's half
+    // capacity, behind the release of layer - 2's half. Returns how many it copies.
+    std::uint32_t plan_layer(std::uint32_t layer, std::span<const std::int32_t> columns,
+                             std::span<const std::uint8_t> cpu);
+    [[nodiscard]] bool gated() const noexcept { return gated_; }
+    // Whether the active (ungated) chunk copies every expert of `layer` that was not resident when
+    // it began: its MoE then has nothing to stage.
+    [[nodiscard]] bool complete(std::uint32_t layer) const noexcept {
+        return active_ && !gated_ && complete_[layer] != 0;
+    }
     // Records per half of the active ring for the widest layer.
     [[nodiscard]] std::uint32_t half() const noexcept { return half_; }
     [[nodiscard]] bool active() const noexcept { return active_; }
@@ -116,10 +125,9 @@ public:
     // Before layer `layer`'s experts: `compute` waits for the layer's copies.
     void before_experts(std::uint32_t layer, cudaStream_t compute);
     // After the layer's experts are enqueued on `compute`: the half is free once they finish; the
-    // copies of layer + 2 follow.
+    // copies of layer + 2 follow (for ungated chunks).
     void after_experts(std::uint32_t layer, cudaStream_t compute);
-    // After the chunk's last layer: `compute` is ordered after every copy (each was waited for).
-    // Gives every stream slot back once its read and copy are done.
+    // After the chunk's last layer: gives every stream slot back once its read and copy are done.
     void end() noexcept;
 
     struct Stats {
@@ -133,13 +141,8 @@ public:
 
 private:
     void enqueue(std::uint32_t layer);
-    // Requests the stream reads of `layer` (once per chunk).
     void request_reads(std::uint32_t layer);
-    // Gives back the stream slots of layers whose copies have landed (all of the oldest such layer
-    // when `wait`, waiting for its copies); whether any came back.
     bool release_landed(bool wait);
-    // Whether expert e of layer l is streamed: not resident, room in the half, and a pinned record
-    // (or an unpinned one while the layer's staging has room, counted in `staged`).
     bool takes(std::uint32_t layer, std::uint32_t e, std::uint32_t taken, std::uint32_t cap,
                std::uint32_t& staged) const;
     [[nodiscard]] std::uint8_t* half_base(std::uint32_t layer) const noexcept {
@@ -162,12 +165,11 @@ private:
     std::size_t half_bytes_   = 0;       // bytes per half of the active ring (256-byte aligned)
     std::uint32_t half_       = 0;       // slots per half for the widest layer
     std::vector<std::uint8_t> streams_;  // per layer: whether it has copies
-    std::vector<std::uint8_t> complete_; // per layer: every non-resident expert copied (complete())
+    std::vector<std::uint8_t> complete_; // per layer: every non-resident expert copied
     bool active_    = false;
     bool uploading_ = false;
+    bool gated_     = false;
     const std::int32_t* residency_ = nullptr; // host [layers][experts] of the active chunk
-    // Stream reads: per layer the SSD-only experts planned (expert, ring slot), their stream slots
-    // (-1: not requested yet), whether requested; the layers whose copies hold slots, oldest first.
     SsdReads ssd_;
     std::vector<std::vector<std::pair<std::uint32_t, std::int32_t>>> ssd_planned_;
     std::vector<std::vector<std::int32_t>> ssd_slots_;
@@ -181,4 +183,4 @@ private:
     Stats stats_;
 };
 
-} // namespace infernix::models::glm5_next::execution
+} // namespace infernix::models::offload

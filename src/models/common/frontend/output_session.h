@@ -1,6 +1,12 @@
 #pragma once
+
+// Shared streaming output decoder, reasoning/content splitter, thinking budget & loop guard,
+// stop-string matcher, grammar constraint bridge, and tool-call output decoder composed by each
+// model family with its OutputSessionDialect.
+
 #include "infernix/types.h"
 #include "runtime/contract/request.h"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -8,6 +14,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace infernix::text {
@@ -15,21 +22,30 @@ class GrammarSession;
 }
 
 namespace infernix::models::common::frontend {
-struct ToolCallOutputContract;
-}
 
-namespace infernix::models::qwen_common {
-namespace frontend {
-class Tokenizer;
+class BpeTokenizer;
+struct ToolCallOutputContract;
+struct ToolCallSyntax;
+
 // The model tokens the output session's reasoning-end exclusion names: the close token that ends
-// thinking, and the model's default end-of-turn tokens (generation_config.json's first two), which
-// take no probability while thinking is open (OutputSession::reasoning_ban). -1: none.
+// thinking, and the model's end-of-turn tokens, which take no probability while thinking is open
+// (OutputSession::reasoning_ban). -1: none.
 struct OutputMarkerTokens {
     TokenId reasoning_close = -1;
     std::array<TokenId, 2> turn_ends{-1, -1};
 };
-} // namespace frontend
-class Frontend;
+
+struct OutputSessionDialect {
+    std::string_view canonical_reasoning_close;
+    std::string_view tool_close;
+    // True when free output requires a line break after `</think>` to distinguish a channel close
+    // from prose quoting the tag, and constrained output closes only on the exact
+    // `canonical_reasoning_close` framing (without stripping content leading whitespace).
+    // False when `</think>` is a dedicated token that closes unconditionally and strips leading
+    // whitespace from the answer channel.
+    bool line_break_delimited_reasoning_close = false;
+    const ToolCallSyntax* tool_call_syntax    = nullptr;
+};
 
 class PublishedOutput {
 public:
@@ -43,19 +59,14 @@ public:
     PublishedOutput& operator=(PublishedOutput&& other) noexcept;
 
     [[nodiscard]] bool empty() const noexcept { return size_ == 0; }
-
     [[nodiscard]] std::size_t size() const noexcept { return size_; }
 
     [[nodiscard]] iterator begin() noexcept { return values_.begin(); }
-
     [[nodiscard]] const_iterator begin() const noexcept { return values_.begin(); }
-
     [[nodiscard]] iterator end() noexcept { return values_.begin() + size_; }
-
     [[nodiscard]] const_iterator end() const noexcept { return values_.begin() + size_; }
 
     [[nodiscard]] OutputDelta& back() noexcept { return values_[size_ - 1]; }
-
     [[nodiscard]] const OutputDelta& back() const noexcept { return values_[size_ - 1]; }
 
     void clear() noexcept;
@@ -69,6 +80,13 @@ private:
 class OutputSession {
 public:
     OutputSession() noexcept;
+    OutputSession(const OutputSessionDialect& dialect,
+                  std::shared_ptr<const BpeTokenizer> tokenizer, StopPolicy policy,
+                  OutputOptions output, bool starts_in_reasoning, ThinkingControlOptions thinking,
+                  std::shared_ptr<const std::vector<TokenId>> thinking_control_tokens,
+                  std::shared_ptr<const ToolCallOutputContract> tool_call_output,
+                  OutputMarkerTokens markers, std::unique_ptr<text::GrammarSession> grammar = {},
+                  std::string_view continuation = {}, bool combined = false);
     ~OutputSession();
     OutputSession(OutputSession&&) noexcept;
     OutputSession& operator=(OutputSession&&) noexcept;
@@ -89,9 +107,6 @@ public:
     [[nodiscard]] PublishedOutput commit_preview();
     void discard_preview();
     [[nodiscard]] bool constrained() const noexcept;
-    // While the committed output's thinking is open (and
-    // ThinkingControlOptions::end_turn_in_thinking is off): the close token and the end-of-turn
-    // tokens the next round may not produce before it (runtime::ReasoningBan).
     [[nodiscard]] runtime::ReasoningBan reasoning_ban() const noexcept;
     void observe_constraint(bool timings, double prepare_seconds) noexcept;
     void constraint_uploaded(std::size_t bytes) noexcept;
@@ -107,16 +122,7 @@ public:
 
 private:
     class Impl;
-    OutputSession(std::shared_ptr<const frontend::Tokenizer> tokenizer, StopPolicy policy,
-                  OutputOptions output, bool starts_in_reasoning, ThinkingControlOptions thinking,
-                  std::shared_ptr<const std::vector<TokenId>> thinking_control_tokens,
-                  std::shared_ptr<const common::frontend::ToolCallOutputContract> tool_call_output,
-                  frontend::OutputMarkerTokens markers,
-                  std::unique_ptr<text::GrammarSession> grammar = {},
-                  std::string_view continuation = {}, bool combined = false);
     std::unique_ptr<Impl> impl_;
-
-    friend class Frontend;
 };
 
-} // namespace infernix::models::qwen_common
+} // namespace infernix::models::common::frontend

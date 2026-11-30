@@ -2,7 +2,7 @@
 
 #include "media/decode/decode.h"
 #include "models/common/frontend/digest.h"
-#include "models/qwen_common/frontend/media_cache.h"
+#include "models/common/frontend/media_cache.h"
 
 #include <algorithm>
 #include <array>
@@ -24,6 +24,11 @@
 #include <vector>
 
 namespace infernix::models::qwen_common::frontend {
+using common::frontend::MediaCacheKey;
+using common::frontend::MediaCacheRequestStats;
+using common::frontend::MediaPreparationPermit;
+using common::frontend::PendingMedia;
+using common::frontend::PreparedMedia;
 namespace {
 
 [[noreturn]] void throw_decode_error(const media::decode::Error& error) {
@@ -498,12 +503,12 @@ void append_media_token_run(std::string& out, std::string_view pad, std::uint64_
 void append_placeholder(std::string& out, const VisionItem& item, std::size_t item_index,
                         std::vector<MediaTokenRunByteSpec>& runs) {
     const std::uint64_t frame_tokens =
-        static_cast<std::uint64_t>(item.grid.h / kMerge) * (item.grid.w / kMerge);
+        static_cast<std::uint64_t>(item.grid.height / kMerge) * (item.grid.width / kMerge);
     if (item.modality == Modality::Image) {
         append_media_token_run(out, kImagePad, frame_tokens, Modality::Image, item_index, 0, runs);
         return;
     }
-    if (item.timestamps.size() != static_cast<std::size_t>(item.grid.t)) {
+    if (item.timestamps.size() != static_cast<std::size_t>(item.grid.temporal)) {
         throw std::logic_error("video timestamp count does not match grid");
     }
     for (std::size_t frame = 0; frame < item.timestamps.size(); ++frame) {
@@ -605,13 +610,13 @@ RenderedChat expand_placeholders(RenderedChat rendered, const std::vector<Vision
 }
 
 void add_budget(PreprocessStats& stats, const VisionItem& item) {
-    const std::uint64_t spatial =
-        checked_mul(static_cast<std::uint64_t>(item.grid.h), item.grid.w, "vision spatial grid");
-    const std::uint64_t patches =
-        checked_mul(static_cast<std::uint64_t>(item.grid.t), spatial, "vision raw patches");
+    const std::uint64_t spatial = checked_mul(static_cast<std::uint64_t>(item.grid.height),
+                                              item.grid.width, "vision spatial grid");
+    const std::uint64_t patches = checked_mul(static_cast<std::uint64_t>(item.grid.temporal),
+                                              spatial, "vision raw patches");
     stats.raw_patches += patches;
     stats.vision_tokens += patches / (kMerge * kMerge);
-    stats.attention_pairs += checked_mul(static_cast<std::uint64_t>(item.grid.t),
+    stats.attention_pairs += checked_mul(static_cast<std::uint64_t>(item.grid.temporal),
                                          checked_mul(spatial, spatial, "vision attention pairs"),
                                          "vision attention pairs");
 }
@@ -672,14 +677,14 @@ void assign_positions(ProcessedInput& output,
         if (item.modality != run.modality || run.frame_index != next_frame[run.item_index]) {
             throw std::logic_error("encoded media token run identity is inconsistent");
         }
-        const std::size_t expected_frames = item.modality == Modality::Image ? 1 : item.grid.t;
+        const std::size_t expected_frames = item.modality == Modality::Image ? 1 : item.grid.temporal;
         if (run.frame_index >= expected_frames) {
             throw std::logic_error("encoded media token run exceeds its temporal grid");
         }
         ++next_frame[run.item_index];
 
-        const int gh               = item.grid.h / kMerge;
-        const int gw               = item.grid.w / kMerge;
+        const int gh               = item.grid.height / kMerge;
+        const int gw               = item.grid.width / kMerge;
         const std::size_t expected = static_cast<std::size_t>(gh) * gw;
         if (run.tokens.count != expected) {
             throw std::invalid_argument("vision placeholder run does not match media grid");
@@ -705,7 +710,7 @@ void assign_positions(ProcessedInput& output,
 
     for (std::size_t index = 0; index < output.vision_items.size(); ++index) {
         const VisionItem& item     = output.vision_items[index];
-        const std::size_t expected = item.modality == Modality::Image ? 1 : item.grid.t;
+        const std::size_t expected = item.modality == Modality::Image ? 1 : item.grid.temporal;
         if (next_frame[index] != expected || item.token_spans.size() != expected) {
             throw std::invalid_argument("media grid count does not match placeholder runs");
         }
