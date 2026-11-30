@@ -544,10 +544,12 @@ intermediate units with SwiGLU and the activation quantization of h, a barrier, 
 row groups. A16 rounds add an h-encoding phase; ggml rounds run four phases of their own.
 The per-column phases hand out only the round's real columns, published with the epoch (a
 one-column job no longer walks its eight slots a phase; a contended counter increment each).
-SwiGLU runs as AVX2 canonical vector code on every vector ISA (`swiglu_bf16_n`): exp_c, silu_c
-and the BF16 rounding on eight lanes, the scalar functions' IEEE operations in the same
-order, so every element equals `canon::swiglu_bf16` bit for bit (the test checks it
-exhaustively over BF16 gates; 640 elements 5.5 → 1.0 µs on this host, scalar → vector).
+SwiGLU runs as canonical vector code (`swiglu_bf16_n`, `swiglu_bf16_clamped_n`): 16-lane AVX-512
+on AVX-512 hosts with 8-lane AVX2 fallback, executing the scalar functions' exact IEEE operations
+(`exp_c`, `silu_c`, BF16 RNE) in the same order so every element equals `canon::swiglu_bf16` /
+`canon::swiglu_bf16_clamped` bit for bit (exhaustively verified over all 65,536 BF16 values plus
+tails; AVX-512 runs 1.80–1.92× faster than AVX2 on 9950X3D2: 640 elements 431 → 225 ns, 2,048
+elements 1,379 → 719 ns).
 Faster cores take more items. Sums are exact, so the item split changes no bit: the team test
 checks 1-40 workers against the single-threaded reference.
 
@@ -778,8 +780,10 @@ SSD-record reads of Qwen3.8-Flash-Next's 2,764,800 B records from the artifact
 | Crucial T710, Gen5 (RTX PRO 6000, Linux, 2026-11-02) | 6.36 GB/s | 0.43 ms | 13.35 GB/s (4,830 records/s) |
 | Samsung 990 PRO, Gen4 (RTX 5090 machine) | 4.68 GB/s | 0.55 ms | 6.71 GB/s (~2,100 records/s) |
 
-The T710 saturates by depth 8 (13.11 GB/s at depth 16). A fetch of at least 64 records queues
-read-aheads of the next layer. A switch round trip costs seconds and leaves
+The T710 saturates at `DirectReadQueue` defaults `demand_depth = 16, posix_workers = 8` (13.40 GB/s
+on 2.64 MiB records, +26.8% over 4 workers / depth 8; 14.24 GB/s on 13.18 MiB records, +6.1%; Linux
+RAM-tier mmap prefault scales to 16 threads at 29.51 GiB/s, +11.9% over 8 threads). A fetch of at
+least 64 records queues read-aheads of the next layer. A switch round trip costs seconds and leaves
 the engine whole.
 
 ### 8.3 How to measure and report

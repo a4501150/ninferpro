@@ -144,7 +144,7 @@ HostExpertTier::Pinned HostExpertTier::pin_slots(const ExpertStore& store, const
     bool refused = false;
 #ifndef _WIN32
     if (!options.allocate) {
-        const std::size_t max_threads = std::clamp(std::thread::hardware_concurrency() / 2, 2U, 8U);
+        const std::size_t max_threads = std::clamp(std::thread::hardware_concurrency() / 2, 2U, 16U);
         const auto prefault_slice     = [](std::byte* ptr, std::size_t beg, std::size_t end) {
             auto* p = reinterpret_cast<volatile std::byte*>(ptr);
             for (std::size_t off = beg; off < end; off += 4096) { p[off] = std::byte{0}; }

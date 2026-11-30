@@ -125,6 +125,9 @@ public:
 
     // The pinned slots (Options::slots, less those the OS refused) and the unpinned records.
     [[nodiscard]] std::uint32_t pinned_slots() const noexcept { return pinned_.slots; }
+    [[nodiscard]] std::size_t first_chunk_bytes() const noexcept {
+        return pinned_.chunk_bytes.empty() ? 0 : pinned_.chunk_bytes.front();
+    }
     [[nodiscard]] std::uint32_t unpinned_records() const noexcept { return unpinned_count_; }
     // The tier's normalized options (a rebuild clones them with a new slot count).
     [[nodiscard]] const Options& options() const noexcept { return options_; }

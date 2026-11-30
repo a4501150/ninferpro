@@ -110,6 +110,10 @@ void test_hardware_class() {
     expect(infernix::runtime::context_cost_hardware_class("NVIDIA GeForce RTX 5090", 12, 0) ==
                "nvidia-geforce-rtx-5090-sm120",
            "hardware class duplicated or lost the NVIDIA vendor");
+    expect(infernix::runtime::context_cost_hardware_class(
+               "NVIDIA RTX PRO 6000 Blackwell Workstation Edition", 12, 0) ==
+               "nvidia-rtx-pro-6000-blackwell-workstation-edition-sm120",
+           "hardware class did not canonicalize RTX PRO 6000 Blackwell");
     expect(infernix::runtime::context_cost_hardware_class("Example Accelerator", 9, 0) ==
                "nvidia-example-accelerator-sm90",
            "hardware class did not canonicalize a vendorless CUDA device name");
@@ -184,6 +188,18 @@ void test_resolution_and_atomic_upserts() {
             compiled.summary.transfer_source == infernix::ContextCostPresetSource::CompiledDefault &&
                 compiled.summary.prefill_source == infernix::ContextCostPresetSource::GenericDefault,
             "compiled transfer and prefill defaults did not resolve independently");
+
+        const auto pro6000 = infernix::runtime::resolve_context_machine_cost(
+            {
+                .hardware_class    = "nvidia-rtx-pro-6000-blackwell-workstation-edition-sm120",
+                .prefill_signature = "unmeasured-config-and-formats",
+            },
+            defaults);
+        expect(pro6000.summary.transfer_source == infernix::ContextCostPresetSource::CompiledDefault &&
+                   pro6000.model.transfer[0].ns_per_byte_q32 == 79'577'489 &&
+                   pro6000.model.transfer[1].ns_per_byte_q32 == 80'821'683 &&
+                   pro6000.model.transfer[2].ns_per_byte_q32 == 1'623'094,
+               "RTX PRO 6000 Blackwell compiled transfer preset did not resolve");
 
         const auto measured = infernix::runtime::resolve_context_machine_cost(
             {

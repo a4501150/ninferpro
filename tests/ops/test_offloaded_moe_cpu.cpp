@@ -227,28 +227,43 @@ void test_quantizer() {
 // BF16 gates for a set of up values (zeros, infinities, NaN, subnormals, ±1, random), over a
 // length that leaves a scalar tail.
 void test_vector_canon() {
-    const moe::CpuIsa isa = moe::best_cpu_isa();
-    if (isa == moe::CpuIsa::kScalar) {
-        std::printf("vector canonical functions: no vector ISA on this host (skipped)\n");
-        return;
-    }
     std::mt19937 rng(11);
     std::vector<std::uint16_t> g(65536), u(65536), h(65536);
     for (std::uint32_t i = 0; i < 65536; ++i) { g[i] = static_cast<std::uint16_t>(i); }
     std::vector<std::uint16_t> ups = {0x0000, 0x8000, 0x3F80, 0xBF80, 0x7F80, 0xFF80, 0x7FC0, 0xFFC1, 0x0001, 0x8001, 0x7F7F};
     while (ups.size() < 64) { ups.push_back(static_cast<std::uint16_t>(rng())); }
-    long bad = 0;
-    for (const std::uint16_t up : ups) {
-        std::fill(u.begin(), u.end(), up);
-        moe::swiglu_bf16_n(isa, g.data(), u.data(), 65536, h.data());
-        for (std::uint32_t i = 0; i < 65536; ++i) { bad += h[i] != canon::swiglu_bf16(g[i], up); }
+    bool any = false;
+    for (moe::CpuIsa isa : {moe::CpuIsa::kAvx2, moe::CpuIsa::kAvx512Vnni}) {
+        if (!moe::cpu_isa_supported(isa)) { continue; }
+        any      = true;
+        long bad = 0, bad_clamped = 0;
+        for (const std::uint16_t up : ups) {
+            std::fill(u.begin(), u.end(), up);
+            moe::swiglu_bf16_n(isa, g.data(), u.data(), 65536, h.data());
+            for (std::uint32_t i = 0; i < 65536; ++i) { bad += h[i] != canon::swiglu_bf16(g[i], up); }
+            moe::swiglu_bf16_clamped_n(isa, g.data(), u.data(), 65536, h.data(), 7.0F);
+            for (std::uint32_t i = 0; i < 65536; ++i) {
+                bad_clamped += h[i] != canon::swiglu_bf16_clamped(g[i], up, 7.0F);
+            }
+        }
+        for (int it = 0; it < 16; ++it) {
+            for (std::uint32_t i = 0; i < 65536; ++i) { u[i] = static_cast<std::uint16_t>(rng()); }
+            // 65531 = 4095*16 + 8 + 3 exercises AVX-512 -> AVX2 -> scalar handoff.
+            moe::swiglu_bf16_n(isa, g.data(), u.data(), 65531, h.data());
+            for (std::uint32_t i = 0; i < 65531; ++i) { bad += h[i] != canon::swiglu_bf16(g[i], u[i]); }
+            moe::swiglu_bf16_clamped_n(isa, g.data(), u.data(), 65531, h.data(), 7.0F);
+            for (std::uint32_t i = 0; i < 65531; ++i) {
+                bad_clamped += h[i] != canon::swiglu_bf16_clamped(g[i], u[i], 7.0F);
+            }
+        }
+        const std::string msg1 =
+            std::string("vector SwiGLU equals canon::swiglu_bf16 (") + moe::cpu_isa_name(isa) + ")";
+        const std::string msg2 = std::string("vector clamped SwiGLU equals canon::swiglu_bf16_clamped (") +
+                                 moe::cpu_isa_name(isa) + ")";
+        check(bad == 0, msg1.c_str());
+        check(bad_clamped == 0, msg2.c_str());
     }
-    for (int it = 0; it < 16; ++it) {
-        for (std::uint32_t i = 0; i < 65536; ++i) { u[i] = static_cast<std::uint16_t>(rng()); }
-        moe::swiglu_bf16_n(isa, g.data(), u.data(), 65531, h.data()); // a scalar tail of 3
-        for (std::uint32_t i = 0; i < 65531; ++i) { bad += h[i] != canon::swiglu_bf16(g[i], u[i]); }
-    }
-    check(bad == 0, "vector SwiGLU equals canon::swiglu_bf16");
+    if (!any) { std::printf("vector canonical functions: no vector ISA on this host (skipped)\n"); }
 }
 
 // ---------------------------------------------------------------------------- experts

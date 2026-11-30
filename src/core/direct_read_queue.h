@@ -34,13 +34,13 @@ public:
     enum class Status : std::uint8_t { Ok, Failed, TimedOut, Cancelled };
 
     struct Options {
-        std::uint32_t demand_depth   = 8;
-        std::uint32_t prefetch_depth = 1;
-        std::uint32_t total_depth    = 9;
+        std::uint32_t demand_depth   = 16;
+        std::uint32_t prefetch_depth = 2;
+        std::uint32_t total_depth    = 18;
         std::size_t prefetch_split   = 256 * 1024;
         std::chrono::milliseconds timeout{1500};
         std::chrono::milliseconds transient_bound{1500};
-        std::uint32_t posix_workers = 4;
+        std::uint32_t posix_workers = 8;
     };
 
     // One destination of a scatter read; 4 KiB-aligned, a positive multiple of 4 KiB.

@@ -39,6 +39,20 @@ const std::vector<ContextCostMachinePreset>& compiled_context_transfer_defaults(
                         .batch_ns = 3'343, .operation_ns = 9'520, .ns_per_byte_q32 = 2'658'314},
                 },
         },
+        ContextCostMachinePreset{
+            .hardware_class = "nvidia-rtx-pro-6000-blackwell-workstation-edition-sm120",
+            // Accepted context_cost_bench --suite transfer calibration on RTX PRO 6000 Blackwell
+            // (PCIe Gen5 x16: D2H 53.97 GB/s, H2D 53.14 GB/s, D2D 2646.16 GB/s).
+            .transfer =
+                std::array{
+                    ContextTransferCost{
+                        .batch_ns = 20'221, .operation_ns = 486, .ns_per_byte_q32 = 79'577'489},
+                    ContextTransferCost{
+                        .batch_ns = 19'831, .operation_ns = 853, .ns_per_byte_q32 = 80'821'683},
+                    ContextTransferCost{
+                        .batch_ns = 2'874, .operation_ns = 1'441, .ns_per_byte_q32 = 1'623'094},
+                },
+        },
     };
     return defaults;
 }

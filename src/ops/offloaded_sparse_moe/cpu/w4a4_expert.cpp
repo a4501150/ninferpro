@@ -300,6 +300,78 @@ int swiglu_avx2(const std::uint16_t* g, const std::uint16_t* u, int n, std::uint
     return i;
 }
 
+// --------------------------------------------------------------- AVX-512 canonical functions
+// 16-lane counterpart of the AVX2 canonical functions above: identical IEEE-754 operations in the
+// identical order, bit-for-bit equal to canon::swiglu_bf16 / canon::swiglu_bf16_clamped.
+
+INFERNIX_TARGET("avx512f,avx512bw")
+inline __m512 bf16x16_to_f32(const std::uint16_t* p) {
+    const __m512i w = _mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p)));
+    return _mm512_castsi512_ps(_mm512_slli_epi32(w, 16));
+}
+
+INFERNIX_TARGET("avx512f")
+inline __m512 canonical_nan16() {
+    return _mm512_castsi512_ps(_mm512_set1_epi32(static_cast<int>(canon::kCanonicalNan)));
+}
+
+INFERNIX_TARGET("avx512f")
+inline __m512 exp_c_avx512(__m512 x) {
+    const __m512 magic = _mm512_set1_ps(12582912.0F);
+    const __m512 n = _mm512_sub_ps(_mm512_add_ps(_mm512_mul_ps(x, _mm512_set1_ps(1.44269502162933349609375F)), magic), magic);
+    const __m512 r0 = _mm512_fnmadd_ps(n, _mm512_set1_ps(0.693145751953125F), x);
+    const __m512 r  = _mm512_fnmadd_ps(n, _mm512_set1_ps(1.428606765330187045e-06F), r0);
+    __m512 p = _mm512_set1_ps(1.0F / 5040.0F);
+    p        = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0F / 720.0F));
+    p        = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0F / 120.0F));
+    p        = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0F / 24.0F));
+    p        = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0F / 6.0F));
+    p        = _mm512_fmadd_ps(p, r, _mm512_set1_ps(0.5F));
+    p        = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0F));
+    p        = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0F));
+    const __m512i k    = _mm512_cvttps_epi32(n);
+    const __m512i k1   = _mm512_srai_epi32(_mm512_add_epi32(k, _mm512_srli_epi32(k, 31)), 1);
+    const __m512i k2   = _mm512_sub_epi32(k, k1);
+    const __m512i bias = _mm512_set1_epi32(127);
+    const __m512 s1    = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_add_epi32(k1, bias), 23));
+    const __m512 s2    = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_add_epi32(k2, bias), 23));
+    __m512 y           = _mm512_mul_ps(_mm512_mul_ps(p, s1), s2);
+    y = _mm512_mask_blend_ps(_mm512_cmp_ps_mask(x, _mm512_set1_ps(88.72283935546875F), _CMP_GT_OQ), y,
+                             _mm512_castsi512_ps(_mm512_set1_epi32(0x7F800000)));
+    y = _mm512_mask_blend_ps(_mm512_cmp_ps_mask(x, _mm512_set1_ps(-103.97208404541015625F), _CMP_LT_OQ), y,
+                             _mm512_setzero_ps());
+    return _mm512_mask_blend_ps(_mm512_cmp_ps_mask(x, x, _CMP_UNORD_Q), y, canonical_nan16());
+}
+
+INFERNIX_TARGET("avx512f")
+inline __m512 silu_c_avx512(__m512 g) {
+    const __mmask16 nonneg = _mm512_cmp_ps_mask(g, _mm512_setzero_ps(), _CMP_GE_OQ);
+    const __m512 neg_g = _mm512_castsi512_ps(
+        _mm512_xor_epi32(_mm512_castps_si512(g), _mm512_set1_epi32(static_cast<int>(0x80000000U))));
+    const __m512 e   = exp_c_avx512(_mm512_mask_blend_ps(nonneg, g, neg_g));
+    const __m512 num = _mm512_mask_blend_ps(nonneg, _mm512_mul_ps(g, e), g);
+    const __m512 r   = _mm512_div_ps(num, _mm512_add_ps(_mm512_set1_ps(1.0F), e));
+    return _mm512_mask_blend_ps(_mm512_cmp_ps_mask(r, r, _CMP_UNORD_Q), r, canonical_nan16());
+}
+
+INFERNIX_TARGET("avx512f")
+inline __m512i f32_to_bf16_rn_avx512(__m512 x) {
+    const __m512i u   = _mm512_castps_si512(x);
+    const __m512i lsb = _mm512_and_epi32(_mm512_srli_epi32(u, 16), _mm512_set1_epi32(1));
+    const __m512i r   = _mm512_srli_epi32(_mm512_add_epi32(_mm512_add_epi32(u, _mm512_set1_epi32(0x7FFF)), lsb), 16);
+    return _mm512_mask_blend_epi32(_mm512_cmp_ps_mask(x, x, _CMP_UNORD_Q), r, _mm512_set1_epi32(0x7FC0));
+}
+
+INFERNIX_TARGET("avx512f,avx512bw")
+int swiglu_avx512(const std::uint16_t* g, const std::uint16_t* u, int n, std::uint16_t* h) {
+    int i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const __m512i w = f32_to_bf16_rn_avx512(_mm512_mul_ps(silu_c_avx512(bf16x16_to_f32(g + i)), bf16x16_to_f32(u + i)));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(h + i), _mm512_cvtepi32_epi16(w));
+    }
+    return i;
+}
+
 #define INFERNIX_MOE_DISPATCH(CALL)                                                                   \
     switch (ncols) {                                                                                \
     case 1: CALL(1); break;                                                                         \
@@ -431,12 +503,14 @@ void quantize_a4(const std::uint16_t* v, int n, float input_scale, canon::A4Bloc
     for (int b = 0; b < n / 16; ++b) { out[b] = canon::quantize_a4_block(v + 16 * b, input_scale); }
 }
 
-// SwiGLU over n elements (a unit's gate and up columns): the AVX2 canonical functions on every
-// vector ISA, canon::swiglu_bf16 element for element on the scalar ISA and the tail.
+// SwiGLU over n elements (a unit's gate and up columns): 16-lane AVX-512 on AVX-512 VNNI hosts,
+// 8-lane AVX2 on AVX2/AVX-VNNI (and the 8..15 tail after AVX-512), scalar canon::swiglu_bf16 on
+// the scalar ISA and the final tail.
 void swiglu_bf16_n(CpuIsa isa, const std::uint16_t* g, const std::uint16_t* u, int n, std::uint16_t* h) {
     int i = 0;
 #if defined(INFERNIX_MOE_X86)
-    if (isa != CpuIsa::kScalar) { i = swiglu_avx2(g, u, n, h); }
+    if (isa == CpuIsa::kAvx512Vnni) { i += swiglu_avx512(g + i, u + i, n - i, h + i); }
+    if (isa != CpuIsa::kScalar) { i += swiglu_avx2(g + i, u + i, n - i, h + i); }
 #else
     (void)isa;
 #endif
@@ -469,6 +543,22 @@ int swiglu_clamped_avx2(const std::uint16_t* g, const std::uint16_t* u, int n, s
     return i;
 }
 
+INFERNIX_TARGET("avx512f,avx512bw")
+int swiglu_clamped_avx512(const std::uint16_t* g, const std::uint16_t* u, int n, std::uint16_t* h,
+                          float limit) {
+    const __m512 lim = _mm512_set1_ps(limit), neg = _mm512_set1_ps(-limit);
+    int i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const __m512 gu = bf16x16_to_f32(g + i), uu = bf16x16_to_f32(u + i);
+        const __m512 gc = _mm512_mask_blend_ps(_mm512_cmp_ps_mask(gu, lim, _CMP_GT_OQ), gu, lim);
+        const __m512 u1 = _mm512_mask_blend_ps(_mm512_cmp_ps_mask(uu, neg, _CMP_LT_OQ), uu, neg);
+        const __m512 uc = _mm512_mask_blend_ps(_mm512_cmp_ps_mask(u1, lim, _CMP_GT_OQ), u1, lim);
+        const __m512i w = f32_to_bf16_rn_avx512(_mm512_mul_ps(silu_c_avx512(gc), uc));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(h + i), _mm512_cvtepi32_epi16(w));
+    }
+    return i;
+}
+
 } // namespace
 #endif
 
@@ -476,7 +566,13 @@ void swiglu_bf16_clamped_n(CpuIsa isa, const std::uint16_t* g, const std::uint16
                            std::uint16_t* h, float limit) {
     int i = 0;
 #if defined(INFERNIX_MOE_X86)
-    if (limit > 0.0F && isa != CpuIsa::kScalar) { i = swiglu_clamped_avx2(g, u, n, h, limit); }
+    if (limit > 0.0F) {
+        if (isa == CpuIsa::kAvx512Vnni) { i += swiglu_clamped_avx512(g + i, u + i, n - i, h + i, limit); }
+        if (isa != CpuIsa::kScalar) { i += swiglu_clamped_avx2(g + i, u + i, n - i, h + i, limit); }
+    } else {
+        swiglu_bf16_n(isa, g, u, n, h);
+        return;
+    }
 #else
     (void)isa;
 #endif
@@ -502,12 +598,12 @@ void gate_up_units(CpuIsa isa, const std::uint8_t* record, const ExpertScales& s
             up_sums = s_up;
         }
         for (int c = 0; c < ncols; ++c) {
-            std::uint16_t h[16];
+            std::uint16_t gv[16], uv[16], h[16];
             for (int i = 0; i < 16; ++i) {
-                const std::uint16_t g = canon::a4_row_output(s_gate[static_cast<std::size_t>(2 * i) * ncols + c], scales.alpha_gate);
-                const std::uint16_t p = canon::a4_row_output(up_sums[static_cast<std::size_t>(2 * i + 1) * ncols + c], scales.alpha_up);
-                h[i] = canon::swiglu_bf16(g, p);
+                gv[i] = canon::a4_row_output(s_gate[static_cast<std::size_t>(2 * i) * ncols + c], scales.alpha_gate);
+                uv[i] = canon::a4_row_output(up_sums[static_cast<std::size_t>(2 * i + 1) * ncols + c], scales.alpha_up);
             }
+            swiglu_bf16_n(isa, gv, uv, 16, h);
             h_blocks[c][u] = canon::quantize_a4_block(h, scales.input_down);
         }
     }
