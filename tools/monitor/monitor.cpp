@@ -4,6 +4,7 @@
 #include <nlohmann/json.hpp>
 
 #include <chrono>
+#include <cmath>
 #include <utility>
 
 namespace infernix::monitor {
@@ -25,6 +26,14 @@ constexpr double kStartSettleSeconds  = 5.0;
 // reply does not set the decode record.
 constexpr std::uint64_t kBestDecodeTokens  = 32;
 constexpr std::uint64_t kBestPrefillTokens = 256;
+// Matches kPagedKVPageSize in src/core/paged_kv_cache.h (universal across all model families).
+constexpr std::uint64_t kKvPageTokens      = 64;
+
+std::optional<std::uint64_t> gauge_u64(const Metrics& metrics, const char* name) {
+    const auto v = metrics.sum(name);
+    if (!v || !std::isfinite(*v) || *v < 0.0) { return std::nullopt; }
+    return static_cast<std::uint64_t>(std::llround(*v));
+}
 
 double steady_seconds() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -414,6 +423,15 @@ Json Monitor::build_state() const {
             phase = "idle";
         }
     }
+    const auto kv_used_pages = gauge_u64(metrics_, "infernix_device_kv_used_pages");
+    const auto kv_cap_pages  = gauge_u64(metrics_, "infernix_device_kv_capacity_pages");
+    const auto live_ctx      = gauge_u64(metrics_, "infernix_max_context_tokens");
+    const auto live_conc     = gauge_u64(metrics_, "infernix_max_concurrency");
+    const std::optional<std::uint64_t> kv_used_tokens =
+        kv_used_pages ? std::optional<std::uint64_t>(*kv_used_pages * kKvPageTokens) : std::nullopt;
+    const std::optional<std::uint64_t> kv_cap_tokens =
+        (kv_cap_pages && *kv_cap_pages > 0) ? std::optional<std::uint64_t>(*kv_cap_pages * kKvPageTokens)
+                                            : std::nullopt;
     state["live"] = {{"state", phase},
                      {"tok_s", optional_json(decode_now)},
                      {"prefill_tok_s", optional_json(prefill_now)},
@@ -423,7 +441,16 @@ Json Monitor::build_state() const {
                      {"waiting", gauge("infernix_requests_waiting")},
                      {"paused", gauge("infernix_requests_paused")},
                      {"max_concurrency", gauge("infernix_max_concurrency")},
-                     {"max_context", gauge("infernix_max_context_tokens")}};
+                     {"max_context", gauge("infernix_max_context_tokens")},
+                     {"kv_used_pages", optional_json(kv_used_pages)},
+                     {"kv_capacity_pages", optional_json(kv_cap_pages)},
+                     {"kv_used_tokens", optional_json(kv_used_tokens)},
+                     {"kv_capacity_tokens", optional_json(kv_cap_tokens)},
+                     {"kv_mode", kv_cap_tokens ? Json(kv_pool_mode(kv_cap_tokens, live_ctx, live_conc)) : Json(nullptr)},
+                     {"host_cache_used_bytes", gauge("infernix_prefix_cache_host_used_bytes")},
+                     {"host_cache_capacity_bytes", gauge("infernix_prefix_cache_host_capacity_bytes")},
+                     {"disk_cache_used_bytes", gauge("infernix_prefix_cache_disk_used_bytes")},
+                     {"disk_cache_capacity_bytes", gauge("infernix_prefix_cache_disk_capacity_bytes")}};
 
     Json window = nullptr, total = nullptr;
     if (!counters_.empty()) {

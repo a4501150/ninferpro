@@ -426,6 +426,59 @@ int cmd_status(int argc, char** argv) {
             }
         }
     }
+    if (live.contains("kv_capacity_tokens") && live["kv_capacity_tokens"].is_number() &&
+        live["kv_capacity_tokens"].get<std::uint64_t>() > 0) {
+        const auto cap_tok  = live["kv_capacity_tokens"].get<std::uint64_t>();
+        const auto used_tok = live.contains("kv_used_tokens") && live["kv_used_tokens"].is_number()
+                                  ? live["kv_used_tokens"].get<std::uint64_t>()
+                                  : std::uint64_t{0};
+        const std::string mode = live.contains("kv_mode") && live["kv_mode"].is_string()
+                                     ? live["kv_mode"].get<std::string>()
+                                     : std::string();
+        std::cout << "kv pool:           " << used_tok << " / " << cap_tok << " tokens (";
+        std::cout << (mode == "shared" ? "shared" : (mode == "full_fit" ? "full-fit" : "fixed"));
+        const double max_ctx =
+            live.contains("max_context") && live["max_context"].is_number() ? live["max_context"].get<double>() : 0.0;
+        const double max_conc = live.contains("max_concurrency") && live["max_concurrency"].is_number()
+                                    ? live["max_concurrency"].get<double>()
+                                    : 0.0;
+        if (max_ctx > 0.0 && max_conc > 0.0) {
+            const double ctx_lines = static_cast<double>(cap_tok) / max_ctx;
+            std::cout << std::fixed << std::setprecision(1) << ", " << ctx_lines << "x ctx across "
+                      << static_cast<std::uint64_t>(max_conc) << " lanes";
+            if (mode == "shared") {
+                std::cout << ", " << ((max_ctx * max_conc) / static_cast<double>(cap_tok)) << "x over";
+            }
+        }
+        if (state.contains("placement") && state["placement"].is_object() &&
+            state["placement"].contains("mechanism") && state["placement"]["mechanism"].is_object() &&
+            state["placement"]["mechanism"].contains("kv") && state["placement"]["mechanism"]["kv"].is_object()) {
+            const auto kv_bytes = state["placement"]["mechanism"]["kv"].value("bytes", std::uint64_t{0});
+            if (kv_bytes > 0) {
+                std::cout << std::fixed << std::setprecision(2) << ", " << (static_cast<double>(kv_bytes) / kGiB)
+                          << " GiB";
+            }
+        }
+        std::cout << ")\n";
+    }
+    if (live.contains("host_cache_capacity_bytes") && live["host_cache_capacity_bytes"].is_number() &&
+        live["host_cache_capacity_bytes"].get<double>() > 0.0) {
+        const double used = live.contains("host_cache_used_bytes") && live["host_cache_used_bytes"].is_number()
+                                ? live["host_cache_used_bytes"].get<double>()
+                                : 0.0;
+        const double cap = live["host_cache_capacity_bytes"].get<double>();
+        std::cout << std::fixed << std::setprecision(2) << "host prefix:       " << (used / kGiB) << " / "
+                  << (cap / kGiB) << " GiB\n";
+    }
+    if (live.contains("disk_cache_capacity_bytes") && live["disk_cache_capacity_bytes"].is_number() &&
+        live["disk_cache_capacity_bytes"].get<double>() > 0.0) {
+        const double used = live.contains("disk_cache_used_bytes") && live["disk_cache_used_bytes"].is_number()
+                                ? live["disk_cache_used_bytes"].get<double>()
+                                : 0.0;
+        const double cap = live["disk_cache_capacity_bytes"].get<double>();
+        std::cout << std::fixed << std::setprecision(2) << "disk prefix:       " << (used / kGiB) << " / "
+                  << (cap / kGiB) << " GiB\n";
+    }
     if (state.contains("placement") && state["placement"].is_object()) { print_placement_report(state["placement"]); }
     return 0;
 }

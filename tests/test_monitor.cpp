@@ -3,9 +3,12 @@
 
 #include "control.h"
 #include "file_tail.h"
+#include "monitor.h"
 #include "profiles.h"
 #include "prometheus.h"
 #include "records.h"
+
+#include <httplib.h>
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -15,6 +18,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -201,31 +205,114 @@ void test_profiles() {
                "[serve]\n"
                "served-model-name = [\"beta-alias\"]\n"
                "experts = \"vram=40%,ram=60%\"\n"
-               "max-context = 262144\n"
-               "max-concurrency = 4\n"
+               "max-context = 524288\n"
+               "kv-capacity = 1048576\n"
+               "max-concurrency = 6\n"
                "port = 8123\n");
     write_file(dir / "Alpha.toml",
                "model = \"" + (dir / "missing.infernix").string() + "\"\n"
                "[serve]\n"
+               "max-context = 262144\n"
+               "max-concurrency = 6\n"
+               "host-context-mib = 8192\n"
                "port = 8000\n");
+    write_file(dir / "Gamma.toml",
+               "model = \"" + dummy_model.string() + "\"\n"
+               "[serve]\n"
+               "max-context = 131072\n"
+               "max-concurrency = 2\n"
+               "no-prefix-reuse = true\n"
+               "host-context-mib = 0\n"
+               "port = 8124\n");
     write_file(dir / ".hidden.toml", "model = \"ignored\"\n");
     write_file(dir / "Broken.toml", "port = [unterminated\n");
 
+    check(kv_pool_mode(1048576, 524288, 6) == "shared", "kv_pool_mode shared when capacity < lanes * ctx");
+    check(kv_pool_mode(1572864, 262144, 6) == "full_fit", "kv_pool_mode full_fit when capacity >= lanes * ctx");
+    check(kv_pool_mode(1048576, std::nullopt, 6) == "fixed", "kv_pool_mode fixed when geometry missing");
+    check(kv_pool_mode(std::nullopt, 262144, 6) == "auto", "kv_pool_mode auto when capacity absent");
+
     const auto profiles = scan_profiles(dir);
-    check(profiles.size() == 3, "scans non-hidden *.toml profiles sorted alphabetically");
-    if (profiles.size() == 3) {
+    check(profiles.size() == 4, "scans non-hidden *.toml profiles sorted alphabetically");
+    if (profiles.size() == 4) {
         check(profiles[0].name == "Alpha" && !profiles[0].artifact_exists && profiles[0].default_shares &&
-                  profiles[0].default_shares->vram == 100,
-              "Alpha profile missing artifact and defaults to 100% VRAM");
+                  profiles[0].default_shares->vram == 100 && !profiles[0].kv_capacity.has_value() &&
+                  profiles[0].host_context_mib == 8192,
+              "Alpha profile defaults to auto KV capacity and parses host-context-mib");
+        const auto alpha_j = profile_to_json(profiles[0]);
+        check(alpha_j["kv_capacity"].is_null() && alpha_j["kv_mode"] == "auto" && alpha_j["host_context_mib"] == 8192,
+              "Alpha JSON exposes auto kv_mode and host_context_mib");
+
         check(profiles[1].name == "Beta" && profiles[1].artifact_exists && profiles[1].served_name == "beta-alias" &&
                   profiles[1].port == 8123 && profiles[1].kv_dtype == "int8" && profiles[1].spec == "dflash2" &&
-                  profiles[1].max_context == 262144 && profiles[1].max_concurrency == 4 &&
+                  profiles[1].max_context == 524288 && profiles[1].max_concurrency == 6 &&
+                  profiles[1].kv_capacity == 1048576 && !profiles[1].host_context_mib.has_value() &&
                   profiles[1].default_shares && profiles[1].default_shares->vram == 40 &&
                   profiles[1].default_shares->ram == 60,
-              "Beta profile reads top-level and [serve] metadata accurately");
+              "Beta profile reads top-level and [serve] metadata including kv-capacity accurately");
+        const auto beta_j = profile_to_json(profiles[1]);
+        check(beta_j["kv_capacity"] == 1048576 && beta_j["kv_mode"] == "shared" && beta_j["host_context_mib"].is_null(),
+              "Beta JSON exposes shared kv_mode and auto host_context_mib");
+
         check(profiles[2].name == "Broken" && !profiles[2].parse_error.empty(), "Broken profile captures parse error");
+
+        check(profiles[3].name == "Gamma" && profiles[3].kv_capacity == 131072 && profiles[3].host_context_mib == 0,
+              "Gamma with no-prefix-reuse resolves omitted kv-capacity to max-context and reads 0 host-context-mib");
+        const auto gamma_j = profile_to_json(profiles[3]);
+        check(gamma_j["kv_mode"] == "shared", "Gamma 1x context across 2 lanes classifies as shared");
     }
     std::filesystem::remove_all(dir);
+}
+
+void test_live_kv_metrics() {
+    httplib::Server srv;
+    std::atomic<int> phase{0};
+    const std::string shared_metrics =
+        "infernix_engine_ready 1\n"
+        "infernix_max_concurrency 6\n"
+        "infernix_max_context_tokens 524288\n"
+        "infernix_device_kv_used_pages 2048\n"
+        "infernix_device_kv_capacity_pages 16384\n"
+        "infernix_prefix_cache_host_used_bytes 1073741824\n"
+        "infernix_prefix_cache_host_capacity_bytes 12079202304\n";
+    const std::string full_fit_metrics =
+        "infernix_engine_ready 1\n"
+        "infernix_max_concurrency 6\n"
+        "infernix_max_context_tokens 262144\n"
+        "infernix_device_kv_used_pages 64\n"
+        "infernix_device_kv_capacity_pages 24582\n";
+    srv.Get("/metrics", [&](const httplib::Request&, httplib::Response& res) {
+        res.set_content(phase.load() == 0 ? shared_metrics : full_fit_metrics, "text/plain");
+    });
+    srv.Get("/admin/expert-placement", [](const httplib::Request&, httplib::Response& res) {
+        res.set_content(R"({"supported":false})", "application/json");
+    });
+    const int port = srv.bind_to_any_port("127.0.0.1");
+    check(port > 0, "mock metrics server bound");
+    if (port <= 0) { return; }
+    std::thread th([&] { srv.listen_after_bind(); });
+
+    MonitorOptions opts;
+    opts.manage_server = false;
+    opts.engine_url    = "http://127.0.0.1:" + std::to_string(port);
+    Monitor mon(opts);
+    mon.tick();
+    const auto st1 = nlohmann::json::parse(mon.state_json());
+    check(st1["live"]["kv_used_pages"] == 2048 && st1["live"]["kv_capacity_pages"] == 16384 &&
+              st1["live"]["kv_used_tokens"] == 131072 && st1["live"]["kv_capacity_tokens"] == 1048576 &&
+              st1["live"]["kv_mode"] == "shared" && st1["live"]["host_cache_used_bytes"] == 1073741824.0 &&
+              st1["live"]["host_cache_capacity_bytes"] == 12079202304.0,
+          "live metrics populate shared KV pool tokens, pages, mode, and Host prefix bytes");
+
+    phase.store(1);
+    mon.tick();
+    const auto st2 = nlohmann::json::parse(mon.state_json());
+    check(st2["live"]["kv_used_tokens"] == 4096 && st2["live"]["kv_capacity_tokens"] == 1573248 &&
+              st2["live"]["kv_mode"] == "full_fit",
+          "live metrics classify full-fit KV pool when capacity covers all lanes");
+
+    srv.stop();
+    th.join();
 }
 
 void test_placement_shares() {
@@ -406,6 +493,7 @@ int main() {
     test_log_lines();
     test_file_tail();
     test_profiles();
+    test_live_kv_metrics();
     test_placement_shares();
     test_reserve_plan();
     test_page_request();

@@ -15,7 +15,47 @@ const drawn = new WeakMap();
 const html = (el, h) => { if (drawn.get(el) !== h) { el.innerHTML = h; drawn.set(el, h); } };   // skip unchanged redraws
 const text = (el, v) => { if (el.textContent !== v) el.textContent = v; };
 const HIST = 60;
-const kt = n => n >= 100000 ? `${Math.round(n / 1000)}k` : n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n);   // 41.2k, 262k
+const kt = n => !num(n) ? "-" : n >= 10000000 ? `${(n / 1000000).toFixed(1)}M`
+  : n >= 1000000 ? `${(n / 1000000).toFixed(2).replace(/\.00$/, "")}M`
+  : n >= 100000 ? `${Math.round(n / 1000)}k` : n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(Math.round(n));
+const fmtX = v => num(v) ? `${v.toFixed(1).replace(/\.0$/, "")}×` : "-";
+const fmtMib = m => !num(m) ? "-" : m === 0 ? "off"
+  : m >= 1024 ? `${(m / 1024).toFixed(1).replace(/\.0$/, "")} GiB` : `${fmt(m)} MiB`;
+const laneWord = n => `${fmt(n)} lane${n === 1 ? "" : "s"}`;
+function kvMeta(mode, capTokens, ctx, lanes) {
+  const hasGeom = num(ctx) && ctx > 0 && num(lanes) && lanes > 0;
+  const logical = hasGeom ? ctx * lanes : null;
+  const ctxLines = num(capTokens) && num(ctx) && ctx > 0 ? capTokens / ctx : null;
+  const over = num(capTokens) && capTokens > 0 && logical != null ? logical / capTokens : null;
+  if (mode === "shared") {
+    return {
+      label: "Shared",
+      side: hasGeom && ctxLines != null ? `Shared · ${fmtX(ctxLines)} ctx / ${laneWord(lanes)} (${fmtX(over)} over)` : "Shared · fixed upfront",
+      detail: hasGeom && ctxLines != null ? `${fmtX(ctxLines)} ctx / ${laneWord(lanes)} · ${fmtX(over)} over` : "fixed upfront · oversubscribed",
+      profileDetail: hasGeom && over != null ? `upfront · ${fmtX(over)} over` : "upfront · oversubscribed"
+    };
+  }
+  if (mode === "full_fit") {
+    return {
+      label: "Full-fit",
+      side: hasGeom && ctxLines != null ? `Full-fit · ${fmtX(ctxLines)} ctx (${laneWord(lanes)})` : "Full-fit · all lanes fit",
+      detail: hasGeom && ctxLines != null ? `${fmtX(ctxLines)} ctx · all ${laneWord(lanes)} fit` : "all lanes fit in pool",
+      profileDetail: hasGeom ? `upfront · all ${laneWord(lanes)} fit` : "all lanes fit in pool"
+    };
+  }
+  if (mode === "auto") {
+    return {
+      label: "Auto",
+      side: logical != null ? `Auto · ${kt(logical)} (${fmt(lanes)} × ${kt(ctx)})` : "Auto · sized at launch",
+      detail: logical != null ? `sized at launch (${kt(logical)})` : "sized at launch",
+      profileDetail: "sized at launch"
+    };
+  }
+  if (mode === "fixed") {
+    return { label: "Fixed", side: "Fixed upfront", detail: "fixed upfront pool", profileDetail: "fixed upfront pool" };
+  }
+  return { label: "-", side: "", detail: "", profileDetail: "" };
+}
 const tick = n => n >= 1000 ? `${+(n / 1000).toFixed(1)}k` : String(Math.round(n));
 const shortGpu = s => String(s || "").replace(/^NVIDIA\s+/i, "").replace(/^GeForce\s+/i, "");
 const shortCpu = s => String(s || "").replace(/\((R|TM)\)/gi, "").replace(/\s+\d+-Core Processor$/i, "")
@@ -143,7 +183,22 @@ function sbGpu(g, h, name, alone) {
   return `<div class="sb-gpu"><div class="sb-gt"><span>${esc(name)}</span>${right}</div>${vramRow(g)}`
     + sbLoad(tail(h.util), g.util) + sbPower(tail(h.power), g.power, g.power_limit) + (alone ? sbTemp(tail(h.temp), g.temp) : "") + `</div>`;
 }
-function drawSide(hw, st, hist, pl, eng) {
+function sbKvBlock(live, kvBytes) {
+  const cap = live && num(live.kv_capacity_tokens) && live.kv_capacity_tokens > 0 ? live.kv_capacity_tokens : null;
+  if (cap != null) {
+    const used = num(live.kv_used_tokens) ? live.kv_used_tokens : 0;
+    const meta = kvMeta(live.kv_mode, cap, live.max_context, live.max_concurrency);
+    const tip = `${fmt(used)} / ${fmt(cap)} tokens (${fmt(live.kv_used_pages)} / ${fmt(live.kv_capacity_pages)} pages · 64 tok/page)`
+      + (num(kvBytes) ? ` · ${gib(kvBytes)} GiB` : "") + (meta.detail ? ` — ${meta.detail}` : "");
+    const head = num(kvBytes)
+      ? sbRow("KV pool", gib(kvBytes), "GiB", `${kt(used)} / ${kt(cap)}`)
+      : sbRow("KV pool", `${kt(used)} / ${kt(cap)}`, "tok");
+    return `<div class="sb-met" title="${esc(tip)}">${head}${bar(used / cap)}`
+      + (meta.side ? `<div class="sb-foot sb-kv-mode">${esc(meta.side)}</div>` : "") + `</div>`;
+  }
+  return num(kvBytes) ? sbRow("KV cache", gib(kvBytes), "GiB") : "";
+}
+function drawSide(hw, st, hist, pl, eng, live) {
   gid = 0;
   const G = hw.gpus || [], H = Object.fromEntries((hist.gpus || []).map(x => [x.index, x]));
   const named = Object.fromEntries((st.gpus || []).map(g => [g.index, shortGpu(g.name)]));
@@ -161,9 +216,17 @@ function drawSide(hw, st, hist, pl, eng) {
   const m = pl && pl.mechanism;
   if (!m || !m.total_experts) {
     const prof = findProfile(selectedProfile);
-    const hint = eng.reachable ? "This model has no expert placement."
-      : (prof && prof.default_experts ? `Profile default: ${prof.default_experts}` : "No model loaded.");
-    html($("#experts"), `<div class="sb-none flat">${esc(hint)}</div>`);
+    if (eng.reachable) {
+      const kvHtml = sbKvBlock(live, null);
+      html($("#experts"), `<div class="sb-none flat">This model has no expert placement.</div>`
+        + (kvHtml ? `<div class="sb-body flat">${kvHtml}</div>` : ""));
+      return;
+    }
+    const hint = prof && prof.default_experts ? `Profile default: ${prof.default_experts}` : "No model loaded.";
+    const pm = prof ? kvMeta(prof.kv_mode, prof.kv_capacity, prof.max_context, prof.max_concurrency) : null;
+    const kvLine = prof && pm && pm.side
+      ? `<div class="sb-foot">KV pool: ${num(prof.kv_capacity) ? `${kt(prof.kv_capacity)} · ` : ""}${esc(pm.side)}</div>` : "";
+    html($("#experts"), `<div class="sb-none flat">${esc(hint)}</div>${kvLine}`);
     return;
   }
   const total = m.total_experts;
@@ -173,7 +236,7 @@ function drawSide(hw, st, hist, pl, eng) {
     + `<div class="sb-leg">${tiers.map(t => `<div style="--c:${t[1]}"><span>${t[0]}</span><b>${pct((t[2] || 0) / total, (t[2] || 0) / total < 1 ? 1 : 0)}</b></div>`).join("")}</div>`
     + `<div class="sb-body flat">${sbRow("VRAM hit", pct(num(win) ? win : all, 1), "", num(win) ? "Last 60 s" : num(all) ? "Since start" : "")}`
     + sbRow("Experts", `${fmt(m.vram.experts)} · ${fmt(m.ram.experts)} · ${fmt(m.ssd.experts)}`, "", `of ${fmt(total)}`)
-    + sbRow("Expert VRAM", gib(m.vram.bytes), "GiB") + sbRow("KV cache", gib(m.kv.bytes), "GiB")
+    + sbRow("Expert VRAM", gib(m.vram.bytes), "GiB") + sbKvBlock(live, m.kv && m.kv.bytes)
     + (pl.switching ? `<div class="sb-foot warn">Placement switch in progress</div>`
       : pl.last_switch && pl.last_switch.message ? `<div class="sb-foot${pl.last_switch.ok ? "" : " err"}" title="${esc(pl.last_switch.message)}">Last switch: ${esc(pl.last_switch.message)}</div>` : "")
     + `</div>`);
@@ -208,7 +271,7 @@ function drawHero(live, hist, reqs, best, eng) {
   text($("#pre-hit"), pct(hit));
 
   const bd = best.decode, bp = best.prefill, lanes = live.max_concurrency;
-  html($("#foot-dec"), `${fmt(live.running)} of ${fmt(lanes)} lanes busy${live.waiting > 0 ? ` · ${fmt(live.waiting)} waiting` : ""} · Best <b>${bd ? fmt(bd.tok_s, 1) : "-"}</b> tok/s`);
+  html($("#foot-dec"), `${fmt(live.running)} of ${fmt(lanes)} lanes busy${live.waiting > 0 ? ` · ${fmt(live.waiting)} waiting` : ""}${live.paused > 0 ? ` · ${fmt(live.paused)} paused` : ""} · Best <b>${bd ? fmt(bd.tok_s, 1) : "-"}</b> tok/s`);
   html($("#foot-pre"), `Best <b>${bp ? fmt(bp.tok_s) : "-"}</b> tok/s`);
   $("#foot-dec").title = bd ? `Fastest decode of a whole request on this server: req#${bd.id}, ${fmt(bd.tokens)} tokens, ${clock(bd.time * 1000)}` : "";
   $("#foot-pre").title = bp ? `Fastest prompt read on this server: req#${bp.id}, ${fmt(bp.tokens)} tokens read, ${clock(bp.time * 1000)}` : "";
@@ -237,26 +300,60 @@ function requestsPane(reqs, sources) {
         + `<td class="r">${num(r.duration_s) ? `${r.duration_s.toFixed(1)} s` : "-"}</td></tr>`;
     }).join("") + `</tbody></table>`;
 }
-function enginePane(live, eng, ctl) {
+function enginePane(live, eng, ctl, pl) {
   const w = eng.window || {}, t = eng.total || {};
-  const row = (k, v, note) => `<tr><td>${k}</td><td class="r">${v}</td><td class="dim">${note || ""}</td></tr>`;
+  const row = (k, v, note, title) => `<tr${title ? ` title="${esc(title)}"` : ""}><td>${k}</td><td class="r">${v}</td><td class="dim">${note || ""}</td></tr>`;
   const prof = findProfile((ctl && ctl.active_profile) || selectedProfile);
   let profileTable = "";
   if (prof) {
     const label = (ctl && ctl.active_profile) ? "Active profile" : "Selected profile";
+    const ctx = prof.max_context, conc = prof.max_concurrency;
+    const logical = num(ctx) && num(conc) ? ctx * conc : null;
+    const pm = kvMeta(prof.kv_mode, prof.kv_capacity, ctx, conc);
+    const ctxLines = num(prof.kv_capacity) && num(ctx) && ctx > 0 ? prof.kv_capacity / ctx : null;
+    const kvPoolVal = num(prof.kv_capacity) ? kt(prof.kv_capacity) : "auto";
+    const kvPoolNote = num(prof.kv_capacity)
+      ? `explicit${ctxLines != null ? ` · ${fmtX(ctxLines)} ctx` : ""}`
+      : (logical != null ? `lanes × ctx (${kt(logical)})` : "sized at launch");
+    const kvPoolTip = num(prof.kv_capacity) ? `--kv-capacity ${fmt(prof.kv_capacity)} tokens` : "--kv-capacity auto (omitted)";
+    const hostVal = num(prof.host_context_mib) ? fmtMib(prof.host_context_mib) : "auto";
+    const hostNote = num(prof.host_context_mib)
+      ? (prof.host_context_mib === 0 ? "disabled" : `${fmt(prof.host_context_mib)} MiB`)
+      : "auto RAM cache";
     profileTable = `<table><thead><tr><th>${label}</th><th class="r">${esc(prof.name)}</th><th></th></tr></thead><tbody>`
       + row("Served name", esc(prof.served_name || "-"))
       + row("KV / spec", `${esc(prof.kv_dtype || "-")} / ${esc(prof.spec || "none")}`)
-      + row("Context / lanes", `${num(prof.max_context) ? kt(prof.max_context) : "-"} / ${fmt(prof.max_concurrency)}`)
+      + row("Context / lanes", `${num(ctx) ? kt(ctx) : "-"} × ${fmt(conc)}`, logical != null ? `${kt(logical)} max` : "")
+      + row("KV pool", kvPoolVal, esc(kvPoolNote), kvPoolTip)
+      + row("KV mode", esc(pm.label), esc(pm.profileDetail))
+      + row("Host prefix", esc(hostVal), esc(hostNote))
       + row("Default placement", esc(prof.default_experts || "vram=100%"))
       + `</tbody></table>`;
   }
+  const lctx = live.max_context, lconc = live.max_concurrency;
+  const llogical = num(lctx) && num(lconc) ? lctx * lconc : null;
+  const lcap = live.kv_capacity_tokens, lused = num(live.kv_used_tokens) ? live.kv_used_tokens : 0;
+  const hasKv = num(lcap) && lcap > 0;
+  const lm = hasKv ? kvMeta(live.kv_mode, lcap, lctx, lconc) : null;
+  const kvBytes = pl && pl.mechanism && pl.mechanism.kv && num(pl.mechanism.kv.bytes) ? pl.mechanism.kv.bytes : null;
+  const kvVal = hasKv ? `${kt(lused)} / ${kt(lcap)}` : "-";
+  const kvNote = hasKv
+    ? `${kvBytes != null ? `${gib(kvBytes)} GiB · ` : ""}${fmt(live.kv_used_pages)}/${fmt(live.kv_capacity_pages)} pg`
+    : "used / pool capacity";
+  const kvTip = hasKv ? `${fmt(lused)} / ${fmt(lcap)} tokens (${fmt(live.kv_used_pages)} / ${fmt(live.kv_capacity_pages)} pages · 64 tok/page)` : "";
+  const hasHost = num(live.host_cache_capacity_bytes) && live.host_cache_capacity_bytes > 0;
+  const hasDisk = num(live.disk_cache_capacity_bytes) && live.disk_cache_capacity_bytes > 0;
   return profileTable
     + `<table><thead><tr><th>Engine</th><th class="r">Now</th><th></th></tr></thead><tbody>`
     + row("Running", `${fmt(live.running)} / ${fmt(live.max_concurrency)}`, "resident requests / lanes")
     + row("Prefilling", fmt(live.prefilling)) + row("Decode-ready", fmt(live.decode_ready))
     + row("Waiting", fmt(live.waiting), "for initial admission") + row("Paused", fmt(live.paused), "waiting for recovery")
-    + row("Max context", num(live.max_context) ? kt(live.max_context) : "-", "tokens per request")
+    + row("Max context", num(lctx) ? kt(lctx) : "-",
+      llogical != null ? `per req · ${kt(llogical)} total` : "tokens per request")
+    + row("KV pool", kvVal, esc(kvNote), kvTip)
+    + row("KV mode", lm ? esc(lm.label) : "-", lm ? esc(lm.detail) : "", lm ? `Upfront KV pool: ${lm.detail}` : "")
+    + (hasHost ? row("Host prefix", `${gib(live.host_cache_used_bytes || 0)} / ${gib(live.host_cache_capacity_bytes)} GiB`, "RAM prefix cache") : "")
+    + (hasDisk ? row("Disk prefix", `${gib(live.disk_cache_used_bytes || 0)} / ${gib(live.disk_cache_capacity_bytes)} GiB`, "SSD prefix cache") : "")
     + `</tbody></table><table><thead><tr><th>Rates</th><th class="r">Last 60 s</th><th class="r">Since start</th></tr></thead><tbody>`
     + `<tr><td>Prefix-cache hit</td><td class="r">${pct(w.prefix_hit)}</td><td class="r">${pct(t.prefix_hit)}</td></tr>`
     + `<tr><td>Draft acceptance${eng.spec_backend ? ` (${esc(eng.spec_backend)})` : ""}</td><td class="r">${pct(w.accept)}</td><td class="r">${pct(t.accept)}</td></tr>`
@@ -265,11 +362,11 @@ function enginePane(live, eng, ctl) {
     + `<tr><td>Tokens prefilled</td><td class="r"></td><td class="r">${num(t.prefill_tokens) ? kt(t.prefill_tokens) : "-"}</td></tr>`
     + `</tbody></table><div class="qsum"><span>Up <b>${dur(eng.uptime_s)}</b></span><span>${esc(eng.url || "")}</span></div>`;
 }
-function drawMain(live, eng, reqs, sources, ctl) {
+function drawMain(live, eng, reqs, sources, ctl, pl) {
   const T = [["req", "Requests"], ["engine", `Engine${live.waiting > 0 ? ` (${live.waiting} waiting)` : ""}`]];
   const cur = T.some(t => t[0] === tab) ? tab : T[0][0];
   html($("#tabs"), T.map(t => `<button type="button" role="tab" data-t="${t[0]}" aria-selected="${t[0] === cur}">${t[1]}</button>`).join(""));
-  html($("#pane"), cur === "req" ? requestsPane(reqs, sources) : enginePane(live, eng, ctl));
+  html($("#pane"), cur === "req" ? requestsPane(reqs, sources) : enginePane(live, eng, ctl, pl));
 }
 
 /* ---- placement: VRAM and RAM shares of the experts, the rest on SSD ---- */
@@ -455,9 +552,9 @@ function draw() {
   setState(s, `${STATE[s] || s}${live.waiting > 0 ? ` · ${live.waiting} waiting` : ""}`);
   text($("#model"), eng.model || (ctl.active_profile ? ctl.active_profile : ""));
   drawControl();
-  drawSide(M.hardware || {}, M.hardware_static || {}, hist, M.placement, eng);
+  drawSide(M.hardware || {}, M.hardware_static || {}, hist, M.placement, eng, live);
   drawHero(live, hist, reqs, M.best || {}, eng);
-  drawMain(live, eng, reqs, M.sources || {}, ctl);
+  drawMain(live, eng, reqs, M.sources || {}, ctl, M.placement);
   drawPlace();
 }
 

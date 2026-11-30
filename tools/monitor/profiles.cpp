@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cstdlib>
 #include <system_error>
 
@@ -52,6 +53,32 @@ std::optional<std::int64_t> get_int(const toml::table& root, std::string_view ke
     return std::nullopt;
 }
 
+std::optional<bool> get_bool(const toml::table& root, std::string_view key) {
+    const toml::node* node = lookup_serve_key(root, key);
+    if (node == nullptr) { return std::nullopt; }
+    if (const auto* b = node->as_boolean()) { return b->get(); }
+    return std::nullopt;
+}
+
+// Parses `kv-capacity` matching infernix-serve: positive integer (or numeric string) => explicit
+// token budget; "auto" or absent => nullopt.
+std::optional<std::uint64_t> get_kv_capacity(const toml::table& root) {
+    const toml::node* node = lookup_serve_key(root, "kv-capacity");
+    if (node == nullptr) { return std::nullopt; }
+    if (const auto* n = node->as_integer()) {
+        if (n->get() > 0) { return static_cast<std::uint64_t>(n->get()); }
+        return std::nullopt;
+    }
+    if (const auto* s = node->as_string()) {
+        const std::string text = trim(s->get());
+        if (text.empty() || text == "auto") { return std::nullopt; }
+        std::uint64_t parsed = 0;
+        const auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), parsed);
+        if (ec == std::errc{} && ptr == text.data() + text.size() && parsed > 0) { return parsed; }
+    }
+    return std::nullopt;
+}
+
 ModelProfile parse_profile_file(const std::filesystem::path& path) {
     ModelProfile p;
     p.name        = path.stem().string();
@@ -95,6 +122,16 @@ ModelProfile parse_profile_file(const std::filesystem::path& path) {
     }
     if (const auto conc = get_int(root, "max-concurrency"); conc && *conc > 0) {
         p.max_concurrency = static_cast<std::uint64_t>(*conc);
+    }
+    if (const auto cap = get_kv_capacity(root)) {
+        p.kv_capacity = *cap;
+    } else if (lookup_serve_key(root, "kv-capacity") == nullptr &&
+               get_bool(root, "no-prefix-reuse").value_or(false) && p.max_context) {
+        // Without prefix reuse, omitted --kv-capacity defaults to --max-context (serve_options.cpp).
+        p.kv_capacity = *p.max_context;
+    }
+    if (const auto host_mib = get_int(root, "host-context-mib"); host_mib && *host_mib >= 0) {
+        p.host_context_mib = static_cast<std::uint64_t>(*host_mib);
     }
     if (const auto rlog = get_string(root, "request-log-jsonl"); rlog && !rlog->empty()) {
         p.request_log_jsonl = product::expand_user_path(*rlog);
@@ -176,6 +213,17 @@ std::string profile_engine_url(const ModelProfile& profile) {
     return "http://127.0.0.1:" + std::to_string(profile.port);
 }
 
+std::string kv_pool_mode(std::optional<std::uint64_t> kv_capacity_tokens,
+                         std::optional<std::uint64_t> max_context,
+                         std::optional<std::uint64_t> max_concurrency) {
+    if (!kv_capacity_tokens || *kv_capacity_tokens == 0) { return "auto"; }
+    if (max_context && max_concurrency && *max_context > 0 && *max_concurrency > 0) {
+        const std::uint64_t logical_total = *max_context * *max_concurrency;
+        return *kv_capacity_tokens < logical_total ? "shared" : "full_fit";
+    }
+    return "fixed";
+}
+
 nlohmann::json profile_to_json(const ModelProfile& p) {
     nlohmann::json j{
         {"name", p.name},
@@ -190,6 +238,9 @@ nlohmann::json profile_to_json(const ModelProfile& p) {
         {"spec", p.spec},
         {"max_context", p.max_context ? nlohmann::json(*p.max_context) : nlohmann::json(nullptr)},
         {"max_concurrency", p.max_concurrency ? nlohmann::json(*p.max_concurrency) : nlohmann::json(nullptr)},
+        {"kv_capacity", p.kv_capacity ? nlohmann::json(*p.kv_capacity) : nlohmann::json(nullptr)},
+        {"kv_mode", kv_pool_mode(p.kv_capacity, p.max_context, p.max_concurrency)},
+        {"host_context_mib", p.host_context_mib ? nlohmann::json(*p.host_context_mib) : nlohmann::json(nullptr)},
     };
     if (p.default_shares) {
         j["default_shares"] = {{"vram", p.default_shares->vram}, {"ram", p.default_shares->ram}};

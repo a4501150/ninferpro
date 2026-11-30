@@ -15,8 +15,8 @@ system while keeping the web UI alive across unloads, GPU faults, and server reb
 |---|---|
 | NVML (`libnvidia-ml.so.1`, loaded at run time) | GPU load, VRAM, power, temperature, PCIe link |
 | `/proc/stat`, `/proc/meminfo`, `/proc/diskstats` | CPU load, RAM, disk read rate (whole disks only) |
-| `configs/*.toml` (`--configs`) | Model selector dropdown, defaults, and profile details |
-| `GET /metrics` once a second | decode and prefill tok/s, request gauges, prefix-cache hit, draft acceptance, expert VRAM hit |
+| `configs/*.toml` (`--configs`) | Model selector dropdown, defaults, KV pool / Host prefix settings, and profile details |
+| `GET /metrics` once a second | decode and prefill tok/s, request gauges, KV pool usage/capacity/mode, Host/Disk prefix cache, prefix-cache hit, draft acceptance, expert VRAM hit |
 | `GET /admin/expert-placement` | VRAM/RAM/SSD expert counts, expert and KV bytes, last placement switch |
 | `<log-dir>/requests.jsonl` (enabled automatically) | Requests table and session bests |
 | `<log-dir>/latest.log` (symlink to dated server log) | Logs pane |
