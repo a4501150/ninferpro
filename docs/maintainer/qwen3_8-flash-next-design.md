@@ -132,8 +132,8 @@ dialects, n-gram archive, and vision tower live in `src/models/qwen_common/`.
 
 ### 8.1 Threads and streams
 
-- **Threads:** Engine worker (`decode`/`commit`), `CpuMissService` (6 workers for NVFP4/FP8, 16 for
-  compute-bound GGUF; spins then parks after 20 ms), `HostExpertTier` read agent, and VRAM monitor
+- **Threads:** Engine worker (`decode`/`commit`), `CpuMissService` (14 workers for NVFP4/FP8 on
+  16-core hosts, clamped to hardware threads; 16 for compute-bound GGUF; spins then parks after 20 ms), `HostExpertTier` read agent, and VRAM monitor
   (warnings only). Windows exempts the process from EcoQoS power throttling once at Engine init
   (`core/power_throttling`).
 - **Streams:** compute stream (CUDA Graph captured), `shared_stream` (shared expert fork/join),
@@ -157,8 +157,12 @@ Mapped pinned mailboxes with `__threadfence_system()` + sequence words and `.cv`
 Per GDN layer (QSA layers swap steps 2–4 for QSA projections, fused prepare, attention, and output
 gate; §14), ~25 PDL-chained kernels/layer (1,139 kernels per 6×1 round; 0.4 % inter-kernel gap):
 
-1. **Attention HC mixer (`hc_down_partials` + `hc_up_collapse`):** fused up to 28 columns (16 if
-   norm unaligned; K1a v4 cluster shared-memory stream reduction + K1b v4), composed wider.
+1. **Attention HC mixer (`hc_down_tma_q8` / `hc_down_partials` + `hc_up_tma_q8` / `hc_up_collapse`):**
+   fused up to 28 columns (16 if norm unaligned); Q8 `T = 1..6` (including 1-col `PendingInject`)
+   uses TMA-staged `<= 128`-reg co-resident PDL kernels (`hc_down_tma_1col_q8_kernel` /
+   `hc_down_tma_q8_kernel<2..6>` + `hc_up_tma_q8_kernel<1..6>`, -10.5% to -20.4% on RTX PRO 6000,
+   bit-exact to K1a/K1b); `T = 7..28` and BF16 use K1a v4 cluster shared-memory stream reduction +
+   K1b v4; composed wider.
 2. **GDN input (`gdn_input_proj`, Q8 writes q/k/v/z directly) + control `[96, 2560]`:**
    `gdn-conv-fused` folds conv1d into projection epilogue on 1-column Q8 decode.
 3. **`gated_delta_net_batch_update_gating`:** gates fused inside recurrent update at decode width.
@@ -202,13 +206,16 @@ Shared machinery is **MoE §5** (`src/ops/offloaded_sparse_moe/cpu/`). Family co
 - **Record kinds:** NVFP4 W4A4 (`w4a4_expert.h`, AVX-512 VNNI `vpdpbusd` over biased LUT
   `2*e2m1 + 12`), NVFP4 W4A16 (`w4a16_expert.h`, 3-byte limbs), GGUF (`ggml_expert.h`, int16 limbs
   + int128 sums), block-FP8 (`fp8_exact.h`). Prefetch default `kDefaultPrefetchBytes = 2,048`.
-- **Workers & jobs:** 6 workers for NVFP4/FP8 (DRAM-bound; more slows PCIe), 16 workers for
-  compute-bound GGUF; `cpu_expert_jobs = 16` per layer call.
-- **Startup probes & split:** reference rates 21,000 experts/s, 66,000 cols/s, link 27.5 GB/s;
-  decode link share `kDecodeLinkShare256 = 85/256` (wide `51/256` from 8 cols; GGUF plain 1-col
-  divisor `d = 1` below 1,536 context, `d = 2` from there). Prefill CPU split uses
-  `kSplitRateShare = 0.3`, `cpu_split_columns = 1,536` (link-scaled), `kAssistMaxColumns = 255`,
-  `cpu_assist_jobs = 256`.
+- **Workers & jobs:** 14 workers for NVFP4/FP8 (clamped to host hardware threads; 14 + 85/85
+  measured optimal on Ryzen 9 9950X3D2 shared DDR5, improving offloaded C=1 166.5→170.6 and C=6
+  294.5→304.0 tok/s over 6 workers), 16 workers for compute-bound GGUF; `cpu_expert_jobs = 16` per
+  layer call.
+- **Startup probes & split:** fallback reference rates 25,000 experts/s, 140,000 cols/s, live link
+  probe clamped to the RAM tier's first chunk; decode/wide link shares select x16 vs x8 by measured
+  link rate (`>= 40 GB/s`: `kDecodeLinkShare256 = 85/256` and `kWideLinkShare256 = 85/256`; x8
+  fallback `85/256` narrow and `51/256` wide from 8 cols; GGUF plain 1-col divisor `d = 1` below
+  1,536 context, `d = 2` from there). Prefill CPU split uses `kSplitRateShare = 0.3`,
+  `cpu_split_columns = 1,536` (link-scaled), `kAssistMaxColumns = 255`, `cpu_assist_jobs = 256`.
 
 ## 11. Speculative decoding
 
@@ -228,14 +235,15 @@ neural `K <= 7` (`W <= 8`), n-gram copy up to 15.
 ### 11.4 Draft-length policy
 
 - **MTP `auto` (1-row):** chooses `K ∈ [0, 7]` maximizing expected tokens / `(1 + kWidthCost * K)`
-  with online WLS cost fit (prior `kWidthCost = 0.38`), probe +1 every 8 rounds, and `--spec-min-p`
+  with online WLS cost fit (prior `kWidthCost = 0.31`), probe +1 every 8 rounds, and `--spec-min-p`
   cut (default `0.5`).
 - **DFlash2 `auto` (1-row):** proposes 7 and verifies `k` maximizing calibrated decile acceptance
   over fixed prior `1 + 0.1 + 0.31 * k` (probe +1 every 8 rounds).
 - **Multi-row rounds (§11.5, `adaptive-speculation` fast path):** off on the exact route. MTP pairs
   draft shared `K ∈ [0, 2]` (`kPairWidthCost = 0.47`; B >= 3 plain). DFlash2 drafts shared `K` at
   any batch size via per-batch-size online plain EMA + verify regression (`batch_cost_`, 5 %
-  margin `kBatchDraftMargin`, reset on placement switch/refill).
+  margin `kBatchDraftMargin`, placement-aware warm-up priors `per_draft = 0.30` when resident vs
+  `0.60` when offloaded, reset on placement switch/refill).
 - **Verification & fused kernels (§11.6):** greedy or sparse rejection sampling on FP32 logits;
   `sampled-mtp-drafts` draws sampled MTP drafts from top-4; one-row verify (`W <= 16`) fuses
   conv+gating+GDN record in `gated_delta_net_replay_record_conv` (bit-exact); `dflash2-prepare-fused`
@@ -349,8 +357,10 @@ always split; opener/Automatic taps split only if added cost `<= 0.1 s` (CPU-ser
   resume frontier).
 - **Tail tap:** exact boundary tap at the last 16-token grid point before prompt end for fresh
   one-call spans (so repeats of one-call prompts resume instead of starting from root).
-- **Cost model:** `ContextMachineCostModel` fitted at RTX 5090 x8 (`0.1645 s`/call, `22 us`/tok,
-  `1.06 ns`/pair, `1.67 s`/walk span), rescaled to startup-measured link rate.
+- **Cost model:** `ContextMachineCostModel` compiled presets include RTX PRO 6000 Blackwell
+  (54.0/53.1/2646 GB/s D2H/H2D/D2D) alongside RTX 5090; `update_prefix_cost()` sets chunk overhead
+  to `0.010 s` and span overhead to `0.0 s` when all experts are VRAM-resident, scaling dynamically
+  by `non_resident_bytes` and measured PCIe link rate on placement switches.
 
 ### 15.4 Zero-token resume
 

@@ -8,8 +8,8 @@
 // last completion) and the DFlash2 drafting; the summary gives the median and the range. Reads
 // INFERNIX_QWEN4_ARTIFACT, INFERNIX_QWEN4_DFLASH2 and INFERNIX_QWEN4_NGRAM (`make t2-bench`).
 //
-//   infernix_qwen4_exp_engine_bench [--concurrency C] [--tokens N] [--repeat R] [--fast-path NAME]...
-//       [--profile]
+//   infernix_qwen4_exp_engine_bench [--concurrency C] [--tokens N] [--repeat R] [--experts SPEC]
+//       [--fast-path NAME]... [--profile]
 //
 // --fast-path adds a candidate to the qualified selection (EngineOptions::fast_path_candidates), so
 // a candidate's end-to-end speed is measured before its gate. --profile brackets the measured sets
@@ -35,7 +35,8 @@ namespace {
 constexpr std::size_t kMaxConcurrency = 8;
 
 infernix::EngineOptions production_options(const char* artifact, const char* ngram, const char* drafter,
-                                           std::uint32_t lanes, const std::vector<infernix::FastPath>& candidates) {
+                                           std::uint32_t lanes, const std::string& experts,
+                                           const std::vector<infernix::FastPath>& candidates) {
     infernix::EngineOptions options;
     options.fast_path_candidates = candidates;
     options.artifact_path = artifact;
@@ -44,6 +45,7 @@ infernix::EngineOptions production_options(const char* artifact, const char* ngr
     options.max_context                   = 262144;
     options.max_concurrency               = lanes;
     options.max_pending_requests          = 2 * lanes;
+    if (!experts.empty()) { options.experts_spec = experts; }
     options.speculative.backend           = infernix::SpeculativeBackend::DFlash2;
     options.speculative.draft_model       = drafter;
     options.speculative.draft_tokens_auto = true;
@@ -121,6 +123,7 @@ int main(int argc, char** argv) {
     }
     std::uint32_t concurrency = 6, tokens = 256, repeat = 3;
     bool profile = false;
+    std::string experts;
     std::vector<infernix::FastPath> candidates;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -131,6 +134,10 @@ int main(int argc, char** argv) {
         if (i + 1 >= argc) {
             std::fprintf(stderr, "%s needs a value\n", arg.c_str());
             return 2;
+        }
+        if (arg == "--experts") {
+            experts = argv[++i];
+            continue;
         }
         if (arg == "--fast-path") {
             const auto path = infernix::parse_fast_path(argv[++i]);
@@ -159,7 +166,7 @@ int main(int argc, char** argv) {
     }
     try {
         const auto t0 = std::chrono::steady_clock::now();
-        infernix::Engine engine(production_options(artifact, ngram, drafter, concurrency, candidates));
+        infernix::Engine engine(production_options(artifact, ngram, drafter, concurrency, experts, candidates));
         std::printf("engine started in %.1f s; %u concurrent requests of %u tokens\n",
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), concurrency, tokens);
         std::string paths;

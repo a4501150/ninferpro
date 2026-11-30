@@ -220,13 +220,20 @@ std::int32_t ProgramImpl::choose_batch_dflash_length(std::span<const std::uint32
     if (!options_.auto_draft_length) { return most; }
     // The cost of drafting k columns per row, in plain rounds of this size: 1 + fixed +
     // per_draft * k, the fixed overhead (the drafter pass, selector, sampling) plus the
-    // marginal column, until the size's own plain and drafting rounds have been timed. The
-    // warm-up prior drafts at two rows (the one-row prior measured drafting pays there on every
-    // card tested) and stays plain from three (wide rounds paid only where columns were much
-    // cheaper than rows -- the offloaded 5090 -- which is what the fit is there to learn);
-    // the probes keep both sides measured either way.
-    double per_draft = batch == 2 ? kDFlashDraftCost : kCostMax;
+    // marginal column, until the size's own plain and drafting rounds have been timed.
+    // Resident VRAM placements use the measured Blackwell per-batch prior so batch >= 3 starts
+    // drafting immediately instead of waiting ~320 probe rounds; offloaded placements start
+    // conservatively (0.60) while letting the online fit settle within tens of rounds.
+    double per_draft  = kDFlashDraftCost;
     double fixed_cost = 0.0;
+    if (batch >= 3) {
+        if (residency_ && residency_->resident()) {
+            per_draft  = 0.30;
+            fixed_cost = 0.08 * static_cast<double>(batch - 1);
+        } else {
+            per_draft = 0.60;
+        }
+    }
     double a_p = 0.0, f_secs = 0.0, b = 0.0;
     const bool fitted = batch_cost_model(batch, a_p, f_secs, b);
     if (fitted) {

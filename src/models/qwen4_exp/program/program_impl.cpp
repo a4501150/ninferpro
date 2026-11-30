@@ -556,7 +556,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
     placement.stripe_artifact_id      = parameters_.model.info().artifact_id;
     placement.prefill_stream          = options_.prefill_stream;
     placement.staging_slots           = static_cast<std::uint32_t>(plan_.staging_slots);
-    placement.cpu_workers             = options_.cpu_expert_workers;
+    placement.cpu_workers             = cpu_workers();
     placement.cpu_jobs                = options_.cpu_expert_jobs;
     placement.cpu_assist_jobs         = options_.cpu_assist_jobs;
     placement.layer_walk_tokens       = kWalkMaxTokens;
@@ -587,7 +587,10 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
     placement_hooks.on_tier_changed = [this](offload::HostExpertTier* tier, bool rebuilt) {
         on_tier_changed(tier, rebuilt);
     };
-    placement_hooks.on_switch_settled = [this](const char* reason) { reset_round_costs(reason); };
+    placement_hooks.on_switch_settled = [this](const char* reason) {
+        reset_round_costs(reason);
+        update_prefix_cost();
+    };
     placement_hooks.all_lanes_idle = [this] {
         return std::all_of(lanes_.begin(), lanes_.end(), [](const Lane& l) { return l.phase == Phase::Free; });
     };
@@ -740,6 +743,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
             fit_wide_work_to_free(vram_->query().device_free);
         }
     }
+    update_prefix_cost();
     for (std::uint32_t l = 0; l < c_.num_hidden_layers; ++l) {
         experts.frame_bases.push_back(residency_->frame_base(l));
         experts.frame_pitches.push_back(residency_->frame_pitch(l));

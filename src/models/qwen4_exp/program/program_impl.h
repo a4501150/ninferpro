@@ -1111,6 +1111,7 @@ private:
     // rescales the link-bound costs: the prefix cost's restore rate and the walk-span cost (one pass
     // of the experts over the link).
     void measure_link();
+    void update_prefix_cost();
 
     // ---- the CPU expert team's rates (design §10.4) ----
     // For cpu_expert_workers workers, measured at startup while the link copies records (the staging's
@@ -1141,24 +1142,26 @@ private:
     // fractional share flips calls' splits at floor(M share) between startups. A positive
     // cpu_pcie_divisor fixes d (one_column_divisor below overrides d in a GGUF import's one-column
     // calls).
-    // The CPU expert team's workers: a GGUF import's banks take their own count (ProgramOptions).
+    // The CPU expert team's workers: a GGUF import's banks take their own count (ProgramOptions),
+    // clamped to hardware concurrency so smaller CPUs do not oversubscribe.
     [[nodiscard]] std::uint32_t cpu_workers() const noexcept {
-        return c_.exact_experts ? options_.cpu_ggml_expert_workers : options_.cpu_expert_workers;
+        const std::uint32_t requested =
+            c_.exact_experts ? options_.cpu_ggml_expert_workers : options_.cpu_expert_workers;
+        if (requested == 0) { return 0; }
+        const std::uint32_t hw = std::max(1U, std::thread::hardware_concurrency());
+        return std::min(requested, hw);
     }
 
     [[nodiscard]] int pcie_divisor() const noexcept;
 
     // The link's share in 256ths of a decode call's host-memory misses (MoeCpuChannel::pcie_share),
-    // and the wide calls' (wide_link_share): a CPU expert's cost past its first column is compute
-    // that the one-column rate the rules take hides, so wide verification rounds give the CPU more.
-    // Fixed family constants, not measured rates — a MEASURED fractional share flipped calls' splits
-    // at floor(M * share) between startups (3 workers: 100.8 against 107.5 tok/s, 2026-10-09), which
-    // is why the divisor rule above steps at a measured boundary instead. The decode share is set
-    // for this machine on weak evidence, its final T3 inside boot-to-boot spread, and re-derivation
-    // with a lower-noise measure is still owed (design §10.5 records the sweep and the caveat). The
-    // wide share is still upstream's (design §10.5 holds its derivation); not re-derived on this
-    // machine. A positive cpu_pcie_divisor leaves every width on the divisor rule; banks other than
-    // NVFP4 keep the rule everywhere.
+    // and the wide calls' (wide_link_share). Fixed coarse constants avoid startup-to-startup split
+    // flips at floor(M * share). Swept on RTX PRO 6000 Blackwell (PCIe 5.0 x16, 57.9 GB/s) + Ryzen
+    // 9 9950X3D2 (14 workers, offloaded vram=25%,ram=75%): 85/256 peaks on both C=1 (170.6 vs
+    // 165.9 at 64 and 162.4 at 128) and C=6 (304.0 vs 299.4 at 64 and 289.3 at 128) because PCIe
+    // DMA and CPU workers share the host DDR5 bus; narrower PCIe x8 links keep 51/256 for wide
+    // calls (design §10.5). A positive cpu_pcie_divisor leaves every width on the divisor rule;
+    // banks other than NVFP4 keep the rule everywhere.
     [[nodiscard]] int pcie_share() const noexcept;
 
     // {share, from}: calls of at least `from` columns keep share/256 of the call's misses on the
@@ -1166,8 +1169,11 @@ private:
     // pcie_divisor. Every NVFP4 bank (either activation): the wide rule replaces the bank's
     // one-column rule in wide calls.
     [[nodiscard]] std::pair<std::int32_t, std::int32_t> wide_link_share() const;
-    static constexpr std::int32_t kDecodeLinkShare256 = 85; // this machine's x16 link, NVFP4 W4A16 banks (see above)
-    static constexpr std::int32_t kWideLinkShare256  = 51;  // upstream's, every NVFP4 bank
+    static constexpr double kFastLinkThresholdBytesPerSecond = 40.0e9;
+    static constexpr std::int32_t kDecodeLinkShare256        = 85;
+    static constexpr std::int32_t kDecodeLinkShareX8256      = 85;
+    static constexpr std::int32_t kWideLinkShare256          = 85;
+    static constexpr std::int32_t kWideLinkShareX8256        = 51;
 
     // Without speculation, a GGUF import's one-column calls (plain decode) take the round's divisor
     // by context (plain_divisor; 1 until the first round sets it). 0 (pcie_divisor) for other banks,
@@ -1515,7 +1521,8 @@ private:
     // became 9-17 % cheaper with the one-column expert kernels up to 8 columns, not re-fitted here).
     static constexpr double kAcceptancePrior      = 0.75;
     static constexpr double kAcceptanceWeight     = 0.1;
-    static constexpr double kWidthCost            = 0.38;
+    // Measured on RTX PRO 6000 Blackwell: 1x4/1x1 forward+commit = 1.70 (0.233/draft) + ~0.08 MTP step.
+    static constexpr double kWidthCost            = 0.31;
     static constexpr std::uint64_t kProbeInterval = 8;
     // DFlash2's calibrated length (--draft-tokens auto): a verified draft's column and a proposal in
     // plain one-row rounds. The priors stand on their own measurement; the online fit chose shorter

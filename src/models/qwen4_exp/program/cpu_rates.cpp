@@ -199,17 +199,23 @@ void ProgramImpl::measure_cpu_rate_settled(std::uint64_t record_stride) {
 }
 
 void ProgramImpl::measure_link() {
-    double rate = options_.link_bytes_per_second;
-    const void* source = parameters_.layers.front().moe.bank->planes.records;
-    if (source == nullptr && tier_) { source = tier_->slot_bytes(0); }
-    if (rate <= 0.0 && source != nullptr && staging_.p != nullptr && plan_.staging > 0) {
-        rate = measure_h2d_bytes_per_second(source, staging_.p, plan_.staging, 3);
+    double rate               = options_.link_bytes_per_second;
+    const auto& first_bank    = *parameters_.layers.front().moe.bank;
+    const void* source        = first_bank.planes.records;
+    std::uint64_t source_size = source != nullptr
+                                    ? static_cast<std::uint64_t>(first_bank.planes.record_stride) * c_.moe.experts
+                                    : 0;
+    if (source == nullptr && tier_) {
+        source      = tier_->slot_bytes(0);
+        source_size = tier_->first_chunk_bytes();
+    }
+    const std::uint64_t probe_bytes = std::min(plan_.staging, source_size);
+    if (rate <= 0.0 && source != nullptr && staging_.p != nullptr && probe_bytes > 0) {
+        rate = measure_h2d_bytes_per_second(source, staging_.p, probe_bytes, 3);
     }
     if (rate <= 0.0) { return; } // no frames to probe with: keep the reference rate
     link_bytes_per_second_ = rate;
-    options_.prefix_cost.h2d_bytes_per_second = rate;
-    options_.prefix_span_seconds *= kReferenceLinkBytesPerSecond / rate;
-    if (prefix_) { prefix_->index().set_cost(options_.prefix_cost); }
+    update_prefix_cost();
     char text[256];
     std::snprintf(text, sizeof(text),
                   "host-to-device link: %.1f GB/s%s; decode promotes every %llu tokens; prefill CPU split up to "
@@ -223,6 +229,27 @@ void ProgramImpl::measure_link() {
     diagnostic(text);
 }
 
+void ProgramImpl::update_prefix_cost() {
+    if (!options_.prefix_cache) { return; }
+    const std::uint64_t total_experts =
+        static_cast<std::uint64_t>(c_.num_hidden_layers) * c_.moe.experts;
+    const std::uint64_t resident =
+        residency_ ? std::min<std::uint64_t>(residency_->frames(), total_experts) : total_experts;
+    const double non_resident_share =
+        total_experts > 0
+            ? static_cast<double>(total_experts - resident) / static_cast<double>(total_experts)
+            : 0.0;
+    const double non_resident_bytes = static_cast<double>(total_experts - resident) *
+                                      static_cast<double>(plan_.bytes.expert_frame_bytes);
+    const double excess_dma =
+        link_bytes_per_second_ > 0.0 ? non_resident_bytes / link_bytes_per_second_ : 0.0;
+    options_.prefix_cost.h2d_bytes_per_second = link_bytes_per_second_;
+    options_.prefix_cost.chunk_seconds =
+        0.010 + 0.1545 * non_resident_share * (kReferenceLinkBytesPerSecond / link_bytes_per_second_);
+    options_.prefix_span_seconds = excess_dma;
+    if (prefix_) { prefix_->index().set_cost(options_.prefix_cost); }
+}
+
 int ProgramImpl::pcie_divisor() const noexcept {
     if (options_.cpu_pcie_divisor > 0) { return options_.cpu_pcie_divisor; }
     const double record_seconds =
@@ -233,10 +260,12 @@ int ProgramImpl::pcie_divisor() const noexcept {
 int ProgramImpl::pcie_share() const noexcept {
     if (options_.cpu_pcie_divisor > 0) { return 0; }
     const auto& bank = *parameters_.layers.front().moe.bank;
-    return bank.activation == ops::offloaded_moe::ExpertActivation::kA16 &&
-                   bank.planes.gate_up_format == QType::NVFP4_MUL
-               ? kDecodeLinkShare256
-               : 0;
+    if (bank.activation != ops::offloaded_moe::ExpertActivation::kA16 ||
+        bank.planes.gate_up_format != QType::NVFP4_MUL) {
+        return 0;
+    }
+    return link_bytes_per_second_ >= kFastLinkThresholdBytesPerSecond ? kDecodeLinkShare256
+                                                                      : kDecodeLinkShareX8256;
 }
 
 std::pair<std::int32_t, std::int32_t> ProgramImpl::wide_link_share() const {
@@ -244,7 +273,10 @@ std::pair<std::int32_t, std::int32_t> ProgramImpl::wide_link_share() const {
         parameters_.layers.front().moe.bank->planes.gate_up_format != QType::NVFP4_MUL) {
         return {0, 0};
     }
-    return {kWideLinkShare256, ops::offloaded_moe::kMaxColumns};
+    const std::int32_t share = link_bytes_per_second_ >= kFastLinkThresholdBytesPerSecond
+                                   ? kWideLinkShare256
+                                   : kWideLinkShareX8256;
+    return {share, ops::offloaded_moe::kMaxColumns};
 }
 
 int ProgramImpl::one_column_divisor() const noexcept {
