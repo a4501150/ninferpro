@@ -832,6 +832,24 @@ copies) so both kernels fit beside a neighbour without spills, with dependents t
 kernel's weights are consumed; and for wide calls, more Rn reuse per shared-memory read within the
 same per-row, lane-chunk summation order.
 
+**Update (2026-11-30, adopted for Q8 `T = 1..6`):** implemented in
+`src/ops/hyper_connection/hyper_connection_mix_fused.cu` (`hc_down_tma_1col_q8_kernel`,
+`hc_down_tma_q8_kernel<2..6>`, `hc_up_tma_q8_kernel<1..6>`). Both down and up stay at
+`<= 128 regs/thread`, `STACK: 0`, and 164 / 160 CTAs (1 wave each) so they co-reside 1-to-1 on
+SM120 via PDL (`pdl::trigger_dependents()` moved after `pdl::wait_for_dependencies()` to prevent
+multi-layer cascades). Down TMA-stages `W_down` (`21.25 KiB`), hoists all `T × 2` residual loads
+before unpacking into FP32 `Rn`; up packs `h=0`/`h=1` FP16 scales into one `uint32` (`Q8UpRow`,
+40 regs for 8 rows), TMA-loads `m`, decodes once (two 4-row groups at `T = 5..6`), and hoists
+4-stream residual loads. Matching the SMEM carveout matters: `T = 1..3` fit in the default 64 KiB
+SMEM partition (retaining 64 KiB L1; forcing 100 KiB cost +1.02 us at `T = 3`), while `T = 4..6`
+require `cudaSharedmemCarveoutMaxShared` on down so `down + up` (`72..96 KiB`) co-reside inside
+100 KiB. At `T >= 7`, combined SMEM exceeds SM120's 101,376 B limit (tiling `m` or splitting up
+into 320 CTAs adds a second wave or extra decodes), so `T >= 7` stays on v4. Measured on RTX PRO
+6000 (`infernix_hyper_connection_bench --codec q8`, 48-call graph, exact output hashes unchanged):
+`T=1` 7.67 → **6.17 us** (-19.6%, 1,249 GB/s), `T=2` 8.18 → **6.59 us** (-19.4%), `T=3` 8.82 →
+**7.02 us** (-20.4%), `T=4` 9.55 → **8.09 us** (-15.3%), `T=5` 10.23 → **9.11 us** (-10.9%),
+`T=6` 10.79 → **9.66 us** (-10.5%), `T=8/12/16/18` unchanged (12.31 / 15.82 / 18.68 / 21.67 us).
+
 
 ## GGUF dense projections: route and tile history
 
