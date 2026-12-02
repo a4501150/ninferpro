@@ -1,5 +1,6 @@
 #pragma once
 #include "ops/linear/bf16/bf16_launch.h"
+#include "ops/linear/common/row_parts.h"
 #include "ops/linear/bf16/bf16_template_launch.cuh"
 
 namespace infernix::ops::detail {
@@ -29,6 +30,13 @@ void launch_bf16_sliced_k_mma(const Tensor& x, const Weight& w, Tensor& out, cud
     launch_bf16_a16_sliced_k_mma<Schedule>(
         bf16_a16_operands(x, w), LinearBf16Output{static_cast<__nv_bfloat16*>(out.data), w.n},
         LinearIdentityEpilogue{}, stream, Dependency);
+}
+
+template <class Schedule, pdl::Dependency Dependency = pdl::Dependency::Serialized>
+void launch_bf16_sliced_k_mma_rows(const Tensor& x, const Weight& w, const LinearBf16RowParts& parts,
+                                   cudaStream_t stream) {
+    launch_bf16_a16_sliced_k_mma<Schedule>(bf16_a16_operands(x, w), parts, LinearIdentityEpilogue{},
+                                           stream, Dependency);
 }
 
 template <class Schedule>

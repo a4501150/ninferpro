@@ -118,16 +118,32 @@ struct Fp8A16Format {
                        int rows, int hidden) {
         constexpr auto kWeightCache = Schedule::kWeightCache;
         constexpr int kBlockK       = Schedule::kBlockK;
+        if constexpr (kBlockK / 16 == 16 && Schedule::kRowsPerLoaderWarp % 2 == 0) {
+            // 16 chunks per row: spread across all 32 lanes (2 rows at a time) so no lane idles.
+            const int sub_row = lane >> 4;
+            const int chunk   = lane & 15;
 #pragma unroll
-        for (int row_item = 0; row_item < Schedule::kRowsPerLoaderWarp; ++row_item) {
-            const int row = warp * Schedule::kRowsPerLoaderWarp + row_item;
-            for (int chunk = lane; chunk < kBlockK / 16; chunk += 32) {
+            for (int row_item = 0; row_item < Schedule::kRowsPerLoaderWarp; row_item += 2) {
+                const int row            = warp * Schedule::kRowsPerLoaderWarp + row_item + sub_row;
                 const int swizzled_chunk = chunk ^ (row & 7);
                 cp_async<16, kWeightCache>(
                     &staging.codes[stage][row][swizzled_chunk * 16],
                     weight_codes +
                         static_cast<std::int64_t>(row_policy.weight_row(row0, row, rows)) * hidden +
                         group_k0 + chunk * 16);
+            }
+        } else {
+#pragma unroll
+            for (int row_item = 0; row_item < Schedule::kRowsPerLoaderWarp; ++row_item) {
+                const int row = warp * Schedule::kRowsPerLoaderWarp + row_item;
+                for (int chunk = lane; chunk < kBlockK / 16; chunk += 32) {
+                    const int swizzled_chunk = chunk ^ (row & 7);
+                    cp_async<16, kWeightCache>(
+                        &staging.codes[stage][row][swizzled_chunk * 16],
+                        weight_codes +
+                            static_cast<std::int64_t>(row_policy.weight_row(row0, row, rows)) * hidden +
+                            group_k0 + chunk * 16);
+                }
             }
         }
     }

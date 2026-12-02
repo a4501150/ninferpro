@@ -43,30 +43,31 @@ working. Binaries keep their Infernix names (`infernix-serve`, `infernix-monitor
 ## Measured
 
 RTX PRO 6000 Blackwell, Linux, `make t3` (`bench/t3/bench_infernix.py`) and `make t3-frontier`
-(`bench/t3/bench_infernix_frontier.py`), commit `a894e68a7` (2026-12-02), live runtime switches in
-one boot, speeds from server logs ([Performance](docs/performance.md)):
+(`bench/t3/bench_infernix_frontier.py`), live runtime switches in one boot, speeds from server logs
+([Performance](docs/performance.md)):
 
-- **GLM-5.3-Flash** (DFlash2 `auto`, INT8 KV, 6 lanes × 524K over 1M unified KV pool, `--vision`;
+- **GLM-5.3-Flash** (commit `a894e68a7`, 2026-12-02; DFlash2 `auto`, INT8 KV, 6 lanes × 524K over 1M unified KV pool, `--vision`;
   full four-split tables and agentic frontier in
   [GLM-5.3-Flash design §1](docs/maintainer/glm5_3-flash-design.md#1-status-and-measured-performance)):
   - NVFP4 `vram=39%,ram=61%` (89.4 GiB VRAM): 51 tok/s short C1, 45 tok/s at 30K, 5,820 tok/s 30K prefill, 64–65 tok/s C6 agg; agentic frontier (C1–C6): 79.5–84.5% cache hit, SLA pick C1 (37.8 med / 28.9 p10 tok/s/user, 36.4 total; peak 41.8 total at C4).
   - GSQ-Q4 `vram=59%,ram=41%` (90.4 GiB VRAM): 98 tok/s short C1, 91–93 tok/s at 30K, 4,560 tok/s 30K prefill, 151 tok/s C6 agg; agentic frontier (C1–C6): 78.9–84.1% cache hit, SLA pick C6 (45.4 med / 30.5 p10 tok/s/user, 85.2 total, 1.99 s p50 TTFT).
-- **Qwen3.8-Flash-Next** (orcarouter recipe C NVFP4, BF16 n-gram volume, DFlash2 `auto`, FP8 KV,
+- **Qwen3.8-Flash-Next** (2026-12-02; orcarouter recipe C NVFP4, BF16 n-gram volume, DFlash2 `auto`, FP8 KV,
   6 lanes × 262K, `--vision`):
 
 | Placement | VRAM / RAM / SSD experts | Process VRAM, GiB (experts / KV / other) | Process RAM | Decode, 1 req | Decode at 30K | Prefill, 30K | 6 reqs, total |
 |---|---|---|---|---:|---:|---:|---:|
-| `vram=100%` | 24,576 / 0 / 0 | 90.2 (63.3 / 19.3 / 7.6) | 11.3 GiB | 386 | 339 | 12,800 | 501 |
-| `vram=65%,ram=15%,ssd=20%`\* | 15,974 / 3,676 / 4,926 | 68.1 (41.2 / 19.3 / 7.7) | 22.5 GiB | 226 | 245 | 10,300 | 316 |
-| `vram=50%,ram=50%` | 12,288 / 12,228 / 60 | 58.7 (31.7 / 19.3 / 7.7) | 44.8 GiB | 259 | 224 | 7,910 | 411 |
-| `vram=50%,ram=0%,ssd=50%` | 12,288 / 0 / 12,288 | 58.7 (31.7 / 19.3 / 7.7) | 27.9 GiB | 65 | 57 | 4,210 | 161 |
+| `vram=100%` | 24,576 / 0 / 0 | 90.2 (63.3 / 19.3 / 7.6) | 11.3 GiB | 418 | 334 | 12,900 | 584 |
+| `vram=65%,ram=15%,ssd=20%`\* | 15,974 / 3,658 / 4,944 | 68.1 (41.2 / 19.3 / 7.7) | 22.5 GiB | 211 | 211 | 9,860 | 409 |
+| `vram=50%,ram=50%` | 12,288 / 12,213 / 75 | 58.7 (31.7 / 19.3 / 7.7) | 44.8 GiB | 280 | 249 | 8,070 | 477 |
+| `vram=50%,ram=0%,ssd=50%` | 12,288 / 0 / 12,288 | 58.7 (31.7 / 19.3 / 7.7) | 28.0 GiB | 63 | 54 | 4,240 | 158 |
 
-Switching back to `vram=100%` measured 384 / 316 / 12,600 / 510 (switches take 0.5–4.1 s).
+Switching back to `vram=100%` measured 429 / 346 / 12,800 / 588 (switches take 0.5–4.6 s).
 \*Flagged `DISTURBED` by `bench_infernix.py`: after `prefill30k` sweeps cold SSD experts, measured
-`short_C1` (226 tok/s) runs slower than the fresh post-switch warm pass (250 tok/s) at equal
-acceptance. Agentic frontier (`vram=100%`, C1–C6, 150 s/level, 0 errors): 89.8–91.3% cache hit,
-0.18–0.23 s p50 TTFT, SLA pick C4 (332.8 total tok/s at 159.7 med / 93.0 p10 tok/s/user; C1 317.0
-tok/s/user, C6 319.5 total at 164.4 tok/s/user).
+`short_C1` (211 tok/s) runs slower than the fresh post-switch warm pass (270 tok/s) at equal
+acceptance. Agentic frontier (`vram=100%`, C1–C6, 120 s/level, 0 errors): 88.9–91.9% cache hit,
+0.17–0.22 s p50 TTFT, SLA pick C4 (369.6 total tok/s at 182.5 med / 137.8 p10 tok/s/user; C1 352.9
+med / 315.2 p10 tok/s/user; C2 327.7 total at 236.6 tok/s/user; C6 282.6 total at 193.4 med / 77.4
+p10 tok/s/user).
 
 ## Build
 

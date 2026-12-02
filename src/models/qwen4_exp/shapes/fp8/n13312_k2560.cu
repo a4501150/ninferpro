@@ -9,17 +9,15 @@
 
 namespace infernix::ops::detail {
 namespace {
-using Geometry = Fp8Geometry<13312, 2560>;
-using Gemv     = Fp8N13312K2560Gemv;
-using Simt     = Fp8N13312K2560Simt;
+using Geometry    = Fp8Geometry<13312, 2560>;
+using Decode      = Fp8N13312K2560Decode;
 using TmaT64R256  = Fp8A16TmaMmaSchedule<64, 256, 2, 8, 2, 1>;
 using TmaT128R128 = Fp8A16TmaMmaSchedule<128, 128, 4, 4, 2, 1>;
 
 void launch_a16(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
     const int tokens = x.ne[1];
-    if (tokens == 1) return fp8_linear_a16_gemv<Geometry, Gemv>(x, weight, out, stream);
-    if (tokens <= 8) return fp8_linear_a16_simt<Geometry, 8, Simt>(x, weight, out, stream);
-    if (tokens <= 16) return fp8_linear_a16_sliced_k<Geometry, Fp8SlicedInstance<16, 4, 1>>(x, weight, out, stream);
+    if (tokens <= 16)
+        return fp8_linear_a16_sliced_k<Geometry, Decode, pdl::Dependency::Programmatic>(x, weight, out, stream);
     if (tokens <= 32) return fp8_linear_a16_tma<Geometry, Fp8A16TmaT32R128>(x, weight, out, stream);
     if (tokens <= 64) return fp8_linear_a16_tma<Geometry, Fp8A16TmaT32R64S3>(x, weight, out, stream);
     if (tokens <= 96) return fp8_linear_a16_tma<Geometry, Fp8A16TmaT32R128>(x, weight, out, stream);
@@ -31,6 +29,14 @@ void launch_a16(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t
     if (tokens <= 1024) return fp8_linear_a16_tma<Geometry, TmaT64R256>(x, weight, out, stream);
     if (tokens <= 1536) return fp8_linear_a16_tma<Geometry, Fp8A16TmaT64R128>(x, weight, out, stream);
     fp8_linear_a16_tma<Geometry, TmaT128R128>(x, weight, out, stream);
+}
+
+bool launch_a16_rows(const Tensor& x, const Weight& weight, const LinearBf16RowParts& parts, cudaStream_t stream) {
+    if (x.ne[1] <= 16) {
+        fp8_linear_a16_sliced_k_rows<Geometry, Decode, pdl::Dependency::Programmatic>(x, weight, parts, stream);
+        return true;
+    }
+    return false;
 }
 
 // No single-term A8 route: the checkpoint is weight-only, served with BF16 activations. The
@@ -53,5 +59,5 @@ void launch_invariant(const Tensor& x, const Weight& weight, Tensor& out, cudaSt
 
 const Fp8LinearShape kFp8N13312K2560{13312,   2560, launch_a16, nullptr, uses_a8, nullptr,
                                      launch_invariant, launch_fp8_a8_pair<Geometry>, kPairMinTokens,
-                                     launch_fp8_a8_pair_rows<Geometry>};
+                                     launch_fp8_a8_pair_rows<Geometry>, launch_a16_rows};
 } // namespace infernix::ops::detail

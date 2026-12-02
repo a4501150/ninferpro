@@ -11,7 +11,7 @@ const Bf16ShapeEntry bf16_shapes[] = {
     {48, 2560, select_bf16_n48_k2560},
     {96, 2560, select_bf16_n96_k2560, select_bf16_n96_k2560_invariant},
     {640, 2560, select_bf16_n640_k2560, select_bf16_n640_k2560_invariant,
-     select_bf16_n640_k2560_index_mma},
+     select_bf16_n640_k2560_index_mma, launch_bf16_n640_k2560_index_mma_rows},
     {1664, 2560, select_bf16_n1664_k2560},
     {324, 10240, select_bf16_n324_k10240},
     {320, 10240, select_bf16_n320_k10240},

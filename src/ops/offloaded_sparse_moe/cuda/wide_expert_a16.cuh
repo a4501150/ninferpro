@@ -342,8 +342,12 @@ void launch_a16(const Call& call, std::int32_t pass, const Epilogue& epilogue,
         return true;
     }();
     (void)configured;
-    // One resident wave of this schedule's CTAs (persistent_ctas() counts the A4 schedule's).
-    const int ctas = persistent_ctas() / Schedule::kMinBlocksPerSm * S::kMinBlocksPerSm;
+    // One resident wave of this schedule's CTAs (persistent_ctas() counts the A4 schedule's),
+    // capped by the host upper bound on this call's wide work blocks.
+    constexpr int kRowBlocks = MatrixShapeG<M, H, I>::kRowGroups / S::kRowGroups;
+    const int cap            = persistent_ctas() / Schedule::kMinBlocksPerSm * S::kMinBlocksPerSm;
+    const int ctas =
+        call.max_wide_tiles > 0 ? std::min(cap, call.max_wide_tiles * kRowBlocks) : cap;
     kernel<<<ctas, S::kThreads, bytes, stream>>>(call, pass, epilogue);
     CUDA_CHECK(cudaGetLastError());
 }

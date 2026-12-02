@@ -933,8 +933,8 @@ Workspace carve(void* base, const QsaGeometry& g, int columns, int max_context, 
     // The decode kernel's split partials, or the prompt kernel's chain states (the column-invariant
     // route's narrow calls), whichever is larger.
     const std::size_t partial  = align(std::max<std::size_t>(
-        splits > 1 ? sizeof(float) * static_cast<std::size_t>(columns) * splits * g.heads * (kHeadDim + 2) : 0,
-        detail::qsa_prompt_partial_bytes(columns, g)));
+        {splits > 1 ? sizeof(float) * static_cast<std::size_t>(columns) * splits * g.heads * (kHeadDim + 2) : 0,
+         detail::qsa_prompt_partial_bytes(columns, g), detail::qsa_decode_mma_partial_bytes(columns, g)}));
     // Staging rows [256, columns, Hkv] per role, [4, ...] FP16 scales per role, [2, ...] tags.
     const std::size_t rows   = static_cast<std::size_t>(columns) * g.kv_heads;
     const std::size_t codes  = staging ? align(kHeadDim * rows) : 0;
@@ -1156,13 +1156,18 @@ void qsa_attention(const Tensor& q, const Tensor& index_q, const QsaKVLayer& lay
     // width-invariance class, so a column's bits still do not depend on its call's width there. The
     // column-invariant route takes it at every width.
     const bool prompt = detail::qsa_prompt_supported(layer, geometry);
-    const int splits  = route == QsaAttentionRoute::ColumnInvariant && prompt ? 1 : attention_splits(columns, geometry);
-    if (splits == 1 && prompt) {
-        detail::qsa_prompt_attention(q, layer, batch, geometry, scale, ws.selected, ws.counts, out, stream,
-                                     vq_args, ws.partial);
+    if (prompt) {
+        if (route == QsaAttentionRoute::ColumnInvariant || detail::qsa_decode_mma_splits(columns, geometry) == 1) {
+            detail::qsa_prompt_attention(q, layer, batch, geometry, scale, ws.selected, ws.counts, out, stream,
+                                         vq_args, ws.partial);
+        } else {
+            detail::qsa_decode_mma_attention(q, layer, batch, geometry, scale, ws.selected, ws.counts, out, stream,
+                                             vq_args, ws.partial);
+        }
         commit();
         return;
     }
+    const int splits = attention_splits(columns, geometry);
     const dim3 grid(splits, geometry.kv_heads, columns);
     // A column attends to at most budget + ratio - 1 tokens (dense below the budget, selected blocks
     // and the open block above it), so this bounds every split's tiles.

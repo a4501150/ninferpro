@@ -61,8 +61,8 @@ Byte budget (NVFP4 recipes A–C): one routed expert `2,764,800 B` (2.64 MiB), a
 - **Exact placement-invariant expert arithmetic (§17, MoE §2):** GPU frames, staging, and CPU
   workers produce bit-identical BF16 outputs.
 - **Dense path sets the decode ceiling:** on an RTX PRO 6000 at `vram=100%`, a 1×1 round takes
-  ~5.5 ms (~3.4 ms reading dense weights), so 8-bit dense recipes, PDL chaining, and speculation
-  drive throughput.
+  ~4.6 ms (~3.0 ms speed of light), so 8-bit dense recipes, PDL chaining, and speculation drive
+  throughput.
 - **Mechanism vs. policy (MoE §4.8):** placement counts come from startup flags or
   `/admin/expert-placement`; LFRU swaps within counts.
 
@@ -159,25 +159,34 @@ gate; §14), ~25 PDL-chained kernels/layer (1,139 kernels per 6×1 round; 0.4 % 
 
 1. **Attention HC mixer (`hc_down_tma_q8` / `hc_down_partials` + `hc_up_tma_q8` / `hc_up_collapse`):**
    fused up to 28 columns (16 if norm unaligned); Q8 `T = 1..6` (including 1-col `PendingInject`)
-   uses TMA-staged `<= 128`-reg co-resident PDL kernels (`hc_down_tma_1col_q8_kernel` /
-   `hc_down_tma_q8_kernel<2..6>` + `hc_up_tma_q8_kernel<1..6>`, -10.5% to -20.4% on RTX PRO 6000,
-   bit-exact to K1a/K1b); `T = 7..28` and BF16 use K1a v4 cluster shared-memory stream reduction +
-   K1b v4; composed wider.
-2. **GDN input (`gdn_input_proj`, Q8 writes q/k/v/z directly) + control `[96, 2560]`:**
-   `gdn-conv-fused` folds conv1d into projection epilogue on 1-column Q8 decode.
-3. **`gated_delta_net_batch_update_gating`:** gates fused inside recurrent update at decode width.
-4. **`gated_rmsnorm` + `out_proj [2560, 6144]`**.
+   uses TMA-staged `<= 128`-reg co-resident PDL kernels, and `T = 7..28` uses tuned TMA/cluster-less
+   register-cached fused kernels (`hyper_connection_mix_fused.cu`); composed wider.
+2. **GDN input (`gdn_input_proj`, FP8 sliced-K PDL with direct `LinearBf16RowParts` output `a16_rows`
+   and 4-warp aligned `Bf16N96K2560Simt4W` inside `composed_kernel`):** `gdn-conv-fused` folds conv1d
+   into projection epilogue on 1-column Q8 decode; QSA input runs 4-warp aligned `composed_kernel`
+   for `T <= 8` and standalone PDL `a16_rows` + 40×8-warp `Bf16A16SlicedKMmaSchedule<16, 16, 8, 64, 2>`
+   (`n640_k2560.cu`) for `T = 9..16`.
+3. **`gated_delta_net_batch_update_gating` / `recurrent_record_conv_kernel`:** gates fused inside
+   recurrent update at decode width; streaming `__ldcs`/`__stcs` FP32 state transfers,
+   `pdl::trigger_dependents()`, and a 68-register `recurrent_record_conv_kernel` (7 CTAs/SM).
+4. **`gated_rmsnorm` + `out_proj [2560, 6144]`** (FP8 sliced-K PDL with stage-0 weight prefetch).
 5. **MLP HC mixer:** at 1 column, `hyper_connection_inject_mix` folds residual inject into K1a.
-6. **MoE:** shared expert on `shared_stream`; router `projection_fp32` (`[513, 2560]`, row mapping
-   ≤ 20 cols, 16×16/32×32 wide tiles above); fused `route_dispatch_plan_kernel` (≤ 32 cols, ≤ 1,024
-   entries) or in-place `route_dispatch_resolve_kernel` (resident A16 skips staging/encode); expert
-   passes; CPU wait; `moe_combine_inject`.
-7. **LM head (`projection_fp32` / Q8 with L2 evict-first):** tall mapping from 8 cols (BF16) / 9
-   cols (Q8).
+6. **MoE:** shared expert on `shared_stream`; router `projection_fp32` (`[513, 2560]`, hardware
+   `fma8_bf16` with zero-SMEM 1-warp `projection_direct_kernel` at `T <= 8`, SMEM row mapping at
+   `T = 9..20`, 16×16/32×32 wide tiles above); fused `route_dispatch_plan_kernel` (≤ 32 cols,
+   ≤ 1,024 entries) or in-place `route_dispatch_resolve_kernel` (resident A16 skips staging/encode);
+   `gate_up_rows_kernel_a16` (held-weight `cp.async` staging, branchless FP32 A16 encoding,
+   warp-shuffle SwiGLU with 16-byte `h_plane` write and one release per 8 elements) and
+   `down_rows_kernel_a16`; CPU wait; `moe_combine_inject`.
+7. **LM head (`projection_fp32`):** fast route (`ProjectionFp32Route::Fast`) runs column-invariant
+   Q8 Tensor Core MMA (`Q8HeadSchedule16` for `T <= 16`, `Q8HeadSchedule32` for `T > 16`, both
+   `KWarps = 4`, PDL with stage-0 weight prefetch: 348.5 us = 96.4 % of measured read rate for
+   `[248320, 2560]`); exact route keeps `ProjectionFp32Route::Exact`.
 
-On RTX PRO 6000 (recipe C, T1 `6×1` = 11.0 ms): gate/up A16 3.02 ms (89.9 % DRAM), dense FP8 SIMT
-2.15 ms (63.5 %), down A16 1.92 ms (71.6 %), HC mixers 1.34 ms, GDN 0.52 ms, head 0.52 ms, QSA
-decode 0.27 ms, router 0.28 ms.
+On RTX PRO 6000 (recipe C, 2,013–2,020 GB/s measured read rate, T1): `1×1` = 4.66 ms (`1.54×` SOL),
+`6×1` = 8.29 ms (`1.33×` SOL, 75 % of read rate), `1×4` = 6.88 ms (`1.48×` SOL), `6×2` = 12.41 ms
+(`1.48×` SOL, forward 11.68 ms + commit 0.74 ms), `6×3` = 16.28 ms (`1.56×` SOL, 16.99 ms at
+`131072,1024` context).
 
 ## 9. Expert residency: tiers, cache, placement and memory budget
 
@@ -302,11 +311,15 @@ through 1M+).
 
 ### 14.2 Attention routes and kernels
 
-- `<= 8` cols: 33 fixed 64-token splits (`cp.async` double-buffered `attention_kernel` + `merge_kernel`,
-  PDL chained), column-invariant.
-- Wider calls: wave-sized decode splits or Tensor Core prompt route (`qsa_prompt.h`, 1 or 2 stages);
-  exact construction-exact route runs `QsaAttentionRoute::ColumnInvariant` (prompt route) at every
-  width.
+- `ByWidth` decode/verification (`2 * columns * kv_heads < SMs`): barrier-free 1-warp Tensor Core
+  `qsa_decode_mma_kernel` (`qsa_prompt.cu`) overlapping `cp.async` Q gather + Hadamard rotation with
+  tile 0's KV gather, followed by a 64-thread `float4` 4-way unrolled `qsa_split_merge_kernel` over
+  compacted live splits (PDL chained). Fixed 32 splits for `<= 8` cols preserve decode width
+  invariance; wider decode calls target up to 3 CTAs/SM capped at 16 splits (10.2–16.4 us at 1K and
+  16.4–28.7 us at 131K for FP8 KV across widths 1–18).
+- Wide calls (`2 * columns * kv_heads >= SMs`): unsplit Tensor Core `qsa_prompt_kernel` (1 or 2
+  stages, width-invariant). The construction-exact route runs `QsaAttentionRoute::ColumnInvariant`
+  (`qsa_prompt_attention`) at every width.
 
 ### 14.3 KV profiles
 

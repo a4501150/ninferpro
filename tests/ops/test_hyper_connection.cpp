@@ -388,7 +388,7 @@ int main() {
                 p.down_w, p.up_w, infernix::ops::LinearPolicy::A16Only, kS, kRank, 193);
             infernix::WorkspaceArena ws(capacity);
             const std::string tag = std::string(codec == Codec::Q8 ? "q8 " : "bf16 ") + (inject ? "inject" : "no inject");
-            for (const int T : {1, 4, 5, 8, 9, 16, 17, 28, 29, 64, 96, 97, 129, 193}) {
+            for (const int T : {1, 2, 3, 4, 5, 6, 8, 9, 12, 16, 17, 18, 28, 29, 64, 96, 97, 129, 193}) {
                 const auto r     = residual(T, 1000U + static_cast<std::uint32_t>(T));
                 const Result got = run(p, r, T, inject, ws, stream);
                 compare(got, oracle(r, p.norm, p.down_values, p.down_rows, p.up_values, T), T <= 28, inject,
@@ -408,9 +408,18 @@ int main() {
                                               all.inject.begin() + static_cast<std::ptrdiff_t>(c) * kS));
             }
             check(same, tag + ": each column of a 28-column call equals that column alone");
+            for (const int sub : {5, 6, 12, 18}) {
+                const std::vector<std::uint16_t> rsub(r16.begin(), r16.begin() + static_cast<std::ptrdiff_t>(sub) * kW);
+                const Result got_sub = run(p, rsub, sub, inject, ws, stream);
+                check(std::equal(got_sub.x.begin(), got_sub.x.end(), all.x.begin()),
+                      tag + ": a " + std::to_string(sub) + "-column call equals the first " + std::to_string(sub));
+                if (inject) {
+                    check(std::equal(got_sub.inject.begin(), got_sub.inject.end(), all.inject.begin()),
+                          tag + ": a " + std::to_string(sub) + "-column inject equals the first " + std::to_string(sub));
+                }
+            }
             const std::vector<std::uint16_t> r5(r16.begin(), r16.begin() + 5 * kW);
-            const Result five = run(p, r5, 5, inject, ws, stream);
-            check(std::equal(five.x.begin(), five.x.end(), all.x.begin()), tag + ": a 5-column call equals the first five");
+            const Result five     = run(p, r5, 5, inject, ws, stream);
             const Result captured = run(p, r5, 5, inject, ws, stream, true);
             check(captured.x == five.x && captured.inject == five.inject, tag + ": a graph-captured call equals the eager call");
             // One column takes the fused route's injecting kernels; 2 and 29 columns the two steps.

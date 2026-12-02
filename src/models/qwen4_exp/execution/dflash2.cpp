@@ -167,7 +167,7 @@ void DFlash2::head_candidates(const Tensor& hidden, Tensor& ids, Tensor& scores)
     } else if (parameters_.output_head_q8 && parameters_.output_head_q8->is_ggml()) {
         ops::ggml_linear(hidden, parameters_.output_head_q8->ggml, logits, nullptr, 0, work_, s, ops::LinearRoutes::Exact);
     } else if (parameters_.output_head_q8) {
-        ops::projection_fp32(hidden, parameters_.output_head_q8->weight, logits, s);
+        ops::projection_fp32(hidden, parameters_.output_head_q8->weight, logits, s, ops::ProjectionFp32Route::Fast);
     } else {
         const Tensor* rows_tensor[] = {&parameters_.output_head};
         ops::projection_fp32(hidden, rows_tensor, logits, s);

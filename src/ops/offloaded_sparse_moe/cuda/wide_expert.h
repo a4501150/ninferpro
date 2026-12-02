@@ -209,6 +209,8 @@ struct Call {
     std::uint16_t* outputs                    = nullptr; // BF16 [H, entries]
     const void* descriptors                   = nullptr;
     std::int32_t passes                       = 0;
+    std::int32_t max_wide_tiles               = 0; // host upper bound on wide tiles across all passes
+    std::int32_t entries                      = 0; // total routing entries (T * top_k)
     bool a16                                  = false;
     Geometry geometry                         = kDefaultGeometry; // a16's record geometry
     // W4A16 (wide_expert_a16.cuh)

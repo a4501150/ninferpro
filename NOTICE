@@ -91,6 +91,14 @@ Modifications made in this product (summary; see README.md for details):
   residual update, with a fused update+mix entry that is bit-identical to the
   separate calls and column-invariant at every width, and a clamped SwiGLU
   elementwise variant (silu_mul_clamped).
+- Blackwell SM120 decode kernel optimizations across Qwen3.8-Flash-Next and shared
+  Ops: TMA/fused hyper-connection mixers through T=28, NVFP4 A16 MoE gate/up/down
+  row-pass improvements (branchless FP32 A16 encoding, held-weight cp.async staging,
+  warp-shuffle SwiGLU), 188-SM FP8/BF16 sliced-K PDL + direct row-parts projections
+  and aligned composed_kernel partners, column-invariant Q8 Tensor Core MMA for FP32
+  vocabulary heads plus hardware fma8_bf16 / direct BF16 MoE routers, barrier-free
+  1-warp Tensor Core QSA decode attention with 64-thread float4 split merge, and
+  streaming L2-bypassing GDN recurrent updates with PDL triggers.
 - infernix-monitor (tools/monitor), a native server manager and live status page for
   infernix-serve that discovers TOML serving profiles under configs/, loads, switches and
   unloads models directly, applies runtime expert-placement and reserve policies, and exposes

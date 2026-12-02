@@ -5,9 +5,15 @@
 
 #include <cuda_runtime.h>
 
+#include <cstdint>
 #include <span>
 
 namespace infernix::ops {
+
+enum class ProjectionFp32Route : std::uint8_t {
+    Exact, // every width sums in one SIMT order (bit-exact across all T)
+    Fast,  // Tensor Core MMA for tall Q8 heads (column-invariant across all T)
+};
 
 /**
  * @brief FP32 projection of BF16 activations by BF16 weight rows, for outputs whose consumers
@@ -38,6 +44,7 @@ void projection_fp32(const Tensor& x, std::span<const Tensor* const> weights, Te
  * exact. The summation order again depends only on K. K is a multiple of 8 and at most 3072; the
  * weight's padded K is a multiple of G.
  */
-void projection_fp32(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream);
+void projection_fp32(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream,
+                     ProjectionFp32Route route = ProjectionFp32Route::Exact);
 
 } // namespace infernix::ops

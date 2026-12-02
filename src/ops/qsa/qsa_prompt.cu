@@ -2,6 +2,7 @@
 
 #include "ops/qsa/qsa_prompt.h"
 
+#include "core/pdl.cuh"
 #include "ops/common/math.cuh"
 #include "ops/common/memory.cuh"
 #include "ops/common/mma.cuh"
@@ -29,8 +30,9 @@ namespace {
 
 using bf16 = __nv_bfloat16;
 
-constexpr int kD      = 256; // head dimension
-constexpr int kTile   = 16;  // tokens per warp tile
+constexpr int kD             = 256; // head dimension
+constexpr int kPartialStride = kD + 4; // 16-byte aligned [d = 0..kD-1, m, l, pad, pad]
+constexpr int kTile          = 16;  // tokens per warp tile
 constexpr int kRows   = 16;  // MMA rows: one KV head's query heads, padded
 constexpr int kQRow   = 2 * kD; // bytes of one FP16/BF16 query row in shared memory
 
@@ -155,6 +157,15 @@ __host__ __device__ constexpr int prompt_smem_bytes() {
     constexpr int merge  = (kRows * kD + Warps * kRows * 2) * 4;
     constexpr int book   = PromptShape<Storage>::Vq > 0 ? static_cast<int>(sizeof(kKVCacheVq2Codebook)) : 0;
     return kQRow * kRows + (stages > merge ? stages : merge) + book;
+}
+
+template <KvCacheStorage Storage, int Stages>
+__host__ __device__ constexpr int decode_mma_smem_bytes() {
+    using S            = Stage<Storage>;
+    constexpr int loop = kQRow * kRows + (Stages * S::Bytes + S::Scratch) +
+                         (PromptShape<Storage>::Vq > 0 ? static_cast<int>(sizeof(kKVCacheVq2Codebook)) : 0);
+    constexpr int out  = kRows * kD * 4;
+    return loop > out ? loop : out;
 }
 
 // 16-byte chunk c of row r lives at chunk c ^ (r & 7): the eight rows an ldmatrix reads hit
@@ -361,24 +372,79 @@ __device__ __forceinline__ void merge_chains(unsigned char* smem, int warp, int 
     }
 }
 
-// Split: one CTA of one warp per chain (blockIdx.z), its state written to `partials` for
-// qsa_prompt_merge_kernel; otherwise one CTA of Shape::Warps warps, warp w running chain w.
-template <KvCacheStorage Storage, int Stages, bool Split>
-__global__ void __launch_bounds__(Split ? 32 : PromptShape<Storage>::Warps * 32, Stages == 1 ? 2 : 1)
-    qsa_prompt_kernel(const bf16* __restrict__ q, int heads, int kv_heads, const void* __restrict__ k_pages,
-                      const void* __restrict__ v_pages, const void* __restrict__ k_scales,
-                      const void* __restrict__ v_scales, const std::int32_t* __restrict__ tables,
-                      int table_stride, const std::int32_t* __restrict__ table_rows,
-                      const std::int32_t* __restrict__ positions, int width, int ratio,
-                      const std::int32_t* __restrict__ selected, const std::int32_t* __restrict__ counts,
-                      int top_blocks, float scale, bf16* __restrict__ out, QsaPageSpaces spaces, QsaVqWindow vq,
-                      float* __restrict__ partials) {
+// Writes a 1-warp MultiSplit CTA's registers into one coalesced [d = 0..kD-1, m, l] partial slot
+// per head for qsa_split_merge_kernel, reusing smem[0..kRows*kD*4) with zero CTA barriers.
+template <KvCacheStorage Storage>
+__device__ __forceinline__ void write_warp_to_partial(unsigned char* smem, int lane, float m0, float m1, float l0,
+                                                      float l1, const float (&o)[16][2][4], int t, int split,
+                                                      int num_splits, int heads, int kv_head, int group,
+                                                      float* __restrict__ partials) {
+    using S       = Stage<Storage>;
+    const int gid = lane >> 2, lid = lane & 3;
+    float* rows   = reinterpret_cast<float*>(smem); // [kRows][kD], swizzled
+    const auto at = [](int row, int d) {
+        const int swizzle = S::EvenOddValues ? (row & 3) | ((row & 4) << 2) : (row & 1) | ((row & 6) << 2);
+        return row * kD + (d ^ swizzle);
+    };
+    __syncwarp();
+#pragma unroll
+    for (int b = 0; b < 16; ++b) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int upper = j >> 1;
+                const int row   = gid + 8 * upper;
+                const int d = S::EvenOddValues ? 16 * b + 4 * lid + 2 * (j & 1) + h : 16 * b + 8 * h + 2 * lid + (j & 1);
+                rows[at(row, d)] = o[b][h][j];
+            }
+        }
+    }
+    __syncwarp();
+    pdl::trigger_dependents();
+    const std::size_t base_head = (static_cast<std::size_t>(t) * num_splits + split) * heads + kv_head * group;
+    for (int row = 0; row < group; ++row) {
+        float* slot = partials + (base_head + row) * kPartialStride;
+#pragma unroll
+        for (int c = 0; c < kD / 32; ++c) {
+            const int d = c * 32 + lane;
+            slot[d]     = rows[at(row, d)];
+        }
+    }
+    if (lid == 0) {
+        if (gid < group) {
+            float* slot0  = partials + (base_head + gid) * kPartialStride;
+            slot0[kD]     = m0;
+            slot0[kD + 1] = l0;
+        }
+        if (gid + 8 < group) {
+            float* slot1  = partials + (base_head + gid + 8) * kPartialStride;
+            slot1[kD]     = m1;
+            slot1[kD + 1] = l1;
+        }
+    }
+}
+
+// Shared Tensor Core attention loop: Split runs one 1-warp CTA per chain for qsa_prompt_merge_kernel;
+// MultiSplit runs gridDim.z 1-warp CTAs per (t, kv_head) over contiguous tile chunks for
+// qsa_split_merge_kernel; otherwise one Shape::Warps-warp CTA merges its own chains.
+template <KvCacheStorage Storage, int Stages, bool Split, bool MultiSplit>
+__device__ __forceinline__ void
+qsa_mma_impl(const bf16* __restrict__ q, int heads, int kv_heads, const void* __restrict__ k_pages,
+             const void* __restrict__ v_pages, const void* __restrict__ k_scales,
+             const void* __restrict__ v_scales, const std::int32_t* __restrict__ tables, int table_stride,
+             const std::int32_t* __restrict__ table_rows, const std::int32_t* __restrict__ positions, int width,
+             int ratio, const std::int32_t* __restrict__ selected, const std::int32_t* __restrict__ counts,
+             int top_blocks, float scale, bf16* __restrict__ out, QsaPageSpaces spaces, QsaVqWindow vq,
+             float* __restrict__ partials) {
+    static_assert(!(Split && MultiSplit));
+    if constexpr (Split || MultiSplit) { pdl::enter(); }
     using Shape                 = PromptShape<Storage>;
     using S                     = Stage<Storage>;
     using K                     = Row<Shape::Key>;
     using V                     = Row<Shape::Value>;
     constexpr int Chains        = Shape::Warps;
-    constexpr int Warps         = Split ? 1 : Chains; // the CTA's
+    constexpr int Warps         = (Split || MultiSplit) ? 1 : Chains; // the CTA's
     constexpr int Threads       = Warps * 32;
     constexpr float Log2E       = 1.4426950408889634074f;
     constexpr unsigned FullMask = 0xffffffffu;
@@ -387,56 +453,45 @@ __global__ void __launch_bounds__(Split ? 32 : PromptShape<Storage>::Warps * 32,
     const int t = static_cast<int>(blockIdx.x), kv_head = static_cast<int>(blockIdx.y);
     const int tid = static_cast<int>(threadIdx.x), warp = tid >> 5, lane = tid & 31;
     const int gid = lane >> 2, lid = lane & 3;
-    const int chain = Split ? static_cast<int>(blockIdx.z) : warp;
+    const int num_splits  = MultiSplit ? static_cast<int>(gridDim.z) : 1;
+    const int split_id    = MultiSplit ? static_cast<int>(blockIdx.z) : 0;
+    const int chain       = Split ? static_cast<int>(blockIdx.z) : warp;
     const int group = heads / kv_heads;
     const int p     = positions[t];
     const int count = counts[t];
     const int total = count < 0 ? p + 1 : count * ratio + (p + 1) % ratio;
+    const int tiles = (total + kTile - 1) / kTile;
+    int split_begin = 0, split_end = tiles;
+    if constexpr (MultiSplit) {
+        const int base = tiles / num_splits;
+        const int rem  = tiles % num_splits;
+        split_begin    = split_id * base + min(split_id, rem);
+        split_end      = split_begin + base + (split_id < rem ? 1 : 0);
+        if (split_begin >= split_end) {
+            pdl::trigger_dependents();
+            if (lane < group) {
+                const std::size_t head = (static_cast<std::size_t>(t) * num_splits + split_id) * heads +
+                                         kv_head * group + lane;
+                float* slot   = partials + head * kPartialStride;
+                slot[kD]      = -CUDART_INF_F;
+                slot[kD + 1]  = 0.0f;
+            }
+            return;
+        }
+    }
     const std::int32_t* table = tables + static_cast<std::int64_t>(table_rows[t / width]) * table_stride;
     const std::int32_t* list  = selected + static_cast<std::size_t>(t) * top_blocks;
+    const int call_first      = positions[(t / width) * width];
+    const int window_row      = vq.slots != nullptr ? vq.slots[t / width] : 0;
 
-    // Query rows (rotated into the keys' Hadamard domain where keys are rotated, then FP16 in the
-    // key code's k-step order; BF16 keys: the stored values). Rows past the group are zero.
-    unsigned char* q_s = smem;
-    for (int r = warp; r < kRows; r += Warps) {
-        float v[8];
-#pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            v[k] = r < group ? __bfloat162float(
-                                   q[(static_cast<std::size_t>(t) * heads + kv_head * group + r) * kD + lane + 32 * k])
-                             : 0.0f;
-        }
-        if constexpr (S::RotatedKeys) { normalized_hadamard_d256_inplace(v, lane); }
-#pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            const int d = lane + 32 * k;
-            const int e = query_position<Shape::Key>(d);
-            unsigned char* at = q_s + swizzled(r, kQRow, e >> 3) + 2 * (e & 7);
-            if constexpr (Shape::Key == Code::Bf16) {
-                *reinterpret_cast<bf16*>(at) = __float2bfloat16_rn(v[k]);
-            } else {
-                *reinterpret_cast<__half*>(at) = __float2half_rn(v[k]);
-            }
-        }
-    }
-    __syncthreads();
-
-    // VQ2 codebook (vector-quantized storages): behind the stages and the merge rows.
-    constexpr int kCodebookAt = prompt_smem_bytes<Storage, Stages, Warps>() -
-                                (Shape::Vq > 0 ? static_cast<int>(sizeof(kKVCacheVq2Codebook)) : 0);
-    const auto* codebook = reinterpret_cast<const std::int8_t*>(smem + kCodebookAt);
-    if constexpr (Shape::Vq > 0) {
-        for (int i = tid; i < static_cast<int>(sizeof(kKVCacheVq2Codebook)) / 16; i += Threads) {
-            reinterpret_cast<uint4*>(const_cast<std::int8_t*>(codebook))[i] =
-                reinterpret_cast<const uint4*>(g_kv_cache_vq2_codebook)[i];
-        }
-        __syncthreads();
-    }
-    const int call_first = positions[(t / width) * width];
-    const int window_row = vq.slots != nullptr ? vq.slots[t / width] : 0;
-    unsigned char* stages  = smem + kQRow * kRows + warp * (Stages * S::Bytes + S::Scratch);
+    unsigned char* q_s    = smem;
+    unsigned char* stages = smem + kQRow * kRows + warp * (Stages * S::Bytes + S::Scratch);
     unsigned char* scratch = stages + Stages * S::Bytes;
-    const int tiles        = (total + kTile - 1) / kTile;
+    // VQ2 codebook (vector-quantized storages): behind the stages and the merge rows.
+    constexpr int kSmemBytes  = MultiSplit ? decode_mma_smem_bytes<Storage, Stages>()
+                                           : prompt_smem_bytes<Storage, Stages, Warps>();
+    constexpr int kCodebookAt = kSmemBytes - (Shape::Vq > 0 ? static_cast<int>(sizeof(kKVCacheVq2Codebook)) : 0);
+    const auto* codebook      = reinterpret_cast<const std::int8_t*>(smem + kCodebookAt);
 
     // Gathers tile i's keys, values and scales into stage s; tokens past the column's list are
     // zero-filled. Lane l locates row l % 16 once (its token, page space and row in the planes); the
@@ -549,6 +604,88 @@ __global__ void __launch_bounds__(Split ? 32 : PromptShape<Storage>::Warps * 32,
         }
         cp_commit();
     };
+
+    const int loop_begin = MultiSplit ? split_begin : chain;
+    const int loop_end   = MultiSplit ? split_end : tiles;
+    constexpr int loop_step = MultiSplit ? 1 : Chains;
+    constexpr bool kPrefetch0 = Split || MultiSplit;
+
+    // For 1-warp CTAs (Split / MultiSplit), gather query rows (and VQ codebook) via cp.async and
+    // launch tile 0 immediately so tile 0 streams from DRAM while the query rows rotate in shared
+    // memory. Multi-warp unsplit prompt CTAs load Q directly before the tile loop to stay at 0 stack.
+    if constexpr (kPrefetch0) {
+        for (int r = warp; r < group; r += Warps) {
+            cp_async<16>(q_s + r * kQRow + lane * 16,
+                         q + (static_cast<std::size_t>(t) * heads + kv_head * group + r) * kD + lane * 8);
+        }
+        if constexpr (Shape::Vq > 0) {
+            for (int i = tid; i < static_cast<int>(sizeof(kKVCacheVq2Codebook)) / 16; i += Threads) {
+                cp_async<16>(smem + kCodebookAt + 16 * i, g_kv_cache_vq2_codebook + 16 * i);
+            }
+        }
+        cp_commit();
+        if (loop_begin < loop_end) {
+            issue(loop_begin, 0);
+            cp_wait<1>();
+        } else {
+            cp_wait<0>();
+        }
+        __syncwarp();
+        for (int r = warp; r < kRows; r += Warps) {
+            if (r >= group) {
+                store_vec(q_s + r * kQRow + lane * 16, make_uint4(0u, 0u, 0u, 0u));
+                continue;
+            }
+            const bf16* q_row = reinterpret_cast<const bf16*>(q_s + r * kQRow);
+            float v[8];
+#pragma unroll
+            for (int k = 0; k < 8; ++k) { v[k] = __bfloat162float(q_row[lane + 32 * k]); }
+            __syncwarp();
+            if constexpr (S::RotatedKeys) { normalized_hadamard_d256_inplace(v, lane); }
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const int d = lane + 32 * k;
+                const int e = query_position<Shape::Key>(d);
+                unsigned char* at = q_s + swizzled(r, kQRow, e >> 3) + 2 * (e & 7);
+                if constexpr (Shape::Key == Code::Bf16) {
+                    *reinterpret_cast<bf16*>(at) = __float2bfloat16_rn(v[k]);
+                } else {
+                    *reinterpret_cast<__half*>(at) = __float2half_rn(v[k]);
+                }
+            }
+        }
+        __syncwarp();
+    } else {
+        for (int r = warp; r < kRows; r += Warps) {
+            float v[8];
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                v[k] = r < group
+                           ? __bfloat162float(
+                                 q[(static_cast<std::size_t>(t) * heads + kv_head * group + r) * kD + lane + 32 * k])
+                           : 0.0f;
+            }
+            if constexpr (S::RotatedKeys) { normalized_hadamard_d256_inplace(v, lane); }
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const int d = lane + 32 * k;
+                const int e = query_position<Shape::Key>(d);
+                unsigned char* at = q_s + swizzled(r, kQRow, e >> 3) + 2 * (e & 7);
+                if constexpr (Shape::Key == Code::Bf16) {
+                    *reinterpret_cast<bf16*>(at) = __float2bfloat16_rn(v[k]);
+                } else {
+                    *reinterpret_cast<__half*>(at) = __float2half_rn(v[k]);
+                }
+            }
+        }
+        if constexpr (Shape::Vq > 0) {
+            for (int i = tid; i < static_cast<int>(sizeof(kKVCacheVq2Codebook)) / 16; i += Threads) {
+                reinterpret_cast<uint4*>(const_cast<std::int8_t*>(codebook))[i] =
+                    reinterpret_cast<const uint4*>(g_kv_cache_vq2_codebook)[i];
+            }
+        }
+        __syncthreads();
+    }
 
     // The A fragments of k step kb of the query rows.
     const int a_mat = lane >> 3, a_rin = lane & 7;
@@ -733,15 +870,28 @@ __global__ void __launch_bounds__(Split ? 32 : PromptShape<Storage>::Warps * 32,
                 own = lane < 16 ? fabsf(__half2float(row_scale(S::ValueScales, lane))) : 0.0f;
             }
             const float vmax = warp_max(own, FullMask);
-            int shift        = 0;
-            while (shift < 14 && ldexpf(vmax, -shift) > V::MaxScale) { ++shift; }
-            const float up = ldexpf(1.0f, shift);
+            float up;
+            __half2 down;
+            if constexpr (kPrefetch0) {
+                up   = 1.0f;
+                down = __float2half2_rn(1.0f);
+                if (vmax > V::MaxScale) {
+                    int shift = 1;
+                    while (shift < 14 && ldexpf(vmax, -shift) > V::MaxScale) { ++shift; }
+                    up   = ldexpf(1.0f, shift);
+                    down = __float2half2_rn(ldexpf(1.0f, -shift));
+                }
+            } else {
+                int shift = 0;
+                while (shift < 14 && ldexpf(vmax, -shift) > V::MaxScale) { ++shift; }
+                up   = ldexpf(1.0f, shift);
+                down = __float2half2_rn(ldexpf(1.0f, -shift));
+            }
             unsigned pa[4];
             pa[0] = pack_f16x2(pr[0][0] * up, pr[0][1] * up);
             pa[1] = pack_f16x2(pr[0][2] * up, pr[0][3] * up);
             pa[2] = pack_f16x2(pr[1][0] * up, pr[1][1] * up);
             pa[3] = pack_f16x2(pr[1][2] * up, pr[1][3] * up);
-            const __half2 down = __float2half2_rn(ldexpf(1.0f, -shift));
             const int v_mat = lane >> 3, v_rin = lane & 7;
             const int v_row = v_rin + ((v_mat & 1) << 3);
             const auto value_scale = [&](int key, int g) {
@@ -751,6 +901,13 @@ __global__ void __launch_bounds__(Split ? 32 : PromptShape<Storage>::Warps * 32,
                     return row_scale(S::ValueScales, key);
                 }
             };
+            const int key0 = 2 * lid;
+            constexpr bool kHoistRowScale = Groups == 1 && (Split || MultiSplit);
+            __half2 s01_row{}, s89_row{};
+            if constexpr (kHoistRowScale) {
+                s01_row = __hmul2(__halves2half2(value_scale(key0, 0), value_scale(key0 + 1, 0)), down);
+                s89_row = __hmul2(__halves2half2(value_scale(key0 + 8, 0), value_scale(key0 + 9, 0)), down);
+            }
 #pragma unroll
             for (int db = 0; db < 16; db += 2) {
                 unsigned r[4];
@@ -758,10 +915,15 @@ __global__ void __launch_bounds__(Split ? 32 : PromptShape<Storage>::Warps * 32,
                               smem_addr(v_s + swizzled(v_row, V::Bytes, db + (v_mat >> 1))));
 #pragma unroll
                 for (int h = 0; h < 2; ++h) {
-                    const int g       = (db + h) * Groups / 16;
-                    const int key     = 2 * lid;
-                    const __half2 s01 = __hmul2(__halves2half2(value_scale(key, g), value_scale(key + 1, g)), down);
-                    const __half2 s89 = __hmul2(__halves2half2(value_scale(key + 8, g), value_scale(key + 9, g)), down);
+                    __half2 s01, s89;
+                    if constexpr (kHoistRowScale) {
+                        s01 = s01_row;
+                        s89 = s89_row;
+                    } else {
+                        const int g = (db + h) * Groups / 16;
+                        s01 = __hmul2(__halves2half2(value_scale(key0, g), value_scale(key0 + 1, g)), down);
+                        s89 = __hmul2(__halves2half2(value_scale(key0 + 8, g), value_scale(key0 + 9, g)), down);
+                    }
                     unsigned e0, o0, e1, o1;
                     decode_v_pair<Shape::Value>(r[2 * h], s01, e0, o0);
                     decode_v_pair<Shape::Value>(r[2 * h + 1], s89, e1, o1);
@@ -871,9 +1033,8 @@ __global__ void __launch_bounds__(Split ? 32 : PromptShape<Storage>::Warps * 32,
         }
     };
     if constexpr (Stages == 1) {
-        // Two CTAs per SM: the other warps hide each tile's gather.
-        for (int i = chain; i < tiles; i += Chains) {
-            issue(i, 0);
+        for (int i = loop_begin; i < loop_end; i += loop_step) {
+            if (!kPrefetch0 || i != loop_begin) { issue(i, 0); }
             cp_wait<0>();
             __syncwarp();
             expand(0);
@@ -881,15 +1042,17 @@ __global__ void __launch_bounds__(Split ? 32 : PromptShape<Storage>::Warps * 32,
             __syncwarp();
         }
     } else {
-        // A ring of Stages: the chain's next Stages - 1 tiles gather while one computes.
+        if constexpr (!kPrefetch0) {
+            if (loop_begin < loop_end) { issue(loop_begin, 0); }
+        }
 #pragma unroll
-        for (int k = 0; k < Stages - 1; ++k) {
-            if (chain + k * Chains < tiles) { issue(chain + k * Chains, k); }
+        for (int k = 1; k < Stages - 1; ++k) {
+            if (loop_begin + k * loop_step < loop_end) { issue(loop_begin + k * loop_step, k); }
         }
         int s = 0;
-        for (int i = chain; i < tiles; i += Chains) {
-            if (i + (Stages - 1) * Chains < tiles) {
-                issue(i + (Stages - 1) * Chains, (s + Stages - 1) % Stages);
+        for (int i = loop_begin; i < loop_end; i += loop_step) {
+            if (i + (Stages - 1) * loop_step < loop_end) {
+                issue(i + (Stages - 1) * loop_step, (s + Stages - 1) % Stages);
                 cp_wait<Stages - 1>();
             } else {
                 cp_wait<0>();
@@ -923,8 +1086,154 @@ __global__ void __launch_bounds__(Split ? 32 : PromptShape<Storage>::Warps * 32,
         state[129 * 32 + lane]      = m1;
         state[130 * 32 + lane]      = l0;
         state[131 * 32 + lane]      = l1;
+    } else if constexpr (MultiSplit) {
+        write_warp_to_partial<Storage>(smem, lane, m0, m1, l0, l1, o, t, split_id, num_splits, heads, kv_head, group,
+                                       partials);
     } else {
         merge_chains<Storage>(smem, warp, lane, m0, m1, l0, l1, o, scale_l2, t, heads, kv_head, group, out);
+    }
+}
+
+template <KvCacheStorage Storage, int Stages, bool Split>
+__global__ void __launch_bounds__(Split ? 32 : PromptShape<Storage>::Warps * 32, Stages == 1 ? 2 : 1)
+    qsa_prompt_kernel(const bf16* __restrict__ q, int heads, int kv_heads, const void* __restrict__ k_pages,
+                      const void* __restrict__ v_pages, const void* __restrict__ k_scales,
+                      const void* __restrict__ v_scales, const std::int32_t* __restrict__ tables,
+                      int table_stride, const std::int32_t* __restrict__ table_rows,
+                      const std::int32_t* __restrict__ positions, int width, int ratio,
+                      const std::int32_t* __restrict__ selected, const std::int32_t* __restrict__ counts,
+                      int top_blocks, float scale, bf16* __restrict__ out, QsaPageSpaces spaces, QsaVqWindow vq,
+                      float* __restrict__ partials) {
+    qsa_mma_impl<Storage, Stages, Split, false>(q, heads, kv_heads, k_pages, v_pages, k_scales, v_scales, tables,
+                                                table_stride, table_rows, positions, width, ratio, selected, counts,
+                                                top_blocks, scale, out, spaces, vq, partials);
+}
+
+template <KvCacheStorage Storage, int Stages>
+__global__ void __launch_bounds__(32, Stages == 1 ? 2 : 1)
+    qsa_decode_mma_kernel(const bf16* __restrict__ q, int heads, int kv_heads, const void* __restrict__ k_pages,
+                          const void* __restrict__ v_pages, const void* __restrict__ k_scales,
+                          const void* __restrict__ v_scales, const std::int32_t* __restrict__ tables,
+                          int table_stride, const std::int32_t* __restrict__ table_rows,
+                          const std::int32_t* __restrict__ positions, int width, int ratio,
+                          const std::int32_t* __restrict__ selected, const std::int32_t* __restrict__ counts,
+                          int top_blocks, float scale, bf16* __restrict__ out, QsaPageSpaces spaces, QsaVqWindow vq,
+                          float* __restrict__ partials) {
+    qsa_mma_impl<Storage, Stages, false, true>(q, heads, kv_heads, k_pages, v_pages, k_scales, v_scales, tables,
+                                               table_stride, table_rows, positions, width, ratio, selected, counts,
+                                               top_blocks, scale, out, spaces, vq, partials);
+}
+
+// Head-parallel merge of MultiSplit CTAs: grid (heads, columns), block 64 (each thread owns one
+// float4 across kD = 256). Warp 0 compacts live splits (<= 32) into shared memory so the reduction
+// runs branch-free with 4-way LDG.128 pipelining.
+template <KvCacheStorage Storage>
+__global__ void __launch_bounds__(64)
+    qsa_split_merge_kernel(const float* __restrict__ partials, int heads, int splits, float scale,
+                           bf16* __restrict__ out) {
+    pdl::enter();
+    using S               = Stage<Storage>;
+    constexpr float Log2E = 1.4426950408889634074f;
+    const int head = static_cast<int>(blockIdx.x), t = static_cast<int>(blockIdx.y), tid = static_cast<int>(threadIdx.x);
+    const float scale_l2 = scale * Log2E;
+    __shared__ float sm_w[32];
+    __shared__ int sm_idx[32];
+    __shared__ int sm_n;
+    __shared__ float sm_inv_l;
+    const std::size_t col_base = static_cast<std::size_t>(t) * splits * heads;
+    if (tid < 32) {
+        float ms = -CUDART_INF_F, ls = 0.0f;
+        if (tid < splits) {
+            const float* slot = partials + (col_base + static_cast<std::size_t>(tid) * heads + head) * kPartialStride;
+            ms                = slot[kD];
+            ls                = slot[kD + 1];
+        }
+        const float m       = warp_max(ms, 0xffffffffu);
+        const float w       = (tid < splits && ms != -CUDART_INF_F) ? exp2_approx((ms - m) * scale_l2) : 0.0f;
+        const bool live     = w != 0.0f;
+        const unsigned mask = __ballot_sync(0xffffffffu, live);
+        const int pos       = __popc(mask & ((1u << tid) - 1u));
+        if (live) {
+            sm_idx[pos] = tid;
+            sm_w[pos]   = w;
+        }
+        float l = w * ls;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) { l += __shfl_xor_sync(0xffffffffu, l, off); }
+        if (tid == 0) {
+            sm_n     = __popc(mask);
+            sm_inv_l = l > 0.0f ? 1.0f / l : 0.0f;
+        }
+    }
+    __syncthreads();
+    const int n      = sm_n;
+    const int d4     = tid * 4;
+    const auto load4 = [&](int s) {
+        const float* slot =
+            partials + (col_base + static_cast<std::size_t>(sm_idx[s]) * heads + head) * kPartialStride;
+        return load_vec<float4>(slot + d4);
+    };
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    int s      = 0;
+    for (; s + 3 < n; s += 4) {
+        const float4 v0 = load4(s);
+        const float4 v1 = load4(s + 1);
+        const float4 v2 = load4(s + 2);
+        const float4 v3 = load4(s + 3);
+        const float w0  = sm_w[s];
+        const float w1  = sm_w[s + 1];
+        const float w2  = sm_w[s + 2];
+        const float w3  = sm_w[s + 3];
+        acc.x = __fmaf_rn(w0, v0.x, acc.x);
+        acc.y = __fmaf_rn(w0, v0.y, acc.y);
+        acc.z = __fmaf_rn(w0, v0.z, acc.z);
+        acc.w = __fmaf_rn(w0, v0.w, acc.w);
+        acc.x = __fmaf_rn(w1, v1.x, acc.x);
+        acc.y = __fmaf_rn(w1, v1.y, acc.y);
+        acc.z = __fmaf_rn(w1, v1.z, acc.z);
+        acc.w = __fmaf_rn(w1, v1.w, acc.w);
+        acc.x = __fmaf_rn(w2, v2.x, acc.x);
+        acc.y = __fmaf_rn(w2, v2.y, acc.y);
+        acc.z = __fmaf_rn(w2, v2.z, acc.z);
+        acc.w = __fmaf_rn(w2, v2.w, acc.w);
+        acc.x = __fmaf_rn(w3, v3.x, acc.x);
+        acc.y = __fmaf_rn(w3, v3.y, acc.y);
+        acc.z = __fmaf_rn(w3, v3.z, acc.z);
+        acc.w = __fmaf_rn(w3, v3.w, acc.w);
+    }
+    for (; s < n; ++s) {
+        const float4 v = load4(s);
+        const float w  = sm_w[s];
+        acc.x          = __fmaf_rn(w, v.x, acc.x);
+        acc.y          = __fmaf_rn(w, v.y, acc.y);
+        acc.z          = __fmaf_rn(w, v.z, acc.z);
+        acc.w          = __fmaf_rn(w, v.w, acc.w);
+    }
+    const float inv_l = sm_inv_l;
+    acc.x *= inv_l;
+    acc.y *= inv_l;
+    acc.z *= inv_l;
+    acc.w *= inv_l;
+    if constexpr (S::RotatedValues) {
+        __shared__ __align__(16) float row_buf[kD];
+        store_vec(row_buf + d4, acc);
+        __syncthreads();
+        if (tid < 32) {
+            float v[8];
+#pragma unroll
+            for (int k = 0; k < 8; ++k) { v[k] = row_buf[tid + 32 * k]; }
+            normalized_hadamard_d256_inplace(v, tid);
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                out[(static_cast<std::size_t>(t) * heads + head) * kD + tid + 32 * k] = __float2bfloat16_rn(v[k]);
+            }
+        }
+    } else {
+        bf16* dst = out + (static_cast<std::size_t>(t) * heads + head) * kD + d4;
+        const __nv_bfloat162 lo = __floats2bfloat162_rn(acc.x, acc.y);
+        const __nv_bfloat162 hi = __floats2bfloat162_rn(acc.z, acc.w);
+        const uint2 packed{load_vec<unsigned>(&lo), load_vec<unsigned>(&hi)};
+        store_vec(dst, packed);
     }
 }
 
@@ -937,6 +1246,7 @@ template <KvCacheStorage Storage>
 __global__ void __launch_bounds__(256)
     qsa_prompt_merge_kernel(const float* __restrict__ partials, int heads, int kv_heads, float scale,
                             bf16* __restrict__ out) {
+    pdl::enter();
     using S                 = Stage<Storage>;
     constexpr int Chains    = PromptShape<Storage>::Warps;
     constexpr int Threads   = 256;
@@ -1051,19 +1361,34 @@ void launch(const Tensor& q, const QsaKVLayer& layer, const QsaBatch& batch, con
             qsa_prompt_kernel<Storage, Stages, Split>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
         require(configured == cudaSuccess, "cannot reserve the kernel's shared memory");
         const dim3 grid(static_cast<unsigned>(columns), static_cast<unsigned>(g.kv_heads), Split ? Chains : 1);
-        qsa_prompt_kernel<Storage, Stages, Split><<<grid, warps * 32, bytes, stream>>>(
-            static_cast<const bf16*>(q.data), g.heads, g.kv_heads, layer.kv.k_pages.data, layer.kv.v_pages.data,
-            layer.kv.k_scale_pages.data, layer.kv.v_scale_pages.data,
-            static_cast<const std::int32_t*>(batch.block_tables.data), batch.block_tables.ne[0],
-            static_cast<const std::int32_t*>(batch.table_rows.data),
-            static_cast<const std::int32_t*>(batch.positions.data), batch.width, g.ratio, selected, counts,
-            g.budget / g.ratio, scale, static_cast<bf16*>(out.data), layer.spaces, vq, partials);
+        cudaError_t err = cudaSuccess;
+        if constexpr (Split) {
+            err = pdl::launch_consumer(
+                {grid, dim3(warps * 32), static_cast<std::size_t>(bytes), stream},
+                qsa_prompt_kernel<Storage, Stages, Split>, static_cast<const bf16*>(q.data), g.heads, g.kv_heads,
+                layer.kv.k_pages.data, layer.kv.v_pages.data, layer.kv.k_scale_pages.data, layer.kv.v_scale_pages.data,
+                static_cast<const std::int32_t*>(batch.block_tables.data), batch.block_tables.ne[0],
+                static_cast<const std::int32_t*>(batch.table_rows.data),
+                static_cast<const std::int32_t*>(batch.positions.data), batch.width, g.ratio, selected, counts,
+                g.budget / g.ratio, scale, static_cast<bf16*>(out.data), layer.spaces, vq, partials);
+        } else {
+            qsa_prompt_kernel<Storage, Stages, Split><<<grid, dim3(warps * 32), static_cast<std::size_t>(bytes), stream>>>(
+                static_cast<const bf16*>(q.data), g.heads, g.kv_heads, layer.kv.k_pages.data, layer.kv.v_pages.data,
+                layer.kv.k_scale_pages.data, layer.kv.v_scale_pages.data,
+                static_cast<const std::int32_t*>(batch.block_tables.data), batch.block_tables.ne[0],
+                static_cast<const std::int32_t*>(batch.table_rows.data),
+                static_cast<const std::int32_t*>(batch.positions.data), batch.width, g.ratio, selected, counts,
+                g.budget / g.ratio, scale, static_cast<bf16*>(out.data), layer.spaces, vq, partials);
+            err = cudaGetLastError();
+        }
+        if (err != cudaSuccess) { throw std::runtime_error(std::string("qsa prompt attention: ") + cudaGetErrorString(err)); }
     };
     if (partials != nullptr && split_call(columns, g, Chains)) {
         run.template operator()<split_stages<Storage>(), true>();
-        qsa_prompt_merge_kernel<Storage><<<dim3(static_cast<unsigned>(columns), static_cast<unsigned>(g.kv_heads)),
-                                           256, 0, stream>>>(partials, g.heads, g.kv_heads, scale,
-                                                                     static_cast<bf16*>(out.data));
+        const cudaError_t err = pdl::launch_consumer(
+            {dim3(static_cast<unsigned>(columns), static_cast<unsigned>(g.kv_heads)), dim3(256), 0, stream},
+            qsa_prompt_merge_kernel<Storage>, partials, g.heads, g.kv_heads, scale, static_cast<bf16*>(out.data));
+        if (err != cudaSuccess) { throw std::runtime_error(std::string("qsa prompt merge: ") + cudaGetErrorString(err)); }
     } else {
         // One stage where two CTAs fit an SM and the call fills a wave: the second CTA's warps hide
         // each tile's gather better than a second stage does, which the wide prompt calls measured
@@ -1076,8 +1401,42 @@ void launch(const Tensor& q, const QsaKVLayer& layer, const QsaBatch& batch, con
             run.template operator()<2, false>();
         }
     }
-    const cudaError_t error = cudaGetLastError();
-    if (error != cudaSuccess) { throw std::runtime_error(std::string("qsa prompt attention: ") + cudaGetErrorString(error)); }
+}
+
+template <KvCacheStorage Storage>
+void launch_decode_mma(const Tensor& q, const QsaKVLayer& layer, const QsaBatch& batch, const QsaGeometry& g,
+                       float scale, const std::int32_t* selected, const std::int32_t* counts, Tensor& out,
+                       cudaStream_t stream, const QsaVqWindow& vq, float* partials) {
+    const int columns    = q.ne[2];
+    const int splits     = qsa_decode_mma_splits(columns, g);
+    constexpr bool fits2 = decode_mma_smem_bytes<Storage, 2>() <= 99 * 1024;
+    const auto run = [&]<int Stages>() {
+        constexpr int bytes = decode_mma_smem_bytes<Storage, Stages>();
+        static_assert(bytes <= 99 * 1024, "one CTA's shared memory on sm_120");
+        static const cudaError_t configured = cudaFuncSetAttribute(
+            qsa_decode_mma_kernel<Storage, Stages>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+        require(configured == cudaSuccess, "cannot reserve the decode MMA kernel's shared memory");
+        const dim3 grid(static_cast<unsigned>(columns), static_cast<unsigned>(g.kv_heads),
+                        static_cast<unsigned>(splits));
+        const cudaError_t err = pdl::launch_consumer(
+            {grid, dim3(32), static_cast<std::size_t>(bytes), stream},
+            qsa_decode_mma_kernel<Storage, Stages>, static_cast<const bf16*>(q.data), g.heads, g.kv_heads,
+            layer.kv.k_pages.data, layer.kv.v_pages.data, layer.kv.k_scale_pages.data, layer.kv.v_scale_pages.data,
+            static_cast<const std::int32_t*>(batch.block_tables.data), batch.block_tables.ne[0],
+            static_cast<const std::int32_t*>(batch.table_rows.data),
+            static_cast<const std::int32_t*>(batch.positions.data), batch.width, g.ratio, selected, counts,
+            g.budget / g.ratio, scale, static_cast<bf16*>(out.data), layer.spaces, vq, partials);
+        if (err != cudaSuccess) { throw std::runtime_error(std::string("qsa decode MMA: ") + cudaGetErrorString(err)); }
+    };
+    if constexpr (fits2) {
+        run.template operator()<2>();
+    } else {
+        run.template operator()<1>();
+    }
+    const cudaError_t err = pdl::launch_consumer(
+        {dim3(static_cast<unsigned>(g.heads), static_cast<unsigned>(columns)), dim3(64), 0, stream},
+        qsa_split_merge_kernel<Storage>, partials, g.heads, splits, scale, static_cast<bf16*>(out.data));
+    if (err != cudaSuccess) { throw std::runtime_error(std::string("qsa decode MMA merge: ") + cudaGetErrorString(err)); }
 }
 
 } // namespace
@@ -1103,6 +1462,62 @@ std::size_t qsa_prompt_partial_bytes(std::int32_t columns, const QsaGeometry& ge
     const int chains = std::min(4, multiprocessors() / std::max(cells, 1));
     if (chains < 2) { return 0; }
     return sizeof(float) * static_cast<std::size_t>(cells) * chains * kChainFloats;
+}
+
+int qsa_decode_mma_splits(std::int32_t columns, const QsaGeometry& geometry) {
+    // Fixed 32 1-warp splits for decode/small verification calls (<= 8 columns) so every width in
+    // 1..8 gives identical bits per column and divides 64/128-tile contexts evenly; above 8 columns
+    // stay within 3 CTAs/SM (the single-wave SMEM ceiling for 2-stage 1-warp CTAs on sm_120),
+    // capped at 16 splits, falling through to unsplit qsa_prompt_attention once cells >= SMs / 2.
+    constexpr int kSmallCallColumns = 8;
+    if (columns <= kSmallCallColumns) { return 32; }
+    const int cells = columns * geometry.kv_heads;
+    const int sms   = multiprocessors();
+    if (2 * cells >= sms) { return 1; }
+    return std::clamp((3 * sms) / cells, 4, 16);
+}
+
+std::size_t qsa_decode_mma_partial_bytes(std::int32_t columns, const QsaGeometry& geometry) {
+    const int splits = qsa_decode_mma_splits(columns, geometry);
+    if (splits <= 1) { return 0; }
+    return sizeof(float) * static_cast<std::size_t>(columns) * splits * geometry.heads * kPartialStride;
+}
+
+void qsa_decode_mma_attention(const Tensor& q, const QsaKVLayer& layer, const QsaBatch& batch,
+                              const QsaGeometry& geometry, float scale, const std::int32_t* selected,
+                              const std::int32_t* counts, Tensor& out, cudaStream_t stream,
+                              const QsaVqWindow& vq, float* partials) {
+    require(qsa_prompt_supported(layer, geometry), "the decode MMA route does not serve this layer");
+    switch (layer.kv.storage) {
+    case KvCacheStorage::Int8Group64:
+        launch_decode_mma<KvCacheStorage::Int8Group64>(q, layer, batch, geometry, scale, selected, counts, out, stream,
+                                                       vq, partials);
+        break;
+    case KvCacheStorage::Fp8E4M3Row256:
+        launch_decode_mma<KvCacheStorage::Fp8E4M3Row256>(q, layer, batch, geometry, scale, selected, counts, out, stream,
+                                                         vq, partials);
+        break;
+    case KvCacheStorage::Nvfp4Group16:
+        launch_decode_mma<KvCacheStorage::Nvfp4Group16>(q, layer, batch, geometry, scale, selected, counts, out, stream,
+                                                        vq, partials);
+        break;
+    case KvCacheStorage::Fp8KeyNvfp4Value:
+        launch_decode_mma<KvCacheStorage::Fp8KeyNvfp4Value>(q, layer, batch, geometry, scale, selected, counts, out,
+                                                            stream, vq, partials);
+        break;
+    case KvCacheStorage::Vq2:
+        launch_decode_mma<KvCacheStorage::Vq2>(q, layer, batch, geometry, scale, selected, counts, out, stream, vq,
+                                               partials);
+        break;
+    case KvCacheStorage::Q4KeyVq2Value:
+        launch_decode_mma<KvCacheStorage::Q4KeyVq2Value>(q, layer, batch, geometry, scale, selected, counts, out, stream,
+                                                         vq, partials);
+        break;
+    default:
+        launch_decode_mma<KvCacheStorage::BFloat16>(q, layer, batch, geometry, scale, selected, counts, out, stream, vq,
+                                                    partials);
+        break;
+    }
 }
 
 void qsa_prompt_attention(const Tensor& q, const QsaKVLayer& layer, const QsaBatch& batch,

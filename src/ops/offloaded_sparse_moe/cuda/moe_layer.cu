@@ -1209,19 +1209,46 @@ __device__ __forceinline__ int a16_column_exponent(unsigned k) {
     return k >= 0x7F80U ? canon::kA16NonFinite : max(static_cast<int>(k >> 7), 1);
 }
 
-// A block's 16 elements encoded against its column's exponent e.
-__device__ __forceinline__ A16Act a16_encode_block(const unsigned (&words)[8], int e) {
-    A16Act out{};
+// Exact power-of-two scales 2^k1 * 2^k2 = 2^(147 - e) for branchless FP32 A16 encoding:
+// bf16_to_f32(h) * s1 * s2 = s * m * 2^(13 - d), so __float2int_rn produces the exact round-half-to-even
+// integer of canon::a16_value for every finite BF16 value with exponent <= e (verified exhaustively).
+__device__ __forceinline__ void a16_encode_scales(int e, float& s1, float& s2) {
+    const int k  = 147 - e;
+    const int k1 = k >> 1;
+    const int k2 = k - k1;
+    s1           = __int_as_float((k1 + 127) << 23);
+    s2           = __int_as_float((k2 + 127) << 23);
+}
+
+__device__ __forceinline__ std::uint32_t a16_value_scaled(std::uint16_t h, float s1, float s2) {
+    const float f = __uint_as_float(static_cast<std::uint32_t>(h) << 16);
+    return static_cast<std::uint32_t>(__float2int_rn(canon::mul_rn(canon::mul_rn(f, s1), s2)));
+}
+
+__device__ __forceinline__ A16Act a16_encode_block_scaled(const unsigned (&words)[8], float s1, float s2) {
+    A16Act out;
 #pragma unroll
-    for (int j = 0; j < 16; ++j) {
-        const auto h  = static_cast<std::uint16_t>(j % 2 == 0 ? words[j / 2] & 0xFFFFU : words[j / 2] >> 16);
-        const auto xv = static_cast<std::uint32_t>(e == canon::kA16NonFinite ? 0 : canon::a16_value(h, e));
-        const int q = j / 4, s = 8 * (j % 4);
-        out.lo[q] |= (xv & 0xFFU) << s;
-        out.mid[q] |= ((xv >> 8) & 0xFFU) << s;
-        out.hi[q] = static_cast<std::int32_t>(static_cast<std::uint32_t>(out.hi[q]) | (((xv >> 16) & 0xFFU) << s));
+    for (int q = 0; q < 4; ++q) {
+        const unsigned w0      = words[2 * q];
+        const unsigned w1      = words[2 * q + 1];
+        const std::uint32_t x0 = a16_value_scaled(static_cast<std::uint16_t>(w0 & 0xFFFFU), s1, s2);
+        const std::uint32_t x1 = a16_value_scaled(static_cast<std::uint16_t>(w0 >> 16), s1, s2);
+        const std::uint32_t x2 = a16_value_scaled(static_cast<std::uint16_t>(w1 & 0xFFFFU), s1, s2);
+        const std::uint32_t x3 = a16_value_scaled(static_cast<std::uint16_t>(w1 >> 16), s1, s2);
+        out.lo[q]  = __byte_perm(__byte_perm(x0, x1, 0x0040U), __byte_perm(x2, x3, 0x0040U), 0x5410U);
+        out.mid[q] = __byte_perm(__byte_perm(x0, x1, 0x0051U), __byte_perm(x2, x3, 0x0051U), 0x5410U);
+        out.hi[q]  = static_cast<std::int32_t>(
+            __byte_perm(__byte_perm(x0, x1, 0x0062U), __byte_perm(x2, x3, 0x0062U), 0x5410U));
     }
     return out;
+}
+
+// A block's 16 elements encoded against its column's exponent e.
+__device__ __forceinline__ A16Act a16_encode_block(const unsigned (&words)[8], int e) {
+    if (e == canon::kA16NonFinite) { return A16Act{}; }
+    float s1, s2;
+    a16_encode_scales(e, s1, s2);
+    return a16_encode_block_scaled(words, s1, s2);
 }
 
 template <int H, int I>
@@ -1276,8 +1303,8 @@ struct UnitRows {
 __device__ __forceinline__ UnitRows load_unit_rows(const std::uint8_t* unit, int i) {
     UnitRows w;
 #pragma unroll
-    for (int q = 0; q < 4; ++q) { w.codes[q] = __ldg(reinterpret_cast<const unsigned*>(unit + 32 * q + 4 * i)); }
-    w.scales = static_cast<std::uint32_t>(__ldg(unit + 128 + i)) | (static_cast<std::uint32_t>(__ldg(unit + 136 + i)) << 8);
+    for (int q = 0; q < 4; ++q) { w.codes[q] = __ldcs(reinterpret_cast<const unsigned*>(unit + 32 * q + 4 * i)); }
+    w.scales = static_cast<std::uint32_t>(__ldcs(unit + 128 + i)) | (static_cast<std::uint32_t>(__ldcs(unit + 136 + i)) << 8);
     return w;
 }
 
@@ -1313,11 +1340,11 @@ __device__ __forceinline__ void a16_decoded_terms(const DecodedUnitRows& d, cons
         m1 = dp4a_su(d.c1[q], a.mid[q], m1);
         h1 = __dp4a(d.c1[q], a.hi[q], h1);
     }
-    // Wrapping assembly: the true block sums fit int32.
+    // Wrapping assembly: the true block sums fit int32; mad.wide.s32 avoids 64-bit multiply promotion.
     const unsigned p0 = static_cast<unsigned>(l0) + (static_cast<unsigned>(m0) << 8) + (static_cast<unsigned>(h0) << 16);
     const unsigned p1 = static_cast<unsigned>(l1) + (static_cast<unsigned>(m1) << 8) + (static_cast<unsigned>(h1) << 16);
-    lo_row += static_cast<std::int64_t>(static_cast<int>(p0)) * d.s0;
-    hi_row += static_cast<std::int64_t>(static_cast<int>(p1)) * d.s1;
+    asm("mad.wide.s32 %0, %1, %2, %0;" : "+l"(lo_row) : "r"(static_cast<int>(p0)), "r"(d.s0));
+    asm("mad.wide.s32 %0, %1, %2, %0;" : "+l"(hi_row) : "r"(static_cast<int>(p1)), "r"(d.s1));
 }
 
 __device__ __forceinline__ void a16_unit_terms(const UnitRows& w, const A16Act& a, std::int64_t& lo_row,
@@ -1404,14 +1431,50 @@ struct GateUpRowShared16 {
     static constexpr bool kHeld =
         (moe::Nvfp4Geometry<H, I>::kGateUpBlocks / kWarps / 4) <= kA16RowHeldSteps;
     A16Act acts[kHeld ? moe::Nvfp4Geometry<H, I>::kGateUpBlocks : 1];
-    std::int64_t partial[kWarps][16];
-    std::uint16_t y[16];
-    int tokens[kA16StreamBatch];
+    std::int64_t partial[kHeld ? 1 : kA16StreamBatch][kWarps][16];
+    int tokens[kHeld ? 1 : kA16StreamBatch];
 };
 
+// One warp's lanes 0..15 reduce one column's 8-warp partial sums, compute gate/up BF16 and SwiGLU
+// via warp shuffles (no CTA barrier), and lane 0 issues one 16-byte h_plane store + one release.
+template <int H, int I, float kLimit>
+__device__ __forceinline__ void
+gate_up_write_h_col(const std::int64_t (&partial)[kWarps][16], int lane, int token, int entry,
+                    int g, const std::int32_t* x_emax, const moe::ExpertScales* scales_ptr,
+                    std::uint16_t* h_plane, std::uint32_t* job_ctas, int job,
+                    bool count_elements) {
+    std::int64_t total = 0;
+#pragma unroll
+    for (int v = 0; v < kWarps; ++v) { total += partial[v][lane]; }
+    const float alpha = (lane & 1) == 0 ? __ldg(&scales_ptr->alpha_gate) : __ldg(&scales_ptr->alpha_up);
+    const unsigned y  = canon::a16_row_output(total, x_emax[token], alpha);
+    const unsigned up = __shfl_xor_sync(0xFFFFU, y, 1);
+    std::uint32_t hk  = 0U;
+    if ((lane & 1) == 0) {
+        hk = kLimit > 0.0F ? canon::swiglu_bf16_clamped(static_cast<std::uint16_t>(y),
+                                                        static_cast<std::uint16_t>(up), kLimit)
+                           : canon::swiglu_bf16(static_cast<std::uint16_t>(y),
+                                                static_cast<std::uint16_t>(up));
+    }
+    const std::uint32_t pair = hk | (__shfl_xor_sync(0xFFFFU, hk, 2) << 16);
+    uint4 packed;
+    packed.x = pair;
+    packed.y = __shfl_sync(0xFFFFU, pair, 4);
+    packed.z = __shfl_sync(0xFFFFU, pair, 8);
+    packed.w = __shfl_sync(0xFFFFU, pair, 12);
+    if (lane == 0) {
+        *reinterpret_cast<uint4*>(
+            h_plane + static_cast<std::size_t>(entry) * moe::wide::A16Rows<H, I>::kHRowElements +
+            8 * g) = packed;
+        if (count_elements) {
+            // Ordered after this thread's 16-byte h store covering all 8 elements of this row group.
+            asm volatile("red.release.gpu.global.add.u32 [%0], 8;" ::"l"(job_ctas + job) : "memory");
+        }
+    }
+}
+
 // One CTA per (gate/up row group g, job): gate rows even, up rows odd, so it gives h elements
-// 8g .. 8g+7 of each of the job's columns. Warp w takes blocks w, w + kWarps, ... kLimit clamps
-// gate and up before the SwiGLU (0: no clamp).
+// 8g .. 8g+7 of each of the job's columns. kLimit clamps gate and up before the SwiGLU (0: no clamp).
 template <int H, int I, float kLimit>
 __global__ void __launch_bounds__(kThreads, kA16RowsMinCtas)
     gate_up_rows_kernel_a16(MoeDispatch dispatch, MoeExpertSource source, int top_k,
@@ -1438,61 +1501,56 @@ __global__ void __launch_bounds__(kThreads, kA16RowsMinCtas)
     const int g      = static_cast<int>(blockIdx.x);
     const std::uint8_t* record = pass_record(phase, source, expert, job_records, job);
     if (record == nullptr) { return; }
-    const moe::ExpertScales scales = source.scales[expert];
+    const moe::ExpertScales* scales_ptr = source.scales + expert;
     const int first = dispatch.offsets[expert], count = dispatch.offsets[expert + 1] - first;
-    if (moe::wide_route(count, scales)) { return; }
+    if (moe::wide_route(count, *scales_ptr)) { return; }
     const std::uint8_t* matrix =
         record + static_cast<std::size_t>(g) * kGateUpBlocks * moe::kUnitBytes;
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    const int s = lane >> 3, i = lane & 7;
     constexpr int kGateUpSteps = kGateUpWarpUnits / 4;
     if constexpr (kGateUpSteps <= kA16RowHeldSteps) {
+        // Stage column 0's x_acts via L2->SMEM cp.async BEFORE issuing DRAM weight loads so the
+        // L2 copy hides behind DRAM weight latency and the dp4a loop reads x_acts via LDS.128
+        // without L1/TEX contention. Contiguous warp blocks (stride 1) keep adjacent 144 B units
+        // in shared 128 B cache lines.
+        int token0 = __ldg(dispatch.entries + first) / top_k;
+        stage_async(reinterpret_cast<const std::uint8_t*>(
+                        x_acts + static_cast<std::size_t>(token0) * kGateUpBlocks),
+                    reinterpret_cast<std::uint8_t*>(sm.acts), sizeof(A16Act) * kGateUpBlocks);
+        const int base = warp * kGateUpWarpUnits;
         UnitRows w[kGateUpSteps];
-        load_warp_units<kGateUpWarpUnits>(matrix, warp, kWarps, w);
+        load_warp_units<kGateUpWarpUnits>(matrix, base, 1, w);
         for (int c = 0; c < count; ++c) {
-            if (c > 0) { __syncthreads(); } // every warp has read the previous column's acts and y
-            const int token = dispatch.entries[first + c] / top_k;
-            stage_async(reinterpret_cast<const std::uint8_t*>(x_acts + static_cast<std::size_t>(token) *
-                                                                           kGateUpBlocks),
-                        reinterpret_cast<std::uint8_t*>(sm.acts), sizeof(A16Act) * kGateUpBlocks);
+            const int token = c == 0 ? token0 : (__ldg(dispatch.entries + first + c) / top_k);
+            if (c > 0) {
+                __syncthreads();
+                stage_async(reinterpret_cast<const std::uint8_t*>(
+                                x_acts + static_cast<std::size_t>(token) * kGateUpBlocks),
+                            reinterpret_cast<std::uint8_t*>(sm.acts),
+                            sizeof(A16Act) * kGateUpBlocks);
+            }
             stage_wait();
             __syncthreads();
             std::int64_t lo, hi;
-            a16_row_sums<kGateUpWarpUnits>(w, warp, kWarps, sm.acts, lo, hi);
+            a16_row_sums<kGateUpWarpUnits>(w, base, 1, sm.acts, lo, hi);
             if (lane < 8) {
-                sm.partial[warp][lane]     = lo;
-                sm.partial[warp][lane + 8] = hi;
+                sm.partial[0][warp][lane]     = lo;
+                sm.partial[0][warp][lane + 8] = hi;
             }
             __syncthreads();
-            if (threadIdx.x < 16) {
-                const int row      = threadIdx.x;
-                std::int64_t total = 0;
-#pragma unroll
-                for (int v = 0; v < kWarps; ++v) { total += sm.partial[v][row]; }
-                sm.y[row] = canon::a16_row_output(total, x_emax[token], (row & 1) == 0 ? scales.alpha_gate : scales.alpha_up);
-            }
-            __syncthreads();
-            if (threadIdx.x < 8) {
-                const int k = threadIdx.x;
-                h_plane[static_cast<std::size_t>(first + c) * moe::wide::A16Rows<H, I>::kHRowElements +
-                        8 * g + k] =
-                    kLimit > 0.0F ? canon::swiglu_bf16_clamped(sm.y[2 * k], sm.y[2 * k + 1], kLimit)
-                                  : canon::swiglu_bf16(sm.y[2 * k], sm.y[2 * k + 1]);
-                if (count_elements) {
-                    // Count the element for the job's down CTAs (wait_job_h): fire-and-forget, so no
-                    // CTA waits on the count, and the release orders this thread's h store before it.
-                    // Eight per column and row group, one per h element, so every store is covered
-                    // without a barrier.
-                    asm volatile("red.release.gpu.global.add.u32 [%0], 1;" ::"l"(job_ctas + job) : "memory");
-                }
+            if (warp == 0 && lane < 16) {
+                gate_up_write_h_col<H, I, kLimit>(sm.partial[0], lane, token, first + c, g,
+                                                  x_emax, scales_ptr, h_plane, job_ctas, job,
+                                                  count_elements);
             }
         }
     } else {
         // Streamed geometry: read x_acts directly through L1/L2 (__ldg, uniform across lanes 8s..8s+7
         // and all row-group CTAs of the job) and reuse each streamed weight chunk across up to
         // kA16StreamBatch columns with identical exact int64 sums.
-        const int s = lane >> 3, i = lane & 7;
         if (count == 1) {
-            const int token    = dispatch.entries[first] / top_k;
+            const int token    = __ldg(dispatch.entries + first) / top_k;
             const A16Act* acts = x_acts + static_cast<std::size_t>(token) * kGateUpBlocks;
             std::int64_t lo = 0, hi = 0;
             for (int k0 = 0; k0 < kGateUpSteps; k0 += kA16RowChunkSteps) {
@@ -1513,26 +1571,13 @@ __global__ void __launch_bounds__(kThreads, kA16RowsMinCtas)
                 hi += __shfl_xor_sync(0xFFFFFFFFU, hi, offset);
             }
             if (lane < 8) {
-                sm.partial[warp][lane]     = lo;
-                sm.partial[warp][lane + 8] = hi;
+                sm.partial[0][warp][lane]     = lo;
+                sm.partial[0][warp][lane + 8] = hi;
             }
             __syncthreads();
-            if (threadIdx.x < 16) {
-                const int row      = threadIdx.x;
-                std::int64_t total = 0;
-#pragma unroll
-                for (int v = 0; v < kWarps; ++v) { total += sm.partial[v][row]; }
-                sm.y[row] = canon::a16_row_output(total, x_emax[token], (row & 1) == 0 ? scales.alpha_gate : scales.alpha_up);
-            }
-            __syncthreads();
-            if (threadIdx.x < 8) {
-                const int k = threadIdx.x;
-                h_plane[static_cast<std::size_t>(first) * moe::wide::A16Rows<H, I>::kHRowElements + 8 * g + k] =
-                    kLimit > 0.0F ? canon::swiglu_bf16_clamped(sm.y[2 * k], sm.y[2 * k + 1], kLimit)
-                                  : canon::swiglu_bf16(sm.y[2 * k], sm.y[2 * k + 1]);
-                if (count_elements) {
-                    asm volatile("red.release.gpu.global.add.u32 [%0], 1;" ::"l"(job_ctas + job) : "memory");
-                }
+            if (warp == 0 && lane < 16) {
+                gate_up_write_h_col<H, I, kLimit>(sm.partial[0], lane, token, first, g, x_emax,
+                                                  scales_ptr, h_plane, job_ctas, job, count_elements);
             }
             return;
         }
@@ -1540,8 +1585,9 @@ __global__ void __launch_bounds__(kThreads, kA16RowsMinCtas)
             if (c0 > 0) { __syncthreads(); }
             const int batch = min(kA16StreamBatch, count - c0);
             if (threadIdx.x < kA16StreamBatch) {
-                sm.tokens[threadIdx.x] =
-                    static_cast<int>(threadIdx.x) < batch ? dispatch.entries[first + c0 + threadIdx.x] / top_k : 0;
+                sm.tokens[threadIdx.x] = static_cast<int>(threadIdx.x) < batch
+                                             ? __ldg(dispatch.entries + first + c0 + threadIdx.x) / top_k
+                                             : 0;
             }
             __syncthreads();
             std::int64_t lo[kA16StreamBatch] = {}, hi[kA16StreamBatch] = {};
@@ -1588,36 +1634,17 @@ __global__ void __launch_bounds__(kThreads, kA16RowsMinCtas)
                         lo[b] += __shfl_xor_sync(0xFFFFFFFFU, lo[b], offset);
                         hi[b] += __shfl_xor_sync(0xFFFFFFFFU, hi[b], offset);
                     }
+                    if (lane < 8) {
+                        sm.partial[b][warp][lane]     = lo[b];
+                        sm.partial[b][warp][lane + 8] = hi[b];
+                    }
                 }
             }
-#pragma unroll
-            for (int b = 0; b < kA16StreamBatch; ++b) {
-                if (b >= batch) { break; }
-                if (b > 0) { __syncthreads(); }
-                if (lane < 8) {
-                    sm.partial[warp][lane]     = lo[b];
-                    sm.partial[warp][lane + 8] = hi[b];
-                }
-                __syncthreads();
-                if (threadIdx.x < 16) {
-                    const int row      = threadIdx.x;
-                    std::int64_t total = 0;
-#pragma unroll
-                    for (int v = 0; v < kWarps; ++v) { total += sm.partial[v][row]; }
-                    sm.y[row] = canon::a16_row_output(total, x_emax[sm.tokens[b]],
-                                                      (row & 1) == 0 ? scales.alpha_gate : scales.alpha_up);
-                }
-                __syncthreads();
-                if (threadIdx.x < 8) {
-                    const int k = threadIdx.x;
-                    h_plane[static_cast<std::size_t>(first + c0 + b) * moe::wide::A16Rows<H, I>::kHRowElements +
-                            8 * g + k] =
-                        kLimit > 0.0F ? canon::swiglu_bf16_clamped(sm.y[2 * k], sm.y[2 * k + 1], kLimit)
-                                      : canon::swiglu_bf16(sm.y[2 * k], sm.y[2 * k + 1]);
-                }
-            }
-            if (count_elements && threadIdx.x < 8) {
-                asm volatile("red.release.gpu.global.add.u32 [%0], %1;" ::"l"(job_ctas + job), "r"(batch) : "memory");
+            __syncthreads();
+            if (warp < batch && lane < 16) {
+                gate_up_write_h_col<H, I, kLimit>(sm.partial[warp], lane, sm.tokens[warp],
+                                                  first + c0 + warp, g, x_emax, scales_ptr, h_plane,
+                                                  job_ctas, job, count_elements);
             }
         }
     }
@@ -1653,54 +1680,60 @@ __device__ __forceinline__ bool wait_job_h(const MoeExpertSource& source, const 
     } while (true);
 }
 
-// The down pass's column encode: encode_a16_columns' exponent and blocks for one h row of
-// kIntermediate elements, with thread t < kIntermediate / 8 holding elements 8t .. 8t+7 in registers
-// for both the column's exponent and its two quads of block t / 2. Ends with a barrier.
+// The down pass's single-column encode: branchless FP32 a16_value_scaled with two CTA barriers
+// (every active warp derives emax from warp maxima directly, eliminating the thread-0 broadcast barrier).
 template <int I>
 __device__ __forceinline__ void encode_a16_h(const std::uint16_t* column, A16Act* acts, int* emax,
-                                             unsigned (&key)[kWarps][1]) {
-    constexpr int kVectors = I / 8;
+                                             unsigned (&key)[kWarps]) {
+    constexpr int kVectors     = I / 8;
+    constexpr int kActiveWarps = (kVectors + 31) / 32;
     static_assert(kVectors <= kThreads && I % 16 == 0);
-    const int t = static_cast<int>(threadIdx.x), lane = t % 32, warp = t / 32;
+    const int t = static_cast<int>(threadIdx.x), lane = t & 31, warp = t >> 5;
     unsigned words[4] = {};
     if (t < kVectors) {
-        const uint4 v = reinterpret_cast<const uint4*>(column)[t];
+        const uint4 v = __ldg(reinterpret_cast<const uint4*>(column) + t);
         words[0] = v.x;
         words[1] = v.y;
         words[2] = v.z;
         words[3] = v.w;
     }
-    unsigned m = 0;
+    if (warp < kActiveWarps) {
+        unsigned m = 0;
 #pragma unroll
-    for (int w = 0; w < 4; ++w) { m = max(m, max(words[w] & 0x7FFFU, (words[w] >> 16) & 0x7FFFU)); }
-    m = __reduce_max_sync(0xFFFFFFFFU, m);
-    if (lane == 0) { key[warp][0] = m; }
-    __syncthreads();
-    if (t == 0) {
-        unsigned k = 0;
-        for (int w = 0; w < kWarps; ++w) { k = max(k, key[w][0]); }
-        emax[0] = a16_column_exponent(k);
+        for (int w = 0; w < 4; ++w) { m = max(m, max(words[w] & 0x7FFFU, (words[w] >> 16) & 0x7FFFU)); }
+        m = __reduce_max_sync(0xFFFFFFFFU, m);
+        if (lane == 0) { key[warp] = m; }
     }
     __syncthreads();
     if (t < kVectors) {
-        const int e = emax[0];
-        A16Act& out = acts[t / 2];
+        unsigned k = 0;
 #pragma unroll
-        for (int half = 0; half < 2; ++half) {
-            const int q = 2 * (t % 2) + half;
-            std::uint32_t lo = 0, mid = 0, hi = 0;
+        for (int w = 0; w < kActiveWarps; ++w) { k = max(k, key[w]); }
+        const int e = a16_column_exponent(k);
+        if (t == 0) { emax[0] = e; }
+        A16Act& out = acts[t >> 1];
+        if (e == canon::kA16NonFinite) {
+            const int q0 = 2 * (t & 1);
+            out.lo[q0] = out.lo[q0 + 1] = 0U;
+            out.mid[q0] = out.mid[q0 + 1] = 0U;
+            out.hi[q0] = out.hi[q0 + 1] = 0;
+        } else {
+            float s1, s2;
+            a16_encode_scales(e, s1, s2);
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const unsigned word = words[2 * half + j / 2];
-                const auto h  = static_cast<std::uint16_t>(j % 2 == 0 ? word & 0xFFFFU : word >> 16);
-                const auto xv = static_cast<std::uint32_t>(e == canon::kA16NonFinite ? 0 : canon::a16_value(h, e));
-                lo |= (xv & 0xFFU) << (8 * j);
-                mid |= ((xv >> 8) & 0xFFU) << (8 * j);
-                hi |= ((xv >> 16) & 0xFFU) << (8 * j);
+            for (int half = 0; half < 2; ++half) {
+                const int q            = 2 * (t & 1) + half;
+                const unsigned w0      = words[2 * half];
+                const unsigned w1      = words[2 * half + 1];
+                const std::uint32_t x0 = a16_value_scaled(static_cast<std::uint16_t>(w0 & 0xFFFFU), s1, s2);
+                const std::uint32_t x1 = a16_value_scaled(static_cast<std::uint16_t>(w0 >> 16), s1, s2);
+                const std::uint32_t x2 = a16_value_scaled(static_cast<std::uint16_t>(w1 & 0xFFFFU), s1, s2);
+                const std::uint32_t x3 = a16_value_scaled(static_cast<std::uint16_t>(w1 >> 16), s1, s2);
+                out.lo[q]  = __byte_perm(__byte_perm(x0, x1, 0x0040U), __byte_perm(x2, x3, 0x0040U), 0x5410U);
+                out.mid[q] = __byte_perm(__byte_perm(x0, x1, 0x0051U), __byte_perm(x2, x3, 0x0051U), 0x5410U);
+                out.hi[q]  = static_cast<std::int32_t>(
+                    __byte_perm(__byte_perm(x0, x1, 0x0062U), __byte_perm(x2, x3, 0x0062U), 0x5410U));
             }
-            out.lo[q]  = lo;
-            out.mid[q] = mid;
-            out.hi[q]  = static_cast<std::int32_t>(hi);
         }
     }
     __syncthreads();
@@ -1710,11 +1743,12 @@ template <int H, int I>
 struct DownRowShared16 {
     static constexpr bool kHeld =
         (moe::Nvfp4Geometry<H, I>::kDownBlocks / 2 / 4) <= kA16RowHeldSteps;
-    static constexpr int kActCols = kHeld ? 1 : kA16StreamBatch;
+    static constexpr int kActCols     = kHeld ? 1 : kA16StreamBatch;
+    static constexpr int kPartialCols = kHeld ? 1 : kA16StreamBatch;
     A16Act acts[kActCols][moe::Nvfp4Geometry<H, I>::kHBlocks];
-    std::int64_t partial[kWarps][16];
+    std::int64_t partial[kPartialCols][kWarps][16];
     int emax[kActCols];
-    unsigned key[kWarps][1];
+    unsigned key[kWarps];
 };
 
 // One CTA per (4 down row groups, job): warps 2r and 2r + 1 take row group 4 * tile + r, blocks
@@ -1790,24 +1824,26 @@ __global__ void __launch_bounds__(kThreads, kA16RowsMinCtas)
         pdl::wait_for_dependencies();
         if (record == nullptr) { return; }
     }
+    static_assert(16 * kDownGroups == 64 && kA16StreamBatch * 64 == kThreads);
     if constexpr (kDownSteps <= kA16RowHeldSteps) {
         for (int c = 0; c < count; ++c) {
-            __syncthreads();
+            if (c > 0) { __syncthreads(); }
             encode_a16_h<I>(h_plane + static_cast<std::size_t>(first + c) *
                                           moe::wide::A16Rows<H, I>::kHRowElements,
                             sm.acts[0], &sm.emax[0], sm.key);
             std::int64_t lo, hi;
             a16_row_sums<kDownWarpUnits>(w0, base, 1, sm.acts[0], lo, hi);
             if (lane < 8) {
-                sm.partial[warp][lane]     = lo;
-                sm.partial[warp][lane + 8] = hi;
+                sm.partial[0][warp][lane]     = lo;
+                sm.partial[0][warp][lane + 8] = hi;
             }
             __syncthreads();
             if (threadIdx.x < 16 * kDownGroups) {
                 const int row = threadIdx.x, r = row / 16, k = row % 16;
-                const std::int64_t total = sm.partial[2 * r][k] + sm.partial[2 * r + 1][k];
-                const int entry = dispatch.entries[first + c];
-                reinterpret_cast<std::uint16_t*>(outputs)[static_cast<std::size_t>(entry) * hidden + 16 * kDownGroups * tile + row] =
+                const std::int64_t total = sm.partial[0][2 * r][k] + sm.partial[0][2 * r + 1][k];
+                const int entry          = __ldg(dispatch.entries + first + c);
+                reinterpret_cast<std::uint16_t*>(outputs)[static_cast<std::size_t>(entry) * hidden +
+                                                          16 * kDownGroups * tile + row] =
                     canon::a16_row_output(total, sm.emax[0], scales.alpha_down);
             }
         }
@@ -1842,14 +1878,14 @@ __global__ void __launch_bounds__(kThreads, kA16RowsMinCtas)
             hi += __shfl_xor_sync(0xFFFFFFFFU, hi, offset);
         }
         if (lane < 8) {
-            sm.partial[warp][lane]     = lo;
-            sm.partial[warp][lane + 8] = hi;
+            sm.partial[0][warp][lane]     = lo;
+            sm.partial[0][warp][lane + 8] = hi;
         }
         __syncthreads();
         if (threadIdx.x < 16 * kDownGroups) {
             const int row = threadIdx.x, r = row / 16, k = row % 16;
-            const std::int64_t total = sm.partial[2 * r][k] + sm.partial[2 * r + 1][k];
-            const int entry = dispatch.entries[first];
+            const std::int64_t total = sm.partial[0][2 * r][k] + sm.partial[0][2 * r + 1][k];
+            const int entry          = __ldg(dispatch.entries + first);
             reinterpret_cast<std::uint16_t*>(outputs)[static_cast<std::size_t>(entry) * hidden + 16 * kDownGroups * tile + row] =
                 canon::a16_row_output(total, sm.emax[0], scales.alpha_down);
         }
@@ -1908,25 +1944,22 @@ __global__ void __launch_bounds__(kThreads, kA16RowsMinCtas)
                         lo[b] += __shfl_xor_sync(0xFFFFFFFFU, lo[b], offset);
                         hi[b] += __shfl_xor_sync(0xFFFFFFFFU, hi[b], offset);
                     }
+                    if (lane < 8) {
+                        sm.partial[b][warp][lane]     = lo[b];
+                        sm.partial[b][warp][lane + 8] = hi[b];
+                    }
                 }
             }
-#pragma unroll
-            for (int b = 0; b < kA16StreamBatch; ++b) {
-                if (b >= batch) { break; }
-                if (b > 0) { __syncthreads(); }
-                if (lane < 8) {
-                    sm.partial[warp][lane]     = lo[b];
-                    sm.partial[warp][lane + 8] = hi[b];
-                }
-                __syncthreads();
-                if (threadIdx.x < 16 * kDownGroups) {
-                    const int row = threadIdx.x, r = row / 16, k = row % 16;
-                    const std::int64_t total = sm.partial[2 * r][k] + sm.partial[2 * r + 1][k];
-                    const int entry = dispatch.entries[first + c0 + b];
-                    reinterpret_cast<std::uint16_t*>(outputs)[static_cast<std::size_t>(entry) * hidden +
-                                                              16 * kDownGroups * tile + row] =
-                        canon::a16_row_output(total, sm.emax[b], scales.alpha_down);
-                }
+            __syncthreads();
+            const int tid = static_cast<int>(threadIdx.x);
+            const int b = tid >> 6, row = tid & 63;
+            if (b < batch) {
+                const int r = row >> 4, k = row & 15;
+                const std::int64_t total = sm.partial[b][2 * r][k] + sm.partial[b][2 * r + 1][k];
+                const int entry          = __ldg(dispatch.entries + first + c0 + b);
+                reinterpret_cast<std::uint16_t*>(outputs)[static_cast<std::size_t>(entry) * hidden +
+                                                          16 * kDownGroups * tile + row] =
+                    canon::a16_row_output(total, sm.emax[b], scales.alpha_down);
             }
         }
     }

@@ -101,12 +101,13 @@ void verify(const std::string& tag, const std::vector<float>& out, const WeightA
 }
 
 std::vector<float> run_q8(const infernix::Weight& weight, const std::vector<std::uint16_t>& xbits, std::int32_t k,
-                          std::int32_t t) {
+                          std::int32_t t,
+                          infernix::ops::ProjectionFp32Route route = infernix::ops::ProjectionFp32Route::Exact) {
     auto* dx = device(xbits);
     float* dout = nullptr;
     cudaMalloc(&dout, sizeof(float) * weight.n * t);
     Tensor x(dx, DType::BF16, {k, t}), out(dout, DType::FP32, {weight.n, t});
-    infernix::ops::projection_fp32(x, weight, out, nullptr);
+    infernix::ops::projection_fp32(x, weight, out, nullptr, route);
     if (cudaDeviceSynchronize() != cudaSuccess) { throw std::runtime_error("projection q8 failed"); }
     std::vector<float> host(static_cast<std::size_t>(weight.n) * t);
     cudaMemcpy(host.data(), dout, host.size() * sizeof(float), cudaMemcpyDeviceToHost);
@@ -148,7 +149,8 @@ void quantized_case(infernix::QType qtype, std::int32_t n, std::int32_t k, std::
     }
     std::vector<std::uint16_t> wide_bits;
     std::vector<float> wide_values;
-    random_activations(k, 17, seed + 1, wide_bits, wide_values);
+    random_activations(k, 37, seed + 1, wide_bits, wide_values);
+    const auto single_exact = run_q8(weight, std::vector<std::uint16_t>(wide_bits.begin(), wide_bits.begin() + k), k, 1);
     for (const std::int32_t t : {1, 3, 8, 9, 16, 17}) {
         std::vector<std::uint16_t> bits(wide_bits.begin(), wide_bits.begin() + static_cast<std::ptrdiff_t>(k) * t);
         std::vector<float> values(wide_values.begin(), wide_values.begin() + static_cast<std::ptrdiff_t>(k) * t);
@@ -156,10 +158,22 @@ void quantized_case(infernix::QType qtype, std::int32_t n, std::int32_t k, std::
         verify(std::string(q4 ? "q4" : "q8") + " N=" + std::to_string(n) + " K=" + std::to_string(k) + " T=" + std::to_string(t), out, w, values,
                n, k, t, rows);
         if (t > 1) {
-            // Column 0 equals the single-column call bit for bit.
-            const auto single = run_q8(weight, std::vector<std::uint16_t>(bits.begin(), bits.begin() + k), k, 1);
-            check(std::memcmp(single.data(), out.data(), sizeof(float) * n) == 0,
+            check(std::memcmp(single_exact.data(), out.data(), sizeof(float) * n) == 0,
                   std::string(q4 ? "q4" : "q8") + " column invariance N=" + std::to_string(n) + " T=" + std::to_string(t));
+        }
+    }
+    if (!q4) {
+        const auto single_fast =
+            run_q8(weight, std::vector<std::uint16_t>(wide_bits.begin(), wide_bits.begin() + k), k, 1,
+                   infernix::ops::ProjectionFp32Route::Fast);
+        for (const std::int32_t t : {1, 3, 8, 9, 12, 16, 17, 18, 32, 37}) {
+            std::vector<std::uint16_t> bits(wide_bits.begin(), wide_bits.begin() + static_cast<std::ptrdiff_t>(k) * t);
+            std::vector<float> values(wide_values.begin(), wide_values.begin() + static_cast<std::ptrdiff_t>(k) * t);
+            const auto out = run_q8(weight, bits, k, t, infernix::ops::ProjectionFp32Route::Fast);
+            verify("q8 fast N=" + std::to_string(n) + " K=" + std::to_string(k) + " T=" + std::to_string(t), out, w,
+                   values, n, k, t, rows);
+            check(std::memcmp(single_fast.data(), out.data(), sizeof(float) * n) == 0,
+                  "q8 fast column invariance N=" + std::to_string(n) + " T=" + std::to_string(t));
         }
     }
     cudaFree(payload);
@@ -190,22 +204,29 @@ void bf16_case(const std::vector<std::int32_t>& rows, std::int32_t k, std::uint3
     };
     std::vector<std::uint16_t> wide_bits;
     std::vector<float> wide_values;
-    random_activations(k, 17, seed + 7, wide_bits, wide_values);
+    random_activations(k, 20, seed + 7, wide_bits, wide_values);
     std::vector<float> single;
-    // Decode widths (every T up to 8) take the one-row-per-warp mapping, wider calls the four-row
-    // one; a column's bits must not depend on either.
-    for (const std::int32_t t : {1, 2, 3, 4, 5, 6, 7, 8, 9, 17}) {
-        auto* dx    = device(std::vector<std::uint16_t>(wide_bits.begin(), wide_bits.begin() + static_cast<std::ptrdiff_t>(k) * t));
-        float* dout = nullptr;
+    // Decode widths up to 20 take the zero-SMEM direct mapping; verify every width against the
+    // FP64 bound, column invariance, and bitwise equality with the narrow mapping.
+    for (const std::int32_t t : {1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 17, 18, 20}) {
+        auto* dx       = device(std::vector<std::uint16_t>(wide_bits.begin(), wide_bits.begin() + static_cast<std::ptrdiff_t>(k) * t));
+        float* dout    = nullptr;
+        float* dnarrow = nullptr;
         cudaMalloc(&dout, sizeof(float) * n * t);
-        Tensor x(dx, DType::BF16, {k, t}), out(dout, DType::FP32, {n, t});
+        cudaMalloc(&dnarrow, sizeof(float) * n * t);
+        Tensor x(dx, DType::BF16, {k, t}), out(dout, DType::FP32, {n, t}), narrow_out(dnarrow, DType::FP32, {n, t});
         infernix::ops::projection_fp32(x, weights, out, nullptr);
+        infernix::ops::detail::projection_fp32_route(x, weights, narrow_out, infernix::ops::detail::ProjectionRoute::Narrow,
+                                                     nullptr);
         if (cudaDeviceSynchronize() != cudaSuccess) { throw std::runtime_error("projection bf16 failed"); }
         std::vector<float> host(static_cast<std::size_t>(n) * t);
+        std::vector<float> narrow(static_cast<std::size_t>(n) * t);
         cudaMemcpy(host.data(), dout, host.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        cudaMemcpy(narrow.data(), dnarrow, narrow.size() * sizeof(float), cudaMemcpyDeviceToHost);
         const std::vector<float> values(wide_values.begin(), wide_values.begin() + static_cast<std::ptrdiff_t>(k) * t);
         verify("bf16 N=" + label + " K=" + std::to_string(k) + " T=" + std::to_string(t),
                host, w, values, n, k, t, {});
+        check(host == narrow, "bf16 direct equals narrow bit for bit N=" + std::to_string(n) + " T=" + std::to_string(t));
         if (t == 1) {
             single = host;
         } else {
@@ -214,6 +235,7 @@ void bf16_case(const std::vector<std::int32_t>& rows, std::int32_t k, std::uint3
         }
         cudaFree(dx);
         cudaFree(dout);
+        cudaFree(dnarrow);
     }
     for (auto* p : devices) { cudaFree(p); }
 }

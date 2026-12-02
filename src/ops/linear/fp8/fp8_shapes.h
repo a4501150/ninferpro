@@ -22,6 +22,9 @@ struct Fp8LinearShape {
     // the problem's output with a copy.
     void (*pair_rows)(const Tensor&, const Weight&, const LinearBf16RowParts&, Fp8A8PairWorkspace,
                       cudaStream_t) = nullptr;
+    // The A16 route writing row ranges to separate tensors (linear_rows); returns false when the
+    // width's selected A16 kernel does not store row parts directly.
+    bool (*a16_rows)(const Tensor&, const Weight&, const LinearBf16RowParts&, cudaStream_t) = nullptr;
 };
 
 // The tuned shape tables, owned by the model families (src/models/<family>/shapes/) and listed

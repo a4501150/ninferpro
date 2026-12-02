@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ops/linear/bf16/bf16_launch.h"
+#include "ops/linear/common/row_parts.h"
 #include "ops/linear/common/shape_set.h"
 
 namespace infernix::ops::detail {
@@ -10,6 +11,7 @@ struct Bf16ShapeEntry {
     Bf16Launch (*select)(std::int32_t);
     Bf16Launch (*invariant)(std::int32_t) = nullptr; // A16ColumnInvariant, or null where none is registered
     Bf16Launch (*index_mma)(std::int32_t) = nullptr; // LinearRoutes::Bf16IndexMma, or null
+    bool (*index_mma_rows)(const Tensor&, const Weight&, const LinearBf16RowParts&, cudaStream_t) = nullptr;
 };
 
 [[nodiscard]] Bf16Launch select_bf16_n14336_k5120(std::int32_t tokens);
@@ -44,6 +46,8 @@ struct Bf16ShapeEntry {
 [[nodiscard]] Bf16Launch select_bf16_n96_k2560_invariant(std::int32_t tokens);
 [[nodiscard]] Bf16Launch select_bf16_n640_k2560_invariant(std::int32_t tokens);
 [[nodiscard]] Bf16Launch select_bf16_n640_k2560_index_mma(std::int32_t tokens);
+[[nodiscard]] bool launch_bf16_n640_k2560_index_mma_rows(const Tensor& x, const Weight& weight,
+                                                         const LinearBf16RowParts& parts, cudaStream_t stream);
 
 // Glm5Next (GLM-5.3-Flash) projections NVIDIA stores BF16: the KDA, MLA, dense-MLP and shared
 // expert projections (the routed experts are an NVFP4 bank).

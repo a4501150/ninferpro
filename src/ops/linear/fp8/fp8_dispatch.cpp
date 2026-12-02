@@ -94,12 +94,16 @@ bool fp8_dispatch_rows(const Tensor& x, const Weight& weight, const LinearBf16Ro
     validate_fp8_weight(weight, "fp8 linear");
     if (x.ne[1] <= 0) throw std::invalid_argument("fp8 linear: T must be positive");
     const auto& shape = resolve_shape(weight.n, weight.k, policy);
-    if (column_invariant(policy) || shape.pair_rows == nullptr || !uses_pair(shape, policy, routes, x.ne[1]))
-        return false;
-    if (workspace == nullptr) throw std::invalid_argument("fp8 A8 pair linear requires caller workspace");
-    auto scope         = workspace->scope();
-    const auto scratch = allocate_fp8_a8_pair_workspace(*workspace, x.ne[1], weight.k);
-    shape.pair_rows(x, weight, parts, scratch, stream);
-    return true;
+    if (column_invariant(policy)) return false;
+    if (uses_pair(shape, policy, routes, x.ne[1])) {
+        if (shape.pair_rows == nullptr) return false;
+        if (workspace == nullptr) throw std::invalid_argument("fp8 A8 pair linear requires caller workspace");
+        auto scope         = workspace->scope();
+        const auto scratch = allocate_fp8_a8_pair_workspace(*workspace, x.ne[1], weight.k);
+        shape.pair_rows(x, weight, parts, scratch, stream);
+        return true;
+    }
+    if (allows_a8(policy) && shape.uses_a8(x.ne[1], x.ne[1])) return false;
+    return shape.a16_rows != nullptr && shape.a16_rows(x, weight, parts, stream);
 }
 } // namespace infernix::ops::detail

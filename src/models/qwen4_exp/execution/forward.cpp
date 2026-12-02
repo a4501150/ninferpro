@@ -108,11 +108,13 @@ void embed_tokens(const Tensor& ids, const Weight& table, Tensor& out, cudaStrea
 }
 
 // FP32 logits of the text head (BF16, Q8 or a GGUF import's ggml rows) for the columns of x.
-void text_head_logits(const Parameters& parameters, const Tensor& x, Tensor& logits, WorkspaceArena& work, cudaStream_t s) {
+void text_head_logits(const Parameters& parameters, const Tensor& x, Tensor& logits, WorkspaceArena& work,
+                      cudaStream_t s, bool invariant) {
     if (parameters.output_head_q8 && parameters.output_head_q8->is_ggml()) {
         ops::ggml_linear(x, parameters.output_head_q8->ggml, logits, nullptr, 0, work, s, ops::LinearRoutes::Exact);
     } else if (parameters.output_head_q8) {
-        ops::projection_fp32(x, parameters.output_head_q8->weight, logits, s);
+        ops::projection_fp32(x, parameters.output_head_q8->weight, logits, s,
+                             invariant ? ops::ProjectionFp32Route::Exact : ops::ProjectionFp32Route::Fast);
     } else {
         const Tensor* head[] = {&parameters.output_head};
         ops::projection_fp32(x, head, logits, s);
@@ -615,7 +617,7 @@ void Forward::finish(const ForwardBatch& batch, Tensor& residual, Tensor* logits
         head           = work_.alloc(DType::BF16, {H, batch.logit_columns.ne[0]});
         ops::gather_columns(final_x, batch.logit_columns, head, s);
     }
-    text_head_logits(parameters_, head, *logits, work_, s);
+    text_head_logits(parameters_, head, *logits, work_, s, fast_.column_invariant);
 }
 
 void Forward::head_logits(const Tensor& residuals, Tensor& logits) {
@@ -628,7 +630,7 @@ void Forward::head_logits(const Tensor& residuals, Tensor& logits) {
     work_.reset();
     auto scope           = work_.scope();
     const Tensor final_x = mix(parameters_.final_mixer, residuals, nullptr);
-    text_head_logits(parameters_, final_x, logits, work_, device_.stream);
+    text_head_logits(parameters_, final_x, logits, work_, device_.stream, fast_.column_invariant);
 }
 
 Tensor Forward::mix(const HyperConnectionParameters& p, const Tensor& residual, Tensor* inject, Tensor* into,
@@ -1422,7 +1424,7 @@ void Forward::mtp_block(const MtpCall& call, Tensor& rows) {
         if (head.rows) {
             ops::projection_fp32(final_x, head.rows->weight, head_logits, s);
         } else {
-            text_head_logits(parameters_, final_x, head_logits, work_, s);
+            text_head_logits(parameters_, final_x, head_logits, work_, s, fast_.column_invariant);
         }
         Tensor drafts = call.drafts;
         Tensor narrow = work_.alloc(DType::BF16, {rows_out, T});

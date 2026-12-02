@@ -23,9 +23,8 @@ make t3 FAMILY=glm5_next T3_CONFIG=configs/GLM-5.3-Flash-GSQ.toml \
 ## Qwen3.8-Flash-Next
 
 The four-placement live-switch table (`vram=100%`, `65/15/20`, `50/50`, `50/0/50`, return to
-`100%`, DFlash2 `auto`, BF16 n-gram volume, FP8 KV, 6 lanes × 262K, `--vision`, commit
-`a894e68a7`) and agentic frontier summary live in [README.md](../README.md#measured). Reproduce
-with production stopped:
+`100%`, DFlash2 `auto`, BF16 n-gram volume, FP8 KV, 6 lanes × 262K, `--vision`) and agentic
+frontier summary live in [README.md](../README.md#measured). Reproduce with production stopped:
 
 ```bash
 make t3 PLACEMENTS='vram=100%;vram=65%,ram=15%,ssd=20%;vram=50%,ram=50%;vram=50%,ram=0%,ssd=50%;vram=100%'

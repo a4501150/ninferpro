@@ -16,7 +16,8 @@
 namespace infernix::ops::offloaded_moe::wide {
 namespace {
 
-constexpr int kPlanThreads     = 1024;
+constexpr int kPlanThreads     = 256;
+constexpr int kPlanWarps       = kPlanThreads / 32;
 constexpr int kQuantizeThreads = 256;
 
 std::size_t round256(std::size_t bytes) { return (bytes + 255) / 256 * 256; }
@@ -35,13 +36,14 @@ __global__ void __launch_bounds__(kPlanThreads)
                 const std::int32_t* __restrict__ cpu_flags, bool all_jobs, int max_jobs,
                 int pass_jobs, int passes, std::int32_t* __restrict__ tiles,
                 std::int32_t* __restrict__ pass_tiles) {
-    __shared__ int scan[kPlanThreads];
-    __shared__ int base;
-    const int tid  = static_cast<int>(threadIdx.x);
-    const int jobs = min(*dispatch.job_count, max_jobs);
-    if (tid == 0) { base = 0; }
-    __syncthreads();
-    for (int chunk = 0; chunk < passes * pass_jobs; chunk += kPlanThreads) {
+    __shared__ int warp_totals[kPlanWarps];
+    const int tid         = static_cast<int>(threadIdx.x);
+    const int lane        = tid & 31;
+    const int warp        = tid >> 5;
+    const int jobs        = min(*dispatch.job_count, max_jobs);
+    const int total_slots = passes * pass_jobs;
+    int base              = 0;
+    for (int chunk = 0; chunk < total_slots; chunk += kPlanThreads) {
         const int job = chunk + tid;
         int n         = 0;
         if (job < jobs) {
@@ -52,23 +54,33 @@ __global__ void __launch_bounds__(kPlanThreads)
                 n = (columns + kTileColumns - 1) / kTileColumns;
             }
         }
-        scan[tid] = n;
-        __syncthreads();
-        for (int step = 1; step < kPlanThreads; step <<= 1) {
-            const int add = tid >= step ? scan[tid - step] : 0;
-            __syncthreads();
-            scan[tid] += add;
-            __syncthreads();
+        int v = n;
+#pragma unroll
+        for (int offset = 1; offset < 32; offset <<= 1) {
+            const int other = __shfl_up_sync(0xFFFFFFFFU, v, offset);
+            if (lane >= offset) { v += other; }
         }
-        const int first = base + scan[tid] - n;
+        if (lane == 31) { warp_totals[warp] = v; }
+        __syncthreads();
+        if (warp == 0) {
+            int wv = lane < kPlanWarps ? warp_totals[lane] : 0;
+#pragma unroll
+            for (int offset = 1; offset < kPlanWarps; offset <<= 1) {
+                const int other = __shfl_up_sync(0xFFFFFFFFU, wv, offset);
+                if (lane >= offset) { wv += other; }
+            }
+            if (lane < kPlanWarps) { warp_totals[lane] = wv; }
+        }
+        __syncthreads();
+        const int warp_prefix = warp > 0 ? warp_totals[warp - 1] : 0;
+        const int first       = base + warp_prefix + v - n;
         for (int i = 0; i < n; ++i) {
             tiles[2 * (first + i)]     = job;
             tiles[2 * (first + i) + 1] = i * kTileColumns;
         }
         if (job % pass_jobs == 0 && job / pass_jobs < passes) { pass_tiles[job / pass_jobs] = first; }
-        __syncthreads();
-        if (tid == kPlanThreads - 1) { base = first + n; }
-        __syncthreads();
+        base += warp_totals[kPlanWarps - 1];
+        if (chunk + kPlanThreads < total_slots) { __syncthreads(); }
     }
     if (tid == 0) { pass_tiles[passes] = base; }
 }
@@ -262,8 +274,9 @@ constexpr int kEncodeWarps = 8;
 // 16-element block per thread.
 template <int H, int I>
 __global__ void __launch_bounds__(H / 16)
-    encode_x_kernel(const std::uint16_t* __restrict__ x, std::uint8_t* __restrict__ limbs,
-                    std::int32_t* __restrict__ emax) {
+    encode_x_kernel(const std::uint16_t* __restrict__ x, const std::int32_t* __restrict__ pass_tiles,
+                    int passes, std::uint8_t* __restrict__ limbs, std::int32_t* __restrict__ emax) {
+    if (pass_tiles[passes] == 0) { return; }
     constexpr int kThreads = H / 16;
     __shared__ unsigned keys[kThreads / 32];
     const int t = static_cast<int>(blockIdx.x), b = static_cast<int>(threadIdx.x);
@@ -383,8 +396,10 @@ __device__ __forceinline__ void store_terms(std::uint8_t* row, int b, int code_b
 // up to top_k wide entries with the same terms, so they are formed once here and copied to the entries.
 template <int H, int I>
 __global__ void __launch_bounds__(H / 16)
-    x_token_terms_kernel(const std::uint16_t* __restrict__ x, float* __restrict__ row_scale,
-                         std::uint8_t* __restrict__ token_terms) {
+    x_token_terms_kernel(const std::uint16_t* __restrict__ x,
+                         const std::int32_t* __restrict__ pass_tiles, int passes,
+                         float* __restrict__ row_scale, std::uint8_t* __restrict__ token_terms) {
+    if (pass_tiles[passes] == 0) { return; }
     constexpr int kThreads = H / 16;
     using Terms            = A4Terms<H, I>;
     __shared__ float maxima[kThreads / 32];
@@ -622,7 +637,10 @@ Call prepare(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSource
     call.pass_tiles  = workspace.pass_tiles;
     call.h_plane     = reinterpret_cast<std::uint8_t*>(workspace.h_blocks);
     call.outputs     = static_cast<std::uint16_t*>(outputs.data);
-    call.passes      = (max_jobs + pass_jobs - 1) / pass_jobs;
+    call.passes         = (max_jobs + pass_jobs - 1) / pass_jobs;
+    call.entries        = entries;
+    const int tile_cap  = max_tiles(max_jobs, entries);
+    call.max_wide_tiles = a4_all ? tile_cap : std::max(1, std::min(tile_cap, entries / (kMaxColumns + 1)));
     plan_kernel<<<1, kPlanThreads, 0, stream>>>(dispatch, source.scales, cpu_flags, a4_all, max_jobs, pass_jobs,
                                                 call.passes, workspace.tiles, workspace.pass_tiles);
     check_launch("plan");
@@ -638,12 +656,14 @@ Call prepare(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSource
         call.h_terms_plane = workspace.h_terms_plane;
         call.h_row_scale   = workspace.h_row_scale;
         Descriptors descriptors{};
+        const int copy_ctas = std::min(persistent_ctas() * 2, call.max_wide_tiles);
         const auto prepare_terms = [&](auto geometry) {
             constexpr int H = decltype(geometry)::kHidden, I = decltype(geometry)::kIntermediate;
             x_token_terms_kernel<H, I><<<x.ne[1], H / 16, 0, stream>>>(
-                static_cast<const std::uint16_t*>(x.data), workspace.x_row_scale, workspace.x_token_terms);
+                static_cast<const std::uint16_t*>(x.data), workspace.pass_tiles, call.passes,
+                workspace.x_row_scale, workspace.x_token_terms);
             check_launch("residual x");
-            copy_x_terms_kernel<H, I><<<persistent_ctas() * 2, kQuantizeThreads, 0, stream>>>(
+            copy_x_terms_kernel<H, I><<<copy_ctas, kQuantizeThreads, 0, stream>>>(
                 top_k, dispatch, workspace.tiles, workspace.pass_tiles, call.passes, workspace.x_token_terms,
                 workspace.x_terms_plane);
             check_launch("copy residual x");
@@ -685,7 +705,8 @@ Call prepare(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSource
             const auto encode_x = [&](auto geometry) {
                 constexpr int H = decltype(geometry)::kHidden, I = decltype(geometry)::kIntermediate;
                 encode_x_kernel<H, I><<<x.ne[1], H / 16, 0, stream>>>(
-                    static_cast<const std::uint16_t*>(x.data), workspace.x_limbs, workspace.x_emax);
+                    static_cast<const std::uint16_t*>(x.data), workspace.pass_tiles, call.passes,
+                    workspace.x_limbs, workspace.x_emax);
             };
             if (source.geometry.hidden == kGeometries[0].hidden &&
                 source.geometry.intermediate == kGeometries[0].intermediate) {
@@ -700,7 +721,8 @@ Call prepare(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSource
         }
         return call;
     }
-    quantize_kernel<<<persistent_ctas() * 2, kQuantizeThreads, 0, stream>>>(
+    const int quant_ctas = std::min(persistent_ctas() * 2, call.max_wide_tiles);
+    quantize_kernel<<<quant_ctas, kQuantizeThreads, 0, stream>>>(
         static_cast<const std::uint16_t*>(x.data), top_k, dispatch, source.scales, workspace.tiles,
         workspace.pass_tiles, call.passes, workspace.x_plane);
     check_launch("quantize");
@@ -716,6 +738,9 @@ Call prepare(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSource
 
 void run_pass(const Call& call, std::int32_t pass, cudaStream_t stream) {
     if (pass < 0 || pass >= call.passes) { throw std::out_of_range("offloaded_sparse_moe wide: pass out of range"); }
+    const int encode_ctas = call.entries > 0
+                                ? std::min(persistent_ctas(), (call.entries + kEncodeWarps - 1) / kEncodeWarps)
+                                : persistent_ctas();
     if (call.a4_residual) {
         const auto run_residual = [&](auto geometry) {
             constexpr int H       = decltype(geometry)::kHidden;
@@ -728,7 +753,7 @@ void run_pass(const Call& call, std::int32_t pass, cudaStream_t stream) {
                     GateUpEpilogueResidual<limit, kRow>{call.scales, call.dispatch.entries, call.x_row_scale,
                                                         call.h_rows, call.top_k},
                     stream);
-                quantize_h_terms_kernel<H, I, kRow, kRow, true><<<persistent_ctas(), kEncodeWarps * 32, 0, stream>>>(
+                quantize_h_terms_kernel<H, I, kRow, kRow, true><<<encode_ctas, kEncodeWarps * 32, 0, stream>>>(
                     call.dispatch, call.tiles, call.pass_tiles, pass, call.h_rows, call.h_terms_plane,
                     call.h_row_scale);
             } else {
@@ -740,9 +765,9 @@ void run_pass(const Call& call, std::int32_t pass, cudaStream_t stream) {
                                                         call.h_rows, call.top_k},
                     stream);
                 quantize_h_terms_kernel<H, I, kRow, kStride, false>
-                    <<<persistent_ctas(), kEncodeWarps * 32, 0, stream>>>(call.dispatch, call.tiles, call.pass_tiles,
-                                                                          pass, call.h_rows, call.h_terms_plane,
-                                                                          call.h_row_scale);
+                    <<<encode_ctas, kEncodeWarps * 32, 0, stream>>>(call.dispatch, call.tiles, call.pass_tiles,
+                                                                    pass, call.h_rows, call.h_terms_plane,
+                                                                    call.h_row_scale);
             }
             check_launch("quantize residual h");
             launch<Matrix::Down, ScheduleResidual, H, I>(
@@ -769,7 +794,7 @@ void run_pass(const Call& call, std::int32_t pass, cudaStream_t stream) {
                 GateUpEpilogueA16<limit, A16Rows<H, I>::kHRowBytes>{
                     call.scales, call.dispatch.entries, call.x_emax, call.h_rows, call.top_k},
                 stream);
-            encode_h_kernel<H, I><<<persistent_ctas(), kEncodeWarps * 32, 0, stream>>>(
+            encode_h_kernel<H, I><<<encode_ctas, kEncodeWarps * 32, 0, stream>>>(
                 call.dispatch, call.tiles, call.pass_tiles, pass, call.h_rows, call.h_emax);
             check_launch("encode h");
             launch_a16<Matrix::Down, H, I>(

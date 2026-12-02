@@ -6,14 +6,11 @@
 #include "ops/linear/fp8/fp8_schedule.cuh"
 
 namespace infernix::ops::detail {
-// Qwen3.8-Flash-Next GDN query/key/value/z [16384, 2560] at T = 1.
-using Fp8N16384K2560Gemv = Fp8A16GemvSchedule<8, 2, 16, 1, Fp8CodeCache::Default, 2, 2>;
-// ... and at T = 2 .. 8 (the SIMT tile of capacity 8).
-using Fp8N16384K2560Simt = Fp8A16SimtSchedule<4, 2, 16, 8, 1, Fp8SimtActivationAccess::TokenPacked, Fp8CodeCache::Streaming,
-                                              1, Fp8SimtBlockOrder::RowsContiguous, 1>;
-// Qwen3.8-Flash-Next attention query/gate/key/value [13312, 2560] at T = 1 ...
-using Fp8N13312K2560Gemv = Fp8A16GemvSchedule<8, 2, 16, 1, Fp8CodeCache::Default, 2, 2>;
-// ... and at T = 2 .. 8.
-using Fp8N13312K2560Simt = Fp8A16SimtSchedule<4, 2, 16, 8, 1, Fp8SimtActivationAccess::TokenPacked, Fp8CodeCache::Default,
-                                              1, Fp8SimtBlockOrder::RowsContiguous, 1>;
+// Qwen3.8-Flash-Next GDN query/key/value/z [16384, 2560] and attention query/gate/key/value
+// [13312, 2560] across T = 1..16: one 4-K-warp sliced-K schedule (12 KiB SMEM, 4 CTAs/SM),
+// column-invariant across T = 1..16 and composed with the paired BF16 projection in linear_group.
+using Fp8N16384K2560Decode =
+    Fp8A16SlicedKMmaSchedule<4, 16, 4, Cache::ca, Cache::cg, Fp8ActivationStage::PaddedZero, 1, 1>;
+using Fp8N13312K2560Decode =
+    Fp8A16SlicedKMmaSchedule<4, 16, 4, Cache::ca, Cache::cg, Fp8ActivationStage::PaddedZero, 1, 1>;
 } // namespace infernix::ops::detail

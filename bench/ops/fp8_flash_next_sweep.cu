@@ -118,6 +118,10 @@ using MmaR64T128K64   = Fp8A16MmaSchedule<64, 128, 64, 64, 16, 2, 2>;
 using MmaR128T128K64  = Fp8A16MmaSchedule<128, 128, 64, 64, 32, 2, 1>;
 using TmaT64R256      = Fp8A16TmaMmaSchedule<64, 256, 2, 8, 2, 1>;
 using TmaT128R128     = Fp8A16TmaMmaSchedule<128, 128, 4, 4, 2, 1>;
+using TmaT16R128      = Fp8A16TmaMmaSchedule<16, 128, 1, 8, 4, 1>;
+template <int W, int T, int B, int S, int R>
+using SlicedCustom = Fp8A16SlicedKMmaSchedule<W, T, B, infernix::ops::Cache::ca, infernix::ops::Cache::cg,
+                                              Fp8ActivationStage::PaddedZero, S, R>;
 
 #define INFERNIX_C(kind, name, max_t, rows, ...) \
     Candidate { name, #__VA_ARGS__, kind, launch_of<kind, __VA_ARGS__, K>(), max_t, rows }
@@ -176,12 +180,27 @@ const std::vector<Candidate>& candidates() {
         INFERNIX_C(Kind::Sliced, "sliced_t32w4s2", 128, 0, Fp8SlicedInstance<32, 4, 2>),
         INFERNIX_C(Kind::Sliced, "sliced_t32w8s2", 128, 0, Fp8SlicedInstance<32, 8, 2>),
         INFERNIX_C(Kind::Sliced, "sliced_t64w4s1", 128, 0, Fp8SlicedInstance<64, 4, 1>),
+        INFERNIX_C(Kind::Sliced, "sliced_r16_t16w4s1_b4", 128, 0, SlicedCustom<4, 16, 4, 1, 1>),
+        INFERNIX_C(Kind::Sliced, "sliced_r16_t16w4s2_b3", 128, 0, SlicedCustom<4, 16, 3, 2, 1>),
+        INFERNIX_C(Kind::Sliced, "sliced_r16_t16w4s2_b4", 128, 0, SlicedCustom<4, 16, 4, 2, 1>),
+        INFERNIX_C(Kind::Sliced, "sliced_r32_t16w4s1_b4", 128, 32, SlicedCustom<4, 16, 4, 1, 2>),
+        INFERNIX_C(Kind::Sliced, "sliced_r32_t16w4s2_b2", 128, 32, SlicedCustom<4, 16, 2, 2, 2>),
+        INFERNIX_C(Kind::Sliced, "sliced_r32_t16w4s2_b3", 128, 32, SlicedCustom<4, 16, 3, 2, 2>),
+        INFERNIX_C(Kind::Sliced, "sliced_r32_t16w8s1_b2", 128, 32, SlicedCustom<8, 16, 2, 1, 2>),
+        INFERNIX_C(Kind::Sliced, "sliced_r32_t16w8s2_b1", 128, 32, SlicedCustom<8, 16, 1, 2, 2>),
+        INFERNIX_C(Kind::Sliced, "sliced_r32_t32w4s2_b2", 128, 32, SlicedCustom<4, 32, 2, 2, 2>),
+        INFERNIX_C(Kind::Sliced, "sliced_r32_t32w8s2_b1", 128, 32, SlicedCustom<8, 32, 1, 2, 2>),
+        INFERNIX_C(Kind::Sliced, "sliced_r16_t16w16s1_b1", 128, 0, SlicedCustom<16, 16, 1, 1, 1>),
+        INFERNIX_C(Kind::Sliced, "sliced_r16_t16w16s2_b1", 128, 0, SlicedCustom<16, 16, 1, 2, 1>),
+        INFERNIX_C(Kind::Sliced, "sliced_r16_t32w16s1_b1", 128, 0, SlicedCustom<16, 32, 1, 1, 1>),
         INFERNIX_C(Kind::Mma, "mma_r32t64k128", INT_MAX, 32, MmaR32T64K128),
         INFERNIX_C(Kind::Mma, "mma_r32t64k128w16", INT_MAX, 32, MmaR32T64K128W16),
         INFERNIX_C(Kind::Mma, "mma_r64t64k128", INT_MAX, 64, MmaR64T64K128),
         INFERNIX_C(Kind::Mma, "mma_r64t96k128", INT_MAX, 64, MmaR64T96K128),
         INFERNIX_C(Kind::Mma, "mma_r64t128k64", INT_MAX, 64, MmaR64T128K64),
         INFERNIX_C(Kind::Mma, "mma_r128t128k64", INT_MAX, 128, MmaR128T128K64),
+        INFERNIX_C(Kind::Tma, "tma_t16r64s4", INT_MAX, 64, Fp8A16TmaT16R64),
+        INFERNIX_C(Kind::Tma, "tma_t16r128s4", INT_MAX, 128, TmaT16R128),
         INFERNIX_C(Kind::Tma, "tma_t32r64s6", INT_MAX, 64, Fp8A16TmaT32R64),
         INFERNIX_C(Kind::Tma, "tma_t32r64s3b2", INT_MAX, 64, Fp8A16TmaT32R64S3),
         INFERNIX_C(Kind::Tma, "tma_t32r128s4", INT_MAX, 128, Fp8A16TmaT32R128),

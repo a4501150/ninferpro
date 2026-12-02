@@ -9,6 +9,7 @@
 // the widening and the scale.
 
 #include "core/pdl.cuh"
+#include "ops/common/blocks.cuh"
 #include "ops/common/mma.cuh"
 #include "ops/common/memory.cuh"
 #include "ops/linear/common/epilogue.cuh"
@@ -20,14 +21,20 @@
 
 namespace infernix::ops::detail {
 
-// One kernel template rather than per-format entry points over a shared __device__ body: the
-// extra inline boundary changes how the split-K reduction's shared addresses are scheduled.
-template <class Format, class Schedule, class Output, class Epilogue, class RowPolicy>
-__global__
-__launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp_a16_sliced_k_mma_kernel(
-    typename Format::A16Operands operands, Output output, Epilogue epilogue, RowPolicy row_policy,
-    int token_offset) {
-    if constexpr (Format::kSlicedStreamingPdl) { pdl::enter_streaming(); }
+template <class Format, class Schedule, class Output, class Epilogue, class RowPolicy,
+          bool Composed = false>
+__device__ __forceinline__ void fp_a16_sliced_k_mma_cta(typename Format::A16Operands operands,
+                                                        Output output, Epilogue epilogue,
+                                                        RowPolicy row_policy, int token_offset,
+                                                        int cta_x, int cta_y,
+                                                        unsigned char* smem_override) {
+    const auto sync = [&]() {
+        if constexpr (Composed) {
+            blocks::cta_sync<Schedule::kThreads>();
+        } else {
+            __syncthreads();
+        }
+    };
     const auto* __restrict__ x             = operands.x;
     const auto* __restrict__ weight_codes  = operands.codes;
     const auto* __restrict__ weight_scales = operands.scales;
@@ -55,7 +62,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp_a16_sli
 
     static_assert(sizeof(SharedStorage) == Schedule::kSharedBytes);
     auto& shared = *reinterpret_cast<SharedStorage*>(
-        Format::template sliced_shared_storage<Schedule::kSharedBytes>());
+        Composed ? smem_override : Format::template sliced_shared_storage<Schedule::kSharedBytes>());
     auto& x_shared = shared.staging.activations;
 
     const int tid  = static_cast<int>(threadIdx.x);
@@ -63,8 +70,8 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp_a16_sli
     const int lane = tid & 31;
     const int gid  = lane >> 2;
     const int lid  = lane & 3;
-    const int row0 = static_cast<int>(blockIdx.x) * (kBlockRows / (RowPolicy::kPaired ? 2 : 1));
-    const int token_begin = token_offset + static_cast<int>(blockIdx.y) * ActiveTokens;
+    const int row0 = cta_x * (kBlockRows / (RowPolicy::kPaired ? 2 : 1));
+    const int token_begin = token_offset + cta_y * ActiveTokens;
     const int live_columns =
         MaskedColumns ? min(ActiveTokens, operands.tokens - token_begin) : ActiveTokens;
 
@@ -104,8 +111,15 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp_a16_sli
     const int warp_k0                            = warp * kTileK;
     float accumulators[kRowTiles][kTokenMmas][4] = {};
 
+    // Stage the first group's immutable weights before waiting on the producer's activations.
+    if (0 < kGroups) { stage_codes(0, 0); }
+    if constexpr (Format::kSlicedStreamingPdl) { pdl::enter_streaming(); }
+    if (0 < kGroups) {
+        stage_activation(0, 0);
+        cp_commit();
+    }
 #pragma unroll
-    for (int stage = 0; stage < Schedule::kStages; ++stage) {
+    for (int stage = 1; stage < Schedule::kStages; ++stage) {
         if (stage < kGroups) {
             stage_codes(stage, stage * kBlockK);
             stage_activation(stage, stage * kBlockK);
@@ -119,7 +133,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp_a16_sli
             cp_wait<Schedule::kStages - 1>();
         else
             cp_wait<0>();
-        __syncthreads();
+        sync();
 #pragma unroll
         for (int k_step = 0; k_step < kTileK / 16; ++k_step) {
             const int code_col   = k_step * 16 + lid * 2;
@@ -155,9 +169,9 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp_a16_sli
             }
         }
 
-        __syncthreads();
         const int next = group_index + Schedule::kStages;
         if (next < kGroups) {
+            sync();
             stage_codes(stage, next * kBlockK);
             stage_activation(stage, next * kBlockK);
             cp_commit();
@@ -165,7 +179,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp_a16_sli
     }
     if constexpr (Format::kSlicedStreamingPdl) { pdl::trigger_dependents(); }
 
-    __syncthreads();
+    sync();
     auto* partial            = shared.partial;
     const auto partial_index = [&](int split, int tile, int token_mma) {
         return (((split * kRowTiles + tile) * kTokenMmas + token_mma) * 32 + lane) * 4;
@@ -181,7 +195,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp_a16_sli
             }
         }
     }
-    __syncthreads();
+    sync();
 
     if ((warp & 1) == 0) {
 #pragma unroll
@@ -202,7 +216,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp_a16_sli
             }
         }
     }
-    __syncthreads();
+    sync();
 
     if (warp == 0) {
         const auto destination =
@@ -256,5 +270,33 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp_a16_sli
         }
     }
 }
+
+template <class Format, class Schedule, class Output, class Epilogue, class RowPolicy>
+__global__
+__launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp_a16_sliced_k_mma_kernel(
+    typename Format::A16Operands operands, Output output, Epilogue epilogue, RowPolicy row_policy,
+    int token_offset) {
+    fp_a16_sliced_k_mma_cta<Format, Schedule, Output, Epilogue, RowPolicy, false>(
+        operands, output, epilogue, row_policy, token_offset, static_cast<int>(blockIdx.x),
+        static_cast<int>(blockIdx.y), nullptr);
+}
+
+// Composable block wrapper (ops/common/blocks.cuh) for one token slice (tokens <= capacity).
+template <class Format, class Schedule, class Output, class Epilogue, class RowPolicy>
+struct FpA16SlicedKBlock {
+    static constexpr int kThreads     = Schedule::kThreads;
+    static constexpr int kSharedBytes = Schedule::kSharedBytes;
+    typename Format::A16Operands operands;
+    Output output;
+    Epilogue epilogue;
+    RowPolicy row_policy;
+
+    [[nodiscard]] int ctas() const { return operands.rows / Schedule::kBlockRows; }
+
+    __device__ __forceinline__ void run(int cta, unsigned char* smem) const {
+        fp_a16_sliced_k_mma_cta<Format, Schedule, Output, Epilogue, RowPolicy, true>(
+            operands, output, epilogue, row_policy, 0, cta, 0, smem);
+    }
+};
 
 } // namespace infernix::ops::detail

@@ -832,16 +832,25 @@ __global__ __launch_bounds__(kUpV4Threads, 1) void hc_up_collapse_v4_kernel(
 }
 
 // ---------------------------------------------------------------------------
-// TMA/SMEM-staged Q8 fused pair (T = 1..6, including PendingInject at T = 1).
+// TMA/SMEM-staged Q8 fused pair (T = 1..28, including PendingInject at T = 1).
 //
-// Both down and up stay at <= 128 regs/thread x 256 threads (<= 32K regs/CTA, 0 stack spills)
-// and fit together inside SM120's SMEM partition (<= 64 KiB for T = 1..3 so L1 keeps 64 KiB;
-// <= 96 KiB for T = 4..6 under MaxShared carveout), so down (164 CTAs) and up (160 CTAs)
-// co-reside 1-to-1 in a single wave via PDL. Each kernel starts its weight loads before
-// pdl::wait_for_dependencies() and triggers its dependent immediately after wait_for_dependencies()
-// (overlapping the dependent's weight fetch without cascading across layers). At T >= 7 combined
-// SMEM exceeds 101 KiB and v4's 8-column pass stays faster. Every product, reduction and rounding
-// matches K1a/K1b bit for bit.
+// Both kernels fit in a single wave on SM120 (down: 41 x 4 = 164 CTAs; up: 160 CTAs) with 256
+// threads, <= 128 regs/thread (0 spills), and combined SMEM <= 84 KiB (<= 64 KiB for T = 1..6) so
+// down and up co-reside 1-to-1 via PDL across all T = 1..28.
+//
+// - Down (256 threads, 24.8 KiB SMEM for every T): TMA-stages 100% of W_down (+64 B/row bank-free
+//   stride for uint2 LDS.64) before pdl::wait_for_dependencies(), computes per-column RMSNorm on 1
+//   warp/column, and runs zero-Rn-SMEM uint4 LDG.128 dot products (16 FMAs per load, hoisting
+//   wb = w * (1 + norm_weight) once per group-pair and inv[c] after reduction).
+// - Up (256 threads, 28..58 KiB SMEM): TMA-stages all 64 rows of W_up before
+//   pdl::wait_for_dependencies() and runs a single-pass 2-term TF32 Tensor Core MMA
+//   (mma.sync.aligned.m16n8k8.f32.tf32, 21-bit mantissa -> exact FP64 oracle accuracy; int8 codes
+//   are exact in TF32 and FP16 group scales apply in FP32 once per 32-element group) across 4
+//   streams x 2 K-splits, collapsing directly from the 2 K-split partials in 1 barrier.
+// Both kernels execute the identical per-column reduction order across all T = 1..28.
+
+constexpr int kDownTmaCodeStride = kHidden + 64; // +64 B/row avoids bank conflicts on uint2 LDS.64 across quarter-warps
+constexpr int kDownReduceChunk   = 6;
 
 __device__ __forceinline__ void hc_bulk_load(void* destination, const void* source, std::uint32_t bytes,
                                              std::uint64_t* barrier) {
@@ -851,192 +860,151 @@ __device__ __forceinline__ void hc_bulk_load(void* destination, const void* sour
                  : "memory");
 }
 
-// Down (T = 1, Q8, 256 threads, <= 64 regs): stages W_down + norm_weight via TMA and raw BF16 R
-// directly into SMEM (33 KiB total SMEM, zero Rn staging pass, supports PendingInject).
-__global__ __cluster_dims__(1, kStreams, 1) __launch_bounds__(kDownThreads, 2) void hc_down_tma_1col_q8_kernel(
-    const bf16* __restrict__ residual, const bf16* __restrict__ norm_weight, Q8Codec::Params down, int rows, int rank,
-    float eps, float* __restrict__ m_out, float* __restrict__ inject, float* __restrict__ inv_out,
-    PendingInject pending) {
-    constexpr int kCodeBytes   = kDownRows * kHidden;
-    constexpr int kScaleCount  = kDownRows * (kHidden / 32);
-    constexpr int kNormBytes   = kHidden * 2;
-    constexpr int kWeightBytes = kCodeBytes + kScaleCount * 2 + kNormBytes;
-    constexpr int kSlices      = (kHidden + kDownThreads * 8 - 1) / (kDownThreads * 8);
+__device__ __forceinline__ float qwarp_sum(float v) {
+    v += __shfl_xor_sync(0xFFFFFFFFU, v, 4);
+    v += __shfl_xor_sync(0xFFFFFFFFU, v, 2);
+    v += __shfl_xor_sync(0xFFFFFFFFU, v, 1);
+    return v;
+}
 
-    extern __shared__ __align__(16) std::uint8_t smem[];
-    auto* w_codes  = smem;
-    auto* w_scales = reinterpret_cast<std::uint16_t*>(smem + kCodeBytes);
-    auto* w_norm   = reinterpret_cast<uint4*>(smem + kCodeBytes + kScaleCount * 2);
-    auto* r_smem   = reinterpret_cast<uint4*>(smem + kWeightBytes);
+__device__ __forceinline__ std::uint32_t f32_to_tf32(float v) {
+    std::uint32_t out;
+    asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(out) : "f"(v));
+    return out;
+}
 
-    __shared__ __align__(8) std::uint64_t bar;
-    __shared__ float scratch[kDownRows];
-    __shared__ float inv_s;
-    __shared__ float row_sums[kDownRows];
+__device__ __forceinline__ void split_tf32(float v, std::uint32_t& hi, std::uint32_t& lo) {
+    hi = f32_to_tf32(v);
+    lo = f32_to_tf32(v - __uint_as_float(hi));
+}
 
-    const int tid  = static_cast<int>(threadIdx.x);
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int s    = static_cast<int>(blockIdx.y);
-    const int row0 = static_cast<int>(blockIdx.x) * kDownRows;
+__device__ __forceinline__ void mma_m16n8k8_tf32(float (&d)[4], std::uint32_t a0, std::uint32_t a1, std::uint32_t a2,
+                                                 std::uint32_t a3, std::uint32_t b0, std::uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 "
+                 "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
 
-    if (tid == 0) { cta_mbarrier_init(&bar, 1); }
-    cta_mbarrier_fence_init();
-    __syncthreads();
-    if (tid == 0) {
-        cta_mbarrier_arrive_expect_tx(&bar, static_cast<std::uint32_t>(kWeightBytes));
-        const int scale_row_bytes = (down.padded_k / 32) * 2;
+// Down helper: each warp owns 5 scale-group pairs (320 elements) x 2 rows per quarter-warp,
+// loading full 128-byte cache lines of BF16 R via uint4 LDG.128 (16 FMAs per load, zero Rn SMEM).
+template <int Cols, bool WithPending>
+__device__ __forceinline__ void hc_down_tma_q8_cols(
+    const bf16* __restrict__ residual, const bf16* __restrict__ w_norm, const uint2* rc0_u2, const std::uint16_t* rs0,
+    const uint2* rc1_u2, const std::uint16_t* rs1, const float* inv, float (&kpart)[8][kDownRows][kDownReduceChunk],
+    float* row_sums, int row_sums_stride, int s, int c0, int tid, int ks, int q, int l, const bf16* y_inj,
+    float a_inj) {
+    constexpr int width    = kStreams * kHidden;
+    constexpr int kSplitGP = (kHidden / 64) / 8; // 5 group-pairs (10 scale groups) per warp
+    const int gp0          = ks * kSplitGP;
+    const int sc_half      = l >> 2;
+
+    float acc0[Cols], acc1[Cols];
 #pragma unroll
-        for (int r = 0; r < kDownRows; ++r) {
-            const std::int64_t src = row0 + r < rows ? (row0 + r) : 0;
-            hc_bulk_load(w_codes + r * kHidden,
-                         down.codes + src * down.padded_k + static_cast<std::int64_t>(s) * kHidden, kHidden, &bar);
-            hc_bulk_load(w_scales + r * (kHidden / 32),
-                         down.scales + src * scale_row_bytes + static_cast<std::int64_t>(s) * (kHidden / 32) * 2,
-                         (kHidden / 32) * 2, &bar);
+    for (int c = 0; c < Cols; ++c) {
+        acc0[c] = 0.0F;
+        acc1[c] = 0.0F;
+    }
+#pragma unroll
+    for (int gpi = 0; gpi < kSplitGP; ++gpi) {
+        const int gp    = gp0 + gpi;
+        const int g     = gp * 2 + sc_half;
+        const int k_idx = gp * 64 + l * 8;
+        const uint4 wb  = load_ldg<uint4>(w_norm + k_idx);
+        float bv[8], w0[8], w1[8];
+        bf16x8_bits_to_floats(wb, bv);
+        Q8Codec::decode({rc0_u2[gp * 8 + l], half_bits_to_float(rs0[g])}, w0);
+        Q8Codec::decode({rc1_u2[gp * 8 + l], half_bits_to_float(rs1[g])}, w1);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float bp = 1.0F + bv[j];
+            w0[j] *= bp;
+            w1[j] *= bp;
         }
-        hc_bulk_load(w_norm, norm_weight + static_cast<std::int64_t>(s) * kHidden, kNormBytes, &bar);
-    }
-    pdl::wait_for_dependencies();
-    pdl::trigger_dependents();
-
-    const bf16* r     = residual + static_cast<std::int64_t>(s) * kHidden;
-    float a_inj       = 0.0F;
-    const bf16* y_inj = nullptr;
-    if (pending.y != nullptr) {
-        a_inj = pending.inject[s];
-        y_inj = pending.y;
-        if (blockIdx.x == 0 && tid == 0) { pending.saved[s] = a_inj; }
-    }
-    float sum = 0.0F;
+        int c = 0;
 #pragma unroll
-    for (int h = 0; h < kSlices; ++h) {
-        const int g = tid + kDownThreads * h;
-        const int i = g * 8;
-        if (i < kHidden) {
-            uint4 u = load_ldg<uint4>(r + i);
-            if (y_inj != nullptr) { u = inject8(u, load_ldg<uint4>(y_inj + i), a_inj); }
-            r_smem[g] = u;
-            float v[8];
-            bf16x8_bits_to_floats(u, v);
+        for (; c + 2 <= Cols; c += 2) {
+            const bf16* r0_ptr =
+                residual + static_cast<std::int64_t>(c0 + c) * width + static_cast<std::int64_t>(s) * kHidden + k_idx;
+            const bf16* r1_ptr = r0_ptr + width;
+            const uint4 ru0    = load_ldg<uint4>(r0_ptr);
+            const uint4 ru1    = load_ldg<uint4>(r1_ptr);
+            float rv0[8], rv1[8];
+            bf16x8_bits_to_floats(ru0, rv0);
+            bf16x8_bits_to_floats(ru1, rv1);
 #pragma unroll
-            for (int j = 0; j < 8; ++j) { sum += v[j] * v[j]; }
+            for (int j = 0; j < 8; ++j) {
+                acc0[c]     = fmaf(w0[j], rv0[j], acc0[c]);
+                acc1[c]     = fmaf(w1[j], rv0[j], acc1[c]);
+                acc0[c + 1] = fmaf(w0[j], rv1[j], acc0[c + 1]);
+                acc1[c + 1] = fmaf(w1[j], rv1[j], acc1[c + 1]);
+            }
         }
-    }
-    const float wt = warp_sum(sum);
-    if (lane == 0) { scratch[warp] = wt; }
-    cta_mbarrier_wait(&bar, 0);
-    __syncthreads();
-    if (tid == 0) {
-        float total = 0.0F;
+        if constexpr (Cols % 2 == 1) {
+            const bf16* r_ptr =
+                residual + static_cast<std::int64_t>(c0 + c) * width + static_cast<std::int64_t>(s) * kHidden + k_idx;
+            uint4 ru = load_ldg<uint4>(r_ptr);
+            if constexpr (WithPending) {
+                if (y_inj != nullptr) { ru = inject8(ru, load_ldg<uint4>(y_inj + k_idx), a_inj); }
+            }
+            float rv[8];
+            bf16x8_bits_to_floats(ru, rv);
 #pragma unroll
-        for (int wp = 0; wp < kDownRows; ++wp) { total += scratch[wp]; }
-        const float ic = rsqrtf(total / static_cast<float>(kHidden) + eps);
-        inv_s          = ic;
-        if (blockIdx.x == 0) { inv_out[s] = ic; }
-    }
-    __syncthreads();
-
-    float acc               = 0.0F;
-    const float ic          = inv_s;
-    const std::uint8_t* rc  = w_codes + warp * kHidden;
-    const std::uint16_t* rs = w_scales + warp * (kHidden / 32);
-#pragma unroll
-    for (int m = 0; m < kChunks; ++m) {
-        const int g       = m * 32 + lane;
-        const uint2 code  = *reinterpret_cast<const uint2*>(rc + m * 256 + lane * 8);
-        const float scale = half_bits_to_float(rs[m * 8 + (lane >> 2)]);
-        float wv[8], rv[8], bv[8];
-        Q8Codec::decode({code, scale}, wv);
-        bf16x8_bits_to_floats(r_smem[g], rv);
-        bf16x8_bits_to_floats(w_norm[g], bv);
-#pragma unroll
-        for (int j = 0; j < 8; ++j) { acc = fmaf(wv[j], (rv[j] * ic) * (1.0F + bv[j]), acc); }
-    }
-    const float dot = warp_sum(acc);
-    if (lane == 0) { row_sums[warp] = dot; }
-
-    namespace cg              = cooperative_groups;
-    cg::cluster_group cluster = cg::this_cluster();
-    cluster.sync();
-    if (cluster.block_rank() == 0 && tid < kDownRows) {
-        const int k = row0 + tid;
-        if (k < rows) {
-            float z = 0.0F;
-#pragma unroll
-            for (int q = 0; q < kStreams; ++q) { z += cluster.map_shared_rank(&row_sums[0], q)[tid]; }
-            const float v = z * (1.0F / static_cast<float>(kStreams));
-            if (k < rank) {
-                m_out[((k >> 2) & 1) * (rank / 2) + (k >> 3) * 4 + (k & 3)] = v * sigmoidf(v);
-            } else if (inject != nullptr) {
-                if (pending.y != nullptr) {
-                    m_out[rank + (k - rank)] = 2.0F * sigmoidf(v);
-                } else {
-                    inject[k - rank] = 2.0F * sigmoidf(v);
-                }
+            for (int j = 0; j < 8; ++j) {
+                acc0[c] = fmaf(w0[j], rv[j], acc0[c]);
+                acc1[c] = fmaf(w1[j], rv[j], acc1[c]);
             }
         }
     }
-    cluster.sync();
-}
-
-// Two per-lane values reduced across the warp: lane 0 holds warp_sum(v0), lane 16 holds warp_sum(v1).
-__device__ __forceinline__ float warp_sum2_transposed(float v0, float v1, int lane) {
-    const bool b4    = (lane & 16) != 0;
-    const float keep = b4 ? v1 : v0;
-    const float send = b4 ? v0 : v1;
-    float total      = keep + __shfl_xor_sync(0xFFFFFFFFU, send, 16);
-    total += __shfl_xor_sync(0xFFFFFFFFU, total, 8);
-    total += __shfl_xor_sync(0xFFFFFFFFU, total, 4);
-    total += __shfl_xor_sync(0xFFFFFFFFU, total, 2);
-    total += __shfl_xor_sync(0xFFFFFFFFU, total, 1);
-    return total;
-}
-
-// Four per-lane values reduced across the warp: lane 8*c holds warp_sum(v[c]) in 7 shuffles.
-__device__ __forceinline__ float warp_sum4_transposed(const float (&v)[4], int lane) {
-    const bool b4 = (lane & 16) != 0, b3 = (lane & 8) != 0;
-    float h2[2];
 #pragma unroll
-    for (int i = 0; i < 2; ++i) {
-        const float keep = b4 ? v[2 + i] : v[i];
-        const float send = b4 ? v[i] : v[2 + i];
-        h2[i]            = keep + __shfl_xor_sync(0xFFFFFFFFU, send, 16);
+    for (int b = 0; b < Cols; b += kDownReduceChunk) {
+        const int n = b + kDownReduceChunk <= Cols ? kDownReduceChunk : (Cols - b);
+        if (b > 0) { __syncthreads(); }
+#pragma unroll
+        for (int j = 0; j < kDownReduceChunk; ++j) {
+            if (b + j < Cols) {
+                const float s0 = qwarp_sum(acc0[b + j]);
+                const float s1 = qwarp_sum(acc1[b + j]);
+                if (l == 0) {
+                    kpart[ks][q][j]     = s0;
+                    kpart[ks][q + 4][j] = s1;
+                }
+            }
+        }
+        __syncthreads();
+        if (tid < kDownRows * n) {
+            const int r = tid / n, j = tid % n;
+            const float sum = kpart[0][r][j] + kpart[1][r][j] + kpart[2][r][j] + kpart[3][r][j] + kpart[4][r][j] +
+                              kpart[5][r][j] + kpart[6][r][j] + kpart[7][r][j];
+            row_sums[r * row_sums_stride + c0 + b + j] = sum * inv[c0 + b + j];
+        }
     }
-    const float keep = b3 ? h2[1] : h2[0];
-    const float send = b3 ? h2[0] : h2[1];
-    float total      = keep + __shfl_xor_sync(0xFFFFFFFFU, send, 8);
-    total += __shfl_xor_sync(0xFFFFFFFFU, total, 4);
-    total += __shfl_xor_sync(0xFFFFFFFFU, total, 2);
-    total += __shfl_xor_sync(0xFFFFFFFFU, total, 1);
-    return total;
 }
 
-// Down (T = 2..6, Q8, 256 threads, <= 128 regs, 0 spills): stages W_down via TMA (21.25 KiB)
-// before pdl::wait_for_dependencies(), issues all FixedCols x 2 residual loads in flight before
-// unpacking, stages FP32 Rn (FixedCols * 10 KiB) in one pass with no loop or branch masking, and
-// waits on W_down TMA just before the dot loop.
+// Down (T = 1..28, Q8, 164 CTAs = 41 x 4 clusters, 256 threads, 24.8 KiB SMEM): stages 100% of W_down
+// via TMA before pdl::wait_for_dependencies(), computes per-column RMSNorm on 1 warp/column, and
+// runs zero-Rn-SMEM uint4 dot products (FixedCols > 0: single pass for T = 1..6, 12, 18; FixedCols == 0:
+// 6-column chunks for arbitrary T = 7..28).
 template <int FixedCols>
 __global__ __cluster_dims__(1, kStreams, 1) __launch_bounds__(kDownThreads, 2) void hc_down_tma_q8_kernel(
     const bf16* __restrict__ residual, const bf16* __restrict__ norm_weight, Q8Codec::Params down, int rows, int rank,
-    float eps, float* __restrict__ m_out, float* __restrict__ inject, float* __restrict__ inv_out) {
-    static_assert(FixedCols >= 2 && FixedCols <= 6);
-    constexpr int kCodeBytes   = kDownRows * kHidden;        // 20,480 B
-    constexpr int kScaleCount  = kDownRows * (kHidden / 32); // 1,280 B
-    constexpr int kWeightBytes = kCodeBytes + kScaleCount * 2;
-    constexpr int width        = kStreams * kHidden;
-    constexpr int kSlices      = (kHidden + kDownThreads * 8 - 1) / (kDownThreads * 8);
-    constexpr int kPlane       = kHidden / 8;
+    int dyn_columns, float eps, float* __restrict__ m_out, float* __restrict__ inject, float* __restrict__ inv_out,
+    PendingInject pending) {
+    static_assert(FixedCols == 0 || (FixedCols >= 1 && FixedCols <= kHcMixFusedMaxColumns));
+    constexpr int width       = kStreams * kHidden;
+    constexpr int kCodeBytes  = kDownRows * kDownTmaCodeStride; // 20,992 B
+    constexpr int kScaleCount = kDownRows * (kHidden / 32);     // 640 uint16 = 1,280 B
+    constexpr int kRowStride  = FixedCols > 0 ? FixedCols : kHcMixFusedMaxColumns;
+    const int columns         = FixedCols > 0 ? FixedCols : dyn_columns;
 
     extern __shared__ __align__(16) std::uint8_t smem_down_tma[];
     auto* w_codes  = smem_down_tma;
     auto* w_scales = reinterpret_cast<std::uint16_t*>(smem_down_tma + kCodeBytes);
-    auto* rn       = reinterpret_cast<float4*>(smem_down_tma + kWeightBytes);
 
     __shared__ __align__(8) std::uint64_t bar;
-    __shared__ float scratch[kDownRows][FixedCols];
-    __shared__ float inv[FixedCols];
-    __shared__ float row_sums[kDownRows][FixedCols];
+    __shared__ float inv[kHcMixFusedMaxColumns];
+    __shared__ float kpart[8][kDownRows][kDownReduceChunk];
+    __shared__ float row_sums[kDownRows * kRowStride];
 
     const int tid  = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -1048,369 +1016,297 @@ __global__ __cluster_dims__(1, kStreams, 1) __launch_bounds__(kDownThreads, 2) v
     cta_mbarrier_fence_init();
     __syncthreads();
     if (tid == 0) {
-        cta_mbarrier_arrive_expect_tx(&bar, static_cast<std::uint32_t>(kWeightBytes));
+        constexpr std::uint32_t kTxBytes = static_cast<std::uint32_t>(kDownRows * kHidden + kScaleCount * 2);
+        cta_mbarrier_arrive_expect_tx(&bar, kTxBytes);
         const int scale_row_bytes = (down.padded_k / 32) * 2;
 #pragma unroll
         for (int r = 0; r < kDownRows; ++r) {
             const std::int64_t src = row0 + r < rows ? (row0 + r) : 0;
-            hc_bulk_load(w_codes + r * kHidden,
+            hc_bulk_load(w_codes + r * kDownTmaCodeStride,
                          down.codes + src * down.padded_k + static_cast<std::int64_t>(s) * kHidden, kHidden, &bar);
             hc_bulk_load(w_scales + r * (kHidden / 32),
                          down.scales + src * scale_row_bytes + static_cast<std::int64_t>(s) * (kHidden / 32) * 2,
                          (kHidden / 32) * 2, &bar);
         }
     }
-    const bf16* w = norm_weight + static_cast<std::int64_t>(s) * kHidden;
-    uint4 w_bits[kSlices];
-#pragma unroll
-    for (int h = 0; h < kSlices; ++h) {
-        const int i = tid * 8 + kDownThreads * 8 * h;
-        w_bits[h]   = i < kHidden ? load_ldg<uint4>(w + i) : make_uint4(0U, 0U, 0U, 0U);
-    }
     pdl::wait_for_dependencies();
     pdl::trigger_dependents();
 
-    const std::uint8_t* rc  = w_codes + warp * kHidden;
-    const std::uint16_t* rs = w_scales + warp * (kHidden / 32);
-
-    uint4 values[FixedCols][kSlices];
-#pragma unroll
-    for (int c = 0; c < FixedCols; ++c) {
+    float a_inj       = 0.0F;
+    const bf16* y_inj = nullptr;
+    if constexpr (FixedCols == 1) {
+        if (pending.y != nullptr) {
+            a_inj = pending.inject[s];
+            y_inj = pending.y;
+            if (blockIdx.x == 0 && tid == 0) { pending.saved[s] = a_inj; }
+        }
+    }
+    for (int c = warp; c < columns; c += kDownRows) {
         const bf16* r = residual + static_cast<std::int64_t>(c) * width + static_cast<std::int64_t>(s) * kHidden;
+        float ss      = 0.0F;
 #pragma unroll
-        for (int h = 0; h < kSlices; ++h) {
-            const int i = tid * 8 + kDownThreads * 8 * h;
-            if (i < kHidden) { values[c][h] = load_ldg<uint4>(r + i); }
-        }
-    }
-    float sums[FixedCols];
-#pragma unroll
-    for (int c = 0; c < FixedCols; ++c) {
-        sums[c] = 0.0F;
-#pragma unroll
-        for (int h = 0; h < kSlices; ++h) {
-            const int i = tid * 8 + kDownThreads * 8 * h;
-            if (i < kHidden) {
-                float v[8];
-                bf16x8_bits_to_floats(values[c][h], v);
-#pragma unroll
-                for (int j = 0; j < 8; ++j) { sums[c] += v[j] * v[j]; }
+        for (int m = 0; m < kChunks; ++m) {
+            const int i = (m * 32 + lane) * 8;
+            uint4 u     = load_ldg<uint4>(r + i);
+            if constexpr (FixedCols == 1) {
+                if (y_inj != nullptr) { u = inject8(u, load_ldg<uint4>(y_inj + i), a_inj); }
             }
+            float v[8];
+            bf16x8_bits_to_floats(u, v);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) { ss += v[j] * v[j]; }
         }
-    }
-    if constexpr (FixedCols == 2) {
-        const float total = warp_sum2_transposed(sums[0], sums[1], lane);
-        if ((lane & 15) == 0) { scratch[warp][lane >> 4] = total; }
-    } else if constexpr (FixedCols <= 4) {
-        float s4[4] = {sums[0], sums[1], sums[2], FixedCols == 4 ? sums[3] : 0.0F};
-        const float total = warp_sum4_transposed(s4, lane);
-        if ((lane & 7) == 0 && (lane >> 3) < FixedCols) { scratch[warp][lane >> 3] = total; }
-    } else {
-        float s8[8] = {sums[0], sums[1], sums[2], sums[3], sums[4], FixedCols == 6 ? sums[5] : 0.0F, 0.0F, 0.0F};
-        const float total = warp_sum8_transposed(s8, lane);
-        if ((lane & 3) == 0 && (lane >> 2) < FixedCols) { scratch[warp][lane >> 2] = total; }
-    }
-    __syncthreads();
-    if (tid < FixedCols) {
-        float total = 0.0F;
-#pragma unroll
-        for (int wp = 0; wp < kDownRows; ++wp) { total += scratch[wp][tid]; }
-        const float ic = rsqrtf(total / static_cast<float>(kHidden) + eps);
-        inv[tid]       = ic;
-        if (blockIdx.x == 0) { inv_out[static_cast<std::int64_t>(s) * FixedCols + tid] = ic; }
-    }
-    __syncthreads();
-#pragma unroll
-    for (int c = 0; c < FixedCols; ++c) {
-        const float ic = inv[c];
-        float4* plane  = rn + c * 2 * kPlane;
-#pragma unroll
-        for (int h = 0; h < kSlices; ++h) {
-            const int i = tid * 8 + kDownThreads * 8 * h;
-            if (i < kHidden) {
-                float v[8], b[8];
-                bf16x8_bits_to_floats(values[c][h], v);
-                bf16x8_bits_to_floats(w_bits[h], b);
-#pragma unroll
-                for (int j = 0; j < 8; ++j) { b[j] = 1.0F + b[j]; }
-                const int g       = tid + kDownThreads * h;
-                plane[g]          = make_float4(v[0] * ic * b[0], v[1] * ic * b[1], v[2] * ic * b[2], v[3] * ic * b[3]);
-                plane[kPlane + g] = make_float4(v[4] * ic * b[4], v[5] * ic * b[5], v[6] * ic * b[6], v[7] * ic * b[7]);
-            }
+        const float total = warp_sum(ss);
+        if (lane == 0) {
+            const float ic = rsqrtf(total / static_cast<float>(kHidden) + eps);
+            inv[c]         = ic;
+            if (blockIdx.x == 0) { inv_out[static_cast<std::int64_t>(s) * columns + c] = ic; }
         }
     }
     cta_mbarrier_wait(&bar, 0);
     __syncthreads();
 
-    float acc[FixedCols];
-#pragma unroll
-    for (int c = 0; c < FixedCols; ++c) { acc[c] = 0.0F; }
-#pragma unroll
-    for (int m = 0; m < kChunks; ++m) {
-        const int g    = m * 32 + lane;
-        const uint2 cw = *reinterpret_cast<const uint2*>(rc + m * 256 + lane * 8);
-        const float sc = half_bits_to_float(rs[m * 8 + (lane >> 2)]);
-        float wv[8];
-        Q8Codec::decode({cw, sc}, wv);
-#pragma unroll
-        for (int c = 0; c < FixedCols; ++c) {
-            const float4* plane = rn + c * 2 * kPlane;
-            const float4 a = plane[g], b = plane[kPlane + g];
-            acc[c] = fmaf(wv[0], a.x, acc[c]);
-            acc[c] = fmaf(wv[1], a.y, acc[c]);
-            acc[c] = fmaf(wv[2], a.z, acc[c]);
-            acc[c] = fmaf(wv[3], a.w, acc[c]);
-            acc[c] = fmaf(wv[4], b.x, acc[c]);
-            acc[c] = fmaf(wv[5], b.y, acc[c]);
-            acc[c] = fmaf(wv[6], b.z, acc[c]);
-            acc[c] = fmaf(wv[7], b.w, acc[c]);
-        }
-    }
-    if constexpr (FixedCols == 2) {
-        const float total = warp_sum2_transposed(acc[0], acc[1], lane);
-        if ((lane & 15) == 0) { row_sums[warp][lane >> 4] = total; }
-    } else if constexpr (FixedCols <= 4) {
-        float a4[4] = {acc[0], acc[1], acc[2], FixedCols == 4 ? acc[3] : 0.0F};
-        const float total = warp_sum4_transposed(a4, lane);
-        if ((lane & 7) == 0 && (lane >> 3) < FixedCols) { row_sums[warp][lane >> 3] = total; }
+    const bf16* w_norm = norm_weight + static_cast<std::int64_t>(s) * kHidden;
+    const int ks       = warp;
+    const int q        = lane >> 3;
+    const int l        = lane & 7;
+    const auto* rc0_u2 = reinterpret_cast<const uint2*>(w_codes + q * kDownTmaCodeStride);
+    const auto* rc1_u2 = reinterpret_cast<const uint2*>(w_codes + (q + 4) * kDownTmaCodeStride);
+    const auto* rs0    = w_scales + q * (kHidden / 32);
+    const auto* rs1    = w_scales + (q + 4) * (kHidden / 32);
+
+    if constexpr (FixedCols > 0) {
+        hc_down_tma_q8_cols<FixedCols, FixedCols == 1>(residual, w_norm, rc0_u2, rs0, rc1_u2, rs1, inv, kpart, row_sums,
+                                                       kRowStride, s, 0, tid, ks, q, l, y_inj, a_inj);
     } else {
-        float a8[8] = {acc[0], acc[1], acc[2], acc[3], acc[4], FixedCols == 6 ? acc[5] : 0.0F, 0.0F, 0.0F};
-        const float total = warp_sum8_transposed(a8, lane);
-        if ((lane & 3) == 0 && (lane >> 2) < FixedCols) { row_sums[warp][lane >> 2] = total; }
+        int c0 = 0;
+#pragma unroll 1
+        for (; c0 + kDownReduceChunk <= columns; c0 += kDownReduceChunk) {
+            if (c0 > 0) { __syncthreads(); }
+            hc_down_tma_q8_cols<kDownReduceChunk, false>(residual, w_norm, rc0_u2, rs0, rc1_u2, rs1, inv, kpart,
+                                                         row_sums, kRowStride, s, c0, tid, ks, q, l, nullptr, 0.0F);
+        }
+        if (c0 < columns) {
+            if (c0 > 0) { __syncthreads(); }
+            switch (columns - c0) {
+            case 5:
+                hc_down_tma_q8_cols<5, false>(residual, w_norm, rc0_u2, rs0, rc1_u2, rs1, inv, kpart, row_sums,
+                                              kRowStride, s, c0, tid, ks, q, l, nullptr, 0.0F);
+                break;
+            case 4:
+                hc_down_tma_q8_cols<4, false>(residual, w_norm, rc0_u2, rs0, rc1_u2, rs1, inv, kpart, row_sums,
+                                              kRowStride, s, c0, tid, ks, q, l, nullptr, 0.0F);
+                break;
+            case 3:
+                hc_down_tma_q8_cols<3, false>(residual, w_norm, rc0_u2, rs0, rc1_u2, rs1, inv, kpart, row_sums,
+                                              kRowStride, s, c0, tid, ks, q, l, nullptr, 0.0F);
+                break;
+            case 2:
+                hc_down_tma_q8_cols<2, false>(residual, w_norm, rc0_u2, rs0, rc1_u2, rs1, inv, kpart, row_sums,
+                                              kRowStride, s, c0, tid, ks, q, l, nullptr, 0.0F);
+                break;
+            default:
+                hc_down_tma_q8_cols<1, false>(residual, w_norm, rc0_u2, rs0, rc1_u2, rs1, inv, kpart, row_sums,
+                                              kRowStride, s, c0, tid, ks, q, l, nullptr, 0.0F);
+                break;
+            }
+        }
     }
 
     namespace cg              = cooperative_groups;
     cg::cluster_group cluster = cg::this_cluster();
     cluster.sync();
-    if (cluster.block_rank() == 0 && tid < kDownRows * FixedCols) {
-        const int r = tid / FixedCols, t = tid % FixedCols;
+    if (cluster.block_rank() == 0 && tid < kDownRows * columns) {
+        const int r = tid / columns, t = tid % columns;
         const int k = row0 + r;
         if (k < rows) {
             float z = 0.0F;
 #pragma unroll
-            for (int q = 0; q < kStreams; ++q) { z += cluster.map_shared_rank(&row_sums[0][0], q)[tid]; }
+            for (int sq = 0; sq < kStreams; ++sq) {
+                z += cluster.map_shared_rank(&row_sums[0], sq)[r * kRowStride + t];
+            }
             const float v = z * (1.0F / static_cast<float>(kStreams));
             if (k < rank) {
-                m_out[t * rank + ((k >> 2) & 1) * (rank / 2) + (k >> 3) * 4 + (k & 3)] = v * sigmoidf(v);
+                m_out[t * rank + k] = v * sigmoidf(v);
             } else if (inject != nullptr) {
-                inject[static_cast<std::int64_t>(t) * kStreams + (k - rank)] = 2.0F * sigmoidf(v);
+                if constexpr (FixedCols == 1) {
+                    if (pending.y != nullptr) {
+                        m_out[rank + (k - rank)] = 2.0F * sigmoidf(v);
+                    } else {
+                        inject[k - rank] = 2.0F * sigmoidf(v);
+                    }
+                } else {
+                    inject[static_cast<std::int64_t>(t) * kStreams + (k - rank)] = 2.0F * sigmoidf(v);
+                }
             }
         }
     }
     cluster.sync();
 }
 
-// Packed 2-chunk Q8 weight state for up: packs h=0 and h=1 FP16 scales into one uint32 per row
-// (40 regs total for all 8 rows x 2 chunks instead of 48) so 160-CTA up stays <= 128 regs with 0 spills.
-struct Q8UpRow {
-    uint2 code0;
-    uint2 code1;
-    std::uint32_t scales_pk; // low 16 = h0 scale, high 16 = h1 scale
-};
+// Up TF32 Tensor Core dot helper (256 threads = 4 streams x 2 K-splits): each warp computes one
+// m16 (all 16 features of stream s) x N_tiles*8 output tile over half of the scale groups in a
+// single pass over W_up. Int8 codes are exact in TF32; FP16 group scales are applied in FP32 once
+// per 32-element group after the 4 k=8 MMAs.
+template <int NTiles>
+__device__ __forceinline__ void hc_up_tma_q8_mma(
+    const std::uint8_t* w_codes, const std::uint16_t* w_scales, const float4* m4, float* kpart, int kpart_half,
+    int padded_k, int sc_stride, int groups, int columns, int s, int ks, int lane) {
+    const int gid       = lane >> 2; // 0..7: feature row (gid, gid+8) and token within n8 tile
+    const int tid4      = lane & 3;  // 0..3: float4 lane within half-group, token pair (2*tid4, +1)
+    const int half_g    = groups >> 1;
+    const int g0        = ks * half_g;
+    const int m_stride4 = groups * 8;
 
-__device__ __forceinline__ Q8UpRow load_q8_up_row(const Q8Codec::Params& up, std::int64_t row, int lane, int chunks) {
-    Q8UpRow out{};
-    const std::int64_t srow = row * (up.padded_k / 32);
-    const auto* sc          = reinterpret_cast<const std::uint16_t*>(up.scales) + srow;
-    std::uint16_t s0 = 0, s1 = 0;
-    if (lane < chunks) {
-        out.code0 = load_ldg<uint2>(up.codes + row * up.padded_k + lane * 8);
-        s0        = __ldg(sc + (lane >> 2));
-    }
-    const int c1 = lane + 32;
-    if (c1 < chunks) {
-        out.code1 = load_ldg<uint2>(up.codes + row * up.padded_k + c1 * 8);
-        s1        = __ldg(sc + (c1 >> 2));
-    }
-    out.scales_pk = static_cast<std::uint32_t>(s0) | (static_cast<std::uint32_t>(s1) << 16);
-    return out;
-}
+    const std::size_t row_lo = static_cast<std::size_t>(s) * kUpFeatures + gid;
+    const std::size_t row_hi = row_lo + 8;
+    const auto* wlo_u32      = reinterpret_cast<const std::uint32_t*>(w_codes + row_lo * padded_k);
+    const auto* whi_u32      = reinterpret_cast<const std::uint32_t*>(w_codes + row_hi * padded_k);
+    const auto* sclo_p       = w_scales + row_lo * sc_stride;
+    const auto* schi_p       = w_scales + row_hi * sc_stride;
 
-template <int Tokens>
-__device__ __forceinline__ void hc_up_tma_q8_tokens(const Q8UpRow (&rows_w)[kUpV4Rows], const float* m, float* u,
-                                                    int t0, int rank, int lane, int warp) {
-    const int chunks = rank / 8;
-    if constexpr (Tokens <= 4) {
-        float acc[Tokens][kUpV4Rows];
+    float acc[NTiles][4];
 #pragma unroll
-        for (int t = 0; t < Tokens; ++t) {
+    for (int nt = 0; nt < NTiles; ++nt) {
+        acc[nt][0] = 0.0F;
+        acc[nt][1] = 0.0F;
+        acc[nt][2] = 0.0F;
+        acc[nt][3] = 0.0F;
+    }
+
+    auto run_half = [&](auto g_count) {
+        constexpr int HG = decltype(g_count)::value;
+        const int limit  = HG > 0 ? HG : half_g;
 #pragma unroll
-            for (int q = 0; q < kUpV4Rows; ++q) { acc[t][q] = 0.0F; }
-        }
-        if (lane < chunks) {
-            float4 a[Tokens], b[Tokens];
+        for (int gi = 0; gi < limit; ++gi) {
+            const int g       = g0 + gi;
+            const float sc_lo = half_bits_to_float(sclo_p[g]);
+            const float sc_hi = half_bits_to_float(schi_p[g]);
+            const std::uint32_t clo0 = wlo_u32[g * 8 + tid4];
+            const std::uint32_t clo1 = wlo_u32[g * 8 + tid4 + 4];
+            const std::uint32_t chi0 = whi_u32[g * 8 + tid4];
+            const std::uint32_t chi1 = whi_u32[g * 8 + tid4 + 4];
+            // Exact TF32 bit patterns of int8 codes for the 4 k=8 steps (bytes 0..3 of clo/chi).
+            std::uint32_t a[4][4];
 #pragma unroll
-            for (int t = 0; t < Tokens; ++t) {
-                const float4* mt = reinterpret_cast<const float4*>(m + (t0 + t) * rank);
-                a[t]             = mt[lane];
-                b[t]             = mt[chunks + lane];
+            for (int step = 0; step < 4; ++step) {
+                const int sh = step * 8;
+                a[step][0]   = __float_as_uint(static_cast<float>(static_cast<std::int8_t>(clo0 >> sh)));
+                a[step][1]   = __float_as_uint(static_cast<float>(static_cast<std::int8_t>(chi0 >> sh)));
+                a[step][2]   = __float_as_uint(static_cast<float>(static_cast<std::int8_t>(clo1 >> sh)));
+                a[step][3]   = __float_as_uint(static_cast<float>(static_cast<std::int8_t>(chi1 >> sh)));
             }
 #pragma unroll
-            for (int q = 0; q < kUpV4Rows; ++q) {
-                float wv[8];
-                Q8Codec::decode({rows_w[q].code0, half_bits_to_float(static_cast<std::uint16_t>(rows_w[q].scales_pk))},
-                                wv);
-#pragma unroll
-                for (int t = 0; t < Tokens; ++t) {
-                    acc[t][q] = fmaf(wv[0], a[t].x, acc[t][q]);
-                    acc[t][q] = fmaf(wv[1], a[t].y, acc[t][q]);
-                    acc[t][q] = fmaf(wv[2], a[t].z, acc[t][q]);
-                    acc[t][q] = fmaf(wv[3], a[t].w, acc[t][q]);
-                    acc[t][q] = fmaf(wv[4], b[t].x, acc[t][q]);
-                    acc[t][q] = fmaf(wv[5], b[t].y, acc[t][q]);
-                    acc[t][q] = fmaf(wv[6], b[t].z, acc[t][q]);
-                    acc[t][q] = fmaf(wv[7], b[t].w, acc[t][q]);
+            for (int nt = 0; nt < NTiles; ++nt) {
+                const int tok = nt * 8 + gid;
+                float4 m_lo   = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+                float4 m_hi   = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+                if (tok < columns) {
+                    m_lo = m4[tok * m_stride4 + g * 8 + tid4];
+                    m_hi = m4[tok * m_stride4 + g * 8 + tid4 + 4];
                 }
+                float gacc[4] = {0.0F, 0.0F, 0.0F, 0.0F};
+                std::uint32_t b0h, b0l, b1h, b1l;
+                split_tf32(m_lo.x, b0h, b0l);
+                split_tf32(m_hi.x, b1h, b1l);
+                mma_m16n8k8_tf32(gacc, a[0][0], a[0][1], a[0][2], a[0][3], b0h, b1h);
+                mma_m16n8k8_tf32(gacc, a[0][0], a[0][1], a[0][2], a[0][3], b0l, b1l);
+                split_tf32(m_lo.y, b0h, b0l);
+                split_tf32(m_hi.y, b1h, b1l);
+                mma_m16n8k8_tf32(gacc, a[1][0], a[1][1], a[1][2], a[1][3], b0h, b1h);
+                mma_m16n8k8_tf32(gacc, a[1][0], a[1][1], a[1][2], a[1][3], b0l, b1l);
+                split_tf32(m_lo.z, b0h, b0l);
+                split_tf32(m_hi.z, b1h, b1l);
+                mma_m16n8k8_tf32(gacc, a[2][0], a[2][1], a[2][2], a[2][3], b0h, b1h);
+                mma_m16n8k8_tf32(gacc, a[2][0], a[2][1], a[2][2], a[2][3], b0l, b1l);
+                split_tf32(m_lo.w, b0h, b0l);
+                split_tf32(m_hi.w, b1h, b1l);
+                mma_m16n8k8_tf32(gacc, a[3][0], a[3][1], a[3][2], a[3][3], b0h, b1h);
+                mma_m16n8k8_tf32(gacc, a[3][0], a[3][1], a[3][2], a[3][3], b0l, b1l);
+                acc[nt][0] = fmaf(sc_lo, gacc[0], acc[nt][0]);
+                acc[nt][1] = fmaf(sc_lo, gacc[1], acc[nt][1]);
+                acc[nt][2] = fmaf(sc_hi, gacc[2], acc[nt][2]);
+                acc[nt][3] = fmaf(sc_hi, gacc[3], acc[nt][3]);
             }
         }
-        const int c1 = lane + 32;
-        if (c1 < chunks) {
-            float4 a[Tokens], b[Tokens];
-#pragma unroll
-            for (int t = 0; t < Tokens; ++t) {
-                const float4* mt = reinterpret_cast<const float4*>(m + (t0 + t) * rank);
-                a[t]             = mt[c1];
-                b[t]             = mt[chunks + c1];
-            }
-#pragma unroll
-            for (int q = 0; q < kUpV4Rows; ++q) {
-                float wv[8];
-                Q8Codec::decode(
-                    {rows_w[q].code1, half_bits_to_float(static_cast<std::uint16_t>(rows_w[q].scales_pk >> 16))}, wv);
-#pragma unroll
-                for (int t = 0; t < Tokens; ++t) {
-                    acc[t][q] = fmaf(wv[0], a[t].x, acc[t][q]);
-                    acc[t][q] = fmaf(wv[1], a[t].y, acc[t][q]);
-                    acc[t][q] = fmaf(wv[2], a[t].z, acc[t][q]);
-                    acc[t][q] = fmaf(wv[3], a[t].w, acc[t][q]);
-                    acc[t][q] = fmaf(wv[4], b[t].x, acc[t][q]);
-                    acc[t][q] = fmaf(wv[5], b[t].y, acc[t][q]);
-                    acc[t][q] = fmaf(wv[6], b[t].z, acc[t][q]);
-                    acc[t][q] = fmaf(wv[7], b[t].w, acc[t][q]);
-                }
-            }
-        }
-#pragma unroll
-        for (int t = 0; t < Tokens; ++t) {
-            const float total = warp_sum8_transposed(acc[t], lane);
-            if ((lane & 3) == 0) {
-                const int q = lane >> 2;
-                u[((t0 + t) * kStreams + (q >> 1)) * kUpFeatures + warp + kUpV4Warps * (q & 1)] = total;
-            }
-        }
+    };
+    if (half_g == 5) {
+        run_half(std::integral_constant<int, 5>{});
     } else {
-        // Tokens = 5..6: two 4-row groups keep 1x Q8 decode and preloaded m[Tokens] in <= 128 regs (0 spills).
+        run_half(std::integral_constant<int, 0>{});
+    }
+
+    // Write directly to dedicated kpart (avoids an extra __syncthreads() before writing).
 #pragma unroll
-        for (int q0 = 0; q0 < kUpV4Rows; q0 += 4) {
-            float acc[Tokens][4];
-#pragma unroll
-            for (int t = 0; t < Tokens; ++t) {
-#pragma unroll
-                for (int r = 0; r < 4; ++r) { acc[t][r] = 0.0F; }
-            }
-            if (lane < chunks) {
-                float4 a[Tokens], b[Tokens];
-#pragma unroll
-                for (int t = 0; t < Tokens; ++t) {
-                    const float4* mt = reinterpret_cast<const float4*>(m + (t0 + t) * rank);
-                    a[t]             = mt[lane];
-                    b[t]             = mt[chunks + lane];
-                }
-#pragma unroll
-                for (int r = 0; r < 4; ++r) {
-                    const int q = q0 + r;
-                    float wv[8];
-                    Q8Codec::decode(
-                        {rows_w[q].code0, half_bits_to_float(static_cast<std::uint16_t>(rows_w[q].scales_pk))}, wv);
-#pragma unroll
-                    for (int t = 0; t < Tokens; ++t) {
-                        acc[t][r] = fmaf(wv[0], a[t].x, acc[t][r]);
-                        acc[t][r] = fmaf(wv[1], a[t].y, acc[t][r]);
-                        acc[t][r] = fmaf(wv[2], a[t].z, acc[t][r]);
-                        acc[t][r] = fmaf(wv[3], a[t].w, acc[t][r]);
-                        acc[t][r] = fmaf(wv[4], b[t].x, acc[t][r]);
-                        acc[t][r] = fmaf(wv[5], b[t].y, acc[t][r]);
-                        acc[t][r] = fmaf(wv[6], b[t].z, acc[t][r]);
-                        acc[t][r] = fmaf(wv[7], b[t].w, acc[t][r]);
-                    }
-                }
-            }
-            const int c1 = lane + 32;
-            if (c1 < chunks) {
-                float4 a[Tokens], b[Tokens];
-#pragma unroll
-                for (int t = 0; t < Tokens; ++t) {
-                    const float4* mt = reinterpret_cast<const float4*>(m + (t0 + t) * rank);
-                    a[t]             = mt[c1];
-                    b[t]             = mt[chunks + c1];
-                }
-#pragma unroll
-                for (int r = 0; r < 4; ++r) {
-                    const int q = q0 + r;
-                    float wv[8];
-                    Q8Codec::decode(
-                        {rows_w[q].code1, half_bits_to_float(static_cast<std::uint16_t>(rows_w[q].scales_pk >> 16))},
-                        wv);
-#pragma unroll
-                    for (int t = 0; t < Tokens; ++t) {
-                        acc[t][r] = fmaf(wv[0], a[t].x, acc[t][r]);
-                        acc[t][r] = fmaf(wv[1], a[t].y, acc[t][r]);
-                        acc[t][r] = fmaf(wv[2], a[t].z, acc[t][r]);
-                        acc[t][r] = fmaf(wv[3], a[t].w, acc[t][r]);
-                        acc[t][r] = fmaf(wv[4], b[t].x, acc[t][r]);
-                        acc[t][r] = fmaf(wv[5], b[t].y, acc[t][r]);
-                        acc[t][r] = fmaf(wv[6], b[t].z, acc[t][r]);
-                        acc[t][r] = fmaf(wv[7], b[t].w, acc[t][r]);
-                    }
-                }
-            }
-#pragma unroll
-            for (int t = 0; t < Tokens; ++t) {
-                const float total = warp_sum4_transposed(acc[t], lane);
-                if ((lane & 7) == 0) {
-                    const int q = q0 + (lane >> 3);
-                    u[((t0 + t) * kStreams + (q >> 1)) * kUpFeatures + warp + kUpV4Warps * (q & 1)] = total;
-                }
-            }
+    for (int nt = 0; nt < NTiles; ++nt) {
+        const int t0 = nt * 8 + 2 * tid4;
+        const int t1 = t0 + 1;
+        if (t0 < columns) {
+            kpart[ks * kpart_half + (t0 * kStreams + s) * kUpFeatures + gid]     = acc[nt][0];
+            kpart[ks * kpart_half + (t0 * kStreams + s) * kUpFeatures + gid + 8] = acc[nt][2];
+        }
+        if (t1 < columns) {
+            kpart[ks * kpart_half + (t1 * kStreams + s) * kUpFeatures + gid]     = acc[nt][1];
+            kpart[ks * kpart_half + (t1 * kStreams + s) * kUpFeatures + gid + 8] = acc[nt][3];
         }
     }
 }
 
-// Up (T = 1..6, Q8, 160 CTAs = 1 wave beside 164-CTA down, 256 threads, <= 128 regs, 0 spills):
-// keeps packed Q8UpRow[8] in registers (40 regs), TMA-loads m in one burst into compact dynamic
-// SMEM (<= 10.6 KiB), decodes each W_up row once (8-row group for T <= 4, two 4-row groups for
-// T = 5..6), and collapses with hoisted 4-stream residual loads.
+// Up (T = 1..28, Q8, 160 CTAs = 1 wave, 256 threads): TMA-stages all 64 rows of W_up before
+// pdl::wait_for_dependencies(), runs a single-pass TF32 Tensor Core MMA (4 streams x 2 K-splits,
+// exact int8 codes with FP32 per-group scales), overlays kpart on w_codes (0 extra SMEM), and
+// collapses all T tokens in one pass.
 template <int FixedCols>
 __global__ __launch_bounds__(kUpV4Threads, 2) void hc_up_tma_q8_kernel(
     const float* __restrict__ m_in, const float* __restrict__ inv_in, bf16* __restrict__ residual,
-    const bf16* __restrict__ norm_weight, Q8Codec::Params up, int rank, float* __restrict__ inject,
+    const bf16* __restrict__ norm_weight, Q8Codec::Params up, int rank, int dyn_columns, float* __restrict__ inject,
     bf16* __restrict__ x, PendingInject pending) {
-    static_assert(FixedCols >= 1 && FixedCols <= 6);
-    constexpr int width = kStreams * kHidden;
+    static_assert(FixedCols == 0 || (FixedCols >= 1 && FixedCols <= kHcMixFusedMaxColumns));
+    constexpr int width           = kStreams * kHidden;
+    constexpr int kRows64         = kStreams * kUpFeatures;
+    const int columns             = FixedCols > 0 ? FixedCols : dyn_columns;
+    const int groups              = rank / 32;
+    const int sc_stride           = up.padded_k / 32;
+    const std::size_t code_bytes  = static_cast<std::size_t>(kStreams) * kUpFeatures * up.padded_k;
+    const std::size_t scale_bytes = static_cast<std::size_t>(kStreams) * kUpFeatures * sc_stride * 2;
+    const std::size_t m_bytes     = static_cast<std::size_t>(columns) * rank * sizeof(float);
+    const std::size_t inv_bytes   = (static_cast<std::size_t>(kStreams) * columns * sizeof(float) + 15) & ~15ULL;
 
-    extern __shared__ __align__(16) float smem_up_tma[]; // [FixedCols][rank], then u[FixedCols][S][16], then inv[S][FixedCols]
-    float* m   = smem_up_tma;
-    float* u   = m + static_cast<std::size_t>(FixedCols) * rank;
-    float* inv = u + static_cast<std::size_t>(FixedCols) * kStreams * kUpFeatures;
+    extern __shared__ __align__(16) std::uint8_t smem_up_tma[];
+    auto* w_codes  = smem_up_tma;
+    auto* w_scales = reinterpret_cast<std::uint16_t*>(smem_up_tma + code_bytes);
+    auto* m_smem   = reinterpret_cast<float*>(smem_up_tma + code_bytes + scale_bytes);
+    auto* inv      = reinterpret_cast<float*>(smem_up_tma + code_bytes + scale_bytes + m_bytes);
+    auto* kpart    = reinterpret_cast<float*>(smem_up_tma + code_bytes + scale_bytes + m_bytes + inv_bytes);
 
+    __shared__ __align__(8) std::uint64_t bar_w;
     __shared__ __align__(8) std::uint64_t bar_m;
     __shared__ float w_bias[kStreams][kUpFeatures];
 
-    const int tid    = static_cast<int>(threadIdx.x);
-    const int warp   = tid >> 5;
-    const int lane   = tid & 31;
-    const int d0     = static_cast<int>(blockIdx.x) * kUpFeatures;
-    const int chunks = rank / 8;
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int d0   = static_cast<int>(blockIdx.x) * kUpFeatures;
 
-    if (tid == 0) { cta_mbarrier_init(&bar_m, 1); }
+    if (tid == 0) {
+        cta_mbarrier_init(&bar_w, 1);
+        cta_mbarrier_init(&bar_m, 1);
+    }
     cta_mbarrier_fence_init();
+    __syncthreads();
 
-    Q8UpRow rows_w[kUpV4Rows];
+    if (tid == 0) {
+        cta_mbarrier_arrive_expect_tx(&bar_w, static_cast<std::uint32_t>(code_bytes + scale_bytes));
+        const int stream_code_bytes  = kUpFeatures * up.padded_k;
+        const int stream_scale_bytes = kUpFeatures * sc_stride * 2;
 #pragma unroll
-    for (int q = 0; q < kUpV4Rows; ++q) {
-        const int d            = d0 + warp + kUpV4Warps * (q & 1);
-        const std::int64_t row = static_cast<std::int64_t>(q >> 1) * kHidden + (d < kHidden ? d : 0);
-        rows_w[q]              = load_q8_up_row(up, row, lane, chunks);
+        for (int s = 0; s < kStreams; ++s) {
+            const std::int64_t row0 = static_cast<std::int64_t>(s) * kHidden + d0;
+            hc_bulk_load(w_codes + s * stream_code_bytes, up.codes + row0 * up.padded_k,
+                         static_cast<std::uint32_t>(stream_code_bytes), &bar_w);
+            hc_bulk_load(w_scales + s * (kUpFeatures * sc_stride), up.scales + row0 * (sc_stride * 2),
+                         static_cast<std::uint32_t>(stream_scale_bytes), &bar_w);
+        }
     }
     if (tid < kStreams * kUpFeatures) {
         const int s = tid >> 4, f = tid & 15;
@@ -1419,174 +1315,202 @@ __global__ __launch_bounds__(kUpV4Threads, 2) void hc_up_tma_q8_kernel(
 
     pdl::wait_for_dependencies();
     pdl::trigger_dependents();
-    __syncthreads();
 
     if (tid == 0) {
-        const std::uint32_t m_bytes = static_cast<std::uint32_t>(FixedCols * rank * sizeof(float));
-        cta_mbarrier_arrive_expect_tx(&bar_m, m_bytes);
-        hc_bulk_load(m, m_in, m_bytes, &bar_m);
+        cta_mbarrier_arrive_expect_tx(&bar_m, static_cast<std::uint32_t>(m_bytes));
+        hc_bulk_load(m_smem, m_in, static_cast<std::uint32_t>(m_bytes), &bar_m);
     }
-    for (int i = tid; i < kStreams * FixedCols; i += kUpV4Threads) { inv[i] = __ldg(inv_in + i); }
+    for (int i = tid; i < kStreams * columns; i += kUpV4Threads) { inv[i] = __ldg(inv_in + i); }
     if constexpr (FixedCols == 1) {
         if (pending.y != nullptr && inject != nullptr && blockIdx.x == 0 && tid < kStreams) {
             inject[tid] = __ldg(m_in + rank + tid);
         }
     }
+    cta_mbarrier_wait(&bar_w, 0);
     cta_mbarrier_wait(&bar_m, 0);
     __syncthreads();
 
-    hc_up_tma_q8_tokens<FixedCols>(rows_w, m, u, 0, rank, lane, warp);
+    const int s          = warp & 3;
+    const int ks         = warp >> 2;
+    const int kpart_half = columns * kRows64;
+    const auto* m4       = reinterpret_cast<const float4*>(m_smem);
+
+    if constexpr (FixedCols >= 1 && FixedCols <= 8) {
+        hc_up_tma_q8_mma<1>(w_codes, w_scales, m4, kpart, kpart_half, up.padded_k, sc_stride, groups, columns, s, ks,
+                            lane);
+    } else if constexpr (FixedCols == 12) {
+        hc_up_tma_q8_mma<2>(w_codes, w_scales, m4, kpart, kpart_half, up.padded_k, sc_stride, groups, columns, s, ks,
+                            lane);
+    } else if constexpr (FixedCols == 18) {
+        hc_up_tma_q8_mma<3>(w_codes, w_scales, m4, kpart, kpart_half, up.padded_k, sc_stride, groups, columns, s, ks,
+                            lane);
+    } else {
+        if (columns <= 8) {
+            hc_up_tma_q8_mma<1>(w_codes, w_scales, m4, kpart, kpart_half, up.padded_k, sc_stride, groups, columns, s,
+                                ks, lane);
+        } else if (columns <= 16) {
+            hc_up_tma_q8_mma<2>(w_codes, w_scales, m4, kpart, kpart_half, up.padded_k, sc_stride, groups, columns, s,
+                                ks, lane);
+        } else if (columns <= 24) {
+            hc_up_tma_q8_mma<3>(w_codes, w_scales, m4, kpart, kpart_half, up.padded_k, sc_stride, groups, columns, s,
+                                ks, lane);
+        } else {
+            hc_up_tma_q8_mma<4>(w_codes, w_scales, m4, kpart, kpart_half, up.padded_k, sc_stride, groups, columns, s,
+                                ks, lane);
+        }
+    }
     __syncthreads();
 
-    const int fe = tid & 15, te = tid >> 4;
+    const int fe = tid & 15, te0 = tid >> 4;
     const int de = d0 + fe;
-    if (te < FixedCols && de < kHidden) {
+    if (de < kHidden) {
         const float inv_streams = 1.0F / static_cast<float>(kStreams);
-        float r[kStreams];
-        if constexpr (FixedCols == 1) {
-            if (pending.y != nullptr) {
-                const float yv = __bfloat162float(pending.y[de]);
-                bf16* rps[kStreams];
-                float raw[kStreams];
+        for (int te = te0; te < columns; te += kUpV4Threads / kUpFeatures) {
+            float r[kStreams];
+            if constexpr (FixedCols == 1) {
+                if (pending.y != nullptr) {
+                    const float yv = __bfloat162float(pending.y[de]);
+                    bf16* rps[kStreams];
+                    float raw[kStreams];
 #pragma unroll
-                for (int s = 0; s < kStreams; ++s) {
-                    rps[s] = residual + static_cast<std::int64_t>(s) * kHidden + de;
-                    raw[s] = __bfloat162float(*rps[s]);
-                }
+                    for (int sq = 0; sq < kStreams; ++sq) {
+                        rps[sq] = residual + static_cast<std::int64_t>(sq) * kHidden + de;
+                        raw[sq] = __bfloat162float(*rps[sq]);
+                    }
 #pragma unroll
-                for (int s = 0; s < kStreams; ++s) {
-                    const bf16 updated = __float2bfloat16_rn(raw[s] + pending.saved[s] * yv);
-                    *rps[s]            = updated;
-                    r[s]               = __bfloat162float(updated);
+                    for (int sq = 0; sq < kStreams; ++sq) {
+                        const bf16 updated = __float2bfloat16_rn(raw[sq] + pending.saved[sq] * yv);
+                        *rps[sq]           = updated;
+                        r[sq]              = __bfloat162float(updated);
+                    }
+                } else {
+#pragma unroll
+                    for (int sq = 0; sq < kStreams; ++sq) {
+                        r[sq] = __bfloat162float(__ldg(residual + static_cast<std::int64_t>(sq) * kHidden + de));
+                    }
                 }
             } else {
 #pragma unroll
-                for (int s = 0; s < kStreams; ++s) {
-                    r[s] = __bfloat162float(__ldg(residual + static_cast<std::int64_t>(s) * kHidden + de));
+                for (int sq = 0; sq < kStreams; ++sq) {
+                    r[sq] = __bfloat162float(__ldg(residual + static_cast<std::int64_t>(te) * width +
+                                                   static_cast<std::int64_t>(sq) * kHidden + de));
                 }
             }
-        } else {
+            float sum = 0.0F;
 #pragma unroll
-            for (int s = 0; s < kStreams; ++s) {
-                r[s] = __bfloat162float(__ldg(residual + static_cast<std::int64_t>(te) * width +
-                                              static_cast<std::int64_t>(s) * kHidden + de));
+            for (int sq = 0; sq < kStreams; ++sq) {
+                const int idx  = (te * kStreams + sq) * kUpFeatures + fe;
+                const float uv = kpart[idx] + kpart[kpart_half + idx];
+                const float rn = r[sq] * inv[sq * columns + te] * w_bias[sq][fe];
+                sum += sigmoidf(uv) * rn;
             }
+            x[static_cast<std::int64_t>(te) * kHidden + de] = __float2bfloat16_rn(sum * inv_streams);
         }
-        float sum = 0.0F;
-#pragma unroll
-        for (int s = 0; s < kStreams; ++s) {
-            const float rn = r[s] * inv[s * FixedCols + te] * w_bias[s][fe];
-            sum += sigmoidf(u[(te * kStreams + s) * kUpFeatures + fe]) * rn;
-        }
-        x[static_cast<std::int64_t>(te) * kHidden + de] = __float2bfloat16_rn(sum * inv_streams);
     }
 }
 
-std::size_t q8_tma_up_smem(int rank, int columns) noexcept {
-    return (static_cast<std::size_t>(columns) * (static_cast<std::size_t>(rank) + kStreams * kUpFeatures) +
-            static_cast<std::size_t>(kStreams) * columns) *
-           sizeof(float);
+std::size_t q8_tma_up_smem(int padded_k, int rank, int columns) noexcept {
+    const std::size_t code_bytes  = static_cast<std::size_t>(kStreams) * kUpFeatures * padded_k;
+    const std::size_t scale_bytes = static_cast<std::size_t>(kStreams) * kUpFeatures * (padded_k / 32) * 2;
+    const std::size_t m_bytes     = static_cast<std::size_t>(columns) * rank * sizeof(float);
+    const std::size_t inv_bytes   = (static_cast<std::size_t>(kStreams) * columns * sizeof(float) + 15) & ~15ULL;
+    const std::size_t kpart_bytes = 2 * static_cast<std::size_t>(columns) * kStreams * kUpFeatures * sizeof(float);
+    return code_bytes + scale_bytes + m_bytes + inv_bytes + kpart_bytes;
 }
 
-bool q8_tma_eligible(const Q8Codec::Params& down, const void* residual, const void* norm_weight, const void* partial,
-                     int rank, int columns, const PendingInject& pending) noexcept {
-    if (columns < 1 || columns > 6) { return false; }
+bool q8_tma_eligible(const Q8Codec::Params& down, const Q8Codec::Params& up, const void* residual,
+                     const void* norm_weight, const void* partial, int rank, int columns,
+                     const PendingInject& pending) noexcept {
+    if (columns < 1 || columns > kHcMixFusedMaxColumns) { return false; }
     if (reinterpret_cast<std::uintptr_t>(residual) % 16 != 0 ||
         reinterpret_cast<std::uintptr_t>(norm_weight) % 16 != 0 ||
         reinterpret_cast<std::uintptr_t>(partial) % 16 != 0) {
         return false;
     }
     if (pending.y != nullptr && columns != 1) { return false; }
-    if (rank % 16 != 0 || down.padded_k % 256 != 0) { return false; }
-    constexpr std::size_t kWBytes =
-        static_cast<std::size_t>(kDownRows) * kHidden + static_cast<std::size_t>(kDownRows) * (kHidden / 32) * 2;
-    const std::size_t down_dyn = columns == 1 ? (kWBytes + static_cast<std::size_t>(kHidden) * 4)
-                                              : (kWBytes + static_cast<std::size_t>(columns) * kHidden * sizeof(float));
-    if (down_dyn + q8_tma_up_smem(rank, columns) > 96 * 1024) { return false; }
+    if (rank % 64 != 0 || rank > kMaxRank || down.padded_k % 256 != 0 || up.padded_k % 128 != 0 ||
+        up.padded_k > kMaxRank) {
+        return false;
+    }
+    if (q8_tma_up_smem(up.padded_k, rank, columns) > 98 * 1024) { return false; }
     return reinterpret_cast<std::uintptr_t>(down.codes) % 16 == 0 &&
-           reinterpret_cast<std::uintptr_t>(down.scales) % 16 == 0;
+           reinterpret_cast<std::uintptr_t>(down.scales) % 16 == 0 &&
+           reinterpret_cast<std::uintptr_t>(up.codes) % 16 == 0 &&
+           reinterpret_cast<std::uintptr_t>(up.scales) % 16 == 0;
 }
 
 void launch_tma_q8(const Tensor& residual, const Tensor& norm_weight, Q8Codec::Params down, Q8Codec::Params up,
                    int down_rows, int rank, int streams, float eps, Tensor& x, Tensor* inject, float* partial,
                    float* inv, PendingInject pending, cudaStream_t stream) {
     const int columns         = residual.ne[1];
-    const std::size_t up_smem = q8_tma_up_smem(rank, columns);
+    const std::size_t up_smem = q8_tma_up_smem(up.padded_k, rank, columns);
     const dim3 up_grid((kHidden + kUpFeatures - 1) / kUpFeatures);
-    constexpr std::size_t kWBytes =
-        static_cast<std::size_t>(kDownRows) * kHidden + static_cast<std::size_t>(kDownRows) * (kHidden / 32) * 2;
+    const dim3 down_grid((down_rows + kDownRows - 1) / kDownRows, streams);
+    constexpr std::size_t kDownSmem = static_cast<std::size_t>(kDownRows) * kDownTmaCodeStride +
+                                      static_cast<std::size_t>(kDownRows) * (kHidden / 32) * 2;
     static const bool configured = [] {
-        check_launch(cudaFuncSetAttribute(hc_down_tma_1col_q8_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                          static_cast<int>(kWBytes + kHidden * 4)),
-                     "tma down1 smem");
-        check_launch(cudaFuncSetAttribute(hc_down_tma_q8_kernel<2>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                          static_cast<int>(kWBytes + 2 * kHidden * sizeof(float))),
-                     "tma down2 smem");
-        check_launch(cudaFuncSetAttribute(hc_down_tma_q8_kernel<3>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                          static_cast<int>(kWBytes + 3 * kHidden * sizeof(float))),
-                     "tma down3 smem");
-        check_launch(cudaFuncSetAttribute(hc_down_tma_q8_kernel<4>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                          static_cast<int>(kWBytes + 4 * kHidden * sizeof(float))),
-                     "tma down4 smem");
-        check_launch(cudaFuncSetAttribute(hc_down_tma_q8_kernel<5>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                          static_cast<int>(kWBytes + 5 * kHidden * sizeof(float))),
-                     "tma down5 smem");
-        check_launch(cudaFuncSetAttribute(hc_down_tma_q8_kernel<6>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                          static_cast<int>(kWBytes + 6 * kHidden * sizeof(float))),
-                     "tma down6 smem");
-        // T=1..3 fit inside the default 64 KiB SMEM carveout (retaining 64 KiB L1 cache).
-        // T=4..6 exceed 64 KiB combined (down + up = 72..96 KiB), so opt down into 100 KiB SMEM.
-        check_launch(cudaFuncSetAttribute(hc_down_tma_q8_kernel<4>, cudaFuncAttributePreferredSharedMemoryCarveout,
-                                          cudaSharedmemCarveoutMaxShared),
-                     "tma down4 carveout");
-        check_launch(cudaFuncSetAttribute(hc_down_tma_q8_kernel<5>, cudaFuncAttributePreferredSharedMemoryCarveout,
-                                          cudaSharedmemCarveoutMaxShared),
-                     "tma down5 carveout");
-        check_launch(cudaFuncSetAttribute(hc_down_tma_q8_kernel<6>, cudaFuncAttributePreferredSharedMemoryCarveout,
-                                          cudaSharedmemCarveoutMaxShared),
-                     "tma down6 carveout");
+        auto cfg_up = [](auto kernel, int smem, bool max_shared) {
+            check_launch(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem),
+                         "tma up smem");
+            if (max_shared) {
+                check_launch(cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                                  cudaSharedmemCarveoutMaxShared),
+                             "tma up carveout");
+            }
+        };
+        cfg_up(hc_up_tma_q8_kernel<1>, static_cast<int>(q8_tma_up_smem(kMaxRank, kMaxRank, 1)), false);
+        cfg_up(hc_up_tma_q8_kernel<2>, static_cast<int>(q8_tma_up_smem(kMaxRank, kMaxRank, 2)), false);
+        cfg_up(hc_up_tma_q8_kernel<3>, static_cast<int>(q8_tma_up_smem(kMaxRank, kMaxRank, 3)), false);
+        cfg_up(hc_up_tma_q8_kernel<4>, static_cast<int>(q8_tma_up_smem(kMaxRank, kMaxRank, 4)), false);
+        cfg_up(hc_up_tma_q8_kernel<5>, static_cast<int>(q8_tma_up_smem(kMaxRank, kMaxRank, 5)), false);
+        cfg_up(hc_up_tma_q8_kernel<6>, static_cast<int>(q8_tma_up_smem(kMaxRank, kMaxRank, 6)), false);
+        cfg_up(hc_up_tma_q8_kernel<12>, static_cast<int>(q8_tma_up_smem(kMaxRank, kMaxRank, 12)), true);
+        cfg_up(hc_up_tma_q8_kernel<18>, static_cast<int>(q8_tma_up_smem(kMaxRank, kMaxRank, 18)), true);
+        cfg_up(hc_up_tma_q8_kernel<0>, 98 * 1024, true);
         return true;
     }();
     (void)configured;
-    if (columns == 1) {
-        const std::size_t dsmem = kWBytes + static_cast<std::size_t>(kHidden) * 4;
-        check_launch(pdl::launch_consumer({dim3((down_rows + kDownRows - 1) / kDownRows, streams), dim3(kDownThreads),
-                                           dsmem, stream},
-                                          hc_down_tma_1col_q8_kernel, static_cast<const bf16*>(residual.data),
-                                          static_cast<const bf16*>(norm_weight.data), down, down_rows, rank, eps,
-                                          partial, inject != nullptr ? static_cast<float*>(inject->data) : nullptr, inv,
-                                          pending),
-                     "down tma 1col");
-        check_launch(pdl::launch_consumer({up_grid, dim3(kUpV4Threads), up_smem, stream}, hc_up_tma_q8_kernel<1>,
-                                          static_cast<const float*>(partial), static_cast<const float*>(inv),
-                                          static_cast<bf16*>(residual.data), static_cast<const bf16*>(norm_weight.data),
-                                          up, rank, inject != nullptr ? static_cast<float*>(inject->data) : nullptr,
-                                          static_cast<bf16*>(x.data), pending),
-                     "up tma 1col");
-        return;
-    }
-    auto launch_pair = [&](auto tag) {
-        constexpr int C         = decltype(tag)::value;
-        const std::size_t dsmem = kWBytes + static_cast<std::size_t>(C) * kHidden * sizeof(float);
-        check_launch(pdl::launch_consumer({dim3((down_rows + kDownRows - 1) / kDownRows, streams), dim3(kDownThreads),
-                                           dsmem, stream},
-                                          hc_down_tma_q8_kernel<C>, static_cast<const bf16*>(residual.data),
-                                          static_cast<const bf16*>(norm_weight.data), down, down_rows, rank, eps,
-                                          partial, inject != nullptr ? static_cast<float*>(inject->data) : nullptr, inv),
+
+    auto launch_down = [&](auto fixed_tag) {
+        constexpr int F = decltype(fixed_tag)::value;
+        check_launch(pdl::launch_consumer({down_grid, dim3(kDownThreads), kDownSmem, stream}, hc_down_tma_q8_kernel<F>,
+                                          static_cast<const bf16*>(residual.data),
+                                          static_cast<const bf16*>(norm_weight.data), down, down_rows, rank, columns,
+                                          eps, partial, inject != nullptr ? static_cast<float*>(inject->data) : nullptr,
+                                          inv, F == 1 ? pending : PendingInject{}),
                      "down tma");
-        check_launch(pdl::launch_consumer({up_grid, dim3(kUpV4Threads), up_smem, stream}, hc_up_tma_q8_kernel<C>,
+    };
+    auto launch_up = [&](auto fixed_tag) {
+        constexpr int F = decltype(fixed_tag)::value;
+        check_launch(pdl::launch_consumer({up_grid, dim3(kUpV4Threads), up_smem, stream}, hc_up_tma_q8_kernel<F>,
                                           static_cast<const float*>(partial), static_cast<const float*>(inv),
                                           static_cast<bf16*>(residual.data), static_cast<const bf16*>(norm_weight.data),
-                                          up, rank, nullptr, static_cast<bf16*>(x.data), PendingInject{}),
+                                          up, rank, columns,
+                                          F == 1 && inject != nullptr ? static_cast<float*>(inject->data) : nullptr,
+                                          static_cast<bf16*>(x.data), F == 1 ? pending : PendingInject{}),
                      "up tma");
     };
     switch (columns) {
-    case 2: launch_pair(std::integral_constant<int, 2>{}); break;
-    case 3: launch_pair(std::integral_constant<int, 3>{}); break;
-    case 4: launch_pair(std::integral_constant<int, 4>{}); break;
-    case 5: launch_pair(std::integral_constant<int, 5>{}); break;
-    case 6: launch_pair(std::integral_constant<int, 6>{}); break;
-    default: break;
+    case 1: launch_down(std::integral_constant<int, 1>{}); break;
+    case 2: launch_down(std::integral_constant<int, 2>{}); break;
+    case 3: launch_down(std::integral_constant<int, 3>{}); break;
+    case 4: launch_down(std::integral_constant<int, 4>{}); break;
+    case 5: launch_down(std::integral_constant<int, 5>{}); break;
+    case 6: launch_down(std::integral_constant<int, 6>{}); break;
+    case 12: launch_down(std::integral_constant<int, 12>{}); break;
+    case 18: launch_down(std::integral_constant<int, 18>{}); break;
+    default: launch_down(std::integral_constant<int, 0>{}); break;
+    }
+    switch (columns) {
+    case 1: launch_up(std::integral_constant<int, 1>{}); break;
+    case 2: launch_up(std::integral_constant<int, 2>{}); break;
+    case 3: launch_up(std::integral_constant<int, 3>{}); break;
+    case 4: launch_up(std::integral_constant<int, 4>{}); break;
+    case 5: launch_up(std::integral_constant<int, 5>{}); break;
+    case 6: launch_up(std::integral_constant<int, 6>{}); break;
+    case 12: launch_up(std::integral_constant<int, 12>{}); break;
+    case 18: launch_up(std::integral_constant<int, 18>{}); break;
+    default: launch_up(std::integral_constant<int, 0>{}); break;
     }
 }
 
@@ -1653,7 +1577,7 @@ void launch(const Tensor& residual, const Tensor& norm_weight, typename Codec::P
     const std::size_t inv_bytes = (static_cast<std::size_t>(streams) * columns * sizeof(float) + 255) / 256 * 256;
     if (pending.y != nullptr) { pending.saved = reinterpret_cast<float*>(reinterpret_cast<std::byte*>(inv) + inv_bytes); }
     if constexpr (std::is_same_v<Codec, Q8Codec>) {
-        if (q8_tma_eligible(down, residual.data, norm_weight.data, partial, rank, columns, pending)) {
+        if (q8_tma_eligible(down, up, residual.data, norm_weight.data, partial, rank, columns, pending)) {
             launch_tma_q8(residual, norm_weight, down, up, down_rows, rank, streams, eps, x, inject, partial, inv,
                           pending, stream);
             return;

@@ -54,6 +54,13 @@ void bf16_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearPol
 
 bool bf16_dispatch_rows(const Tensor& x, const Weight& weight, const LinearBf16RowParts& parts,
                         LinearPolicy policy, LinearRoutes routes, cudaStream_t stream) {
+    if (!column_invariant(policy) && has_route(routes, LinearRoutes::Bf16IndexMma)) {
+        const Bf16ShapeEntry* entry = find_shape(weight.n, weight.k);
+        if (entry != nullptr && entry->index_mma_rows != nullptr &&
+            entry->index_mma_rows(x, weight, parts, stream)) {
+            return true;
+        }
+    }
     if (select_bf16_launch(weight.n, weight.k, x.ne[1], policy, routes) != select_bf16_general_launch(x.ne[1])) {
         return false;
     }

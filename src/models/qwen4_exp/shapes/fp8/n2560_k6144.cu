@@ -8,19 +8,17 @@
 
 namespace infernix::ops::detail {
 namespace {
-using Geometry = Fp8Geometry<2560, 6144>;
-using Gemv     = Fp8A16GemvSchedule<8, 1, 16, 1, Fp8CodeCache::Default, 1, 2>;
-using Simt     = Fp8A16SimtSchedule<4, 2, 16, 4, 1, Fp8SimtActivationAccess::TokenPacked, Fp8CodeCache::Default, 1,
-                                    Fp8SimtBlockOrder::RowsContiguous, 1>;
+using Geometry    = Fp8Geometry<2560, 6144>;
 using TmaT128R128 = Fp8A16TmaMmaSchedule<128, 128, 4, 4, 2, 1>;
 
 void launch_a16(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
     const int tokens = x.ne[1];
-    if (tokens == 1) return fp8_linear_a16_gemv<Geometry, Gemv>(x, weight, out, stream);
-    if (tokens <= 8) return fp8_linear_a16_simt<Geometry, 8, Simt>(x, weight, out, stream);
-    if (tokens <= 16) return fp8_linear_a16_sliced_k<Geometry, Fp8SlicedInstance<16, 8, 2>>(x, weight, out, stream);
-    if (tokens <= 24) return fp8_linear_a16_sliced_k<Geometry, Fp8SlicedInstance<32, 8, 2>>(x, weight, out, stream);
-    if (tokens <= 32) return fp8_linear_a16_sliced_k<Geometry, Fp8SlicedInstance<16, 8, 2>>(x, weight, out, stream);
+    if (tokens <= 16)
+        return fp8_linear_a16_sliced_k<Geometry, Fp8SlicedInstance<16, 8, 2>, pdl::Dependency::Programmatic>(
+            x, weight, out, stream);
+    if (tokens <= 32)
+        return fp8_linear_a16_sliced_k<Geometry, Fp8SlicedInstance<32, 8, 2>, pdl::Dependency::Programmatic>(
+            x, weight, out, stream);
     if (tokens <= 128) return fp8_linear_a16_tma<Geometry, Fp8A16TmaT32R64S3>(x, weight, out, stream);
     if (tokens <= 256) return fp8_linear_a16_tma<Geometry, Fp8A16TmaT32R128>(x, weight, out, stream);
     if (tokens <= 384) return fp8_linear_a16_tma<Geometry, Fp8A16TmaT32R64S3>(x, weight, out, stream);

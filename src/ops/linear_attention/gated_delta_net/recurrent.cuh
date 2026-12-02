@@ -32,6 +32,20 @@ __device__ __forceinline__ void store_qk_lane(const float (&reg)[kQkPerLane], fl
     store_vec(base + dqk_base, load_vec<float4>(reg));
 }
 
+__device__ __forceinline__ void load_state_lane(float (&reg)[kQkPerLane], const float* base,
+                                                std::uint32_t dqk_base) {
+    const float4 v = __ldcs(reinterpret_cast<const float4*>(base + dqk_base));
+    reg[0]         = v.x;
+    reg[1]         = v.y;
+    reg[2]         = v.z;
+    reg[3]         = v.w;
+}
+
+__device__ __forceinline__ void store_state_lane(const float (&reg)[kQkPerLane], float* base,
+                                                 std::uint32_t dqk_base) {
+    __stcs(reinterpret_cast<float4*>(base + dqk_base), make_float4(reg[0], reg[1], reg[2], reg[3]));
+}
+
 inline constexpr float kQkL2NormEps = 1.0e-6f;
 
 struct RawQkLane {
@@ -731,9 +745,9 @@ struct FoldAccess {
         float* destination = state_write_base(coord);
 #pragma unroll
         for (int r = 0; r < kDvPerWarp; ++r) {
-            store_qk_lane(state[r],
-                          destination + static_cast<std::int64_t>(coord.dv_base + r) * kStateDim,
-                          coord.dqk_base);
+            store_state_lane(state[r],
+                             destination + static_cast<std::int64_t>(coord.dv_base + r) * kStateDim,
+                             coord.dqk_base);
         }
     }
 
@@ -785,8 +799,8 @@ __device__ __forceinline__ void load_state_tile(float (&state)[kDvPerWarp][kQkPe
                                                 const RecurrentCoordinates& coord) {
 #pragma unroll
     for (int r = 0; r < kDvPerWarp; ++r) {
-        load_qk_lane(state[r], base + static_cast<std::int64_t>(coord.dv_base + r) * kStateDim,
-                     coord.dqk_base);
+        load_state_lane(state[r], base + static_cast<std::int64_t>(coord.dv_base + r) * kStateDim,
+                        coord.dqk_base);
     }
 }
 
@@ -794,8 +808,8 @@ __device__ __forceinline__ void store_state_tile(const float (&state)[kDvPerWarp
                                                  float* base, const RecurrentCoordinates& coord) {
 #pragma unroll
     for (int r = 0; r < kDvPerWarp; ++r) {
-        store_qk_lane(state[r], base + static_cast<std::int64_t>(coord.dv_base + r) * kStateDim,
-                      coord.dqk_base);
+        store_state_lane(state[r], base + static_cast<std::int64_t>(coord.dv_base + r) * kStateDim,
+                         coord.dqk_base);
     }
 }
 
@@ -863,6 +877,7 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
     load_state_tile(state, access.state_read_base(coord), coord);
     pdl::enter_streaming();
     run_recurrent_sequence<NormalizeInputs, OutputEffects>(state, access, coord, 1);
+    pdl::trigger_dependents();
     store_state_tile(state, access.state_write_base(coord), coord);
 }
 
@@ -877,6 +892,7 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
     load_state_tile(state, access.state_read_base(coord), coord);
     pdl::enter_streaming();
     const std::int32_t valid = access.active_columns(coord);
+    pdl::trigger_dependents();
     run_recurrent_sequence<true, RecordEffects>(state, access, coord, valid);
     zero_output_suffix(access, coord, valid, access.width);
 }
@@ -885,7 +901,7 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
 // columns, value channel i mod 16 of their state tile at every eighth column from i / 16, and the last warp one
 // column's gates per lane; the recurrence then runs from shared memory as recurrent_record_kernel's.
 template <bool ADirect>
-__global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
+__global__ void __launch_bounds__(kWarpSize* kNumWarps, 7)
     recurrent_record_conv_kernel(const __grid_constant__ RecordConvAccess access) {
     __shared__ __align__(16) RecordConvShared shared;
     const RecordAccess<false>& record = access.record;
@@ -909,34 +925,26 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
     pdl::enter_streaming();
 
     const __nv_bfloat16* x = access.qkv + static_cast<std::int64_t>(coord.batch) * width * C;
-    __nv_bfloat16 xq[kRecordConvMaxWidth], xk[kRecordConvMaxWidth];
-#pragma unroll
-    for (int t = 0; t < kRecordConvMaxWidth; ++t) {
-        if (t < width) {
-            xq[t] = x[t * C + qc];
-            xk[t] = x[t * C + kc];
-        }
-    }
-    __nv_bfloat16 q0 = qch.s0, q1 = qch.s1, q2 = qch.s2, k0 = kch.s0, k1 = kch.s1, k2 = kch.s2;
-#pragma unroll
-    for (int t = 0; t < kRecordConvMaxWidth; ++t) {
-        if (t < width) {
-            shared.query[t][thread] = conv_column(qch, q0, q1, q2, xq[t]);
-            shared.key[t][thread]   = conv_column(kch, k0, k1, k2, xk[t]);
-            q0 = q1;
-            q1 = q2;
-            q2 = xq[t];
-            k0 = k1;
-            k1 = k2;
-            k2 = xk[t];
-        }
+    __nv_bfloat16 q0 = qch.s0, q1 = qch.s1, q2 = qch.s2;
+    __nv_bfloat16 k0 = kch.s0, k1 = kch.s1, k2 = kch.s2;
+    for (std::int32_t t = 0; t < width; ++t) {
+        const __nv_bfloat16 xqt = x[t * C + qc];
+        const __nv_bfloat16 xkt = x[t * C + kc];
+        shared.query[t][thread] = conv_column(qch, q0, q1, q2, xqt);
+        shared.key[t][thread]   = conv_column(kch, k0, k1, k2, xkt);
+        q0 = q1;
+        q1 = q2;
+        q2 = xqt;
+        k0 = k1;
+        k1 = k2;
+        k2 = xkt;
     }
     for (std::int32_t column = thread / kBlockDv; column < width; column += kStateDim / kBlockDv) {
         __nv_bfloat16 in[4];
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const std::int32_t source = column - 3 + j;
-            in[j] = source >= 0   ? x[source * C + vc]
+            in[j] = source >= 0    ? x[source * C + vc]
                     : source == -3 ? vch.s0
                     : source == -2 ? vch.s1
                                    : vch.s2;
@@ -952,6 +960,7 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
                                  shared.g[gate_column], shared.beta[gate_column]);
     }
     __syncthreads();
+    pdl::trigger_dependents();
     const RecordConvSharedAccess inputs{record, shared, record.scale};
     run_recurrent_sequence<true, RecordEffects>(state, inputs, coord, width);
 }

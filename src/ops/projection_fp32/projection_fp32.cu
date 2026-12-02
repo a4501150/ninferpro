@@ -53,6 +53,16 @@ __device__ __forceinline__ int total_rows(const Segments& segments) {
     return rows;
 }
 
+// acc = fma(w[i], x[i], acc) for the eight BF16 elements in order. The mixed-precision FMA takes
+// each BF16 operand exactly as its FP32 widening, so it rounds as fmaf on widened values does, and it
+// reads either half of a register (FHFMA.BF16 on sm_120a), which leaves no conversion instructions.
+__device__ __forceinline__ void fma8_bf16(const uint4& w, const uint4& x, float& acc) {
+    const auto* wv = reinterpret_cast<const unsigned short*>(&w);
+    const auto* xv = reinterpret_cast<const unsigned short*>(&x);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) { asm("fma.rn.f32.bf16 %0, %1, %2, %0;" : "+f"(acc) : "h"(wv[i]), "h"(xv[i])); }
+}
+
 // Issues lane `lane`'s chunk loads of `row` (chunks lane, lane + 32, ...) into `loaded`.
 template <int MaxChunks>
 __device__ __forceinline__ void load_row(const Segments& segments, int row, int k, int chunks,
@@ -122,14 +132,11 @@ __global__ void __launch_bounds__(Threads)
             const int chunk = lane + 32 * i;
             if (chunk >= chunks) { break; }
             const uint4 packed = loaded[i];
-            const bf16* wv     = reinterpret_cast<const bf16*>(&packed);
-            float wf[8];
-            for (int i = 0; i < 8; ++i) { wf[i] = __bfloat162float(wv[i]); }
+#pragma unroll
             for (int column = 0; column < kColumns; ++column) {
                 if (column < count) {
                     const uint4 xp = staged[column * chunks + chunk];
-                    const bf16* xv = reinterpret_cast<const bf16*>(&xp);
-                    for (int i = 0; i < 8; ++i) { sums[column] = fmaf(wf[i], __bfloat162float(xv[i]), sums[column]); }
+                    fma8_bf16(packed, xp, sums[column]);
                 }
             }
         }
@@ -197,16 +204,6 @@ __device__ __forceinline__ const uint4* row_chunk(const Segments& segments, int 
         }
     }
     return reinterpret_cast<const uint4*>(data + static_cast<std::size_t>(row - begin) * k) + chunk;
-}
-
-// acc = fma(w[i], x[i], acc) for the eight BF16 elements in order. The mixed-precision FMA takes
-// each BF16 operand exactly as its FP32 widening, so it rounds as fmaf on widened values does, and it
-// reads either half of a register (FHFMA.BF16 on sm_120a), which leaves no conversion instructions.
-__device__ __forceinline__ void fma8_bf16(const uint4& w, const uint4& x, float& acc) {
-    const auto* wv = reinterpret_cast<const unsigned short*>(&w);
-    const auto* xv = reinterpret_cast<const unsigned short*>(&x);
-#pragma unroll
-    for (int i = 0; i < 8; ++i) { asm("fma.rn.f32.bf16 %0, %1, %2, %0;" : "+f"(acc) : "h"(wv[i]), "h"(xv[i])); }
 }
 
 __device__ __forceinline__ void widen8(const uint4& packed, float (&out)[8]) {
@@ -349,6 +346,79 @@ void launch_wide(const bf16* x, int k, int rows, int columns, const Segments& se
                                           (columns + Shape::kColumns - 1) / Shape::kColumns),
                                      dim3(Shape::kThreads), Shape::kSharedBytes, stream},
                                     projection_wide_kernel<Shape>, x, k, columns, segments, out));
+}
+
+// Small-N decode BF16 projections (MoE routers, rows < kTallMinRows, columns <= 8). One warp per
+// CTA (513 CTAs for a 513-row router, 256 for a 256-row router — filling all 188 SMs) preloads
+// every weight chunk before pdl::enter(), reads x (<= 40 KiB, fits in SM120's 128 KiB L1) directly
+// with zero shared memory or barriers, and accumulates in the exact same lane order with fma8_bf16
+// (bitwise identical to projection_kernel).
+template <int MaxCols, int MaxChunks>
+__global__ void __launch_bounds__(32)
+    projection_direct_kernel(const bf16* __restrict__ x, int k, int columns, Segments segments,
+                             float* __restrict__ out) {
+    const int lane   = static_cast<int>(threadIdx.x);
+    const int row    = static_cast<int>(blockIdx.x);
+    const int chunks = k >> 3;
+    const int rows   = total_rows(segments);
+    uint4 loaded[MaxChunks];
+    if (row < rows) { load_row(segments, row, k, chunks, lane, loaded); }
+    pdl::enter();
+    if (row >= rows) { return; }
+    const auto* x_u4    = reinterpret_cast<const uint4*>(x);
+    float sums[MaxCols] = {};
+#pragma unroll
+    for (int i = 0; i < MaxChunks; ++i) {
+        const int chunk = lane + 32 * i;
+        if (chunk >= chunks) { break; }
+        const uint4 w = loaded[i];
+#pragma unroll
+        for (int col = 0; col < MaxCols; ++col) {
+            if (col < columns) {
+                const uint4 xv = __ldg(x_u4 + static_cast<std::size_t>(col) * chunks + chunk);
+                fma8_bf16(w, xv, sums[col]);
+            }
+        }
+    }
+#pragma unroll
+    for (int col = 0; col < MaxCols; ++col) {
+        if (col < columns) {
+            float v = sums[col];
+#pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                v += __shfl_xor_sync(0xFFFFFFFFU, v, offset);
+            }
+            if (lane == 0) { out[static_cast<std::size_t>(col) * rows + row] = v; }
+        }
+    }
+}
+
+template <int MaxChunks>
+void launch_direct_chunks(const bf16* x, int k, int rows, int columns, const Segments& segments,
+                          float* out, cudaStream_t stream) {
+    const auto launch = [&]<int MaxCols>() {
+        CUDA_CHECK(pdl::launch_consumer({dim3(static_cast<unsigned>(rows)), dim3(32), 0, stream},
+                                        projection_direct_kernel<MaxCols, MaxChunks>, x, k, columns,
+                                        segments, out));
+    };
+    if (columns == 1) {
+        launch.template operator()<1>();
+    } else if (columns <= 4) {
+        launch.template operator()<4>();
+    } else {
+        launch.template operator()<8>();
+    }
+}
+
+void launch_direct(const bf16* x, int k, int rows, int columns, const Segments& segments,
+                   float* out, cudaStream_t stream) {
+    if (k <= 2560) {
+        launch_direct_chunks<10>(x, k, rows, columns, segments, out, stream);
+    } else if (k <= kMaxK) {
+        launch_direct_chunks<kMaxLaneChunks>(x, k, rows, columns, segments, out, stream);
+    } else {
+        launch_direct_chunks<kMaxLaneChunksExt>(x, k, rows, columns, segments, out, stream);
+    }
 }
 
 // The q8_g32_fp16 form: row r's codes start at r * padded_k, its FP16 scales at r * padded_k / 32.
@@ -624,8 +694,15 @@ bool tall_route(int rows, int columns, int min_columns, int max_columns, detail:
 
 } // namespace
 
-void projection_fp32(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
-    detail::projection_fp32_route(x, weight, out, detail::ProjectionRoute::Automatic, stream);
+void projection_fp32(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream,
+                     ProjectionFp32Route route) {
+    const bool use_mma = route == ProjectionFp32Route::Fast && weight.qtype == QType::Q8_G32_FP16 &&
+                         weight.n >= kTallMinRows &&
+                         detail::projection_fp32_q8_mma_supported(weight.n, x.ne[0],
+                                                                  weight.padded_shape[1], x.ne[1]);
+    detail::projection_fp32_route(
+        x, weight, out, use_mma ? detail::ProjectionRoute::Mma : detail::ProjectionRoute::Automatic,
+        stream);
 }
 
 void projection_fp32(const Tensor& x, std::span<const Tensor* const> weights, Tensor& out,
@@ -650,7 +727,11 @@ void detail::projection_fp32_route(const Tensor& x, const Weight& weight, Tensor
             "out must be FP32 [N, T]");
     const dim3 grid((rows + kRowsPerCta - 1) / kRowsPerCta, (columns + kColumns - 1) / kColumns);
     const std::size_t staged = static_cast<std::size_t>(std::min(kColumns, columns)) * k * sizeof(bf16);
-    if (!q4 && tall_route(rows, columns, kTallMinColumnsQ8, std::numeric_limits<int>::max(), route)) {
+    if (!q4 && route == ProjectionRoute::Mma) {
+        require(detail::projection_fp32_q8_mma_supported(rows, k, padded_k, columns),
+                "the Q8 tensor-core mapping does not serve this problem");
+        detail::projection_fp32_q8_mma(x, weight, out, stream);
+    } else if (!q4 && tall_route(rows, columns, kTallMinColumnsQ8, std::numeric_limits<int>::max(), route)) {
         launch_tall(x, k, columns, rows,
                     TallQ8{static_cast<const std::int8_t*>(weight.qdata), static_cast<const __half*>(weight.scales),
                            padded_k},
@@ -722,6 +803,9 @@ void detail::projection_fp32_route(const Tensor& x, std::span<const Tensor* cons
         } else {
             launch_wide<WideLarge>(xd, k, rows, columns, segments, od, stream);
         }
+    } else if (route != detail::ProjectionRoute::Narrow && rows < kTallMinRows && columns <= kColumns) {
+        launch_direct(static_cast<const bf16*>(x.data), k, rows, columns, segments,
+                      static_cast<float*>(out.data), stream);
     } else if (columns <= kRowMappingMaxColumns) {
         constexpr int threads = 128, rows_per_warp = 1, rows_per_cta = threads / 32 * rows_per_warp;
         if (extended) {

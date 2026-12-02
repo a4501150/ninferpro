@@ -130,15 +130,16 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void bf16_a16_s
         __syncthreads();
         const int stage = group % Schedule::kStages;
         compute_group(stage);
-        __syncthreads();
 
         const int next = group + Schedule::kStages;
         if (next < kGroups) {
+            __syncthreads();
             stage_group(stage, next);
             cp_commit();
         }
     }
     pdl::trigger_dependents();
+    __syncthreads();
 
     if ((warp & 1) != 0) {
 #pragma unroll

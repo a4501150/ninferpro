@@ -64,6 +64,13 @@ struct QsaVqWindow {
 /// The `partials` a call of `columns` columns splits into (0 when it runs unsplit).
 [[nodiscard]] std::size_t qsa_prompt_partial_bytes(std::int32_t columns, const QsaGeometry& geometry);
 
+/// Split-CTA Tensor Core decode/verification attention (ByWidth route): each 1-warp CTA sweeps a
+/// contiguous chunk of attended tiles with zero CTA barriers, writes coalesced per-head partials,
+/// and a 64-thread float4 kernel merges across splits. Fixed 32 splits for columns <= 8 preserve
+/// decode width invariance; returns 1 when the call should run unsplit on qsa_prompt_attention.
+[[nodiscard]] int qsa_decode_mma_splits(std::int32_t columns, const QsaGeometry& geometry);
+[[nodiscard]] std::size_t qsa_decode_mma_partial_bytes(std::int32_t columns, const QsaGeometry& geometry);
+
 /// q: BF16 [head_dim, heads, T]; selected/counts: qsa_select's output for the call's columns;
 /// `vq`: the vector-quantized storages' window and staging (unused otherwise); `partials`: at least
 /// qsa_prompt_partial_bytes(T, geometry) bytes, or null to run unsplit.
@@ -71,5 +78,10 @@ void qsa_prompt_attention(const Tensor& q, const QsaKVLayer& layer, const QsaBat
                           const QsaGeometry& geometry, float scale, const std::int32_t* selected,
                           const std::int32_t* counts, Tensor& out, cudaStream_t stream,
                           const QsaVqWindow& vq, float* partials);
+
+void qsa_decode_mma_attention(const Tensor& q, const QsaKVLayer& layer, const QsaBatch& batch,
+                              const QsaGeometry& geometry, float scale, const std::int32_t* selected,
+                              const std::int32_t* counts, Tensor& out, cudaStream_t stream,
+                              const QsaVqWindow& vq, float* partials);
 
 } // namespace infernix::ops::detail

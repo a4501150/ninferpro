@@ -91,10 +91,8 @@ __device__ __forceinline__ void q8_a16_sliced_k_mma(Q8LinearOperands operands, O
                                                     Epilogue epilogue, RowPolicy row_policy = {},
                                                     int token_begin            = 0,
                                                     ColumnPolicy column_policy = {}) {
-    // Every kernel built on this streams its weights through the K loop: wait for the producer
-    // before reading anything else (a no-op unless the launch is a programmatic dependent), and let
-    // dependents launch once that loop is done.
-    pdl::enter_streaming();
+    constexpr bool kPrefetchStage0 = Schedule::kTokenCapacity <= 32;
+    if constexpr (!kPrefetchStage0) { pdl::enter_streaming(); }
     constexpr int ActiveCols        = Schedule::kTokenCapacity;
     const auto* __restrict__ x      = operands.x;
     const auto* __restrict__ codes  = operands.codes;
@@ -191,20 +189,36 @@ __device__ __forceinline__ void q8_a16_sliced_k_mma(Q8LinearOperands operands, O
     const auto stage_codes = [&](int slot, int group_k0) {
         auto& code_shared  = shared.staging[slot].codes;
         auto& scale_shared = shared.staging[slot].scales;
+        if constexpr (kPrefetchStage0 && FullWeights && kGroupK / 16 == 16 &&
+                      Schedule::kRowsPerLoaderWarp % 2 == 0) {
+            const int sub_row = lane >> 4;
+            const int chunk   = lane & 15;
 #pragma unroll
-        for (int row_item = 0; row_item < Schedule::kRowsPerLoaderWarp; ++row_item) {
-            const int row        = warp * Schedule::kRowsPerLoaderWarp + row_item;
-            const int weight_row = row_policy.weight_row(cta_row0, row);
-            for (int chunk = lane; chunk < kGroupK / 16; chunk += 32) {
+            for (int row_item = 0; row_item < Schedule::kRowsPerLoaderWarp; row_item += 2) {
+                const int row            = warp * Schedule::kRowsPerLoaderWarp + row_item + sub_row;
+                const int weight_row     = row_policy.weight_row(cta_row0, row);
                 const int swizzled_chunk = chunk ^ (row & 7);
-                auto* dst                = &code_shared[row][swizzled_chunk * 16];
-                if (FullWeights ||
-                    (weight_row < operands.rows && group_k0 + chunk * 16 < padded_k)) {
-                    cp_async<16, Schedule::kWeightCache>(
-                        dst, codes + static_cast<std::int64_t>(weight_row) * padded_k + group_k0 +
-                                 chunk * 16);
-                } else
-                    store_vec(dst, make_uint4(0, 0, 0, 0));
+                cp_async<16, Schedule::kWeightCache>(
+                    &code_shared[row][swizzled_chunk * 16],
+                    codes + static_cast<std::int64_t>(weight_row) * padded_k + group_k0 +
+                        chunk * 16);
+            }
+        } else {
+#pragma unroll
+            for (int row_item = 0; row_item < Schedule::kRowsPerLoaderWarp; ++row_item) {
+                const int row        = warp * Schedule::kRowsPerLoaderWarp + row_item;
+                const int weight_row = row_policy.weight_row(cta_row0, row);
+                for (int chunk = lane; chunk < kGroupK / 16; chunk += 32) {
+                    const int swizzled_chunk = chunk ^ (row & 7);
+                    auto* dst                = &code_shared[row][swizzled_chunk * 16];
+                    if (FullWeights ||
+                        (weight_row < operands.rows && group_k0 + chunk * 16 < padded_k)) {
+                        cp_async<16, Schedule::kWeightCache>(
+                            dst, codes + static_cast<std::int64_t>(weight_row) * padded_k +
+                                     group_k0 + chunk * 16);
+                    } else
+                        store_vec(dst, make_uint4(0, 0, 0, 0));
+                }
             }
         }
         if constexpr (Schedule::kScaleAccess == Q8ScaleAccess::Shared) {
@@ -255,7 +269,10 @@ __device__ __forceinline__ void q8_a16_sliced_k_mma(Q8LinearOperands operands, O
         }
     }
 
+    // For decode/narrow schedules, stage the first group's immutable weights/scales before waiting
+    // on the producer's activations; wide schedules wait at entry to avoid extra live registers.
     stage_codes(0, 0);
+    if constexpr (kPrefetchStage0) { pdl::enter_streaming(); }
     stage_x(0, 0);
     cp_commit();
     cp_wait<0>();
@@ -370,8 +387,8 @@ __device__ __forceinline__ void q8_a16_sliced_k_mma(Q8LinearOperands operands, O
         }
 
         if (group_index + 1 < kGroups) {
-            __syncthreads();
             if constexpr (Schedule::kStages == 1) {
+                __syncthreads();
                 stage_codes(0, group_k0 + kGroupK);
                 stage_x(0, group_k0 + kGroupK);
                 cp_commit();

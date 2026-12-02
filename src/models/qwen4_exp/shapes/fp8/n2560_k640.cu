@@ -15,10 +15,7 @@ using MmaR64T128K64 = Fp8A16MmaSchedule<64, 128, 64, 64, 16, 2, 2>;
 
 void launch_a16(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
     const int tokens = x.ne[1];
-    if (tokens <= 9) return fp8_linear_a16_tma<Geometry, Fp8A16TmaT32R64S3>(x, weight, out, stream);
-    if (tokens <= 16) return fp8_linear_a16_tma<Geometry, Fp8A16TmaT32R64>(x, weight, out, stream);
-    if (tokens <= 48) return fp8_linear_a16_tma<Geometry, Fp8A16TmaT32R64S3>(x, weight, out, stream);
-    if (tokens <= 128) return fp8_linear_a16_tma<Geometry, Fp8A16TmaT32R64>(x, weight, out, stream);
+    if (tokens <= 256) return fp8_linear_a16_tma<Geometry, Fp8A16TmaT32R64S3>(x, weight, out, stream);
     if (tokens <= 384) return fp8_linear_a16_tma<Geometry, Fp8A16TmaT32R64S3>(x, weight, out, stream);
     if (tokens <= 512) return fp8_linear_a16_tma<Geometry, Fp8A16TmaT64R128>(x, weight, out, stream);
     if (tokens <= 1024) return fp8_linear_a16_tma<Geometry, TmaT64R256>(x, weight, out, stream);

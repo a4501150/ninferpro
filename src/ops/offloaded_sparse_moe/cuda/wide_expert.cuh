@@ -540,12 +540,16 @@ void launch(const Call& call, std::int32_t pass, const Epilogue& epilogue, cudaS
     }();
     (void)configured;
     const int dynamic = detail::nvfp4_prepare_shared<bytes, kernel, true>();
+    constexpr int kRowBlocks = MatrixShapeG<M, H, I>::kRowGroups / S::kRowGroups;
+    const int cap            = persistent_ctas();
+    const int ctas =
+        call.max_wide_tiles > 0 ? std::min(cap, call.max_wide_tiles * kRowBlocks) : cap;
 #ifdef _WIN32
-    kernel<<<persistent_ctas(), S::kThreads, dynamic, stream>>>(static_cast<const Descriptors*>(call.descriptors),
-                                                                 call, pass, epilogue);
+    kernel<<<ctas, S::kThreads, dynamic, stream>>>(static_cast<const Descriptors*>(call.descriptors),
+                                                   call, pass, epilogue);
 #else
-    kernel<<<persistent_ctas(), S::kThreads, dynamic, stream>>>(*static_cast<const Descriptors*>(call.descriptors),
-                                                                 call, pass, epilogue);
+    kernel<<<ctas, S::kThreads, dynamic, stream>>>(*static_cast<const Descriptors*>(call.descriptors),
+                                                   call, pass, epilogue);
 #endif
     CUDA_CHECK(cudaGetLastError());
 }
