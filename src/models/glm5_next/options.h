@@ -35,9 +35,10 @@ inline constexpr std::uint64_t kDefaultPrefixHostBytes = 2ULL << 30;
 
 [[nodiscard]] std::uint64_t default_host_cache_bytes(const EngineOptions& options);
 
-// The family's prefix-cache tier rules: snapshots are born in the Host tier (its default is the
-// design's 2 GiB); the Disk tier, a save file, Device snapshot slots, lossy Host state and
-// tool-call holds are refused (the shared normalize calls this only with the cache enabled).
+// The family's prefix-cache tier rules: snapshots are born in the Host tier (its default scales
+// with max_context/KV oversubscription) or written through to the Disk tier (--prefix-cache-disk);
+// RAM and SSD can be enabled or disabled independently. Save files, Device snapshot slots, lossy
+// Host state and tool-call holds are refused (shared normalize calls this only with cache enabled).
 void resolve_cache(ContextCacheOptions& cache, const EngineOptions& options, std::uint32_t concurrency,
                    bool host_tier);
 

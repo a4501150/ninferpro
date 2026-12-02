@@ -68,7 +68,7 @@ disappears and serving continues. Ctrl+Break, closing the console window and `SI
 Stopping refuses new connections, and every running and queued request ends with an HTTP 503
 `service_unavailable` error, or an error event on a stream that has already started. The Engine
 then saves the prefix cache when `--prefix-cache-file` is set (Qwen3.5), or spills the RAM tier's
-snapshots that are not on disk yet to `--prefix-cache-disk` (Qwen3.8-Flash-Next), while the bottom
+snapshots that are not on disk yet to `--prefix-cache-disk` (GLM-5.3-Flash and Qwen3.8-Flash-Next), while the bottom
 line shows `Closing: saving the prefix cache | Press Ctrl+C again to exit without saving`. The
 process exits after logging `server stopped` and the save result. One more Ctrl+C during the stop
 exits at once without saving: an unfinished file save stops, its temporary file is deleted, and
@@ -1528,8 +1528,8 @@ defaults and options live in [GLM-5.3-Flash](glm5_3-flash.md) and
 | `--vision-max-merged N` | merged vision tokens per image or video, `64..32768` | `32768` |
 | `--no-cuda-graph` | disable CUDA Graph decode | graphs on |
 | `--no-prefix-reuse` | disable the prefix cache: every request prefills from the root, and a paused request recovers by replay; rejected with `--host-context-mib` and the cache options below | prefix reuse on |
-| `--host-context-mib N` | pinned Host slab pool for prefix-cache KV blocks and state snapshots ([spec](maintainer/hybrid-prefix-cache-spec.md)). `0` disables Host tier (Qwen3.5: Device-only; Qwen3.8-Flash-Next: requires `--prefix-cache-disk`; GLM-5.3-Flash: refused). Omitted on GLM-5.3-Flash auto-sizes to 1–3 `max-context` lines clamped to spare Host RAM ([GLM-5.3-Flash](glm5_3-flash.md#run)) | `8192 MiB` (GLM-5.3-Flash: auto, floor `2048 MiB`) |
-| `--prefix-cache-disk DIR` | Qwen3.8-Flash-Next (Linux): persistent cuFile SSD prefix-cache tier (`slots.bin`, journal, manifest, lock; [guide](qwen3_8-flash-next.md#prefix-cache-and-disk-tier)) | off |
+| `--host-context-mib N` | pinned Host slab pool for prefix-cache KV blocks and state snapshots ([spec](maintainer/hybrid-prefix-cache-spec.md)). `0` disables Host tier (Qwen3.5: Device-only; GLM-5.3-Flash and Qwen3.8-Flash-Next: requires `--prefix-cache-disk`). Omitted on GLM-5.3-Flash auto-sizes to 1–3 `max-context` lines clamped to spare Host RAM ([GLM-5.3-Flash](glm5_3-flash.md#run)) | `8192 MiB` (GLM-5.3-Flash: auto, floor `2048 MiB`) |
+| `--prefix-cache-disk DIR` | GLM-5.3-Flash and Qwen3.8-Flash-Next (Linux): persistent cuFile SSD prefix-cache tier (`slots.bin`, journal, manifest, lock; [guide](qwen3_8-flash-next.md#prefix-cache-and-disk-tier)) | off |
 | `--prefix-cache-disk-gib N` | size of the `--prefix-cache-disk` tier in GiB | `64` |
 | `--device-snapshot-slots N` | Qwen3.5 Device state snapshot slots (`1..64`; refused on offloaded MoE models) | `max-concurrency + 1`; `+ 2` without Host tier |
 | `--cache-taps-per-request N` | new prefill state snapshots per request (`0..64`) | `8`; `2` without Host tier |

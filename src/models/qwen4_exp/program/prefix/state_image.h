@@ -17,6 +17,7 @@
 #include "core/linear_attention_state.h"
 #include "core/paged_kv_cache.h"
 #include "core/paged_kv_storage.h"
+#include "models/common/prefix/state_image_adapter.h"
 #include "models/qwen4_exp/config.h"
 
 #include <cuda_runtime_api.h>
@@ -143,6 +144,11 @@ void write_state_image_header(const StateImageLayout& layout, const StateImageHe
 // Absent when the bytes are not a header of this layout.
 [[nodiscard]] std::optional<StateImageHeader> read_state_image_header(const StateImageLayout& layout,
                                                                       const std::byte* image_begin);
+[[nodiscard]] common::prefix::PackedStateHeader
+pack_state_image_header(const StateImageLayout& layout, const StateImageHeader& header);
+[[nodiscard]] std::optional<StateImageHeader>
+unpack_state_image_header(const StateImageLayout& layout,
+                          const common::prefix::PackedStateHeader& packed);
 
 // Where the Program keeps every lane's state (program_impl.h).
 struct LaneStateBuffers {
@@ -161,17 +167,8 @@ struct LaneStateBuffers {
     std::vector<std::byte*> ring_k, ring_v;
 };
 
-// Host placement of one packed image. The segments may also be device memory (the Disk tier's
-// staging regions): the copies take either.
-struct HostImage {
-    std::span<std::byte* const> segments;
-    std::size_t segment_bytes = 0;
-};
-
-struct HostImageConst {
-    std::span<const std::byte* const> segments;
-    std::size_t segment_bytes = 0;
-};
+using common::prefix::HostImage;
+using common::prefix::HostImageConst;
 
 // Copies between a lane's state, packed Device slots and Host images. Every copy is enqueued on the
 // caller's stream; the caller orders it against the compute stream and records any events.
@@ -181,6 +178,7 @@ public:
     LaneStateImage(const StateImageLayout& layout, const LaneStateBuffers& buffers);
 
     [[nodiscard]] const StateImageLayout& layout() const noexcept { return *layout_; }
+    [[nodiscard]] std::uint32_t lanes() const noexcept { return buffers_.lanes; }
     // The lane's Device bytes of a part (none for the header).
     [[nodiscard]] std::byte* device_part(const StateImagePart& part, std::uint32_t lane) const;
 
@@ -195,6 +193,11 @@ public:
                               cudaStream_t stream) const;
     void copy_group_from_packed(std::uint32_t group, const std::byte* packed, std::uint32_t lane,
                                 cudaStream_t stream) const;
+
+    // Direct GPU-to-GPU copies between two execution lanes (Tier 1 GPU idle-lane slots).
+    void copy_lane_to_lane(std::uint32_t src_lane, std::uint32_t dst_lane, cudaStream_t stream) const;
+    void copy_group_lane_to_lane(std::uint32_t group, std::uint32_t src_lane,
+                                 std::uint32_t dst_lane, cudaStream_t stream) const;
 
 private:
     void check_lane(std::uint32_t lane) const;
@@ -223,5 +226,62 @@ struct PlaneRange {
 
 // The planes of KV layer `kv_layer` (attention layer index, or attention_layers for MTP).
 [[nodiscard]] PlaneRange kv_layer_planes(const KvPageGeometry& geometry, std::uint32_t kv_layer);
+
+// Adapter exposing Qwen4Exp's LaneStateImage and KvPageGeometry to common::prefix::TieredPrefixCache.
+class Qwen4StateImageAdapter final : public common::prefix::StateImageAdapter {
+public:
+    Qwen4StateImageAdapter(const LaneStateImage& lanes, const KvPageGeometry& kv);
+
+    [[nodiscard]] std::size_t image_bytes() const noexcept override {
+        return lanes_->layout().image_bytes;
+    }
+    [[nodiscard]] std::uint64_t image_fingerprint() const noexcept override {
+        return lanes_->layout().fingerprint;
+    }
+    [[nodiscard]] std::uint32_t groups() const noexcept override { return lanes_->layout().groups(); }
+    [[nodiscard]] std::uint32_t lanes() const noexcept override { return lanes_->lanes(); }
+    [[nodiscard]] common::prefix::KvPlaneRange
+    group_kv_planes(std::uint32_t group) const noexcept override;
+    [[nodiscard]] std::uint32_t kv_layers() const noexcept override { return kv_.kv_layers; }
+    [[nodiscard]] common::prefix::KvPlaneRange
+    kv_layer_planes(std::uint32_t kv_layer) const noexcept override;
+
+    void copy_group_to_host(std::uint32_t group, std::uint32_t lane, const HostImage& destination,
+                            cudaStream_t stream) const override {
+        lanes_->copy_group_to_host(group, lane, destination, stream);
+    }
+    void copy_group_from_host(std::uint32_t group, const HostImageConst& source, std::uint32_t lane,
+                              cudaStream_t stream) const override {
+        lanes_->copy_group_from_host(group, source, lane, stream);
+    }
+    void copy_group_from_packed(std::uint32_t group, const std::byte* device_packed,
+                                std::uint32_t lane, cudaStream_t stream) const override {
+        lanes_->copy_group_from_packed(group, device_packed, lane, stream);
+    }
+    void copy_lane_to_packed(std::uint32_t lane, std::byte* device_packed,
+                             cudaStream_t stream) const override {
+        lanes_->copy_lane_to_packed(lane, device_packed, stream);
+    }
+    void copy_packed_to_host(const std::byte* device_packed, const HostImage& destination,
+                             cudaStream_t stream) const override {
+        lanes_->copy_packed_to_host(device_packed, destination, stream);
+    }
+    void copy_lane_to_lane(std::uint32_t src_lane, std::uint32_t dst_lane,
+                           cudaStream_t stream) const override {
+        lanes_->copy_lane_to_lane(src_lane, dst_lane, stream);
+    }
+    void copy_group_lane_to_lane(std::uint32_t group, std::uint32_t src_lane,
+                                 std::uint32_t dst_lane, cudaStream_t stream) const override {
+        lanes_->copy_group_lane_to_lane(group, src_lane, dst_lane, stream);
+    }
+    [[nodiscard]] bool
+    verify_packed_header(const std::byte* image_begin,
+                         const common::prefix::PackedStateHeader& expected) const noexcept override;
+
+private:
+    const LaneStateImage* lanes_ = nullptr;
+    KvPageGeometry kv_;
+    std::vector<std::int32_t> group_kv_layer_;
+};
 
 } // namespace infernix::models::qwen4_exp::prefix

@@ -23,10 +23,13 @@
 #include "models/glm5_next/execution/dflash2.h"
 #include "models/glm5_next/execution/forward.h"
 #include "models/glm5_next/execution/parameters.h"
+#include "models/glm5_next/execution/vision.h"
 #include "models/common/constraint_table.h"
 #include "models/common/draft_length.h"
+#include "models/common/prefix/tiered_cache.h"
+#include "models/common/vision/weight_stream.h"
+#include "models/glm5_next/program/prefix/state_image.h"
 #include "runtime/prefix_cache/call_plan.h"
-#include "models/glm5_next/program/prefix/prefix_cache.h"
 #include "models/offload/expert_residency.h"
 #include "models/offload/host_expert_tier.h"
 #include "models/offload/route_trace.h"
@@ -128,8 +131,8 @@ struct LanePrefix {
     // residual is saved (the first token regenerates from it without prefill).
     bool head_resume = false;
     std::optional<runtime::prefix_cache::SnapshotRef> resume;
-    std::optional<prefix::RestoreTicket> restore; // the first call waits on it
-    std::uint64_t capture = 0;                    // its copy-out gates the next call
+    std::optional<common::prefix::RestoreTicket> restore; // the first call waits on it
+    std::uint64_t capture = 0;                            // its copy-out gates the next call
     // The current request has captured (its first capture superseded the resume snapshot).
     bool captured = false;
     std::uint64_t resident_capture =
@@ -163,10 +166,18 @@ struct LaneVision {
     std::vector<Segment> segments;
     // The encoded tokens' positions, ascending: handoff column c is token visual[c].
     std::vector<std::uint32_t> visual;
-    bool encoded = false;
+    bool started            = false;
+    bool encoded            = false;
+    std::size_t handoff_bytes = 0;
+    std::size_t total_bytes   = 0;
+    std::size_t total_items   = 0;
     offload::ExpertResidency::FrameLease lease;
     DeviceBuffer fallback;
     Tensor handoff;
+    std::unique_ptr<common::VisionWeightStream> stream;
+    std::optional<execution::VisionParameters> streamed;
+    std::unique_ptr<execution::VisionPassLayout> layout;
+    std::unique_ptr<execution::VisionTowerPass> pass;
 };
 
 struct ResumeStateImpl {
@@ -292,8 +303,8 @@ struct DeviceLayout {
     CyclicKVCacheLayout ring_layout;
     DFlash2Io dflash_io;
     // The prefix cache (ProgramOptions::prefix_cache): the prompt-end captures' staging slots
-    // (min(lanes, 2) state images) and every lane's saved head residual.
-    std::size_t prefix_staging = 0, head_saved = 0;
+    // (min(lanes, 2) state images), every lane's saved head residual, and Disk-only VRAM staging.
+    std::size_t prefix_staging = 0, prefix_disk_staging = 0, head_saved = 0;
     ProgramDevicePlan bytes;
 };
 
@@ -362,6 +373,8 @@ public:
     [[nodiscard]] bool feasible(const RequestBasePlan& base) const noexcept;
     [[nodiscard]] std::vector<SourceCandidate> hybrid_sources(const RequestBasePlan& base,
                                                               std::uint32_t maximum_frontier);
+    [[nodiscard]] std::uint32_t hybrid_choose_lane(std::uint32_t free_mask,
+                                                   const SourceCandidate& source) const noexcept;
     [[nodiscard]] runtime::ResourceReservation start_binding(const RequestBasePlan& base, runtime::LaneId lane,
                                                              const SourceCandidate& source, ResumeState* resume);
     [[nodiscard]] ContextProgress poll_context(runtime::CancellationFlagView cancellation);
@@ -382,6 +395,14 @@ public:
     void hybrid_hold_queue(std::span<const RequestBasePlan* const> queue);
     [[nodiscard]] std::uint64_t hybrid_cache_epoch() const noexcept;
     [[nodiscard]] HybridPrefixCacheStats prefix_stats() const noexcept;
+    [[nodiscard]] PrefixCacheDiskOpen attach_prefix_cache_disk(const std::filesystem::path& directory,
+                                                               std::string_view fingerprint);
+    [[nodiscard]] std::optional<PrefixCacheDiskSpill> prefix_shutdown_spill() const noexcept {
+        return prefix_shutdown_spill_;
+    }
+    void spill_prefix_cache_for_shutdown() noexcept;
+    void background_poll();
+    [[nodiscard]] bool background_pending() const noexcept;
 
     // ---------------------------------------------------------------- execution (execution.cpp)
     [[nodiscard]] PrefillProgress advance_prefill(SequenceHandle sequence, runtime::TokenMaskProvider* masks);
@@ -501,7 +522,7 @@ private:
     [[nodiscard]] LayerWalk walk_layout(const Lane& lane, std::size_t end) const;
     // The exclusive end of the span starting at lane.next_call (lane.next_call: chunk-major),
     // lending the ring and the walk area.
-    [[nodiscard]] std::size_t walk_span_end(Lane& lane);
+    [[nodiscard]] std::size_t walk_span_end(Lane& lane, std::uint32_t index);
     [[nodiscard]] bool tap_due(const Lane& lane, std::uint32_t B,
                                std::size_t next_call) const noexcept;
     void walk_begin(Lane& lane, std::uint32_t index, std::size_t end);
@@ -626,8 +647,10 @@ private:
     // ---- vision (vision.cpp)
     // At binding: the segments of `prompt` ending past `reused` tokens (none: no encode).
     void vision_plan(Lane& lane, const PreparedPromptData& prompt, std::uint32_t reused);
-    // Before the lane's first prefill call: the tower's pass into the handoff.
-    void vision_encode(Lane& lane);
+    // Before the lane's first prefill call: advances the vision tower into the handoff (all stages
+    // at once when solo, or a bounded slice per call when another lane decodes). Returns true once
+    // encoding is complete.
+    [[nodiscard]] bool vision_encode_step(Lane& lane, std::uint32_t index);
     // The handoff columns of the call [begin, begin + width) and, into `columns`, their columns
     // relative to begin: {first, count}.
     [[nodiscard]] std::pair<std::uint32_t, std::uint32_t>
@@ -680,9 +703,10 @@ private:
     void prefix_after_prefill_call(Lane& lane, std::uint32_t index, bool last);
     void prefix_publish(Lane& lane, std::uint32_t frontier);
     void prefix_capture(Lane& lane, std::uint32_t index, runtime::prefix_cache::SnapshotKind kind);
-    [[nodiscard]] prefix::PrefixCache::Capture
+    [[nodiscard]] common::prefix::TieredPrefixCache::Capture
     prefix_capture_at(Lane& lane, std::uint32_t F, runtime::prefix_cache::SnapshotKind kind,
-                      bool hand_over_tail, DeviceKVPageLease* fresh_tail = nullptr);
+                      bool hand_over_tail, DeviceKVPageLease* fresh_tail = nullptr,
+                      bool head_residual = false);
     void prefix_captured(Lane& lane, std::uint64_t id, std::uint32_t F);
     bool prefix_take_taps(Lane& lane, std::uint32_t B, std::size_t next_call, bool& boundary);
     // The zero-token resume's prompt-end capture (design §12): a snapshot at the prompt's own
@@ -691,16 +715,20 @@ private:
     void prefix_prompt_end_capture(Lane& lane, std::uint32_t index);
     // Finish or a consistent abort: the remaining blocks, then write-through.
     void prefix_finish(Lane& lane, std::uint32_t index);
-    void prefix_release(Lane& lane) noexcept;
+    void prefix_release(Lane& lane, std::uint32_t index) noexcept;
     // The lane's pending capture and restore copies, as one event each (empty when none): the
     // lane's next call waits on them before it runs.
     [[nodiscard]] std::span<const cudaEvent_t> prefix_capture_wait(const Lane& lane) const noexcept;
     [[nodiscard]] std::span<const cudaEvent_t> prefix_restore_wait(const Lane& lane) const noexcept;
-    [[nodiscard]] std::optional<runtime::prefix_cache::SnapshotRef>
-    prefix_resident(const Lane& lane) const;
-    // Credits what needs no transfer, then leaves only sources restorable now.
-    void prefix_credit(std::vector<runtime::prefix_cache::MatchCandidate>& candidates,
-                       std::optional<runtime::prefix_cache::SnapshotRef> resident) const;
+    // Credits what needs no transfer (GPU idle-lane slots and landed Disk fetches), then leaves
+    // only sources restorable now.
+    void prefix_credit(std::vector<runtime::prefix_cache::MatchCandidate>& candidates) const;
+    // The Disk tier: waits (when idle) or defers (when another lane runs) while the chosen source
+    // is fetched from Disk.
+    bool prefix_disk_fetch(const PreparedPromptData& prompt, std::uint32_t maximum_frontier,
+                           bool allow_off_grid = false);
+    bool prefix_disk_pending(const PreparedPromptData& prompt, std::uint32_t maximum_frontier,
+                             bool allow_off_grid = false);
 
     static constexpr std::uint32_t kNoLane = UINT32_MAX;
 
@@ -808,13 +836,14 @@ private:
     static constexpr std::uint64_t kBatchProbeInterval = 16;
     static constexpr double kCalibrationWeight         = 0.1;
 
-    // The prefix cache: the index and its physical binding, the packed state image of a lane, the
-    // prompt-end captures' staging slots and every lane's saved head residual.
-    std::unique_ptr<prefix::PrefixCache> prefix_;
-    std::optional<prefix::RestoreTicket> prefetch_ticket_;
-    std::uint64_t next_capture_ = 0;
+    // The prefix cache: the centralized 3-tier cache and its adapter over Glm5Next's lane state.
     std::unique_ptr<prefix::StateImageLayout> image_layout_;
     std::unique_ptr<prefix::LaneStateImage> lane_image_;
+    std::unique_ptr<prefix::Glm5StateImageAdapter> image_adapter_;
+    std::unique_ptr<common::prefix::TieredPrefixCache> prefix_;
+    std::optional<common::prefix::RestoreTicket> prefetch_ticket_;
+    std::optional<PrefixCacheDiskSpill> prefix_shutdown_spill_;
+    std::uint64_t next_capture_ = 0;
     std::vector<DeviceBuffer> prompt_end_staging_;
     DeviceBuffer head_saved_;
     prefix::KvPageGeometry kv_geometry_;

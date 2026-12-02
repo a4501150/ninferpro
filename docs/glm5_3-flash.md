@@ -76,8 +76,11 @@ Key options specific to GLM-5.3-Flash:
   pages incrementally as they prefill and decode, evicting unpinned prefix-cache blocks or
   pausing/Replaying a younger lane if active tokens exceed the pool. Omitting `--kv-capacity`
   allocates `max-concurrency * max-context`.
-- **Prefix cache (`--host-context-mib`).** Host-tier only (`0`, `--prefix-cache-disk`,
-  `--prefix-cache-file`, `--device-snapshot-slots`, and `--cache-tool-hold-secs` are refused).
+- **Prefix cache (`--host-context-mib`, `--prefix-cache-disk`, `--prefix-cache-disk-gib`).**
+  Uses the centralized 3-tier cache: VRAM KV pages and idle-lane GPU snapshot mirrors backed by
+  pinned Host RAM and/or a persistent Linux cuFile Disk tier (`--host-context-mib 0` is allowed
+  with `--prefix-cache-disk`; `--prefix-cache-file`, `--device-snapshot-slots`, and
+  `--cache-tool-hold-secs` are refused).
   Taps land on the prefill chunk grid plus value-gated prompt-end zero-token resume. When
   `--host-context-mib` is omitted, it auto-sizes to 1 full `max-context` line plus 512 MiB
   headroom (floor 2 GiB) when all lanes fit in the KV pool, 2 lines when

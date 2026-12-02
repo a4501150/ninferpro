@@ -18,6 +18,8 @@
 
 #include "models/glm5_next/program/program_impl.h"
 
+#include "models/common/prefix/program_helpers.h"
+
 #include <algorithm>
 #include <cstring>
 #include <stdexcept>
@@ -90,7 +92,7 @@ ProgramImpl::LayerWalk ProgramImpl::walk_layout(const Lane& lane, std::size_t en
     return w;
 }
 
-std::size_t ProgramImpl::walk_span_end(Lane& lane) {
+std::size_t ProgramImpl::walk_span_end(Lane& lane, std::uint32_t index) {
     const std::size_t first = lane.next_call;
     if (!options_.prefill_walk || !expert_stream_ || residency_->frames() == 0 || walk_.active ||
         scoring_) {
@@ -112,13 +114,25 @@ std::size_t ProgramImpl::walk_span_end(Lane& lane) {
             break;
         }
     }
-    if (end - first < 2) { return first; }
+    bool decoding = false;
+    for (std::uint32_t other = 0; other < options_.max_concurrency; ++other) {
+        decoding = decoding || (other != index && lanes_[other].phase == Phase::Decode);
+    }
+    // When another lane is decoding, even a single wide chunk runs through the layer walk so it
+    // yields every few layers without splitting its call width (preserving chunk-grid exactness).
+    const bool single_beside_decode =
+        decoding && beside_decode_chunk_ > 0 && end - first == 1 &&
+        lane.calls[first] - lane.state_tokens > beside_decode_chunk_;
+    const std::size_t min_chunks = single_beside_decode ? 1U : 2U;
+    if (end - first < min_chunks) { return first; }
     if (!stream_chunk(static_cast<std::int32_t>(lane.calls[first] - lane.state_tokens))) {
         return first;
     }
     // The area comes out of the frames as well; a span too large for what may be lent shrinks.
-    while (end - first >= 2 && !residency_->can_lend(walk_layout(lane, end).bytes)) { --end; }
-    return end - first >= 2 ? end : first;
+    while (end - first >= min_chunks && !residency_->can_lend(walk_layout(lane, end).bytes)) {
+        --end;
+    }
+    return end - first >= min_chunks ? end : first;
 }
 
 void ProgramImpl::walk_begin(Lane& lane, std::uint32_t index, std::size_t end) {
@@ -209,8 +223,8 @@ void ProgramImpl::walk_plan_taps(Lane& lane) {
             B < deepest + kBlock) {
             continue;
         }
-        const auto staged =
-            prefix_->open_staged(prefix_->index().estimate_priority(deepest, B, false));
+        const auto staged = prefix_->open_staged_capture(
+            walk_.lane, /*tail=*/false, prefix_->index().estimate_priority(deepest, B, false));
         if (!staged) { continue; }
         walk_.taps[c] = {.frontier = B,
                          .kind     = boundary ? runtime::prefix_cache::SnapshotKind::Boundary
@@ -227,13 +241,13 @@ void ProgramImpl::walk_commit_taps(Lane& lane) {
         // The blocks up to the tap first, as after its chunk-major call (its anchor is the last).
         prefix_publish(lane, tap.frontier);
         if (lane.prefix.path.size() < tap.frontier / runtime::prefix_cache::kBlockTokens) {
-            prefix_->abandon_staged(staged);
+            prefix_->abandon_staged_capture(staged);
             continue;
         }
-        prefix::PrefixCache::Capture capture =
+        common::prefix::TieredPrefixCache::Capture capture =
             prefix_capture_at(lane, tap.frontier, tap.kind, false);
         const std::uint64_t id = capture.id;
-        prefix_->commit_staged(staged, std::move(capture));
+        prefix_->commit_staged_capture(staged, std::move(capture));
         prefix_captured(lane, id, tap.frontier);
     }
 }
@@ -301,13 +315,11 @@ PrefillProgress ProgramImpl::walk_step(Lane& lane, std::uint32_t index, Clock::t
     for (std::uint32_t other = 0; other < options_.max_concurrency; ++other) {
         decoding = decoding || (other != index && lanes_[other].phase == Phase::Decode);
     }
-    const std::uint32_t step_tokens = decoding && beside_decode_chunk_ > 0
-                                          ? std::min<std::uint32_t>(beside_decode_chunk_, chunk_)
-                                          : chunk_;
-    const auto per_step             = static_cast<std::uint32_t>(std::max<std::uint64_t>(
-        1, (static_cast<std::uint64_t>(L) * step_tokens + walk_.columns - 1) / walk_.columns));
-    const std::uint32_t to          = std::min(L, walk_.next_layer + per_step);
-    const bool last                 = walk_.end_call == lane.calls.size();
+    const std::uint32_t per_step = common::prefix::walk_layers_per_step(
+        L, static_cast<std::uint32_t>(walk_.columns), static_cast<std::uint32_t>(chunk_),
+        beside_decode_chunk_, decoding);
+    const std::uint32_t to = std::min(L, walk_.next_layer + per_step);
+    const bool last        = walk_.end_call == lane.calls.size();
     try {
         for (std::uint32_t l = walk_.next_layer; l < to; ++l) {
             for (std::size_t c = 0; c < n; ++c) {
@@ -318,11 +330,11 @@ PrefillProgress ProgramImpl::walk_step(Lane& lane, std::uint32_t index, Clock::t
                 // The previous chunk's tap copies this layer's state before this chunk writes it.
                 if (c > 0 && walk_.taps[c - 1].staged != 0) {
                     CUDA_CHECK(cudaStreamWaitEvent(
-                        s, prefix_->staged_event(walk_.taps[c - 1].staged, l), 0));
+                        s, prefix_->staged_events(walk_.taps[c - 1].staged)[l], 0));
                 }
                 forward_->step(l, fb, columns, {.first = c == 0, .last = c + 1 == n});
                 if (walk_.taps[c].staged != 0) {
-                    prefix_->capture_staged_group(walk_.taps[c].staged, l, index, s);
+                    prefix_->capture_group(walk_.taps[c].staged, l, index, std::nullopt, s);
                 }
                 if (l + 1 < L) { continue; }
                 const bool logits_here = !lane.replay && last && c + 1 == n;
@@ -336,7 +348,7 @@ PrefillProgress ProgramImpl::walk_step(Lane& lane, std::uint32_t index, Clock::t
                     if (c > 0) { device_.synchronize(); }
                     if (c > 0 && walk_.taps[c - 1].staged != 0) {
                         CUDA_CHECK(cudaStreamWaitEvent(
-                            s, prefix_->staged_event(walk_.taps[c - 1].staged, L), 0));
+                            s, prefix_->staged_events(walk_.taps[c - 1].staged)[L], 0));
                     }
                     CUDA_CHECK(cudaMemcpyAsync(features_.p, fb.draft_features.data,
                                                fb.draft_features.bytes(), cudaMemcpyDeviceToDevice,
@@ -345,7 +357,7 @@ PrefillProgress ProgramImpl::walk_step(Lane& lane, std::uint32_t index, Clock::t
                 }
                 // The tap's drafter group: the context ring once this chunk's context is in it.
                 if (walk_.taps[c].staged != 0) {
-                    prefix_->capture_staged_group(walk_.taps[c].staged, L, index, s);
+                    prefix_->capture_group(walk_.taps[c].staged, L, index, std::nullopt, s);
                 }
             }
         }
@@ -390,7 +402,7 @@ void ProgramImpl::walk_abandon() noexcept {
     } catch (...) {}
     expert_stream_->end();
     for (const LayerWalk::Tap& tap : walk_.taps) {
-        if (tap.staged != 0) { prefix_->abandon_staged(tap.staged); }
+        if (tap.staged != 0) { prefix_->abandon_staged_capture(tap.staged); }
     }
     if (walk_lease_.valid()) {
         try {

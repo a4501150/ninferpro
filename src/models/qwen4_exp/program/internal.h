@@ -45,7 +45,7 @@
 #include "models/offload/expert_state.h"
 #include "models/qwen4_exp/program/ngram_volume.h"
 #include "runtime/prefix_cache/call_plan.h"
-#include "models/qwen4_exp/program/prefix/prefix_cache.h"
+#include "models/common/prefix/tiered_cache.h"
 #include "models/qwen4_exp/program/prefix/state_image.h"
 #include "models/qwen4_exp/program/rope_positions.h"
 #include "models/qwen4_exp/program/vision_window.h"
@@ -146,7 +146,7 @@ struct LanePrefix {
     // lane resolves it when it publishes that block, or abandons it.
     std::uint64_t pending_anchor = 0;
     std::optional<runtime::prefix_cache::SnapshotRef> resume;
-    std::optional<prefix::RestoreTicket> restore;     // the first call waits on it per layer
+    std::optional<common::prefix::RestoreTicket> restore;     // the first call waits on it per layer
     std::uint64_t capture          = 0;               // its copy-out gates the next call per layer
     // The current request has captured (its first capture superseded the resume snapshot). `capture`
     // may still name an earlier request's capture on this slot (its copy-out must land before the slot

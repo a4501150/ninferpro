@@ -409,6 +409,26 @@ int main() {
         failures += check(!out_explicit.context_cache.host_capacity_auto &&
                               out_explicit.context_cache.host_capacity_bytes == (4096ULL << 20),
                           "Glm5Next explicit --host-context-mib overrides automatic sizing");
+
+        // Glm5Next Disk tier: supports RAM+Disk and Disk-only (--host-context-mib 0).
+        EngineOptions glm_disk_only;
+        glm_disk_only.context_cache.host_capacity_bytes  = 0;
+        glm_disk_only.context_cache.hybrid.disk_directory = "glm-disk-tier";
+        const infernix::ContextCacheOptions out_glm_disk =
+            normalize_engine_options(glm_disk_only, Architecture::Glm5Next).context_cache;
+        failures += check(out_glm_disk.host_capacity_bytes == 0U &&
+                              out_glm_disk.hybrid.disk_capacity_bytes ==
+                                  infernix::kDefaultPrefixDiskCacheBytes &&
+                              out_glm_disk.hybrid.max_new_taps == 8U,
+                          "Glm5Next Disk-only tier was not accepted with default size");
+
+        EngineOptions glm_no_backing;
+        glm_no_backing.context_cache.host_capacity_bytes = 0;
+        bool glm_rejected = false;
+        try {
+            (void)normalize_engine_options(glm_no_backing, Architecture::Glm5Next);
+        } catch (const std::invalid_argument&) { glm_rejected = true; }
+        failures += check(glm_rejected, "Glm5Next accepted 0 Host and no Disk tier");
     }
 
     if (failures == 0) { std::cout << "ok\n"; }

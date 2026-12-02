@@ -78,6 +78,11 @@ std::vector<SourceCandidate> Program::hybrid_sources(const RequestBasePlan& base
     return impl_->hybrid_sources(base, maximum_frontier);
 }
 
+std::uint32_t Program::hybrid_choose_lane(std::uint32_t free_mask,
+                                          const SourceCandidate& source) const noexcept {
+    return impl_->hybrid_choose_lane(free_mask, source);
+}
+
 BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::LaneId lane,
                                           const SourceCandidate& source, ResumeState* resume,
                                           ExecutionUnitKind, std::uint32_t) {

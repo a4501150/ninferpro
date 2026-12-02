@@ -16,6 +16,7 @@
 #include "models/registry.h"
 #include "runtime/diagnostics.h"
 #include "runtime/engine/engine_backend_for.h"
+#include "runtime/engine/engine_options.h"
 
 #include <algorithm>
 #include <chrono>
@@ -191,6 +192,8 @@ ConstructedGlm5Next construct_glm5_next(EngineOptions& options, DeviceContext& d
         const ContextCacheOptions& cache           = options.context_cache;
         program_options.prefix_cache               = true;
         program_options.prefix_host_bytes          = cache.host_capacity_bytes.value();
+        program_options.prefix_disk_bytes          = cache.hybrid.disk_capacity_bytes.value_or(0U);
+        program_options.prefix_save                = cache.hybrid.persistent_save;
         program_options.prefix_taps.max_new_taps   = cache.hybrid.max_new_taps.value();
         program_options.prefix_taps.ladder_tokens  = cache.hybrid.tap_ladder_tokens.value();
         program_options.prefix_taps.min_gap_tokens = cache.hybrid.tap_min_gap_tokens.value();
@@ -445,6 +448,38 @@ ConstructedGlm5Next construct_glm5_next(EngineOptions& options, DeviceContext& d
     resolution.automatic_headroom_bytes      = sizing.headroom;
     resolution.planned_slack_bytes =
         after_weights > resolution.runtime_reservation_bytes ? after_weights - resolution.runtime_reservation_bytes : 0;
+    LoadSummary::PrefixCacheDisk disk;
+    if (const std::filesystem::path& directory = options.context_cache.hybrid.disk_directory;
+        options.context_cache.enabled && !directory.empty()) {
+        std::string signature =
+            std::string("glm5_next;experts=") + (ggml_experts ? "ggml" : "nvfp4") +
+            ";ggml_bf16=" + (ggml_bf16_prefill ? "1" : "0") +
+            ";a4_res=" + (expert_a4_residual ? "1" : "0");
+        if (const auto& draft = instance->model->info().draft_artifact_id) {
+            signature += ";draft=";
+            for (const std::byte byte : *draft) {
+                constexpr char kHex[] = "0123456789abcdef";
+                signature += kHex[std::to_integer<unsigned>(byte) >> 4U];
+                signature += kHex[std::to_integer<unsigned>(byte) & 15U];
+            }
+        }
+        const glm::PrefixCacheDiskOpen opened = instance->program->attach_prefix_cache_disk(
+            directory, hybrid_cache_fingerprint(options, signature));
+        disk = LoadSummary::PrefixCacheDisk{
+            .attached          = true,
+            .mode              = opened.mode,
+            .reset_reason      = opened.reset_reason,
+            .damaged           = opened.damaged,
+            .capacity_bytes    = options.context_cache.hybrid.disk_capacity_bytes.value_or(0U),
+            .blocks            = opened.blocks,
+            .snapshots         = opened.snapshots,
+            .dropped_blocks    = opened.dropped_blocks,
+            .dropped_snapshots = opened.dropped_snapshots,
+            .bytes             = opened.bytes,
+            .staging_bytes     = opened.staging_bytes,
+            .seconds           = opened.seconds,
+        };
+    }
     program_phase.complete();
 
     const auto& stats = instance->model->storage_stats();
@@ -460,6 +495,7 @@ ConstructedGlm5Next construct_glm5_next(EngineOptions& options, DeviceContext& d
     summary.device_object_count  = stats.device_object_count;
     summary.host_object_count    = stats.host_object_count;
     summary.weight_formats       = {"bf16", "fp32", "nvfp4_mul"};
+    summary.prefix_disk          = std::move(disk);
     summary.fast_paths_disabled  = !options.fast_paths;
     summary.fast_path_configuration = std::string(ggml_experts ? "GGUF" : "NVFP4") + " expert banks, " +
                                       (options.kv_cache == KvCacheStorage::Int8Group64 ? "int8" : "bf16") + " KV";
@@ -513,6 +549,26 @@ ExpertPlacementPreview Glm5NextInstance::preview_expert_placement(const std::str
         throw std::invalid_argument("this model runs without the expert cache");
     }
     return offload::preview_expert_placement(experts_spec, now);
+}
+
+std::string Glm5NextInstance::prefix_cache_save_notice(const EngineOptions& options) const {
+    const HybridPrefixCacheOptions& hybrid = options.context_cache.hybrid;
+    if (!options.context_cache.enabled || hybrid.disk_directory.empty()) { return {}; }
+    return (options.context_cache.host_capacity_bytes.value_or(1U) == 0
+                ? "finishing the prefix cache's writes to its Disk tier in "
+                : "spilling the prefix cache to its Disk tier in ") +
+           hybrid.disk_directory.string();
+}
+
+std::optional<PrefixCacheSave> Glm5NextInstance::prefix_cache_shutdown_save() const {
+    const std::optional<glm::PrefixCacheDiskSpill> spill = program->prefix_shutdown_spill();
+    if (!spill) { return std::nullopt; }
+    return PrefixCacheSave{.ok        = spill->ok,
+                           .message   = spill->message,
+                           .blocks    = spill->blocks,
+                           .snapshots = spill->snapshots,
+                           .bytes     = spill->bytes,
+                           .seconds   = spill->seconds};
 }
 
 ConstructedBackend construct_glm5_next_backend(EngineOptions& options, DeviceContext& device) {

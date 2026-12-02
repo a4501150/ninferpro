@@ -110,6 +110,21 @@ std::vector<SourceCandidate> ProgramImpl::hybrid_sources(const RequestBasePlan& 
     return out;
 }
 
+std::uint32_t ProgramImpl::hybrid_choose_lane(std::uint32_t free_mask,
+                                              const SourceCandidate& source) const noexcept {
+    if (!prefix_) {
+        for (std::uint32_t l = 0; l < options_.max_concurrency; ++l) {
+            if ((free_mask & (1U << l)) != 0U) { return l; }
+        }
+        return 0U;
+    }
+    std::optional<runtime::prefix_cache::SnapshotRef> wanted;
+    if (source.hybrid && source.hybrid->prefix && source.hybrid->prefix->snapshot) {
+        wanted = *source.hybrid->prefix->snapshot;
+    }
+    return prefix_->choose_free_lane(free_mask, wanted);
+}
+
 runtime::ResourceReservation ProgramImpl::start_binding(const RequestBasePlan& base, runtime::LaneId destination,
                                                         const SourceCandidate& source, ResumeState* resume) {
     if (source.hybrid == nullptr) { throw std::logic_error("Qwen4Exp: a binding source carries no quote"); }

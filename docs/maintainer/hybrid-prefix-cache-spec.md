@@ -11,7 +11,8 @@ bindings and model-specific policies live in each family's design doc, summarize
 
 Configuration rules:
 
-- `--host-context-mib` sizes the pinned Host slab pool (`0` disables it where allowed; GLM-5.3-Flash
+- `--host-context-mib` sizes the pinned Host slab pool (`0` disables it where allowed; offloaded
+  MoE families `glm5_next` and `qwen4_exp` require `--prefix-cache-disk` when `0`).
   auto-sizes when omitted). `--no-prefix-reuse` disables the cache: every request starts from the
   root on the same Engine core, with no snapshot retention, and is rejected with cache options.
 - The cache plugs into `EngineCore`, `HybridResourceManager`, incremental unit reservation,
@@ -1261,36 +1262,40 @@ nonzero value is rejected.
 Every model family composes the single shared `runtime::prefix_cache::PrefixCacheIndex`
 (`src/runtime/prefix_cache/prefix_index.{h,cpp}`), `call_plan`
 (`src/runtime/prefix_cache/call_plan.{h,cpp}`), and prompt block-key / media-prefix helpers
-(`src/models/common/prefix/block_keys.{h,cpp}`), keeping physical storage (`state_image`,
-`prefix_cache` / `hybrid_cache`, optional Disk tier or file save) and model-specific admission
-rules per family. Offloaded MoE families (`qwen4_exp`, `glm5_next`) enable Host-born snapshots,
-value-gated prompt-end zero-token resume, and (on Linux `qwen4_exp`) a persistent Disk tier on top
-of the shared tree, matching, GDSF, and queue-hold rules of §5–§9.
+(`src/models/common/prefix/block_keys.{h,cpp}`). Both offloaded MoE families (`glm5_next` and
+`qwen4_exp`) share one centralized model-neutral 3-tier implementation
+(`src/models/common/prefix/tiered_cache.{h,cpp}`, `tiered_disk.cpp`, `disk_store.{h,cpp}`,
+`state_image_adapter.h`, `program_helpers.h`): each family implements only its `StateImageAdapter`
+and admission/tap hooks over the shared tree, matching, GDSF, and queue-hold rules of §5–§9.
 
-### 17.1 Tiers: VRAM, RAM and Disk
+### 17.1 Tiers: GPU idle-lane slots, RAM and Disk
 
-**Copies.** A 64-token block or snapshot (packed image + optional tail record) has up to three
-copies: Device (pool page; images live only while on a lane), Host (slabs), and Disk (slots of
-one slab each), each `Absent`, `Filling`, or `Resident`. A copy is *backed* when a lower tier
-holds a `Resident` copy of the same bytes; otherwise *sole*.
-
-1. **Backed copies go first, ungated.** Eviction never touches a pinned copy and frees in order:
-   (1) dead copies (no live snapshot at or below them); (2) backed copies LRU-first (queue-held
-   last, ungated); (3) superseded snapshots' copies; (4) minimum-GDSF retained snapshot if
-   `H(victim) <= H(claim)`.
-2. **Every allocation carries a claim.** Captures, release write-backs, fetches, and Disk writes
-   all claim their snapshot's `H`; nothing bypasses step 4.
-3. **Background write-back to Disk.** A background writer copies retained snapshots and path blocks
-   lacking a Disk copy (highest `H` first, paused requests first), making Host copies backed so
-   step 2 frees Host space cleanly. Without a Host tier (`--host-context-mib 0`), captures write
-   through to Disk.
+1. **Tier 1 — VRAM (KV pool + idle-lane GPU snapshot slots).** 64-token KV pages reside in
+   `DeviceKVPagePool` (evicted LRU, backed-first, only when a new allocation needs pages).
+   Recurrent/mixer state snapshots mirror D2D (`~0.12 ms`) into free idle execution lanes at zero
+   extra VRAM cost (finish endpoints adopt their own released lane at zero copy). `EngineCore`
+   selects free lanes via `Program::hybrid_choose_lane`: a matching non-`Boundary` snapshot binds in
+   place (zero copy); a matching shared `Boundary` (e.g. a system prompt) binds to an empty free
+   lane and D2D-copies so the `Boundary` stays hot in VRAM for concurrent conversations; unrelated
+   requests pick empty lanes first and evict a GPU-cached lane (`stale/superseded` → `exact_only` →
+   lowest-priority non-`Boundary` → `Boundary`) only when no empty lane is free, leaving its Tier 2
+   copy intact.
+2. **Tier 2 — Unified off-GPU backing (RAM and/or SSD).** Pinned Host slabs (`--host-context-mib`)
+   and the persistent Linux cuFile Disk store (`--prefix-cache-disk`, `--prefix-cache-disk-gib`)
+   share `PrefixCacheIndex`'s GDSF eviction (`dead` → `backed LRU` → `superseded` → lowest GDSF
+   when `H(victim) <= H(claim)`). Either RAM or SSD can be disabled independently (`--host-context-mib 0`
+   writes through to Disk via VRAM staging); when both are enabled, RAM is the hot front cache and
+   the background writer mirrors retained snapshots and path blocks (highest `H` first, paused
+   requests first) to SSD.
+3. **Every allocation carries a claim.** Captures, release write-backs, fetches, and Disk writes
+   all claim their snapshot's `H`; nothing bypasses GDSF gating.
 4. **Pins only for transfers in flight.** The writer advances one snapshot at a time with a cursor
    bounded by `kDiskWriteWindow` (64 MiB), never pinning whole paths in advance.
 5. **Non-blocking worker.** The worker drains copy streams only, never waiting on the Disk backlog.
    Admissions needing Disk-only bytes defer while a fetch runs into Host fills (idle Engine waits
    up to 5 s). Shutdown and `clear()` drain Disk.
-6. **Idle progress.** `PrefixCache::poll` runs via `Program::background_poll` every worker step and
-   every 2 ms while idle when Disk work is pending.
+6. **Idle progress.** `TieredPrefixCache::poll` runs via `Program::background_poll` every worker
+   step and every 2 ms while idle when transfers or Disk work are pending.
 7. **Pause snapshots.** Where enabled (`qwen4_exp`), a pause publishes the lane's blocks and an
    Endpoint at its frontier, ranked first in queue holds and Disk writes, so resumption binds
    without replay.
@@ -1322,5 +1327,5 @@ rules and measurements live in the family's design doc:
 | Family | Tiers & Host default | Snapshot & tap rules | Preemption & special rules | Authority |
 |---|---|---|---|---|
 | **Qwen3.5 (`qwen3_5`)** | Device + Host (`8192 MiB`, `0` = Device-only); optional `--prefix-cache-file`; Device snapshot slots, tool-call holds (30 s), packed Host state (`fp32\|fp24\|bf16`) | Exact + flexible ladder taps + finish endpoints; shared `runtime/prefix_cache` index | Replay recovery (no pause snapshots); `cache-host-state` non-`fp32` refused under `--disable-fast-paths` | §4–§15 above, [Qwen3.5 model](qwen3_5-model.md) |
-| **Qwen3.8-Flash-Next (`qwen4_exp`)** | Device + Host (`8192 MiB`; `0` allowed only with Disk) + optional cuFile Disk tier (`--prefix-cache-disk`, Linux); no Device snapshot slots, file save, packed state, or tool-call holds | Shared `runtime/prefix_cache` index + `call_plan` (§17.1); branch taps (`>= 1024`), fresh one-call tail tap, prompt-end zero-token resume (§17.2), finish endpoints; captures do not supersede earlier taps of the same prompt | Pause snapshots (§17.1 rule 7); MTP cell rules MR1–MR9; construction-exact recipe C resumes at any position | [Qwen3.8-Flash-Next §15](qwen3_8-flash-next-design.md#15-prefix-cache-preemption-and-scheduling) |
-| **GLM-5.3-Flash (`glm5_next`)** | Device + Host only (`0`, Disk, file save, Device slots, packed state, tool-call holds refused); omitted `--host-context-mib` auto-sizes to 1–3 `max-context` lines (floor 2 GiB, clamped to spare Host RAM after RAM experts) | Shared `runtime/prefix_cache` index + `call_plan`; chunk-grid taps only (projection routes are width-keyed); no finish endpoints; off-grid prompt-end captures are `exact_only` (§17.2); mixed rounds refused when publishing | Incremental KV reservation with pause/Replay recovery (reuses snapshots up to paused frontier) | [GLM-5.3-Flash §12](glm5_3-flash-design.md#12-prefix-cache) |
+| **Qwen3.8-Flash-Next (`qwen4_exp`)** | Centralized 3-tier (`common/prefix/tiered_cache`): VRAM KV + idle-lane GPU slots → Host (`8192 MiB`; `0` allowed with Disk) and/or Linux cuFile Disk (`--prefix-cache-disk`); no dedicated Device snapshot slots, file save, packed state, or tool-call holds | Shared `runtime/prefix_cache` index + `call_plan` (§17.1); branch taps (`>= 1024`), fresh one-call tail tap, prompt-end zero-token resume (§17.2), finish endpoints; captures do not supersede earlier taps of the same prompt | Pause snapshots (§17.1 rule 7); MTP cell rules MR1–MR9; construction-exact recipe C resumes at any position | [Qwen3.8-Flash-Next §15](qwen3_8-flash-next-design.md#15-prefix-cache-preemption-and-scheduling) |
+| **GLM-5.3-Flash (`glm5_next`)** | Centralized 3-tier (`common/prefix/tiered_cache`): VRAM KV + idle-lane GPU slots → Host (omitted `--host-context-mib` auto-sizes to 1–3 `max-context` lines, floor 2 GiB, clamped to spare Host RAM; `0` allowed with Disk) and/or Linux cuFile Disk (`--prefix-cache-disk`); no dedicated Device snapshot slots, file save, packed state, or tool-call holds | Shared `runtime/prefix_cache` index + `call_plan`; chunk-grid taps only (projection routes are width-keyed); no finish endpoints; off-grid prompt-end captures are `exact_only` (§17.2); mixed rounds refused when publishing | Incremental KV reservation with pause/Replay recovery (reuses snapshots up to paused frontier) | [GLM-5.3-Flash §12](glm5_3-flash-design.md#12-prefix-cache) |

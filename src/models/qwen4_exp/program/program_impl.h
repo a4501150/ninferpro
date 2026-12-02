@@ -142,6 +142,8 @@ public:
     // a lane-resident snapshot), reserves the prompt plus one round and maps the cached blocks. The Begin
     // the Engine published names the source's frontier, so a changed choice is refused and the Engine
     // falls back to the next source (the root).
+    [[nodiscard]] std::uint32_t hybrid_choose_lane(std::uint32_t free_mask,
+                                                   const SourceCandidate& source) const noexcept;
     runtime::ResourceReservation start_binding(const RequestBasePlan& base, runtime::LaneId destination,
                                                const SourceCandidate& source, ResumeState* resume);
 
@@ -1015,7 +1017,7 @@ private:
     // inside their shared prefix; plans that snapshot as a boundary tap of the sibling when so.
     bool prefix_await_sibling(const qwen_common::PreparedPromptData& prompt, std::uint32_t reuse);
     // A restore batch prefetching a blocked head's blocks (none once it has landed).
-    std::optional<prefix::RestoreTicket> prefetch_ticket_;
+    std::optional<common::prefix::RestoreTicket> prefetch_ticket_;
     [[nodiscard]] bool prefetch_landing() const noexcept {
         return prefetch_ticket_ && !prefix_->restore_events(*prefetch_ticket_).empty();
     }
@@ -1037,10 +1039,11 @@ private:
     // The capture of the lane's state at frontier F (the lane's published path reaches F's anchor);
     // `mtp_written`: the MTP cell F - 1 is final. `fresh_tail`: the prompt-end capture's private
     // copy of the lane's tail page, which the snapshot takes instead of the lane's.
-    [[nodiscard]] prefix::PrefixCache::Capture prefix_capture_at(Lane& lane, std::uint32_t F,
-                                                                 runtime::prefix_cache::SnapshotKind kind,
-                                                                 bool hand_over_tail, bool mtp_written,
-                                                                 DeviceKVPageLease* fresh_tail = nullptr);
+    [[nodiscard]] common::prefix::TieredPrefixCache::Capture
+    prefix_capture_at(Lane& lane, std::uint32_t F, runtime::prefix_cache::SnapshotKind kind,
+                      bool hand_over_tail, bool mtp_written,
+                      DeviceKVPageLease* fresh_tail = nullptr, bool head_residual = false,
+                      std::uint32_t draft_frontier_cap = UINT32_MAX);
     // The zero-token resume's prompt-end capture: a snapshot at the prompt's own frontier whose
     // image carries the head's saved residual. Free cache resume and no MTP drafter only (the
     // MTP prompt-end cell encodes the cold run's first token, MR5/MR6).
@@ -1052,11 +1055,10 @@ private:
     bool prefix_take_taps(Lane& lane, std::uint32_t B, std::size_t next_call, bool& boundary);
     void prefix_after_prefill_call(Lane& lane, std::uint32_t index, bool last);
     void prefix_finish(Lane& lane, std::uint32_t index);
-    void prefix_release(Lane& lane) noexcept;
+    void prefix_release(Lane& lane, std::uint32_t index) noexcept;
     // Every Vision item's token span: no tap and no resume lies strictly inside one.
     [[nodiscard]] static std::vector<runtime::prefix_cache::TapExclusion>
     prefix_exclusions(const qwen_common::PreparedPromptData& prompt);
-    [[nodiscard]] std::optional<runtime::prefix_cache::SnapshotRef> prefix_resident(const Lane& lane) const;
     [[nodiscard]] std::array<std::span<const cudaEvent_t>, 2> prefix_waits(const Lane& lane) const noexcept;
     void mtp_flush_cell(Lane& lane, std::uint32_t index);
 
@@ -1065,10 +1067,9 @@ private:
     // `maximum_frontier`: a restore's paused frontier, UINT32_MAX for a fresh request.
     [[nodiscard]] bool prefix_disk_fetch(const qwen_common::PreparedPromptData& prompt, std::uint32_t maximum_frontier);
     [[nodiscard]] bool prefix_disk_pending(const qwen_common::PreparedPromptData& prompt, std::uint32_t maximum_frontier);
-    // Credits a lane-resident image and a landed fetch's bytes, then drops candidates that still
+    // Credits GPU idle-lane snapshots and a landed fetch's bytes, then drops candidates that still
     // need a Disk read.
-    void prefix_credit(std::vector<runtime::prefix_cache::MatchCandidate>& candidates,
-                       std::optional<runtime::prefix_cache::SnapshotRef> resident) const;
+    void prefix_credit(std::vector<runtime::prefix_cache::MatchCandidate>& candidates) const;
 
 public:
     // The Disk tier (--prefix-cache-disk).
@@ -1700,7 +1701,8 @@ private:
     // and its lane image reads gdn_ and the lane buffers.
     prefix::StateImageLayout image_layout_;
     std::unique_ptr<prefix::LaneStateImage> lane_image_;
-    std::unique_ptr<prefix::PrefixCache> prefix_;
+    std::unique_ptr<prefix::Qwen4StateImageAdapter> image_adapter_;
+    std::unique_ptr<common::prefix::TieredPrefixCache> prefix_;
     std::uint64_t next_capture_ = 0;
     std::array<std::span<const cudaEvent_t>, 2> next_waits_{};
     PinnedHostBuffer flush_host_{1};

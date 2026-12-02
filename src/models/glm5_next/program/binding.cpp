@@ -87,6 +87,7 @@ std::vector<SourceCandidate> ProgramImpl::hybrid_sources(const RequestBasePlan& 
             if (selection->snapshot) {
                 out.reused_tokens = selection->frontier;
                 out.reuse_path    = PrefixReusePath::HybridSnapshot;
+                out.from_disk     = prefix_->fetch_holds(*selection->snapshot);
             }
             impl->prefix = std::move(selection);
         }
@@ -94,7 +95,10 @@ std::vector<SourceCandidate> ProgramImpl::hybrid_sources(const RequestBasePlan& 
         return out;
     };
     if (prefix_) {
-        std::optional<PrefixSelection> chosen = prefix_select(data, b, kNoLane);
+        if (b.reuse && prefix_->disk_attached() && prefix_disk_fetch(data, maximum_frontier)) {
+            return {};
+        }
+        std::optional<PrefixSelection> chosen = prefix_select(data, b, kNoLane, maximum_frontier);
         if (chosen && chosen->snapshot && chosen->frontier > 0 &&
             chosen->frontier <= maximum_frontier) {
             out.push_back(make_source(std::move(chosen)));
@@ -104,6 +108,21 @@ std::vector<SourceCandidate> ProgramImpl::hybrid_sources(const RequestBasePlan& 
         out.push_back(make_source(std::nullopt));
     }
     return out;
+}
+
+std::uint32_t ProgramImpl::hybrid_choose_lane(std::uint32_t free_mask,
+                                              const SourceCandidate& source) const noexcept {
+    if (!prefix_) {
+        for (std::uint32_t l = 0; l < options_.max_concurrency; ++l) {
+            if ((free_mask & (1U << l)) != 0U) { return l; }
+        }
+        return 0U;
+    }
+    std::optional<runtime::prefix_cache::SnapshotRef> wanted;
+    if (source.hybrid && source.hybrid->prefix && source.hybrid->prefix->snapshot) {
+        wanted = *source.hybrid->prefix->snapshot;
+    }
+    return prefix_->choose_free_lane(free_mask, wanted);
 }
 
 std::vector<std::uint32_t> ProgramImpl::plan_calls(std::uint32_t begin, std::uint32_t end) const {
@@ -250,7 +269,8 @@ runtime::ResourceReservation ProgramImpl::start_binding(const RequestBasePlan& b
     lane.begin              = runtime::BeginSummary{
         .prompt_tokens        = lane.prompt_tokens,
         .reused_prompt_tokens = source.reused_tokens,
-        .prefix_reuse_path = source.reused_tokens != 0 ? source.reuse_path : PrefixReusePath::Root};
+        .prefix_reuse_path = source.reused_tokens != 0 ? source.reuse_path : PrefixReusePath::Root,
+        .prefix_from_disk  = source.reused_tokens != 0 && source.from_disk};
     if (resume != nullptr) { restore_request(lane, *resume->impl_); }
     transaction_lane_ = index;
     replaying_        = false;
@@ -309,6 +329,9 @@ runtime::ResourceReservation ProgramImpl::bind_replay(const BasePlanImpl& b, std
     if (prefix_) {
         // The pause's write-through lands first so Replay can reuse the prompt's snapshots.
         prefix_->drain();
+        if (b.reuse && prefix_->disk_attached()) {
+            (void)prefix_disk_fetch(ledger, r.target, /*allow_off_grid=*/true);
+        }
         selection = b.reuse ? prefix_select(ledger, b, index, r.target, /*allow_off_grid=*/true)
                             : prefix_root(ledger, b);
         if (!selection) {
@@ -398,7 +421,10 @@ runtime::ResourceReservation ProgramImpl::bind_replay(const BasePlanImpl& b, std
     restore_request(lane, r);
     lane.replay = lane.state_tokens < r.target;
     lane.phase  = lane.replay ? Phase::Prefill : Phase::Decode;
-    if (!lane.replay) { vision_release(lane); }
+    if (!lane.replay) {
+        if (lane.prefix.restore) { prefix_->order_after_restore(*lane.prefix.restore, device_.stream); }
+        vision_release(lane);
+    }
     transaction_lane_ = index;
     replaying_        = lane.replay;
     runtime::ResourceReservation out;

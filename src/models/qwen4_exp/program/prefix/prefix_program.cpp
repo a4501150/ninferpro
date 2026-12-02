@@ -4,6 +4,7 @@
 
 #include "models/qwen4_exp/program/program_impl.h"
 #include "models/common/prefix/block_keys.h"
+#include "models/common/prefix/program_helpers.h"
 #include "runtime/prefix_cache/block_hash.h"
 
 #include <algorithm>
@@ -54,12 +55,14 @@ void ProgramImpl::create_prefix_cache() {
                                  .window_geometry = window_geometry_,
                                  .ring_k    = std::move(ring_k),
                                  .ring_v    = std::move(ring_v)});
-    prefix::PrefixCacheConfig config;
+    image_adapter_ = std::make_unique<prefix::Qwen4StateImageAdapter>(*lane_image_, kv_geometry_);
+    common::prefix::TieredCacheConfig config;
     config.index.cost = options_.prefix_cost;
     config.taps       = options_.prefix_taps;
     config.kv_pages   = kv_pages_;
-    prefix_           = std::make_unique<prefix::PrefixCache>(config, *pool_, kv_geometry_, *lane_image_,
-                                                            options_.prefix_host_bytes, options_.prefix_disk_bytes);
+    prefix_ = std::make_unique<common::prefix::TieredPrefixCache>(
+        config, *pool_, kv_geometry_.geometry, *image_adapter_, options_.prefix_host_bytes,
+        options_.prefix_disk_bytes);
     prefix_->set_compute_stream(device_.stream);
     prefix_->set_diagnostics(options_.diagnostics);
     if (options_.free_cache_resume) {
@@ -89,7 +92,7 @@ void ProgramImpl::create_prefix_cache() {
 PrefixCacheDiskOpen ProgramImpl::attach_prefix_cache_disk(const std::filesystem::path& directory,
                                                           std::string_view fingerprint) {
     if (!prefix_ || prefix_->disk_slots() == 0) { throw std::logic_error("Qwen4Exp: no prefix cache Disk tier was sized"); }
-    const prefix::DiskAttachResult opened = prefix_->attach_disk(directory, fingerprint);
+    const common::prefix::DiskAttachResult opened = prefix_->attach_disk(directory, fingerprint);
     return PrefixCacheDiskOpen{.mode              = cufile_mode_name(opened.mode),
                                .reset_reason      = opened.reset_reason,
                                .damaged           = opened.damaged,
@@ -121,7 +124,7 @@ void ProgramImpl::spill_prefix_cache_for_shutdown() noexcept {
             bool saved = false;
             ~Ended() { control.end(saved); }
         } ended{control};
-        const prefix::DiskSpillResult spilled =
+        const common::prefix::DiskSpillResult spilled =
             prefix_->spill_for_shutdown(CancellationView([&control] { return control.abandoned(); }));
         prefix_shutdown_spill_ = PrefixCacheDiskSpill{.ok        = spilled.ok,
                                                       .message   = spilled.message,
@@ -136,10 +139,7 @@ void ProgramImpl::spill_prefix_cache_for_shutdown() noexcept {
 }
 
 void ProgramImpl::pc_make_room(std::uint32_t pages) {
-    pc::PrefixCacheIndex& cache = prefix_->index();
-    while (pool_->available_pages() < pages) {
-        if (cache.evict_device_blocks(pages - pool_->available_pages()) == 0) { return; }
-    }
+    common::prefix::make_kv_room(*pool_, prefix_.get(), pages);
 }
 
 // MR3: one kv-only MTP cell for the pending position (cell state_tokens - 1 from the saved residual
@@ -241,10 +241,9 @@ std::optional<PrefixSelection> ProgramImpl::prefix_select(const qwen_common::Pre
                    (grid && (c.frontier % kResumeGrid != 0 ||
                              index.snapshot(c.snapshot).kind == pc::SnapshotKind::Endpoint));
         });
-        // A lane-resident snapshot needs no image restore: its state is still in the lane.
-        const std::optional<pc::SnapshotRef> resident =
-            lane < lanes_.size() ? prefix_resident(lanes_[lane]) : std::nullopt;
-        prefix_credit(match.candidates, resident);
+        // Any GPU idle-lane snapshot or landed Disk fetch needs no PCIe/Disk image transfer.
+        (void)lane;
+        prefix_credit(match.candidates);
         const pc::AdmissionChoice choice = index.choose(match, n);
         std::vector<std::uint32_t> frontiers;
         for (const pc::MatchCandidate& c : match.candidates) { frontiers.push_back(c.frontier); }
@@ -265,7 +264,7 @@ std::optional<PrefixSelection> ProgramImpl::prefix_select(const qwen_common::Pre
             if (c.frontier % kBlock != 0) {
                 s.cow = PrefixCow::Tail;
             } else if (mtp_ && k > 0 &&
-                       !(c.frontier < n && prefix_->mtp_next(s.path[k - 1]) == prompt.token_ids[c.frontier])) {
+                       !(c.frontier < n && prefix_->block_meta(s.path[k - 1]) == prompt.token_ids[c.frontier])) {
                 // MR6: the anchor's last MTP cell (F - 1) must encode history[F]; otherwise the lane
                 // rewrites it in a private copy of the anchor page. At the prompt's own end
                 // (F == n, the zero-token resume) history[F] is the token the resume regenerates,
@@ -274,7 +273,7 @@ std::optional<PrefixSelection> ProgramImpl::prefix_select(const qwen_common::Pre
                 s.cow    = PrefixCow::Anchor;
                 s.shared = k - 1;
             }
-            s.image_restore = !(resident && *resident == c.snapshot);
+            s.image_restore = !prefix_->gpu_snapshot_lane(c.snapshot).has_value();
             s.existing      = frontiers;
             if (c.frontier == n) {
                 // The zero-token resume: the snapshot at the prompt's own end carries the whole
@@ -370,14 +369,13 @@ std::optional<std::uint32_t> ProgramImpl::hybrid_prefetch(const RequestBasePlan&
     return started;
 }
 
-// Credits what needs no transfer, then leaves only sources restorable now: a lane-resident
-// snapshot's image is still in the lane, a landed fetch holds its source's Disk bytes in VRAM, and
+// Credits what needs no transfer, then leaves only sources restorable now: a GPU idle-lane
+// snapshot's image is already in VRAM, a landed fetch holds its source's Disk bytes in VRAM, and
 // any other Disk byte must be fetched first (prefix_disk_fetch).
-void ProgramImpl::prefix_credit(std::vector<pc::MatchCandidate>& candidates,
-                                std::optional<pc::SnapshotRef> resident) const {
+void ProgramImpl::prefix_credit(std::vector<pc::MatchCandidate>& candidates) const {
     for (pc::MatchCandidate& c : candidates) {
         c.disk_bytes -= std::min(c.disk_bytes, prefix_->fetched_bytes(c));
-        if (resident && *resident == c.snapshot) {
+        if (prefix_->gpu_snapshot_lane(c.snapshot).has_value()) {
             std::uint64_t& bytes = c.image_on_disk_only ? c.disk_bytes : c.restore_bytes;
             bytes -= std::min<std::uint64_t>(bytes, image_layout_.image_bytes);
         }
@@ -425,7 +423,12 @@ bool ProgramImpl::prefix_disk_pending(const qwen_common::PreparedPromptData& pro
                (grid && (c.frontier % kResumeGrid != 0 || index.snapshot(c.snapshot).kind == pc::SnapshotKind::Endpoint)) ||
                (c.frontier == n && !c.head_residual) || c.frontier > maximum_frontier;
     });
-    for (pc::MatchCandidate& c : match.candidates) { c.disk_bytes -= std::min(c.disk_bytes, prefix_->fetched_bytes(c)); }
+    for (pc::MatchCandidate& c : match.candidates) {
+        c.disk_bytes -= std::min(c.disk_bytes, prefix_->fetched_bytes(c));
+        if (prefix_->gpu_snapshot_lane(c.snapshot).has_value() && c.image_on_disk_only) {
+            c.disk_bytes -= std::min<std::uint64_t>(c.disk_bytes, image_layout_.image_bytes);
+        }
+    }
     const pc::AdmissionChoice choice = index.choose(match, n);
     if (!choice.candidate) { return false; }
     const pc::MatchCandidate& c = match.candidates[*choice.candidate];
@@ -627,10 +630,22 @@ void ProgramImpl::prefix_activate(Lane& lane, std::uint32_t index, const PrefixS
     lane.pages.reserve(pages - s.shared);
     pool_->materialize(reservation, pages - s.shared, lane.pages);
     lane.prefix.page_base = s.shared;
-    const bool restores   = s.snapshot && (s.image_restore || s.cow != PrefixCow::None ||
-                                         std::any_of(lane.prefix.path.begin(), lane.prefix.path.end(), [&](pc::NodeRef n) {
-                                             return cache.node(n).device != pc::CopyState::Resident;
-                                         }));
+    const std::optional<std::uint32_t> gpu_src =
+        s.snapshot ? prefix_->gpu_snapshot_lane(*s.snapshot) : std::nullopt;
+    const bool gpu_in_place = gpu_src && *gpu_src == index;
+    const bool gpu_d2d      = gpu_src && *gpu_src != index;
+    const bool host_image   = s.snapshot && !gpu_in_place && !gpu_d2d;
+    const bool cow_needs_restore =
+        s.snapshot &&
+        ((s.cow == PrefixCow::Tail &&
+          cache.snapshot(*s.snapshot).tail_device_copy != pc::CopyState::Resident) ||
+         (s.cow == PrefixCow::Anchor &&
+          cache.node(s.path[k - 1]).device != pc::CopyState::Resident));
+    const bool restores =
+        s.snapshot && (host_image || cow_needs_restore ||
+                       std::any_of(lane.prefix.path.begin(), lane.prefix.path.end(), [&](pc::NodeRef n) {
+                           return cache.node(n).device != pc::CopyState::Resident;
+                       }));
     if (s.snapshot) {
         if (restores) { prefix_->open_restore(stream); }
         for (const pc::NodeRef node : lane.prefix.path) {
@@ -655,7 +670,13 @@ void ProgramImpl::prefix_activate(Lane& lane, std::uint32_t index, const PrefixS
                 prefix_->restore_node_page(anchor, first_private);
             }
         }
-        if (s.image_restore) { prefix_->restore_image(*s.snapshot, index); }
+        if (gpu_in_place) {
+            prefix_->note_gpu_in_place_hit();
+        } else if (gpu_d2d) {
+            prefix_->restore_image_from_gpu_lane(*gpu_src, index, stream);
+        } else if (host_image) {
+            prefix_->restore_image(*s.snapshot, index);
+        }
         if (restores) { lane.prefix.restore = prefix_->submit_restore(); }
         if (s.cow == PrefixCow::Anchor) {
             // The anchor's copy is stream-ordered (or pinned by the restore batch): drop its pin.
@@ -672,7 +693,9 @@ void ProgramImpl::prefix_activate(Lane& lane, std::uint32_t index, const PrefixS
         ++prefix_->counters().admissions;
         prefix_->counters().reused_tokens += s.frontier;
     }
-    // The slot no longer holds the endpoint image once anything is admitted into it.
+    // Mark `index` active (dropping any idle-lane GPU snapshot tag on `index` now that it owns
+    // this request's mutable state).
+    prefix_->set_lane_active(index, true);
     prefix_->forget_capture(lane.prefix.resident_capture);
     lane.prefix.resident_capture = 0;
     lane.prefix.captured         = false;
@@ -686,7 +709,8 @@ void ProgramImpl::prefix_activate(Lane& lane, std::uint32_t index, const PrefixS
     lane.state_tokens = s.frontier;
     if (s.snapshot) {
         // MR6: whether the drafter's cell F - 1 holds this prompt's continuation.
-        const prefix::StateImageHeader& meta = prefix_->meta(*s.snapshot);
+        const auto unpacked = prefix::unpack_state_image_header(image_layout_, prefix_->header(*s.snapshot));
+        const prefix::StateImageHeader meta = unpacked.value_or(prefix::StateImageHeader{});
         // The opener of an echo lineage serves only when the endpoint after it did not: the client
         // did not echo the generated turn exactly (design §15.3, "generation opener").
         if (meta.opener && meta.lineage_echo) { ++prefix_->counters().endpoint_mismatch_fallbacks; }
@@ -706,7 +730,7 @@ void ProgramImpl::prefix_activate(Lane& lane, std::uint32_t index, const PrefixS
         // A zero-token resume's pending cell is unwritten by construction (the capture precedes the
         // first decode round), not a continuation that differs.
         if (mtp_ && lane.mtp_cells != s.frontier && !lane.prefix.head_resume) {
-            ++prefix_->counters().mtp_continuation_mismatches;
+            ++prefix_->counters().drafter_continuation_mismatches;
         }
         lane.dflash_frontier = std::min(meta.draft_frontier, s.frontier);
         // Penalty counts restart with the request; the lane's state came from the snapshot.
@@ -798,8 +822,8 @@ runtime::prefix_cache::CallPlan ProgramImpl::plan_prefill(const qwen_common::Pre
 HybridPrefixCacheStats ProgramImpl::prefix_stats() const noexcept {
     HybridPrefixCacheStats out;
     if (!prefix_) { return out; }
-    const pc::PrefixIndexStats index         = prefix_->index().stats();
-    const prefix::PrefixCacheCounters& count = prefix_->counters();
+    const pc::PrefixIndexStats index                = prefix_->index().stats();
+    const common::prefix::TieredCacheCounters& count = prefix_->counters();
     out.nodes                   = index.nodes;
     out.snapshots               = index.snapshots;
     out.device_resident_blocks  = index.device_resident_blocks;
@@ -920,24 +944,20 @@ void ProgramImpl::prefix_publish(Lane& lane, std::uint32_t frontier) {
         const auto b = static_cast<std::uint32_t>(lane.prefix.path.size());
         const pc::NodeRef parent = b == 0 ? pc::NodeRef{} : lane.prefix.path.back();
         const std::span<const TokenId> tokens(lane.history.data() + static_cast<std::size_t>(b) * kBlock, kBlock);
-        const std::uint64_t extra =
-            b < lane.prefix.extras.size() ? lane.prefix.extras[b] : lane.prefix.trailing_extra;
-        if (b >= lane.prefix.hashes.size()) {
-            const std::uint64_t previous = b == 0 ? pc::kRootLookupHash : lane.prefix.hashes[b - 1];
-            lane.prefix.hashes.push_back(pc::block_lookup_hash(previous, tokens, extra));
-        }
+        const common::prefix::BlockKeyLookup key = common::prefix::resolve_block_key(
+            b, tokens, lane.prefix.hashes, lane.prefix.extras, lane.prefix.trailing_extra);
         const std::int32_t next      = lane.history.size() > static_cast<std::size_t>(kBlock) * (b + 1U)
                                            ? lane.history[static_cast<std::size_t>(kBlock) * (b + 1U)]
                                            : -1;
         // MR5: adopt a Host-only twin only when its last MTP cell encodes this lane's next token.
         bool attach = true;
-        if (const auto existing = cache.find_child(parent, lane.prefix.hashes[b], tokens, extra); existing && mtp_) {
-            attach = prefix_->mtp_next(*existing) == next;
-            if (!attach) { ++prefix_->counters().mtp_branch_mismatches; }
+        if (const auto existing = cache.find_child(parent, key.hash, tokens, key.extra); existing && mtp_) {
+            attach = prefix_->block_meta(*existing) == next;
+            if (!attach) { ++prefix_->counters().block_meta_mismatches; }
         }
         DeviceKVPageLease& lease = lane.pages.at(b - lane.prefix.page_base);
         const pc::InsertResult result =
-            prefix_->insert_block(parent, lane.prefix.hashes[b], tokens, extra, lease, attach, next);
+            prefix_->insert_block(parent, key.hash, tokens, key.extra, lease, attach, next);
         lane.prefix.path.push_back(result.node);
     }
     // The prompt-end capture's anchor is the prompt's last block, published once the first decode
@@ -953,8 +973,11 @@ void ProgramImpl::prefix_capture(Lane& lane, std::uint32_t index, pc::SnapshotKi
     const std::uint32_t F = lane.state_tokens;
     const std::uint32_t k = F / kBlock;
     if (F == 0 || lane.prefix.path.size() < k) { return; }
-    prefix::PrefixCache::Capture c =
+    common::prefix::TieredPrefixCache::Capture c =
         prefix_capture_at(lane, F, kind, hand_over_tail, lane.mtp_live && lane.mtp_cells == F);
+    // Finish endpoints (`hand_over_tail`) keep their lane intact until release, where
+    // `set_lane_active(index, false, resident_capture)` adopts `index` directly at zero D2D cost.
+    c.mirror_to_idle_lane = !hand_over_tail;
     const std::uint64_t id = c.id;
     if (prefix_->capture(index, std::move(c), device_.stream)) { prefix_captured(lane, id, F); }
 }
@@ -966,11 +989,13 @@ void ProgramImpl::prefix_captured(Lane& lane, std::uint64_t id, std::uint32_t F)
     lane.prefix.deepest  = F;
 }
 
-prefix::PrefixCache::Capture ProgramImpl::prefix_capture_at(Lane& lane, std::uint32_t F, pc::SnapshotKind kind,
-                                                            bool hand_over_tail, bool mtp_written,
-                                                            DeviceKVPageLease* fresh_tail) {
+common::prefix::TieredPrefixCache::Capture
+ProgramImpl::prefix_capture_at(Lane& lane, std::uint32_t F, pc::SnapshotKind kind,
+                               bool hand_over_tail, bool mtp_written,
+                               DeviceKVPageLease* fresh_tail, bool head_residual,
+                               std::uint32_t draft_frontier_cap) {
     const std::uint32_t k = F / kBlock;
-    prefix::PrefixCache::Capture c;
+    common::prefix::TieredPrefixCache::Capture c;
     c.id       = ++next_capture_;
     // A block-aligned MTP prompt end's anchor block is not published yet (anchor_pending).
     c.anchor   = k == 0 || lane.prefix.path.size() < k ? pc::NodeRef{} : lane.prefix.path[k - 1];
@@ -988,19 +1013,23 @@ prefix::PrefixCache::Capture ProgramImpl::prefix_capture_at(Lane& lane, std::uin
             if (hand_over_tail) { c.tail_lease.emplace(std::move(page)); }
         }
     }
-    c.kind             = kind;
-    c.claim            = prefix_->index().estimate_priority(lane.prefix.deepest, F, !c.tail.empty());
-    c.meta.frontier    = F;
-    c.meta.mtp_written = mtp_written;
-    c.meta.mtp_next    = lane.history.size() > F ? lane.history[F] : -1;
-    c.meta.lineage_echo = lane.prefix.resume && prefix_->index().valid(*lane.prefix.resume) &&
-                          prefix_->index().snapshot(*lane.prefix.resume).kind == pc::SnapshotKind::Endpoint;
-    c.meta.opener = kind != pc::SnapshotKind::Endpoint &&
-                    std::any_of(lane.prefix.hints.begin(), lane.prefix.hints.end(), [&](const pc::TapHint& hint) {
-                        return hint.kind == pc::TapHintKind::GenerationOpener && hint.position == F;
-                    });
-    c.meta.mtp_accept = lane.mtp_accept;
-    c.meta.draft_frontier = std::min(lane.dflash_frontier, F);
+    c.kind          = kind;
+    c.head_residual = head_residual;
+    c.claim         = prefix_->index().estimate_priority(lane.prefix.deepest, F, !c.tail.empty());
+    prefix::StateImageHeader meta;
+    meta.frontier      = F;
+    meta.mtp_written   = mtp_written;
+    meta.mtp_next      = lane.history.size() > F ? lane.history[F] : -1;
+    meta.head_residual = head_residual;
+    meta.lineage_echo  = lane.prefix.resume && prefix_->index().valid(*lane.prefix.resume) &&
+                         prefix_->index().snapshot(*lane.prefix.resume).kind == pc::SnapshotKind::Endpoint;
+    meta.opener        = kind != pc::SnapshotKind::Endpoint &&
+                         std::any_of(lane.prefix.hints.begin(), lane.prefix.hints.end(), [&](const pc::TapHint& hint) {
+                             return hint.kind == pc::TapHintKind::GenerationOpener && hint.position == F;
+                         });
+    meta.mtp_accept     = lane.mtp_accept;
+    meta.draft_frontier = std::min({lane.dflash_frontier, F, draft_frontier_cap});
+    c.header            = prefix::pack_state_image_header(image_layout_, meta);
     // The request's first capture supersedes the snapshot it resumed from, which then serves only
     // requests diverging before this one. Its own earlier captures stay retained: its ladder taps and
     // its system-block boundary are where edits and side calls over the history diverge (§15.1).
@@ -1100,9 +1129,9 @@ void ProgramImpl::prefix_prompt_end_capture(Lane& lane, std::uint32_t index) {
     // The prompt's end is the divergence point of repeats and forks: a Boundary. The estimate
     // values it against the lineage's deepest snapshot (the gate above already held the distance
     // to it to at least the separation; the tap spacing rule does not apply beyond that).
-    prefix::PrefixCache::Capture c =
-        prefix_capture_at(lane, n, pc::SnapshotKind::Boundary, false, false, fresh ? &*fresh : nullptr);
-    c.meta.head_residual = true;
+    common::prefix::TieredPrefixCache::Capture c = prefix_capture_at(
+        lane, n, pc::SnapshotKind::Boundary, false, false, fresh ? &*fresh : nullptr,
+        /*head_residual=*/true);
     c.anchor_pending     = anchor_pending;
     const std::uint64_t id = c.id;
     if (prefix_->capture_prompt_end(index, std::move(c), device_.stream)) {
@@ -1147,7 +1176,7 @@ void ProgramImpl::prefix_finish(Lane& lane, std::uint32_t index) {
     if (F >= lane.prefix.deepest + kBlock && full_blocks && lane.prefix.path.size() >= F / kBlock) {
         prefix_capture(lane, index, pc::SnapshotKind::Endpoint, true);
     } else if (!full_blocks) {
-        ++prefix_->counters().endpoint_skipped_mtp;
+        ++prefix_->counters().endpoint_skipped_drafter;
     }
     // Blocks reach the Host after the endpoint (one transfer stream, FIFO).
     prefix_->write_blocks(lane.prefix.path, device_.stream);
@@ -1158,16 +1187,7 @@ void ProgramImpl::prefix_finish(Lane& lane, std::uint32_t index) {
     lane.prefix.resident_capture = lane.prefix.deepest == F ? lane.prefix.capture : 0;
 }
 
-// The endpoint this lane published at its last finish, while its slot still holds that image: only
-// a snapshot the capture created (a duplicate's image came from another lineage).
-std::optional<pc::SnapshotRef> ProgramImpl::prefix_resident(const Lane& lane) const {
-    if (lane.prefix.resident_capture == 0) { return std::nullopt; }
-    const auto result = prefix_->capture_result(lane.prefix.resident_capture);
-    if (!result || !result->created || !prefix_->index().valid(result->snapshot)) { return std::nullopt; }
-    return result->snapshot;
-}
-
-void ProgramImpl::prefix_release(Lane& lane) noexcept {
+void ProgramImpl::prefix_release(Lane& lane, std::uint32_t index) noexcept {
     if (!prefix_) { return; }
     try {
         // A lane released before its first call (cancelled, failed or aborted after binding) may still
@@ -1180,7 +1200,11 @@ void ProgramImpl::prefix_release(Lane& lane) noexcept {
         if (lane.prefix.pending_anchor != 0) { prefix_->abandon_capture(lane.prefix.pending_anchor); }
         if (!lane.prefix.path.empty()) { prefix_->index().release_path(lane.prefix.path); }
         prefix_->poll();
-    } catch (...) {}
+        // Return `index` to the GPU idle-lane pool (adopting its finish endpoint directly if untouched).
+        prefix_->set_lane_active(index, false, lane.prefix.resident_capture);
+    } catch (...) {
+        prefix_->set_lane_active(index, false);
+    }
     lane.prefix.path.clear();
     lane.prefix.taps.clear();
     lane.prefix.exclusions.clear();

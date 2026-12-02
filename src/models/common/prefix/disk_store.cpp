@@ -1,4 +1,4 @@
-#include "models/qwen4_exp/program/prefix/disk_store.h"
+#include "models/common/prefix/disk_store.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -16,7 +16,7 @@
 #include <unistd.h>
 #endif
 
-namespace infernix::models::qwen4_exp::prefix {
+namespace infernix::models::common::prefix {
 
 namespace pc = runtime::prefix_cache;
 
@@ -39,8 +39,8 @@ void DiskStore::flush() {}
 
 namespace {
 
-constexpr std::array<char, 8> kManifestMagic = {'N', 'I', 'N', 'F', 'Q', '4', 'D', 'K'};
-constexpr std::uint32_t kManifestVersion     = 1;
+constexpr std::array<char, 8> kManifestMagic = {'N', 'I', 'N', 'F', 'P', 'C', 'D', 'K'};
+constexpr std::uint32_t kManifestVersion     = 2;
 
 enum class RecordType : std::uint8_t { Block = 1, Snapshot = 2, Removal = 3, Hits = 4 };
 
@@ -103,33 +103,11 @@ std::vector<std::byte> frame(RecordType type, Writer&& payload) {
     return std::move(out.bytes());
 }
 
-void write_meta(Writer& out, const StateImageHeader& meta) {
-    out.value(meta.frontier);
-    out.value(static_cast<std::uint8_t>(meta.mtp_written));
-    out.value(meta.mtp_next);
-    out.value(static_cast<std::uint8_t>(meta.lineage_echo));
-    out.value(static_cast<std::uint8_t>(meta.opener));
-    out.value(static_cast<std::uint8_t>(meta.head_residual));
-    out.array(std::span<const double>(meta.mtp_accept));
-    out.value(meta.draft_frontier);
-}
-
 bool read_flag(Reader& in, bool& out) {
     std::uint8_t byte = 0;
     if (!in.value(byte) || byte > 1U) { return false; }
     out = byte != 0;
     return true;
-}
-
-bool read_meta(Reader& in, StateImageHeader& meta) {
-    if (!in.value(meta.frontier) || !read_flag(in, meta.mtp_written) || !in.value(meta.mtp_next) ||
-        !read_flag(in, meta.lineage_echo) || !read_flag(in, meta.opener) || !read_flag(in, meta.head_residual)) {
-        return false;
-    }
-    for (double& accept : meta.mtp_accept) {
-        if (!in.value(accept)) { return false; }
-    }
-    return in.value(meta.draft_frontier);
 }
 
 std::vector<std::byte> encode_block(const DiskBlockRecord& record) {
@@ -138,7 +116,7 @@ std::vector<std::byte> encode_block(const DiskBlockRecord& record) {
     out.value(record.parent_slot);
     out.value(record.lookup_hash);
     out.value(record.extra);
-    out.value(record.mtp_next);
+    out.value(record.block_meta);
     out.array(std::span<const TokenId>(record.tokens));
     return frame(RecordType::Block, std::move(out));
 }
@@ -153,7 +131,9 @@ std::vector<std::byte> encode_snapshot(const DiskSnapshotRecord& record) {
     out.array(std::span<const TokenId>(record.tail));
     out.value(static_cast<std::uint8_t>(record.kind));
     out.value(record.hits);
-    write_meta(out, record.meta);
+    out.value(static_cast<std::uint8_t>(record.head_residual ? 1U : 0U));
+    out.value(static_cast<std::uint8_t>(record.exact_only ? 1U : 0U));
+    out.array(std::span<const std::byte>(record.header));
     return frame(RecordType::Snapshot, std::move(out));
 }
 
@@ -190,7 +170,6 @@ void sync_directory(const std::filesystem::path& directory) {
     ::close(fd);
 }
 
-// Writes `bytes` to `path` through a temporary file, durable once this returns.
 void replace_file(const std::filesystem::path& path, std::span<const std::byte> bytes) {
     std::filesystem::path temporary = path;
     temporary += ".tmp";
@@ -226,22 +205,26 @@ std::vector<std::byte> encode_manifest(std::string_view fingerprint, const DiskG
 
 } // namespace
 
-DiskStore::DiskStore(const std::filesystem::path& directory, std::string_view fingerprint, const DiskGeometry& geometry)
+DiskStore::DiskStore(const std::filesystem::path& directory, std::string_view fingerprint,
+                     const DiskGeometry& geometry)
     : directory_(directory), geometry_(geometry) {
-    if (geometry.slots == 0 || geometry.slot_bytes == 0 || geometry.slot_bytes % CuFileQueue::kAlignment != 0 ||
-        geometry.image_slots == 0) {
+    if (geometry.slots == 0 || geometry.slot_bytes == 0 ||
+        geometry.slot_bytes % CuFileQueue::kAlignment != 0 || geometry.image_slots == 0) {
         throw std::invalid_argument("prefix cache Disk tier geometry is empty or misaligned");
     }
     std::filesystem::create_directories(directory);
     const std::filesystem::path lock = directory / "lock";
     lock_fd_                         = ::open(lock.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
-    if (lock_fd_ < 0) { throw std::system_error(errno, std::generic_category(), "cannot open " + lock.string()); }
+    if (lock_fd_ < 0) {
+        throw std::system_error(errno, std::generic_category(), "cannot open " + lock.string());
+    }
     if (::flock(lock_fd_, LOCK_EX | LOCK_NB) != 0) {
         const int error = errno;
         ::close(lock_fd_);
         lock_fd_ = -1;
         if (error == EWOULDBLOCK) {
-            throw std::runtime_error("prefix cache Disk tier " + directory.string() + " is in use by another server");
+            throw std::runtime_error("prefix cache Disk tier " + directory.string() +
+                                     " is in use by another server");
         }
         throw std::system_error(error, std::generic_category(), "cannot lock " + lock.string());
     }
@@ -254,8 +237,8 @@ DiskStore::DiskStore(const std::filesystem::path& directory, std::string_view fi
             reset_reason_ = "the Disk tier was written for another model, build or size";
         }
         if (!reset_reason_.empty()) { replace_file(directory / "manifest", manifest); }
-        io_ = std::make_unique<CuFileQueue>(directory / "slots.bin",
-                                            static_cast<std::uint64_t>(geometry.slots) * geometry.slot_bytes);
+        io_ = std::make_unique<CuFileQueue>(
+            directory / "slots.bin", static_cast<std::uint64_t>(geometry.slots) * geometry.slot_bytes);
         if (reset_reason_.empty()) { replay(read_file(directory / "catalog.log")); }
         freed_at_.assign(geometry.slots, 0);
     } catch (...) {
@@ -278,18 +261,15 @@ DiskStore::~DiskStore() {
 }
 
 void DiskStore::replay(std::span<const std::byte> journal) {
-    // A block's parent and a snapshot's anchor are the block record at that slot when the record
-    // is read: a slot freed and rewritten later holds another block, which the link must not reach.
-    // Each record keeps the position (epoch) of the record it links to.
     struct Linked {
         std::uint64_t epoch = 0;
-        std::uint64_t link  = 0; // the parent's or anchor's epoch; 0: root or unresolved
+        std::uint64_t link  = 0;
         bool resolved       = false;
     };
     std::map<std::uint32_t, std::pair<DiskBlockRecord, Linked>> blocks;
     std::map<std::uint32_t, std::pair<DiskSnapshotRecord, Linked>> snapshots;
     std::uint64_t epoch = 0;
-    const auto link = [&](std::uint32_t slot) {
+    const auto link     = [&](std::uint32_t slot) {
         Linked out{.epoch = ++epoch};
         if (slot == pc::kNoId) {
             out.resolved = true;
@@ -320,8 +300,9 @@ void DiskStore::replay(std::span<const std::byte> journal) {
         switch (static_cast<RecordType>(type)) {
         case RecordType::Block: {
             DiskBlockRecord record;
-            ok = in.value(record.slot) && in.value(record.parent_slot) && in.value(record.lookup_hash) &&
-                 in.value(record.extra) && in.value(record.mtp_next);
+            ok = in.value(record.slot) && in.value(record.parent_slot) &&
+                 in.value(record.lookup_hash) && in.value(record.extra) &&
+                 in.value(record.block_meta);
             for (TokenId& token : record.tokens) { ok = ok && in.value(token); }
             ok = ok && in.done() && record.slot < geometry_.slots;
             if (ok) {
@@ -334,15 +315,22 @@ void DiskStore::replay(std::span<const std::byte> journal) {
             DiskSnapshotRecord record;
             std::uint32_t slots = 0, tail = 0;
             std::uint8_t kind = 0;
-            ok = in.value(slots) && slots >= geometry_.image_slots && slots <= geometry_.image_slots + 1U;
+            ok = in.value(slots) && slots >= geometry_.image_slots &&
+                 slots <= geometry_.image_slots + 1U;
             record.slots.resize(ok ? slots : 0U);
-            for (std::uint32_t& slot : record.slots) { ok = ok && in.value(slot) && slot < geometry_.slots; }
+            for (std::uint32_t& slot : record.slots) {
+                ok = ok && in.value(slot) && slot < geometry_.slots;
+            }
             ok = ok && in.value(record.anchor_slot) && in.value(record.frontier) && in.value(tail) &&
                  tail < pc::kBlockTokens && (tail != 0) == (slots == geometry_.image_slots + 1U);
             record.tail.resize(ok ? tail : 0U);
             for (TokenId& token : record.tail) { ok = ok && in.value(token); }
-            ok = ok && in.value(kind) && kind <= static_cast<std::uint8_t>(pc::SnapshotKind::Boundary) &&
-                 in.value(record.hits) && read_meta(in, record.meta) && in.done();
+            ok = ok && in.value(kind) &&
+                 kind <= static_cast<std::uint8_t>(pc::SnapshotKind::Boundary) &&
+                 in.value(record.hits) && read_flag(in, record.head_residual) &&
+                 read_flag(in, record.exact_only);
+            for (std::byte& b : record.header) { ok = ok && in.value(b); }
+            ok          = ok && in.done() && (!record.exact_only || record.head_residual);
             record.kind = static_cast<pc::SnapshotKind>(kind);
             if (ok) {
                 const Linked linked       = link(record.anchor_slot);
@@ -353,7 +341,7 @@ void DiskStore::replay(std::span<const std::byte> journal) {
         }
         case RecordType::Removal: {
             std::uint32_t first = 0;
-            ok = in.value(first) && in.done();
+            ok                  = in.value(first) && in.done();
             if (ok) {
                 blocks.erase(first);
                 snapshots.erase(first);
@@ -376,14 +364,12 @@ void DiskStore::replay(std::span<const std::byte> journal) {
             break;
         }
     }
-    // Blocks parents first; a block whose parent record was not live when it was written cannot be
-    // rebuilt, nor can what lies below it. Children are keyed by their parent's epoch (0: root).
     std::unordered_multimap<std::uint64_t, std::uint32_t> children;
     for (const auto& [slot, entry] : blocks) {
         if (entry.second.resolved) { children.emplace(entry.second.link, slot); }
     }
     std::vector<std::uint64_t> frontier{0};
-    std::unordered_map<std::uint64_t, bool> kept; // by epoch
+    std::unordered_map<std::uint64_t, bool> kept;
     while (!frontier.empty()) {
         const std::uint64_t parent = frontier.back();
         frontier.pop_back();
@@ -405,14 +391,17 @@ void DiskStore::replay(std::span<const std::byte> journal) {
 
 void DiskStore::open_journal(bool truncate) {
     const std::filesystem::path path = directory_ / "catalog.log";
-    journal_fd_ = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | (truncate ? O_TRUNC : 0), 0644);
-    if (journal_fd_ < 0) { throw std::system_error(errno, std::generic_category(), "cannot open " + path.string()); }
+    journal_fd_ =
+        ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | (truncate ? O_TRUNC : 0),
+               0644);
+    if (journal_fd_ < 0) {
+        throw std::system_error(errno, std::generic_category(), "cannot open " + path.string());
+    }
 }
 
-void DiskStore::compact(std::span<const DiskBlockRecord> blocks, std::span<const DiskSnapshotRecord> snapshots) {
+void DiskStore::compact(std::span<const DiskBlockRecord> blocks,
+                        std::span<const DiskSnapshotRecord> snapshots) {
     if (journal_.joinable()) {
-        // Every removal is durable before the journal is replaced, so every freed slot stays
-        // writable; the thread restarts on the new journal.
         flush();
         {
             std::lock_guard lock(mutex_);
@@ -441,7 +430,9 @@ void DiskStore::compact(std::span<const DiskBlockRecord> blocks, std::span<const
 }
 
 std::uint64_t DiskStore::enqueue(std::vector<std::byte>&& bytes, bool data) {
-    if (!journal_.joinable()) { throw std::logic_error("prefix cache Disk tier appended before compaction"); }
+    if (!journal_.joinable()) {
+        throw std::logic_error("prefix cache Disk tier appended before compaction");
+    }
     std::uint64_t sequence = 0;
     {
         std::lock_guard lock(mutex_);
@@ -452,9 +443,13 @@ std::uint64_t DiskStore::enqueue(std::vector<std::byte>&& bytes, bool data) {
     return sequence;
 }
 
-void DiskStore::append_block(const DiskBlockRecord& record) { (void)enqueue(encode_block(record), true); }
+void DiskStore::append_block(const DiskBlockRecord& record) {
+    (void)enqueue(encode_block(record), true);
+}
 
-void DiskStore::append_snapshot(const DiskSnapshotRecord& record) { (void)enqueue(encode_snapshot(record), true); }
+void DiskStore::append_snapshot(const DiskSnapshotRecord& record) {
+    (void)enqueue(encode_snapshot(record), true);
+}
 
 void DiskStore::append_removal(std::uint32_t first_slot, std::span<const std::uint32_t> slots) {
     Writer out;
@@ -479,8 +474,9 @@ bool DiskStore::failed() const noexcept {
 
 bool DiskStore::writable(std::span<const std::uint32_t> slots) const noexcept {
     const std::uint64_t durable = durable_.load(std::memory_order_acquire);
-    return std::all_of(slots.begin(), slots.end(),
-                       [&](std::uint32_t slot) { return slot < freed_at_.size() && freed_at_[slot] <= durable; });
+    return std::all_of(slots.begin(), slots.end(), [&](std::uint32_t slot) {
+        return slot < freed_at_.size() && freed_at_[slot] <= durable;
+    });
 }
 
 void DiskStore::flush() {
@@ -500,17 +496,18 @@ void DiskStore::journal_main() noexcept {
             batch.swap(pending_);
         }
         try {
-            if (std::any_of(batch.begin(), batch.end(), [](const Pending& p) { return p.data; })) { io_->sync_data(); }
+            if (std::any_of(batch.begin(), batch.end(), [](const Pending& p) { return p.data; })) {
+                io_->sync_data();
+            }
             for (const Pending& pending : batch) {
                 write_all(journal_fd_, pending.bytes, "cannot write the prefix cache Disk tier journal");
             }
             if (::fdatasync(journal_fd_) != 0) {
-                throw std::system_error(errno, std::generic_category(), "cannot sync the prefix cache Disk tier journal");
+                throw std::system_error(errno, std::generic_category(),
+                                        "cannot sync the prefix cache Disk tier journal");
             }
             durable_.store(batch.back().sequence, std::memory_order_release);
         } catch (const std::exception& error) {
-            // Nothing more is recorded: slots freed after this never become writable, and the records
-            // not written are lost at the next start (their slots read as free).
             std::lock_guard lock(mutex_);
             failure_ = error.what();
             durable_changed_.notify_all();
@@ -522,4 +519,4 @@ void DiskStore::journal_main() noexcept {
 
 #endif
 
-} // namespace infernix::models::qwen4_exp::prefix
+} // namespace infernix::models::common::prefix

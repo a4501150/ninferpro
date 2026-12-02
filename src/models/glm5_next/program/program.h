@@ -132,11 +132,12 @@ private:
     friend struct detail::ContractAccess;
 };
 
-// One admission source: always a root start (no prefix cache).
+// One admission source: root start or a prefix-cache snapshot.
 struct SourceCandidate {
     std::uint32_t reused_tokens = 0;
     std::shared_ptr<const detail::QuoteImpl> hybrid;
     PrefixReusePath reuse_path = PrefixReusePath::Root;
+    bool from_disk             = false;
 };
 
 struct BindingReservation {
@@ -327,6 +328,30 @@ struct ProgramDevicePlan {
     }
 };
 
+// The prefix cache's Disk tier opened at startup (--prefix-cache-disk).
+struct PrefixCacheDiskOpen {
+    std::string mode;         // the cuFile mode: "GDS" or "compat"
+    std::string reset_reason; // why it started empty; empty when its journal was trusted
+    bool damaged = false;     // its journal ended in a damaged record
+    std::uint64_t blocks            = 0; // rebuilt
+    std::uint64_t snapshots         = 0;
+    std::uint64_t dropped_blocks    = 0; // journaled but not rebuilt
+    std::uint64_t dropped_snapshots = 0;
+    std::uint64_t bytes             = 0;
+    std::uint64_t staging_bytes     = 0; // VRAM the Disk transfers stage through
+    double seconds                  = 0.0;
+};
+
+// The shutdown spill of the Host tier to the Disk tier.
+struct PrefixCacheDiskSpill {
+    bool ok = false;
+    std::string message; // why it stopped early
+    std::uint64_t blocks    = 0;
+    std::uint64_t snapshots = 0;
+    std::uint64_t bytes     = 0;
+    double seconds          = 0.0;
+};
+
 struct ProgramOptions {
     std::uint32_t max_context     = 0;
     std::uint32_t max_concurrency = 1;
@@ -387,14 +412,15 @@ struct ProgramOptions {
     // with the instance's placement, warm start, VRAM headroom and RAM tier sizing; the Program
     // fills the family's own fields (label, geometry, staging, chunk, tier floor, stripe identity).
     offload::ExpertPlacementRuntime::Options placement;
-    // The prefix cache (glm5_3-flash-design.md §12): requests resume from and publish to a shared
-    // block tree with state snapshots in a pinned Host slab pool of prefix_host_bytes (the family's
-    // only snapshot residency; there is no Disk tier). GLM resumes only from prefill-computed state
-    // on the chunk grid — its projection routes are chosen by call width, so a snapshot's frontier
-    // is always a call boundary of the publishing run — plus the prompt-end captures of the
-    // zero-token resume, whose state is the prefill transition itself.
+    // The 3-tier prefix cache (GPU idle-lane slots -> Host RAM and/or Disk SSD): snapshots are
+    // born in the Host tier (or written through directly to Disk when --host-context-mib 0).
+    // GLM resumes only from prefill-computed state on the chunk grid — its projection routes are
+    // chosen by call width, so a snapshot's frontier is always a call boundary of the publishing
+    // run — plus the prompt-end captures of the zero-token resume.
     bool prefix_cache               = false;
     std::uint64_t prefix_host_bytes = 0;
+    std::uint64_t prefix_disk_bytes = 0;
+    PrefixCacheSaveControl prefix_save;
     runtime::prefix_cache::TapPlannerConfig prefix_taps;
     runtime::prefix_cache::CacheCostModel prefix_cost;
     double prefix_span_seconds   = 0.0; // excess H2D cost of one layer-walk span beyond compute
@@ -421,6 +447,14 @@ public:
     void set_maintenance_waker(std::function<void()> waker);
     void maintain();
 
+    // The prefix cache's Disk tier (--prefix-cache-disk): opens the store, replays its journal and
+    // compacts it before the first request.
+    [[nodiscard]] PrefixCacheDiskOpen attach_prefix_cache_disk(const std::filesystem::path& directory,
+                                                               std::string_view fingerprint);
+    [[nodiscard]] std::optional<PrefixCacheDiskSpill> prefix_shutdown_spill() const noexcept;
+    void background_poll();
+    [[nodiscard]] bool background_pending() const noexcept;
+
     // The expert frames' startup sizing (the instance's VRAM summary reads it).
     [[nodiscard]] const offload::VramSizing& vram_sizing() const noexcept;
     // The expert placement (/admin/expert-placement): the shared placement runtime's status, the
@@ -440,6 +474,8 @@ public:
     // ---- admission: sources over the prefix cache, start_binding reserves, poll_context activates
     [[nodiscard]] std::vector<SourceCandidate> hybrid_sources(const RequestBasePlan& base,
                                                               std::uint32_t maximum_frontier);
+    [[nodiscard]] std::uint32_t hybrid_choose_lane(std::uint32_t free_mask,
+                                                   const SourceCandidate& source) const noexcept;
     [[nodiscard]] BindingReservation start_binding(const RequestBasePlan& base, runtime::LaneId lane,
                                                    const SourceCandidate& source,
                                                    ResumeState* resume           = nullptr,

@@ -210,8 +210,9 @@ EngineOptions normalize_engine_options(EngineOptions options, const FamilyOption
         if (family.resolve_cache != nullptr) {
             family.resolve_cache(cache, options, concurrency, host_tier);
         }
-        // Taps without a Host tier would evict other conversations' resident snapshots.
-        hybrid.max_new_taps = hybrid.max_new_taps.value_or(host_tier ? 8U : 2U);
+        // Taps without a Host or Disk backing tier would evict other conversations' Device slots.
+        const bool backing_tier = host_tier || !hybrid.disk_directory.empty();
+        hybrid.max_new_taps     = hybrid.max_new_taps.value_or(backing_tier ? 8U : 2U);
         // Ladder taps are realized on prefill chunk boundaries, so the ladder never refines below
         // the chunk: coarser ladders only waste snapshots on taps that share one boundary.
         const std::uint32_t chunk = std::max<std::uint32_t>(

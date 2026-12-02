@@ -62,77 +62,102 @@ void ProgramImpl::vision_plan(Lane& lane, const PreparedPromptData& prompt, std:
     lane.vision = std::move(vision);
 }
 
-void ProgramImpl::vision_encode(Lane& lane) {
+bool ProgramImpl::vision_encode_step(Lane& lane, std::uint32_t index) {
+    constexpr std::uint32_t kVisionStagesBesideDecode = 4;
     LaneVision& v              = *lane.vision;
     const VisionConfig& config = *parameters_.model.config().vision;
     const cudaStream_t s       = device_.stream;
-    const auto O               = dim(config.out_hidden_size);
-    std::vector<std::size_t> patches;
-    for (const auto& segment : v.segments) { patches.push_back(segment.positions.size() / 2); }
-    const execution::VisionPassLayout layout =
-        execution::plan_vision_pass(config, *parameters_.vision, patches);
-    const auto& overlay       = parameters_.model.overlay_vision();
-    const std::size_t handoff = align(2ULL * O * v.visual.size());
-    const std::size_t staging =
-        overlay ? common::vision_staging_align(overlay->layout.staging_bytes) : 0;
-    const std::size_t bytes = handoff + staging + layout.bytes;
-    // The weight stream's transfer stream writes the staging: it waits for promotions into the run.
-    const cudaStream_t writers[] = {device_.transfer_stream};
-    if (residency_->can_lend(bytes)) { v.lease = residency_->lend(bytes, s, writers); }
-    DeviceSpan memory{};
-    if (v.lease.valid()) {
-        memory = v.lease.memory;
-    } else {
-        // The resident placement lends no frame, and a pass larger than what may be lent cannot be
-        // lent either: the handoff and pass are allocated for the encode instead (a failed
-        // allocation fails this prompt's request, not the Engine).
-        try {
-            v.fallback = DeviceBuffer(bytes);
-        } catch (const std::exception& error) {
-            throw runtime::RecoverableExecutionError(
-                "the vision encode (" + std::to_string(bytes >> 20) +
-                " MiB) could neither be lent from the expert cache nor allocated (" + error.what() +
-                ")");
+    const std::uint32_t total_stages = execution::VisionTowerPass::stages(config.depth);
+    if (!v.started) {
+        const auto O = dim(config.out_hidden_size);
+        std::vector<std::size_t> patches;
+        for (const auto& segment : v.segments) { patches.push_back(segment.positions.size() / 2); }
+        v.layout = std::make_unique<execution::VisionPassLayout>(
+            execution::plan_vision_pass(config, *parameters_.vision, patches));
+        const auto& overlay       = parameters_.model.overlay_vision();
+        const std::size_t handoff = align(2ULL * O * v.visual.size());
+        const std::size_t staging =
+            overlay ? common::vision_staging_align(overlay->layout.staging_bytes) : 0;
+        const std::size_t bytes = handoff + staging + v.layout->bytes;
+        // The weight stream's transfer stream writes the staging: it waits for promotions into the run.
+        const cudaStream_t writers[] = {device_.transfer_stream};
+        if (residency_->can_lend(bytes)) { v.lease = residency_->lend(bytes, s, writers); }
+        DeviceSpan memory{};
+        if (v.lease.valid()) {
+            memory = v.lease.memory;
+        } else {
+            // The resident placement lends no frame, and a pass larger than what may be lent cannot be
+            // lent either: the handoff and pass are allocated for the encode instead (a failed
+            // allocation fails this prompt's request, not the Engine).
+            try {
+                v.fallback = DeviceBuffer(bytes);
+            } catch (const std::exception& error) {
+                throw runtime::RecoverableExecutionError(
+                    "the vision encode (" + std::to_string(bytes >> 20) +
+                    " MiB) could neither be lent from the expert cache nor allocated (" +
+                    error.what() + ")");
+            }
+            memory = {v.fallback.p, bytes};
         }
-        memory = {v.fallback.p, bytes};
+        std::byte* const base = static_cast<std::byte*>(memory.data);
+        if (overlay) {
+            v.stream   = std::make_unique<common::VisionWeightStream>(device_, *overlay, base + handoff);
+            v.streamed = execution::vision_window_weights(*v.stream, *parameters_.vision);
+        }
+        v.handoff = Tensor(memory.data, DType::BF16, {O, static_cast<std::int32_t>(v.visual.size())});
+        std::vector<execution::VisionTowerItem> items;
+        std::size_t column = 0;
+        for (const auto& segment : v.segments) {
+            items.push_back({.patches   = segment.patches,
+                             .positions = segment.positions,
+                             .output    = v.handoff.slice(1, static_cast<std::int32_t>(column),
+                                                          static_cast<std::int32_t>(segment.tokens))});
+            column += segment.tokens;
+        }
+        v.pass = std::make_unique<execution::VisionTowerPass>(
+            device_, config, v.streamed ? *v.streamed : *parameters_.vision, std::move(items),
+            DeviceSpan{base + handoff + staging, v.layout->bytes}, *v.layout, v.stream.get());
+        v.handoff_bytes = handoff;
+        v.total_bytes   = bytes;
+        v.total_items   = v.segments.size();
+        v.started       = true;
     }
-    std::byte* const base = static_cast<std::byte*>(memory.data);
-    std::optional<common::VisionWeightStream> stream;
-    std::optional<execution::VisionParameters> streamed;
-    if (overlay) {
-        stream.emplace(device_, *overlay, base + handoff);
-        streamed = execution::vision_window_weights(*stream, *parameters_.vision);
+
+    bool decoding = false;
+    for (std::uint32_t other = 0; other < options_.max_concurrency; ++other) {
+        decoding = decoding || (other != index && lanes_[other].phase == Phase::Decode);
     }
-    v.handoff = Tensor(memory.data, DType::BF16, {O, static_cast<std::int32_t>(v.visual.size())});
-    std::vector<execution::VisionTowerItem> items;
-    std::size_t column = 0;
-    for (const auto& segment : v.segments) {
-        items.push_back({.patches   = segment.patches,
-                         .positions = segment.positions,
-                         .output    = v.handoff.slice(1, static_cast<std::int32_t>(column),
-                                                      static_cast<std::int32_t>(segment.tokens))});
-        column += segment.tokens;
+    const std::uint32_t target_stage =
+        decoding ? std::min(total_stages, v.pass->next_stage() + kVisionStagesBesideDecode)
+                 : total_stages;
+    v.pass->advance(target_stage);
+    if (!v.pass->done()) {
+        device_.synchronize();
+        check_device_error();
+        return false;
     }
-    execution::VisionTowerPass pass(
-        device_, config, streamed ? *streamed : *parameters_.vision, std::move(items),
-        DeviceSpan{base + handoff + staging, layout.bytes}, layout, stream ? &*stream : nullptr);
-    pass.advance(execution::VisionTowerPass::stages(config.depth));
-    if (stream) { stream->finish(s); }
+    const std::uint64_t uploaded = v.stream ? v.stream->uploaded_bytes() : 0U;
+    if (v.stream) { v.stream->finish(s); }
     if (v.lease.valid()) {
         // Only the handoff stays lent; the pass's frames go back once compute reaches here.
-        auto tail = residency_->split(v.lease, handoff);
+        auto tail = residency_->split(v.lease, v.handoff_bytes);
         if (tail.valid()) { residency_->give_back(tail, s); }
     }
-    diagnostic("vision encode: " + std::to_string(v.segments.size()) + " items, " +
-                   std::to_string(v.visual.size()) + " tokens, " + std::to_string(bytes >> 20) +
-                   " MiB " + (v.lease.valid() ? "lent" : "allocated") +
-                   (stream ? ", " + std::to_string(stream->uploaded_bytes() >> 20) +
-                                 " MiB of weights streamed"
-                           : std::string()),
+    diagnostic("vision encode: " + std::to_string(v.total_items) + " items, " +
+                   std::to_string(v.visual.size()) + " tokens, " +
+                   std::to_string(v.total_bytes >> 20) + " MiB " +
+                   (v.lease.valid() ? "lent" : "allocated") +
+                   (v.stream ? ", " + std::to_string(uploaded >> 20) + " MiB of weights streamed"
+                             : std::string()),
                DiagnosticLevel::Debug);
+    v.pass.reset();
+    v.layout.reset();
+    v.streamed.reset();
+    v.stream.reset();
     v.segments.clear();
     v.payloads.clear(); // the patches were copied before the pass returned
     v.encoded = true;
+    return true;
 }
 
 std::pair<std::uint32_t, std::uint32_t> ProgramImpl::vision_columns(const Lane& lane,
@@ -160,6 +185,14 @@ void ProgramImpl::vision_release(Lane& lane) noexcept {
     if (!lane.vision) { return; }
     try {
         LaneVision& v = *lane.vision;
+        if (v.pass || v.stream) {
+            if (v.stream) { v.stream->finish(device_.stream); }
+            device_.synchronize();
+            v.pass.reset();
+            v.layout.reset();
+            v.streamed.reset();
+            v.stream.reset();
+        }
         if (v.lease.valid()) { residency_->give_back(v.lease, device_.stream); }
         if (v.fallback.p != nullptr) {
             // The free is a blocking cudaFree: it waits for the enqueued calls that read the

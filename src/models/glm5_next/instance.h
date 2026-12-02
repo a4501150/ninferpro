@@ -45,6 +45,10 @@ struct Glm5NextInstance {
     [[nodiscard]] bool export_expert_placement_csv(std::string* csv, std::string* error = nullptr);
     [[nodiscard]] ExpertPlacementPreview preview_expert_placement(const std::string& experts_spec,
                                                                   const ExpertPlacementReport& now) const;
+
+    // The Disk tier the Generation core spills the prefix cache to at its orderly stop.
+    [[nodiscard]] std::string prefix_cache_save_notice(const EngineOptions& options) const;
+    [[nodiscard]] std::optional<PrefixCacheSave> prefix_cache_shutdown_save() const;
 };
 
 // The family's Engine backend (models::construct_engine_backend); options take the family's

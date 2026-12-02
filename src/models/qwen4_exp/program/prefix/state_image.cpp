@@ -225,6 +225,19 @@ std::optional<StateImageHeader> read_state_image_header(const StateImageLayout& 
     return header;
 }
 
+common::prefix::PackedStateHeader pack_state_image_header(const StateImageLayout& layout,
+                                                          const StateImageHeader& header) {
+    common::prefix::PackedStateHeader out{};
+    write_state_image_header(layout, header, out.data());
+    return out;
+}
+
+std::optional<StateImageHeader>
+unpack_state_image_header(const StateImageLayout& layout,
+                          const common::prefix::PackedStateHeader& packed) {
+    return read_state_image_header(layout, packed.data());
+}
+
 LaneStateImage::LaneStateImage(const StateImageLayout& layout, const LaneStateBuffers& buffers)
     : layout_(&layout), buffers_(buffers) {
     const StateImageSpec& spec = layout.spec;
@@ -368,6 +381,70 @@ void LaneStateImage::copy_group_from_packed(std::uint32_t group, const std::byte
         CUDA_CHECK(cudaMemcpyAsync(device_part(part, lane), packed + part.offset, part.bytes,
                                    cudaMemcpyDeviceToDevice, stream));
     }
+}
+
+void LaneStateImage::copy_lane_to_lane(std::uint32_t src_lane, std::uint32_t dst_lane,
+                                       cudaStream_t stream) const {
+    check_lane(src_lane);
+    check_lane(dst_lane);
+    for (std::size_t p = 1; p < layout_->parts.size(); ++p) {
+        const StateImagePart& part = layout_->parts[p];
+        CUDA_CHECK(cudaMemcpyAsync(device_part(part, dst_lane), device_part(part, src_lane),
+                                   part.bytes, cudaMemcpyDeviceToDevice, stream));
+    }
+}
+
+void LaneStateImage::copy_group_lane_to_lane(std::uint32_t group, std::uint32_t src_lane,
+                                             std::uint32_t dst_lane, cudaStream_t stream) const {
+    check_lane(src_lane);
+    check_lane(dst_lane);
+    if (group >= layout_->groups()) {
+        throw std::out_of_range("Qwen4Exp state image: group out of range");
+    }
+    for (std::uint32_t p = layout_->group_begin[group]; p < layout_->group_begin[group + 1U]; ++p) {
+        const StateImagePart& part = layout_->parts[p];
+        CUDA_CHECK(cudaMemcpyAsync(device_part(part, dst_lane), device_part(part, src_lane),
+                                   part.bytes, cudaMemcpyDeviceToDevice, stream));
+    }
+}
+
+Qwen4StateImageAdapter::Qwen4StateImageAdapter(const LaneStateImage& lanes, const KvPageGeometry& kv)
+    : lanes_(&lanes), kv_(kv) {
+    const StateImageLayout& layout = lanes.layout();
+    group_kv_layer_.assign(layout.groups(), -1);
+    std::int32_t attention = 0;
+    for (std::uint32_t g = 0; g < layout.spec.layer_types.size() && g < group_kv_layer_.size(); ++g) {
+        if (layout.spec.layer_types[g] == MixerKind::Attention) { group_kv_layer_[g] = attention++; }
+    }
+    if (layout.drafter_group() < group_kv_layer_.size() &&
+        static_cast<std::uint32_t>(attention) < kv_.kv_layers) {
+        group_kv_layer_[layout.drafter_group()] = attention;
+    }
+}
+
+common::prefix::KvPlaneRange
+Qwen4StateImageAdapter::group_kv_planes(std::uint32_t group) const noexcept {
+    if (group >= group_kv_layer_.size() || group_kv_layer_[group] < 0) { return {}; }
+    return kv_layer_planes(static_cast<std::uint32_t>(group_kv_layer_[group]));
+}
+
+common::prefix::KvPlaneRange
+Qwen4StateImageAdapter::kv_layer_planes(std::uint32_t kv_layer) const noexcept {
+    if (kv_layer >= kv_.kv_layers) { return {}; }
+    const std::size_t begin = static_cast<std::size_t>(kv_layer) * kv_.planes_per_layer;
+    return {begin, begin + kv_.planes_per_layer};
+}
+
+bool Qwen4StateImageAdapter::verify_packed_header(
+    const std::byte* image_begin,
+    const common::prefix::PackedStateHeader& expected) const noexcept {
+    const auto actual = read_state_image_header(lanes_->layout(), image_begin);
+    const auto want   = read_state_image_header(lanes_->layout(), expected.data());
+    if (!actual || !want) { return false; }
+    return actual->frontier == want->frontier && actual->mtp_written == want->mtp_written &&
+           actual->mtp_next == want->mtp_next && actual->head_residual == want->head_residual &&
+           actual->opener == want->opener && actual->lineage_echo == want->lineage_echo &&
+           actual->draft_frontier == want->draft_frontier;
 }
 
 KvPageGeometry kv_page_geometry(const TextConfig& c, KvCacheStorage storage, bool mtp) {

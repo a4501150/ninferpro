@@ -335,11 +335,12 @@ Shared index, multi-tier residency rules 1–7, and prompt-end zero-token resume
 `src/models/qwen4_exp/program/prefix/`.
 
 - **Index & binding (§15.1):** composes shared `runtime/prefix_cache` (`PrefixCacheIndex` and
-  `call_plan`) with family storage (Host-born snapshots, no Device snapshot slots, Disk tier,
-  lane-resident endpoint shortcut skipping image restore). Captures copy per layer
-  group on the transfer stream; restores wait per layer (`ForwardBatch::layer_waits`). Captures
-  never supersede earlier taps of the same prompt (only the first capture supersedes the resume
-  snapshot).
+  `call_plan`) and the centralized 3-tier `common::prefix::TieredPrefixCache` (VRAM KV + idle-lane
+  GPU snapshot slots → Host RAM and/or cuFile Disk tier; finish endpoints adopt their own released
+  lane at zero copy; `Qwen4StateImageAdapter` maps Qwen4Exp's GDN/PLE/QSA/MTP/DFlash2 state).
+  Captures copy per layer group on the transfer stream; restores wait per layer
+  (`ForwardBatch::layer_waits`). Captures never supersede earlier taps of the same prompt (only the
+  first capture supersedes the resume snapshot).
 - **MTP rules MR1–MR9 (§15.2):** cell `c` pairs residual `c` with token `c+1`; `Lane::mtp_cells ∈
   {state_tokens-1, state_tokens}` (MR1); cancelled plain rounds repair `saved` (MR2); finish runs a
   1-cell KV flush so endpoints are `mtp_written` (MR3); nodes/snapshots store `mtp_next` (MR4);

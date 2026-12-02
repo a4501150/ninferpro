@@ -47,7 +47,7 @@ void ProgramImpl::release(std::uint32_t index) noexcept {
         } catch (...) {}
     }
     vision_release(lane);
-    prefix_release(lane);
+    prefix_release(lane, index);
     lane.pages.clear();
     lane.reservation.reset();
     lane.row = KVExecutionRowLease{};
@@ -415,6 +415,10 @@ PrefillProgress ProgramImpl::advance_prefill(SequenceHandle sequence, runtime::T
     // same width the cold run's last prefill call used (no prefill call at all).
     if (lane.prefix.head_resume) {
         lane.prefix.head_resume = false;
+        const auto restore_events = prefix_restore_wait(lane);
+        if (!restore_events.empty()) {
+            CUDA_CHECK(cudaStreamWaitEvent(device_.stream, restore_events.back(), 0));
+        }
         Tensor logits(logits32_.p, DType::FP32, {vocab_, 1});
         const Tensor residual(static_cast<std::byte*>(head_saved_.p) +
                                   static_cast<std::size_t>(index) * plan_.head_saved,
@@ -441,8 +445,18 @@ PrefillProgress ProgramImpl::advance_prefill(SequenceHandle sequence, runtime::T
     if (lane.next_call >= lane.calls.size() || lane.calls[lane.next_call] <= lane.state_tokens) {
         throw std::logic_error("Glm5Next: the lane's prefill plan does not continue its state");
     }
-    if (lane.vision && !lane.vision->encoded) { vision_encode(lane); }
-    if (const std::size_t end = walk_span_end(lane); end > lane.next_call) {
+    if (lane.vision && !lane.vision->encoded) {
+        if (!vision_encode_step(lane, index)) {
+            PrefillProgress out;
+            out.summary                 = lane.begin;
+            out.processed_prompt_tokens = 0;
+            out.complete                = false;
+            out.timing.submit_host_ns   = elapsed_ns(start);
+            lane.prefill_ns += out.timing.submit_host_ns;
+            return out;
+        }
+    }
+    if (const std::size_t end = walk_span_end(lane, index); end > lane.next_call) {
         walk_begin(lane, index, end);
         return walk_step(lane, index, start);
     }

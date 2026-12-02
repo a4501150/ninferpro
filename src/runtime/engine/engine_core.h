@@ -1518,13 +1518,37 @@ private:
         }
     }
 
-    [[nodiscard]] std::optional<std::uint32_t> free_lane() const noexcept {
+    [[nodiscard]] std::uint32_t free_lane_mask() const noexcept {
+        std::uint32_t mask = 0;
         for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
             if (!slots_[lane] && (!materializing_ || materializing_->destination.value != lane)) {
-                return lane;
+                mask |= (1U << lane);
             }
         }
+        return mask;
+    }
+
+    [[nodiscard]] std::optional<std::uint32_t> free_lane() const noexcept {
+        const std::uint32_t mask = free_lane_mask();
+        for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+            if ((mask & (1U << lane)) != 0U) { return lane; }
+        }
         return std::nullopt;
+    }
+
+    [[nodiscard]] std::uint32_t choose_free_lane(std::uint32_t free_mask,
+                                                 const SourceCandidate& source) const noexcept {
+        if constexpr (requires(const typename ModelContract::Program& program) {
+                          { program.hybrid_choose_lane(free_mask, source) } -> std::convertible_to<std::uint32_t>;
+                      }) {
+            const std::uint32_t picked =
+                instance_.program->hybrid_choose_lane(free_mask, source);
+            if (picked < max_concurrency_ && (free_mask & (1U << picked)) != 0U) { return picked; }
+        }
+        for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+            if ((free_mask & (1U << lane)) != 0U) { return lane; }
+        }
+        return 0U;
     }
 
     [[nodiscard]] bool resident_empty() const noexcept {
@@ -1761,9 +1785,10 @@ private:
 
     bool try_admit_one(bool restoring) {
         if (instance_.program->has_context_transaction()) { return false; }
-        const auto lane = free_lane();
-        if (!lane && !restoring) { prefetch_blocked_head(); }
-        if (!lane && restoring) {
+        const std::uint32_t free_mask = free_lane_mask();
+        const bool has_free_lane      = free_mask != 0U;
+        if (!has_free_lane && !restoring) { prefetch_blocked_head(); }
+        if (!has_free_lane && restoring) {
             if (!paused_.empty() && !has_older_resident(paused_.front()->id)) {
                 if (const auto victim =
                         scheduler_.youngest_victim(slots_, max_concurrency_, paused_.front()->id)) {
@@ -1812,15 +1837,16 @@ private:
             const bool asked_again = decision.sources.empty();
             while (decision.current < decision.sources.size()) {
                 const SourceCandidate& source = decision.sources[decision.current];
-                if (!lane) {
+                if (!has_free_lane) {
                     note_source_wait(request, source, restoring);
                     trace_deferral(request, restoring, 1, "no free lane", source);
                     deferred = true;
                     break;
                 }
-                const auto binding_started = Clock::now();
-                auto reservation           = instance_.program->start_binding(
-                    *request->base_plan, LaneId{*lane}, source,
+                const std::uint32_t chosen_lane = choose_free_lane(free_mask, source);
+                const auto binding_started      = Clock::now();
+                auto reservation                = instance_.program->start_binding(
+                    *request->base_plan, LaneId{chosen_lane}, source,
                     restoring ? &*request->suspended : nullptr,
                     request->resume_phase == EngineRequestState::Prefill ? UnitKind::Prefill
                               : request->resume_phase == EngineRequestState::ControlReady
@@ -1879,7 +1905,7 @@ private:
                     std::erase(pending_, request);
                 }
                 request->model_state = EngineRequestState::Materializing;
-                materializing_.emplace(MaterializingRequest{request, LaneId{*lane}, begin, restoring});
+                materializing_.emplace(MaterializingRequest{request, LaneId{chosen_lane}, begin, restoring});
                 // Observed once materializing_ owns the request: an observation that throws then fails it
                 // with the others instead of leaving it in no list, unanswered.
                 if (restoring) {
@@ -1890,7 +1916,7 @@ private:
                 publish_trace(diagnostics_, DebugCategory::Scheduler,
                               "req#%llu %s on lane %u: %u of %u prompt tokens reused%s",
                               static_cast<unsigned long long>(request->id), restoring ? "restores" : "admitted",
-                              *lane, begin.reused_prompt_tokens, begin.prompt_tokens,
+                              chosen_lane, begin.reused_prompt_tokens, begin.prompt_tokens,
                               begin.prefix_from_disk ? " (from disk)" : "");
                 if (!restoring) {
                     finish_source_wait(request, binding_started);
@@ -2597,7 +2623,9 @@ private:
                 // With a Program that mixes, the prefill turn's call can ride in the decode round:
                 // one Forward runs both, and the turn is taken.
                 std::optional<std::uint32_t> mixed_lane;
+                std::uint64_t decode_round_ns = 0;
                 if (!decode.empty()) {
+                    const auto decode_start = Clock::now();
                     set_host_work_class(HostWorkClass::Decode, decode.lane_span());
                     mixed_lane = mixable_prefill();
                     if (mixed_lane) {
@@ -2605,8 +2633,14 @@ private:
                         run_mixed_round(decode, *mixed_lane, cancelled);
                         scheduler_.prefill_executed(*mixed_lane, max_concurrency_);
                         update_recovery(request);
+                        decode_catchup_ns_ = 0;
+                        prefill_skips_     = 0;
                     } else {
                         run_decode_round(decode, cancelled);
+                        decode_round_ns = elapsed_ns(decode_start, Clock::now());
+                        decode_catchup_ns_ = decode_catchup_ns_ > decode_round_ns
+                                                 ? decode_catchup_ns_ - decode_round_ns
+                                                 : 0U;
                     }
                     executed = true;
                 }
@@ -2632,8 +2666,24 @@ private:
                 }
                 const auto prefill_lane =
                     mixed_lane ? std::nullopt : scheduler_.next_prefill(prefill_slots, max_concurrency_);
-                if (const auto lane = prefill_lane) {
-                    const auto request = slots_[*lane];
+                const bool decode_still_active =
+                    !decode.empty() &&
+                    std::any_of(slots_.begin(), slots_.begin() + max_concurrency_, [](const auto& req) {
+                        return req && req->model_state == EngineRequestState::DecodeReady &&
+                               !req->cancelled.load(std::memory_order_acquire);
+                    });
+                // Time-balanced decode-beside-prefill pacing: after a heavy non-mixed prefill step
+                // runs beside active decode, give decode additional rounds (bounded by
+                // kMaxPrefillSkips and kMaxPrefillDebtNs) so decode stays interactive without
+                // starving prefill.
+                const bool pace_skip_prefill =
+                    prefill_lane.has_value() && decode_still_active && decode_catchup_ns_ > 0 &&
+                    prefill_skips_ < kMaxPrefillSkips;
+                if (pace_skip_prefill) {
+                    ++prefill_skips_;
+                } else if (const auto lane = prefill_lane) {
+                    const auto prefill_start = Clock::now();
+                    const auto request       = slots_[*lane];
                     set_host_work_class(HostWorkClass::Prefill);
                     if (request->is_replaying()) {
                         ProgramCallScope call(*this);
@@ -2657,7 +2707,17 @@ private:
                     }
                     scheduler_.prefill_executed(*lane, max_concurrency_);
                     update_recovery(request);
-                    executed = true;
+                    const std::uint64_t prefill_ns = elapsed_ns(prefill_start, Clock::now());
+                    if (decode_still_active) {
+                        decode_catchup_ns_ = std::min(prefill_ns, kMaxPrefillDebtNs);
+                    } else {
+                        decode_catchup_ns_ = 0;
+                    }
+                    prefill_skips_ = 0;
+                    executed       = true;
+                } else {
+                    decode_catchup_ns_ = 0;
+                    prefill_skips_     = 0;
                 }
                 publish_runtime_stats();
             } catch (const RecoverableExecutionError&) {
@@ -2692,6 +2752,11 @@ private:
     // How long a tool-call hold lasts (zero: none).
     const std::chrono::milliseconds tool_call_hold_;
     std::chrono::seconds prefix_save_interval_{0}; // zero: the Host tier is saved only at shutdown
+    // Time-balanced decode-beside-prefill pacing state (worker thread only).
+    static constexpr std::uint64_t kMaxPrefillDebtNs = 200'000'000ULL; // 200 ms cap
+    static constexpr std::uint32_t kMaxPrefillSkips  = 4U;
+    std::uint64_t decode_catchup_ns_                 = 0;
+    std::uint32_t prefill_skips_                     = 0;
     Clock::time_point next_prefix_save_{};
     ResourceManagement resources_;
     std::unique_ptr<NgramArchive> ngram_archive_;

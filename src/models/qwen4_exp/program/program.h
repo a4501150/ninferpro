@@ -606,6 +606,8 @@ public:
     // (a root start only, without a prefix cache).
     [[nodiscard]] std::vector<SourceCandidate> hybrid_sources(const RequestBasePlan& base,
                                                               std::uint32_t maximum_frontier);
+    [[nodiscard]] std::uint32_t hybrid_choose_lane(std::uint32_t free_mask,
+                                                   const SourceCandidate& source) const noexcept;
     // Reserves the KV pages of the request's prompt plus one round on `lane` and stages its prefix
     // restore; a shortage reports the pages missing. With `resume`, binds the paused request's
     // ledger instead: the deepest cached state up to its paused frontier, then replay to it.

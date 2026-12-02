@@ -876,13 +876,19 @@ the family's specifics (`src/models/glm5_next/program/prefix/`):
   repeat regenerates its first token with no prefill (exact under DFlash2: the drafter's ring is in
   the image, and its proposal reads only the ring), without superseding the chunk-grid tap the turn
   resumed from.
-- **Host tier only,** configurable via `--host-context-mib`. When omitted, it auto-sizes from
-  `max-context`, `--kv-dtype`, and KV pool oversubscription: at least 1 full `max-context` line
-  plus 512 MiB snapshot headroom (floor 2 GiB) when all lanes fit in the KV pool, or 2–3 lines
-  when `max-concurrency × max-context` exceeds `--kv-capacity` (11.25 GiB for 6 × 524K on a 1M
-  INT8 pool), clamped against spare Host RAM after RAM experts so smaller-RAM hosts do not spill
-  experts to SSD (each GiB costs ≈ 78 RAM expert slots when RAM-constrained). The Disk tier,
-  persistence, Device snapshot slots, packed Host state and tool-call holds are refused.
+- **Centralized 3-tier cache (`src/models/common/prefix/tiered_cache.h`):** VRAM KV pages plus
+  idle-lane GPU snapshot mirrors (zero extra VRAM; `EngineCore` binds non-`Boundary` hits in place,
+  D2D-copies shared `Boundary` snapshots while keeping them hot, and steers unrelated queries to
+  empty lanes) backed by pinned Host RAM (`--host-context-mib`) and/or a persistent Linux cuFile
+  Disk tier (`--prefix-cache-disk DIR`, `--prefix-cache-disk-gib 64`). When `--host-context-mib` is
+  omitted, it auto-sizes from `max-context`, `--kv-dtype`, and KV pool oversubscription: at least
+  1 full `max-context` line plus 512 MiB snapshot headroom (floor 2 GiB) when all lanes fit in the
+  KV pool, or 2–3 lines when `max-concurrency × max-context` exceeds `--kv-capacity` (11.25 GiB for
+  6 × 524K on a 1M INT8 pool), clamped against spare Host RAM after RAM experts so smaller-RAM
+  hosts do not spill experts to SSD (each GiB costs ≈ 78 RAM expert slots when RAM-constrained).
+  `--host-context-mib 0` is allowed with `--prefix-cache-disk` (Disk-only write-through via VRAM
+  staging). Save files (`--prefix-cache-file`), dedicated Device snapshot slots, packed Host state
+  and tool-call holds are refused.
 - **Prefix cost model:** uses GLM-calibrated per-chunk and per-token prefill estimates scaled by
   the live startup PCIe link probe (`measure_link()`) and non-resident expert bytes (updated on
   expert-placement switches), paired with the compiled RTX PRO 6000 transfer preset in
@@ -1100,7 +1106,8 @@ sizing headrooms (`--vram-headroom-mib`, `--ram-headroom-mib`) are shared. This 
 | `--kv-capacity N\|auto` | `auto` (`C × max-context`) | Explicit `N` sets a unified paged KV pool shared across lanes via incremental reservation and pause/Replay |
 | `--prefill-chunk N`, `--prefill-chunk-beside-decode N` | 4,096, 1,024 | Chunking (§11) |
 | `--prefill-expert-stream on\|off` | on | The streamed ring (§11.2) |
-| `--host-context-mib N` | auto (1–3 lines, floor 2048 MiB) | The prefix Host tier; must be positive while the cache is on |
+| `--host-context-mib N` | auto (1–3 lines, floor 2048 MiB) | The prefix Host tier (`0` allowed with `--prefix-cache-disk`) |
+| `--prefix-cache-disk DIR`, `--prefix-cache-disk-gib N` | off, 64 | Persistent Linux cuFile SSD prefix tier |
 | `--vision`, `--vision-offload auto\|on\|off`, `--vision-max-merged-tokens N` | off, auto (on) | Image and video prompts (§15.2) |
 | `--route-trace FILE` | off | Write per-round expert routing trace for offline policy replay (`src/models/offload/route_trace.h`) |
 | `--reasoning-effort low\|high\|max` | max | Template default; requests may override |
@@ -1109,8 +1116,8 @@ Refused at startup, each naming the reason: `--spec` other than `dflash2`, n-gra
 (`--ngram-draft-tokens`, `--ngram-archive-mib`, `--ngram-volume`), draft trees, fast-path
 candidates and exclusions other than `expert-a4-residual` (NVFP4 artifact) and `ggml-bf16-prefill`
 (GGUF artifact), `--expert-tail-skip`, and for the
-prefix cache the Disk tier, persistence, Device snapshot slots, packed Host state and tool-call
-holds.
+prefix cache save files (`--prefix-cache-file`), dedicated Device snapshot slots, packed Host state
+and tool-call holds.
 
 Converter: `--model DIR --recipe glm5_3_flash_nvfp4_orcarouter` (default NVFP4),
 `glm5_3_flash_nvfp4_orcarouter_q8dense` (opt-in Q8-dense, §17.2), `--gguf PATH --recipe

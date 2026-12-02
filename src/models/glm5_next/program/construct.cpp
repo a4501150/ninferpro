@@ -203,7 +203,12 @@ DeviceLayout ProgramImpl::plan_device(const ProgramOptions& o, const Config& con
         const prefix::StateImageLayout image = prefix::plan_state_image(
             prefix::state_image_spec(c, ring, dim(c.residual_width()) * 2U));
         d.prefix_staging = (std::min<std::size_t>(lanes, 2U)) * image.image_bytes;
-        d.head_saved     = align(dim(c.residual_width()) * 2U);
+        const common::prefix::TieredHostLayout host_layout =
+            common::prefix::plan_tiered_host_layout(d.geometry, image.image_bytes,
+                                                    o.prefix_host_bytes);
+        d.prefix_disk_staging =
+            common::prefix::plan_disk_staging_bytes(host_layout, o.prefix_disk_bytes);
+        d.head_saved = align(dim(c.residual_width()) * 2U);
     }
     if (o.causal_scoring) {
         d.score_residuals = align(2ULL * c.residual_width() * o.max_context);
@@ -231,7 +236,7 @@ DeviceLayout ProgramImpl::plan_device(const ProgramOptions& o, const Config& con
     b.staging   = d.staging;
     b.state     = d.kda_bytes + d.index_ring;
     b.draft     = d.features + d.ring + d.records;
-    b.prefix    = d.prefix_staging + d.head_saved * lanes;
+    b.prefix    = d.prefix_staging + d.prefix_disk_staging + d.head_saved * lanes;
     b.io = d.io.bytes + d.vision_io + d.logits32 + d.logits16 + align(4 * lanes) * 2 +
            4 * d.dflash_io.words + align(sizeof(ops::SamplingConfig) * lanes) + d.token_counts +
            d.constraint + d.grammar + d.score_residuals + d.score_logits + d.score_logits16 +
@@ -339,6 +344,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
     kv_geometry_ = prefix::kv_page_geometry(c_, options_.kv_cache);
     work_ = std::make_unique<WorkspaceArena>(plan_.work);
     allocated += plan_.work;
+    create_prefix_cache(allocated);
 
     execution::ForwardExperts experts;
     create_experts(experts, allocated);
@@ -367,7 +373,6 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
             parameters_, device_, *work_, std::move(ring), options_.max_context,
             static_cast<std::uint32_t*>(device_error_.data()));
     }
-    create_prefix_cache(allocated);
     measure_link();
     if (allocated != plan_.bytes.fixed_bytes()) {
         throw std::logic_error("Glm5Next: the Program's device allocations (" +

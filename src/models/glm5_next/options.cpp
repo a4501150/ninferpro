@@ -41,24 +41,28 @@ void resolve_cache(ContextCacheOptions& cache, const EngineOptions& options,
                    std::uint32_t concurrency, bool host_tier) {
     (void)options;
     (void)concurrency;
-    // Snapshots are born in the Host tier: there is no Disk tier to write them through to.
-    if (!cache.hybrid.disk_directory.empty() ||
-        cache.hybrid.disk_capacity_bytes.value_or(0U) != 0U) {
-        throw std::invalid_argument(
-            "GLM-5.3-Flash's prefix cache keeps its snapshots in the Host tier only: drop "
-            "--prefix-cache-disk and --prefix-cache-disk-gib");
+    // The Disk tier's default capacity, only when a directory names one (shared normalize refused
+    // the family-less path and zeroed the field otherwise).
+    if (!cache.hybrid.disk_directory.empty()) {
+        cache.hybrid.disk_capacity_bytes =
+            cache.hybrid.disk_capacity_bytes.value_or(kDefaultPrefixDiskCacheBytes);
+        if (*cache.hybrid.disk_capacity_bytes == 0U) {
+            throw std::invalid_argument("--prefix-cache-disk-gib must be positive");
+        }
     }
-    if (!host_tier) {
+    // Snapshots are born in the Host tier, or without one written through to the Disk tier.
+    if (!host_tier && cache.hybrid.disk_directory.empty()) {
         throw std::invalid_argument(
-            "GLM-5.3-Flash's prefix cache keeps its snapshots in the Host tier: --host-context-mib "
-            "must be positive");
+            "GLM-5.3-Flash's prefix cache keeps its snapshots in the Host or Disk tier: "
+            "--host-context-mib must be positive without --prefix-cache-disk");
     }
-    // It keeps no cache across restarts.
+    // It keeps its prefix cache across restarts in the Disk tier, not a save file.
     if (!cache.hybrid.persistent_file.empty() ||
         cache.hybrid.persistent_save_interval.count() != 0) {
         throw std::invalid_argument(
-            "GLM-5.3-Flash's prefix cache has no persistence: drop --prefix-cache-file and "
-            "--prefix-cache-save-mins");
+            "GLM-5.3-Flash keeps its prefix cache across restarts in the Disk tier: use "
+            "--prefix-cache-disk DIR and --prefix-cache-disk-gib N instead of --prefix-cache-file "
+            "and --prefix-cache-save-mins");
     }
     if (cache.hybrid.device_snapshot_slots.value_or(0U) != 0U) {
         throw std::invalid_argument("GLM-5.3-Flash's prefix cache has no Device snapshot slots");

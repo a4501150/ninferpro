@@ -23,6 +23,7 @@
 // took ~2.4 s, 14 %, that way).
 
 #include "models/qwen4_exp/program/program_impl.h"
+#include "models/common/prefix/program_helpers.h"
 
 #include <algorithm>
 #include <cstring>
@@ -373,7 +374,8 @@ void ProgramImpl::walk_plan_taps(Lane& lane) {
         bool boundary         = false;
         if (!prefix_take_taps(lane, B, walk_.first_call + c + 1, boundary) || B < deepest + kBlock) { continue; }
         const bool tail   = B % kBlock != 0;
-        const auto staged = prefix_->open_staged_capture(tail, prefix_->index().estimate_priority(deepest, B, tail));
+        const auto staged = prefix_->open_staged_capture(
+            walk_.lane, tail, prefix_->index().estimate_priority(deepest, B, tail));
         if (!staged) { continue; }
         walk_.taps[c] = {B, boundary ? pc::SnapshotKind::Boundary : pc::SnapshotKind::Tap, *staged};
         deepest       = B;
@@ -391,10 +393,11 @@ void ProgramImpl::walk_commit_taps(Lane& lane) {
             continue;
         }
         // Every cell up to the span's end is written (the prompt continues past each inner chunk).
-        prefix::PrefixCache::Capture capture = prefix_capture_at(lane, tap.frontier, tap.kind, false, lane.mtp_live);
         // Its DFlash2 ring was copied during the span, before the span's context reached the ring.
-        capture.meta.draft_frontier = std::min(capture.meta.draft_frontier, walk_dflash_frontier_);
-        const std::uint64_t id               = capture.id;
+        common::prefix::TieredPrefixCache::Capture capture = prefix_capture_at(
+            lane, tap.frontier, tap.kind, false, lane.mtp_live, nullptr, false,
+            walk_dflash_frontier_);
+        const std::uint64_t id = capture.id;
         prefix_->commit_staged_capture(staged, std::move(capture));
         prefix_captured(lane, id, tap.frontier);
     }
@@ -417,9 +420,17 @@ PrefillProgress ProgramImpl::walk_step(Lane& lane, std::uint32_t index, Clock::t
     const std::uint32_t L = c_.num_hidden_layers;
     std::uint32_t tokens  = 0;
     for (const auto w : walk_.widths) { tokens += static_cast<std::uint32_t>(w); }
+    bool decoding = false;
+    for (std::uint32_t other = 0; other < options_.max_concurrency; ++other) {
+        decoding = decoding || (other != index && lanes_[other].phase == Phase::Decode);
+    }
+    // Dynamic step sizing: shrinks immediately if another lane enters Decode mid-walk.
+    const std::uint32_t per_step = common::prefix::walk_layers_per_step(
+        L, tokens, static_cast<std::uint32_t>(chunk_), beside_decode_chunk_, decoding);
     // The first step already ran layer 0 while staging.
-    const std::uint32_t to =
-        std::min(L, walk_.next_layer + walk_.layers_per_step - (walk_.steps == 0 ? 1U : 0U));
+    const std::uint32_t advance =
+        walk_.steps == 0 ? std::max<std::uint32_t>(1U, per_step - 1U) : per_step;
+    const std::uint32_t to = std::min(L, walk_.next_layer + advance);
     if (walk_.steps > 0) {
         // A step boundary, before the step's calls: a decode or verification round of another lane
         // since the last step closed the tier's round when it settled, and the tier answers fetch
@@ -439,7 +450,7 @@ PrefillProgress ProgramImpl::walk_step(Lane& lane, std::uint32_t index, Clock::t
         // While the device runs this step, read the next span's n-gram rows (one span's chunks spread
         // over the remaining steps; ~35-70 ms of NVMe reads per 4,096-token chunk).
         if (walk_.steps > 1 && walk_.end_call < lane.calls.size()) {
-            const std::size_t remaining = (L - to + walk_.layers_per_step - 1) / walk_.layers_per_step + 1;
+            const std::size_t remaining = (L - to + per_step - 1) / per_step + 1;
             const std::size_t slots     = walk_host_.size() / walk_.io_stride;
             const std::size_t have      = walk_prefetch_.valid ? walk_prefetch_.widths.size() : 0;
             walk_prefetch_rows(lane, index, slots > have ? (slots - have + remaining - 1) / remaining : 0);

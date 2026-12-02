@@ -30,6 +30,19 @@ void Program::set_maintenance_waker(std::function<void()> waker) { impl_->set_ma
 
 void Program::maintain() { impl_->maintain(); }
 
+PrefixCacheDiskOpen Program::attach_prefix_cache_disk(const std::filesystem::path& directory,
+                                                      std::string_view fingerprint) {
+    return impl_->attach_prefix_cache_disk(directory, fingerprint);
+}
+
+std::optional<PrefixCacheDiskSpill> Program::prefix_shutdown_spill() const noexcept {
+    return impl_->prefix_shutdown_spill();
+}
+
+void Program::background_poll() { impl_->background_poll(); }
+
+bool Program::background_pending() const noexcept { return impl_->background_pending(); }
+
 const offload::VramSizing& Program::vram_sizing() const noexcept { return impl_->vram_sizing(); }
 
 Program::ExpertPlacementStatus Program::expert_placement_status() const { return impl_->placement_status(); }
@@ -55,6 +68,11 @@ bool Program::isolated_request_feasible(const RequestBasePlan& base) const noexc
 std::vector<SourceCandidate> Program::hybrid_sources(const RequestBasePlan& base,
                                                      std::uint32_t maximum_frontier) {
     return impl_->hybrid_sources(base, maximum_frontier);
+}
+
+std::uint32_t Program::hybrid_choose_lane(std::uint32_t free_mask,
+                                          const SourceCandidate& source) const noexcept {
+    return impl_->hybrid_choose_lane(free_mask, source);
 }
 
 bool Program::hybrid_reclaim(runtime::ContextResourceUsage shortage) {
@@ -141,6 +159,7 @@ bool Program::recover_after_failure() noexcept { return impl_->recover_after_fai
 
 void Program::shutdown_cleanup() noexcept {
     impl_->release_all();
+    impl_->spill_prefix_cache_for_shutdown();
     impl_->shutdown_experts();
 }
 

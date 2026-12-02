@@ -32,7 +32,7 @@ void ProgramImpl::release(std::uint32_t index) noexcept {
     if (!prefilling_besides(index)) {
         try { return_wide_work(); } catch (...) {}
     }
-    prefix_release(lane);
+    prefix_release(lane, index);
     lane.pages.clear();
     lane.reservation.reset();
     lane.row = KVExecutionRowLease{};

@@ -18,5 +18,8 @@ target_sources(infernix_model_runtime PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/frontend/tool_contract.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/frontend/tool_grammar.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/prefix/block_keys.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/prefix/disk_store.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/prefix/tiered_cache.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/prefix/tiered_disk.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/vision/weight_stream.cpp"
 )

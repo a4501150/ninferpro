@@ -13,9 +13,11 @@
 //   taps evict each other; the resumed prompt's tokens equal its cold drafting run's.
 
 #include "infernix/engine.h"
+#include "test_temp_path.h"
 
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -257,6 +259,78 @@ int main() {
                 check(m.preemptions > 0 && (m.replay_restores > 0 || m.snapshot_restores > 0),
                       "oversubscribed KV: KV saturation triggered preemption and replay/snapshot restore");
             }
+        }
+        // Centralized 3-tier prefix cache: Disk-only write-through (host=0) + GPU idle-lane
+        // residency, followed by RAM+Disk restart reload from the persistent Disk tier.
+        {
+            const std::filesystem::path disk_dir =
+                infernix::test::unique_temp_path("glm5_next_prefix_disk");
+            std::error_code ignored;
+            std::filesystem::remove_all(disk_dir, ignored);
+            Tokens first_tokens;
+            Tokens second_cold_tokens;
+            {
+                infernix::EngineOptions options = engine_options(artifact);
+                options.context_cache.host_capacity_bytes       = 0;
+                options.context_cache.hybrid.disk_directory     = disk_dir;
+                options.context_cache.hybrid.disk_capacity_bytes = 4ULL << 30;
+                options.context_cache.hybrid.persistent_identity = "glm5-prefix-real-test";
+                infernix::Engine engine(options);
+                const auto disk = engine.load_summary().prefix_disk;
+                check(disk.attached && disk.snapshots == 0,
+                      "disk-only: new Disk tier attaches empty with host_capacity_bytes=0");
+                const Run cold = run(engine, kSecond, false, "disk-only: second prompt cold");
+                second_cold_tokens = cold.tokens;
+                const Run first = run(engine, kFirst, true, "disk-only: first prompt");
+                first_tokens = first.tokens;
+                check(first.reused == 0 && first.tokens.size() == kTokens,
+                      "disk-only: first prompt prefills from the root");
+
+                // Chunk-grid tap is retained in the idle GPU lane (Tier 1); exact-only prompt-end
+                // snapshot is written through to Disk (Tier 2).
+                const Run second = run(engine, kSecond, true, "disk-only: second prompt");
+                check(second.reused > 0 && second.reused % 1024 == 0 && second.tokens == second_cold_tokens,
+                      "disk-only: second prompt resumes on the chunk grid with identical tokens");
+                const Run repeat = run(engine, kFirst, true, "disk-only: repeat first prompt");
+                const auto stats = engine.runtime_stats();
+                std::printf("disk-only stats: writes=%llu images/%llu blocks, fetches=%llu, failures=%llu\n",
+                            static_cast<unsigned long long>(stats.hybrid_disk_image_writes),
+                            static_cast<unsigned long long>(stats.hybrid_disk_block_writes),
+                            static_cast<unsigned long long>(stats.hybrid_disk_fetches),
+                            static_cast<unsigned long long>(stats.hybrid_disk_failures));
+                check(repeat.computed == 0 && repeat.tokens == first_tokens,
+                      "disk-only: exact repeat prefills nothing and matches cold tokens");
+                check(stats.hybrid_disk_image_writes > 0 && stats.hybrid_disk_fetches > 0 &&
+                          stats.hybrid_disk_failures == 0,
+                      "disk-only: snapshot wrote through to Disk and fetched back cleanly");
+            }
+            {
+                infernix::EngineOptions options = engine_options(artifact);
+                options.context_cache.host_capacity_bytes       = 512ULL << 20;
+                options.context_cache.hybrid.disk_directory     = disk_dir;
+                options.context_cache.hybrid.disk_capacity_bytes = 4ULL << 30;
+                options.context_cache.hybrid.persistent_identity = "glm5-prefix-real-test";
+                infernix::Engine engine(options);
+                const auto disk = engine.load_summary().prefix_disk;
+                std::printf("disk-restart rebuilt: snapshots=%llu blocks=%llu damaged=%d\n",
+                            static_cast<unsigned long long>(disk.snapshots),
+                            static_cast<unsigned long long>(disk.blocks), disk.damaged ? 1 : 0);
+                check(disk.attached && disk.reset_reason.empty() && disk.snapshots > 0 && !disk.damaged,
+                      "disk-restart: restarted RAM+Disk Engine rebuilds Disk catalog cleanly");
+                const Run repeat = run(engine, kFirst, true, "disk-restart: repeat first prompt");
+                const auto stats = engine.runtime_stats();
+                check(repeat.computed == 0 && repeat.tokens == first_tokens && stats.hybrid_disk_fetches > 0,
+                      "disk-restart: exact repeat fetches from Disk and reproduces cold tokens");
+                const Run second = run(engine, kSecond, true, "disk-restart: repeat second prompt");
+                check(second.computed == 0 && second.tokens == second_cold_tokens,
+                      "disk-restart: second prompt exact repeat reproduces cold tokens from Disk");
+                const std::string kThird = "Question: which word starts line 200? Answer in one word.";
+                const Run third_cold = run(engine, kThird, false, "disk-restart: third prompt cold");
+                const Run third      = run(engine, kThird, true, "disk-restart: third prompt");
+                check(third.reused > 0 && third.reused % 1024 == 0 && third.tokens == third_cold.tokens,
+                      "disk-restart: new shared prefix resumes on the chunk grid from Disk");
+            }
+            std::filesystem::remove_all(disk_dir, ignored);
         }
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL: %s\n", error.what());
