@@ -8,24 +8,32 @@ expert placements at runtime inside one server boot and reading speeds from the 
 ## GLM-5.3-Flash (default)
 
 Both serving profiles (`configs/GLM-5.3-Flash.toml` NVFP4 and `configs/GLM-5.3-Flash-GSQ.toml`
-GSQ-Q4 GGUF) have full four-placement live-switch T3 matrices in
+GSQ-Q4 GGUF, 6 lanes × 524K over a 1M unified INT8 KV pool, DFlash2 `auto`, `--vision`) have full
+four-placement live-switch T3 matrices and agentic frontier sweeps (`a894e68a7`) in
 [GLM-5.3-Flash design §1](maintainer/glm5_3-flash-design.md#1-status-and-measured-performance)
 (summarized in [GLM-5.3-Flash guide](glm5_3-flash.md#performance)). Reproduce with production
 stopped:
 
 ```bash
-make t3 FAMILY=glm5_next
+make t3 FAMILY=glm5_next PLACEMENTS='vram=39%,ram=61%;vram=30%,ram=70%;vram=25%,ram=55%,ssd=20%;vram=39%,ram=61%'
+make t3 FAMILY=glm5_next T3_CONFIG=configs/GLM-5.3-Flash-GSQ.toml \
+  PLACEMENTS='vram=59%,ram=41%;vram=45%,ram=55%;vram=40%,ram=40%,ssd=20%;vram=59%,ram=41%'
 ```
 
 ## Qwen3.8-Flash-Next
 
 The four-placement live-switch table (`vram=100%`, `65/15/20`, `50/50`, `50/0/50`, return to
-`100%`, DFlash2, BF16 n-gram volume, FP8 KV, 6 lanes × 262K) is in
-[README.md](../README.md#measured). Reproduce with production stopped:
+`100%`, DFlash2 `auto`, BF16 n-gram volume, FP8 KV, 6 lanes × 262K, `--vision`, commit
+`a894e68a7`) and agentic frontier summary live in [README.md](../README.md#measured). Reproduce
+with production stopped:
 
 ```bash
 make t3 PLACEMENTS='vram=100%;vram=65%,ram=15%,ssd=20%;vram=50%,ram=50%;vram=50%,ram=0%,ssd=50%;vram=100%'
 ```
+
+`bench/t3/bench_infernix.py` and `bench/t3/bench_infernix_frontier.py` forward the selected TOML
+profile's `kv-capacity`, `vision`, and `chat-template` flags alongside `experts`, `kv-dtype`,
+`max-context`, `max-concurrency`, and speculative settings.
 
 ## T3 benchmark workloads
 

@@ -10,9 +10,10 @@ comparative measurements.
 
 Built: the Engine, `infernix`, `infernix-serve`, `infernix_bench` and causal scoring; NVFP4
 W4A16 and GGUF K-quant (Q4_K/Q3_K/Q2_K) routed experts in any VRAM : RAM : SSD ratio; BF16 and
-INT8-G64 latent caches; DFlash2 speculation (`--draft-tokens auto`) for one-row rounds; prefill by
-streamed experts, layer-major walk spans and qualified fast paths (`expert-a4-residual`,
-`ggml-bf16-prefill`); the prefix cache; image and video prompts. This family is the default serving
+INT8-G64 latent caches; online per-batch DFlash2 speculation (`--draft-tokens auto`, 1–6 lanes);
+prefill by streamed experts, layer-major walk spans (1-chunk beside-decode stepping) and qualified
+fast paths (`expert-a4-residual`, `ggml-bf16-prefill`); centralized 3-tier prefix cache (idle-lane
+GPU + auto Host RAM + optional cuFile Disk); stepped image and video prompts. This family is the default serving
 profile (`configs/GLM-5.3-Flash.toml`, loaded via `build/apps/infernix-monitor load` or
 `build/apps/infernix-serve --config configs/GLM-5.3-Flash.toml`), with
 `configs/GLM-5.3-Flash-GSQ.toml` for the GGUF K-quant build.
@@ -58,8 +59,9 @@ Measurements ran on the production machine — one RTX PRO 6000 Blackwell (96 GB
   (BF16 dense 15.44 GiB, NVFP4 experts 159.5 GiB), `--experts vram=39%,ram=61%` (4,717 VRAM /
   7,379 RAM / 0 SSD), INT8 latents, `--max-context 524288`, unified `--kv-capacity 1048576`
   (6.36 GiB) shared across six concurrent lanes via incremental KV reservation and pause/Replay,
-  DFlash2 `--draft-tokens auto` on one-row rounds (§10.2), the prefix cache with auto-sized Host
-  tier (11.25 GiB = 3 × 512K lines, §12), and `--vision` with the tower streamed from pinned RAM.
+  online per-batch DFlash2 `--draft-tokens auto` (§10.2), the centralized 3-tier prefix cache with
+  idle-lane GPU residency, auto-sized Host tier (11.25 GiB = 3 × 512K lines) and optional cuFile
+  Disk tier (§12), and `--vision` with the tower streamed from pinned RAM.
 - **GSQ-Q4 GGUF (optional)** (`configs/GLM-5.3-Flash-GSQ.toml`): `GCSA-AiLab` RCO-GSQ Q4
   GGUF (Q8 dense 9.25 GiB, Q4_K/Q3_K/Q2_K experts 118.1 GiB, §3.3), `--experts vram=59%,ram=41%`
   (7,098 VRAM / 4,998 RAM / 0 SSD), same serving flags (`--vision` imports the tower from the
@@ -95,26 +97,45 @@ INT8 KV, 252,823 positions):
 | Quick-corpus perplexity (different abliterations; not a quant comparison) | 3.1496 (`mean_nll` 1.1473) | 3.2526 (`mean_nll` 1.1794) |
 
 Full T3 HTTP serving matrices (`make t3 FAMILY=glm5_next`, `bench/t3/bench_infernix.py`, commit
-`b57026de9`, one boot per artifact, placements switched live via `POST /admin/expert-placement`,
-DFlash2 `auto`, INT8 KV, 4 lanes × 262,144 context, zero disturbed rows; `C6_agg` queues 6
-requests across 4 lanes while steady batch-4 decode reached 75.2 tok/s on NVFP4 and 152-160 tok/s
-on GSQ-Q4):
+`a894e68a7`, 2026-12-02, one boot per artifact, placements switched live via
+`POST /admin/expert-placement`, online per-batch DFlash2 `auto`, INT8 KV, 6 lanes × 524,288
+sharing a 1,048,576-token unified KV pool, `--vision`, zero disturbed rows):
 
 | Artifact / placement | VRAM / RAM / SSD experts | Switch | Proc VRAM (experts / KV / other GiB) | `short_C1` | `ctx30k_C1` | `prefill30k` | `C6_agg` | Accept |
 |---|---|---|---|---|---|---|---|---|
-| **NVFP4** `vram=40%,ram=60%` | 4,796 / 7,044 / 256 | 0.0 s | 90.5 (63.8 / 6.4 / 20.3) | 53 tok/s | 51 tok/s | 5,850 tok/s | 61 tok/s | 72.5 % |
-| **NVFP4** `vram=30%,ram=70%` | 3,587 / 8,284 / 225 | 21.3 s | 74.6 (47.9 / 6.4 / 20.3) | 39 tok/s | 37 tok/s | 5,790 tok/s | 44 tok/s | 74.0 % |
-| **NVFP4** `vram=25%,ram=55%,ssd=20%` | 2,991 / 6,653 / 2,452 | 15.9 s | 66.6 (39.9 / 6.4 / 20.3) | 31 tok/s | 28 tok/s | 5,780 tok/s | 35 tok/s | 74.5 % |
-| **NVFP4** `vram=40%,ram=60%` (return) | 4,796 / 7,026 / 274 | 28.2 s | 90.5 (63.8 / 6.4 / 20.3) | 52 tok/s | 50 tok/s | 5,760 tok/s | 61 tok/s | 72.1 % |
-| **GSQ-Q4** `vram=59%,ram=41%` | 7,057 / 4,926 / 113 | 0.0 s | 89.8 (69.4 / 6.4 / 14.1) | 97 tok/s | 93 tok/s | 4,500 tok/s | 120 tok/s | 61.6 % |
-| **GSQ-Q4** `vram=45%,ram=55%` | 5,376 / 6,424 / 296 | 11.9 s | 73.5 (53.1 / 6.4 / 14.1) | 65 tok/s | 65 tok/s | 4,450 tok/s | 87 tok/s | 68.5 % |
-| **GSQ-Q4** `vram=40%,ram=40%,ssd=20%` | 4,830 / 4,838 / 2,428 | 9.9 s | 67.8 (47.3 / 6.4 / 14.1) | 49 tok/s | 45 tok/s | 4,480 tok/s | 68 tok/s | 67.5 % |
-| **GSQ-Q4** `vram=59%,ram=41%` (return) | 7,056 / 4,930 / 110 | 12.3 s | 89.8 (69.4 / 6.4 / 14.1) | 97 tok/s | 94 tok/s | 4,470 tok/s | 120 tok/s | 62.0 % |
+| **NVFP4** `vram=39%,ram=61%` | 4,675 / 7,140 / 281 | 0.0 s | 89.4 (62.2 / 6.4 / 20.9) | 51 tok/s | 45 tok/s | 5,820 tok/s | 64 tok/s | 72.9 % |
+| **NVFP4** `vram=30%,ram=70%` | 3,587 / 8,226 / 283 | 20.7 s | 75.1 (47.9 / 6.4 / 20.9) | 39 tok/s | 36 tok/s | 5,830 tok/s | 46 tok/s | 75.1 % |
+| **NVFP4** `vram=25%,ram=55%,ssd=20%` | 3,024 / 6,653 / 2,419 | 15.9 s | 67.1 (39.9 / 6.4 / 20.9) | 30 tok/s | 28 tok/s | 5,800 tok/s | 38 tok/s | 76.8 % |
+| **NVFP4** `vram=39%,ram=61%` (return) | 4,675 / 7,111 / 310 | 25.8 s | 89.4 (62.2 / 6.4 / 20.9) | 49 tok/s | 45 tok/s | 5,830 tok/s | 65 tok/s | 71.8 % |
+| **GSQ-Q4** `vram=59%,ram=41%` | 7,056 / 4,892 / 148 | 0.0 s | 90.4 (69.4 / 6.4 / 14.6) | 98 tok/s | 91 tok/s | 4,560 tok/s | 151 tok/s | 65.0 % |
+| **GSQ-Q4** `vram=45%,ram=55%` | 5,376 / 6,519 / 201 | 11.9 s | 74.0 (53.1 / 6.4 / 14.6) | 67 tok/s | 67 tok/s | 4,490 tok/s | 99 tok/s | 71.3 % |
+| **GSQ-Q4** `vram=40%,ram=40%,ssd=20%` | 4,792 / 4,837 / 2,467 | 9.2 s | 68.3 (47.3 / 6.4 / 14.6) | 50 tok/s | 49 tok/s | 4,470 tok/s | 76 tok/s | 67.5 % |
+| **GSQ-Q4** `vram=59%,ram=41%` (return) | 7,056 / 4,939 / 101 | 17.1 s | 90.4 (69.4 / 6.4 / 14.6) | 96 tok/s | 93 tok/s | 4,450 tok/s | 151 tok/s | 64.0 % |
 
-Each `vram + ram = 100 %` row starts the workload at 0 SSD experts (`4,838 / 7,258 / 0` NVFP4;
-`7,098 / 4,998 / 0` GSQ-Q4); the small post-workload SSD counts (`110-296`) are experts evicted by
-`prefill30k`'s frame lease immediately before `C6`, which idle `settle_placement()` releases shadows
-for and pulls back into RAM (`0` shadows remaining after settle).
+Compared to the earlier 4-lane × 262K baseline (`b57026de9`, single-row DFlash2, `vram=40%` on
+NVFP4), moving to 6 lanes + online multi-row DFlash2 raised `C6_agg` from 120 to 151 tok/s
+(+25.8 %) on GSQ-Q4 and from 61 to 64–65 tok/s on NVFP4; lowering NVFP4's VRAM share from 40 %
+(4,838 experts) to 39 % (4,717 experts) to hold 6 × 524K lanes under the 95 % cap reduced
+`ctx30k_C1` expert hit rate from 75.6 % to 70.8 % (51 → 45 tok/s). Each `vram + ram = 100 %` row
+starts the workload at 0 SSD experts (`4,717 / 7,379 / 0` NVFP4; `7,098 / 4,998 / 0` GSQ-Q4); the
+small post-workload SSD counts (`101-310`) are experts evicted by `prefill30k`'s frame lease
+immediately before `C6`, which idle `settle_placement()` releases shadows for and pulls back into
+RAM (`0` shadows remaining after settle).
+
+Agentic concurrency frontier (`make t3-frontier`, `bench/t3/bench_infernix_frontier.py`, commit
+`a894e68a7`, 2026-12-02, production-shaped `agentic` traffic, seed 1000, scale 1.0, 150 s/level,
+SLA 30 tok/s per user, 0 request errors across all levels):
+
+| Artifact / placement | `C` | Reqs | Total out tok/s | Per-user tok/s (med / p10) | TTFT p50 / p90 s | Accept | Cache hit | Proc VRAM | Frontier |
+|---|---:|---:|---:|---|---|---|---|---:|---|
+| **GSQ-Q4** `vram=59%,ram=41%` | 1 | 22 | 77.4 | 61.4 / 46.8 | 1.39 / 11.06 | 76.9 % | 78.9 % | 90.3 GiB | yes |
+| **GSQ-Q4** `vram=59%,ram=41%` | 2 | 17 | 83.4 | 49.1 / 46.0 | 1.72 / 5.50 | 76.7 % | 82.7 % | 90.3 GiB | yes |
+| **GSQ-Q4** `vram=59%,ram=41%` | 4 | 38 | 59.0 | 39.2 / 31.7 | 2.26 / 11.96 | 76.7 % | 81.6 % | 90.3 GiB | |
+| **GSQ-Q4** `vram=59%,ram=41%` | 6 | 26 | 85.2 | 45.4 / 30.5 | 1.99 / 6.28 | 77.0 % | 84.1 % | 90.3 GiB | yes (SLA) |
+| **NVFP4** `vram=39%,ram=61%` | 1 | 19 | 36.4 | 37.8 / 28.9 | 2.16 / 5.20 | 82.7 % | 81.3 % | 89.4 GiB | yes (SLA) |
+| **NVFP4** `vram=39%,ram=61%` | 2 | 19 | 39.6 | 24.6 / 20.4 | 2.69 / 5.54 | 82.6 % | 84.5 % | 89.4 GiB | yes |
+| **NVFP4** `vram=39%,ram=61%` | 4 | 22 | 41.8 | 19.0 / 16.9 | 2.73 / 7.20 | 84.3 % | 81.5 % | 89.4 GiB | yes |
+| **NVFP4** `vram=39%,ram=61%` | 6 | 21 | 38.3 | 18.5 / 15.4 | 2.94 / 10.43 | 83.6 % | 79.5 % | 89.4 GiB | |
 
 Long-context and vision checks (NVFP4, 2026-11-24): a 255,771-token prompt prefills and decodes
 without error; one-lane decode after a 130,164-token prompt retains 97 % of its 3,964-token speed
@@ -1060,15 +1081,17 @@ Behind `--vision`.
   lent expert frames (MoE §4.5, `src/models/common/vision/`); only the blocks' joined gate/up biases
   (0.4 MB) stay resident in device memory.
 - **Program** (`program/vision.cpp`). Binding plans the items whose tokens end past the reused
-  prefix; the lane's first prefill call runs the whole pass into one token-ordered handoff
-  (BF16 [hidden, tokens]) in lent expert frames, or an allocation when the residency lends none, and
-  gives the pass's frames and the weight staging back; every call, chunk-major or in a walk span,
-  scatters its columns of the handoff over the token embeddings before the stream expansion
-  (`ForwardBatch::vision_embeddings`). The handoff returns after the prompt's last call. A resume
-  inside an item encodes the item again and scatters only its remaining columns. Block keys carry
-  each item's identity (content digest, grid, timing, placement), so the prefix cache shares a
-  prefix only with the same media at the same place. Other lanes wait for an encode, as for one
-  prefill call.
+  prefix; when solo, the lane's first prefill call runs the whole pass into one token-ordered
+  handoff (BF16 [hidden, tokens]) in lent expert frames (or an allocation when the residency lends
+  none), and gives the pass's frames and weight staging back. When another lane is actively
+  decoding, `vision_encode_step()` advances `VisionTowerPass` by `kVisionStagesBesideDecode = 4`
+  stages per `advance_prefill()` call (yielding cleanly so decode rounds interleave between vision
+  blocks, with mid-encode cancellation/release handled safely). Every call, chunk-major or in a
+  walk span, scatters its columns of the handoff over the token embeddings before the stream
+  expansion (`ForwardBatch::vision_embeddings`). The handoff returns after the prompt's last call.
+  A resume inside an item encodes the item again and scatters only its remaining columns. Block
+  keys carry each item's identity (content digest, grid, timing, placement), so the prefix cache
+  shares a prefix only with the same media at the same place.
 - **Qualification.** The processor equals the Hugging Face processor exactly on prompts, token
   types, grids and BF16 patches for PNG images (downscaled, upscaled, padded only, a 28 × 1,000
   strip, three images at once) and H.264 videos (8 to 30 fps, 1 to 7 s, an odd sampled count),
@@ -1165,7 +1188,7 @@ open research/compute choices:
 | **An opt-in approximate expert mode** (per-layer keep map or routing-weight skip threshold) | Not built: alters model output and would require opt-in flags and KL gates (external engines report +23-30 % decode at KL 0.018-0.022, §18) |
 | **Multi-drive striped expert volumes, SSD lookahead, draft-informed SSD prefetch** | Designed for multi-NVMe machines with SSD-tiered experts; the production machine has one drive and serves 0 % on SSD |
 | **KV host tier; `fp8`/`nvfp4`/rotated latents; FP8 indexer scan** | Device INT8 KV (6.36 GiB for a unified 1M-token pool across 6 × 524K lanes via incremental KV + pause/Replay, §13.1) and the 1M-capable BF16 wide indexer (§7.3) cover native context without extra precision loss; deferred unless smaller-card workloads need tighter KV compression |
-| **Stepped vision encodes; fused vision Q/K/V GEMMs; D64 2-D rope** | Not built; current streamed vision pass hides upload behind compute (411 ms for four images, §15.2) |
+| **Fused vision Q/K/V GEMMs; D64 2-D rope** | Not built; current streamed vision pass hides upload behind compute (411 ms for four images, §15.2) and steps incrementally beside active decode |
 | **Per-kernel ncu budgets; RTX 5090 (32 GB, Windows) measurements** | Shared smaller-card tier supports RTX 5090, but this family has only been measured on RTX PRO 6000 Linux |
 
 ### 17.3 Out of scope

@@ -14,46 +14,59 @@ working. Binaries keep their Infernix names (`infernix-serve`, `infernix-monitor
 - **GLM-5.3-Flash (`glm5_next`, default)** ([guide](docs/glm5_3-flash.md),
   [design](docs/maintainer/glm5_3-flash-design.md)): Kimi Delta Attention (KDA), sparse MLA with a
   1M-capable pooled DSA indexer, mHC, NVFP4 W4A16 or GGUF K-quant (`Q4_K`/`Q3_K`/`Q2_K`) routed
-  experts on the shared three-tier offload runtime, DFlash2 drafting (`--draft-tokens auto`),
-  incremental KV reservation with pause/Replay over a unified fixed KV pool (`6 × 524K` sharing a
-  1M-token INT8 pool), prefix cache with auto-sized Host tier, and `--vision` image/video input.
+  experts on the shared three-tier offload runtime, online per-batch DFlash2 drafting
+  (`--draft-tokens auto`), incremental KV reservation with pause/Replay over a unified fixed KV
+  pool (`6 × 524K` sharing a 1M-token INT8 pool), centralized 3-tier prefix cache (idle-lane GPU +
+  auto-sized Host RAM + optional cuFile Disk), stepped beside-decode prefill/vision, and `--vision`
+  image/video input.
 - **Qwen3.8-Flash-Next (`qwen4_exp`)** ([guide](docs/qwen3_8-flash-next.md),
   [design](docs/maintainer/qwen3_8-flash-next-design.md)): NVFP4 (recipes A–C), IQ3_S GGUF, and
   FP8 checkpoints; PLE n-gram volumes; QSA with YaRN up to 1M; construction-exact recipe C;
-  batched DFlash2 drafting with online cost fit; prefill beside decode (mixed rounds); optional
-  cuFile Disk prefix cache tier (`--prefix-cache-disk`); and `--vision`.
+  batched DFlash2 drafting with online cost fit; prefill beside decode (mixed rounds); shared
+  centralized 3-tier prefix cache with optional cuFile Disk tier (`--prefix-cache-disk`); and
+  `--vision`.
 - **Shared three-tier expert placement** ([guide](docs/expert-placement.md),
   [design](docs/maintainer/moe-offload-design.md)): `--experts vram=...,ram=...[,ssd=...]` or
   `--expert-placement FILE`, live switching via `POST /admin/expert-placement` while requests keep
   running, adaptive LFRU-Blend swapping inside the requested counts, and client-side reserve
   policies in `infernix-monitor`.
-- **Prefix cache & zero-token resume** ([spec](docs/maintainer/hybrid-prefix-cache-spec.md)):
-  chunk/ladder taps, tail snapshots for fresh one-call spans, and value-gated prompt-end capture so
-  exact repeats regenerate their first token with zero prefill.
+- **Centralized 3-tier prefix cache & zero-token resume** ([spec](docs/maintainer/hybrid-prefix-cache-spec.md)):
+  shared across `glm5_next` and `qwen4_exp` (`src/models/common/prefix/`), combining Tier 1 VRAM
+  KV pages plus zero-extra-VRAM idle-lane GPU snapshot residency (preserving shared `Boundary`
+  system prompts) with Tier 2 independently toggleable pinned Host RAM and persistent Linux cuFile
+  SSD backing under GDSF eviction, chunk/ladder taps, tail snapshots, and value-gated prompt-end
+  capture so exact repeats regenerate their first token with zero prefill.
 - **Serving & tool calls** ([serving guide](docs/serving.md)): OpenAI Chat Completions, OpenAI
   Responses, Anthropic Messages, `--served-model-name` aliases, `--tolerant-tool-calls`, and
   grammar enforcement preventing unquoted tool openers inside reasoning or Markdown code blocks.
 
 ## Measured
 
-RTX PRO 6000 Blackwell, Linux, `make t3` (`bench/t3/bench_infernix.py`), live runtime switches in
-one boot, speeds from `req#N done` logs ([Performance](docs/performance.md)):
+RTX PRO 6000 Blackwell, Linux, `make t3` (`bench/t3/bench_infernix.py`) and `make t3-frontier`
+(`bench/t3/bench_infernix_frontier.py`), commit `a894e68a7` (2026-12-02), live runtime switches in
+one boot, speeds from server logs ([Performance](docs/performance.md)):
 
-- **GLM-5.3-Flash** (commit `b57026de9`, DFlash2 `auto`, INT8 KV, 4 lanes × 262K; full four-split
-  tables in [GLM-5.3-Flash design §1](docs/maintainer/glm5_3-flash-design.md#1-status-and-measured-performance)):
-  - NVFP4 `vram=40%,ram=60%` (90.5 GiB VRAM): 53 tok/s short C1, 51 tok/s at 30K, 5,850 tok/s 30K prefill, 61 tok/s C6 agg (75.2 tok/s steady C4).
-  - GSQ-Q4 `vram=59%,ram=41%` (89.8 GiB VRAM): 97 tok/s short C1, 93 tok/s at 30K, 4,500 tok/s 30K prefill, 120 tok/s C6 agg (152–160 tok/s steady C4).
-- **Qwen3.8-Flash-Next** (commit `11dbea95c`, orcarouter recipe C NVFP4, BF16 n-gram volume,
-  DFlash2, FP8 KV, 6 lanes × 262K):
+- **GLM-5.3-Flash** (DFlash2 `auto`, INT8 KV, 6 lanes × 524K over 1M unified KV pool, `--vision`;
+  full four-split tables and agentic frontier in
+  [GLM-5.3-Flash design §1](docs/maintainer/glm5_3-flash-design.md#1-status-and-measured-performance)):
+  - NVFP4 `vram=39%,ram=61%` (89.4 GiB VRAM): 51 tok/s short C1, 45 tok/s at 30K, 5,820 tok/s 30K prefill, 64–65 tok/s C6 agg; agentic frontier (C1–C6): 79.5–84.5% cache hit, SLA pick C1 (37.8 med / 28.9 p10 tok/s/user, 36.4 total; peak 41.8 total at C4).
+  - GSQ-Q4 `vram=59%,ram=41%` (90.4 GiB VRAM): 98 tok/s short C1, 91–93 tok/s at 30K, 4,560 tok/s 30K prefill, 151 tok/s C6 agg; agentic frontier (C1–C6): 78.9–84.1% cache hit, SLA pick C6 (45.4 med / 30.5 p10 tok/s/user, 85.2 total, 1.99 s p50 TTFT).
+- **Qwen3.8-Flash-Next** (orcarouter recipe C NVFP4, BF16 n-gram volume, DFlash2 `auto`, FP8 KV,
+  6 lanes × 262K, `--vision`):
 
 | Placement | VRAM / RAM / SSD experts | Process VRAM, GiB (experts / KV / other) | Process RAM | Decode, 1 req | Decode at 30K | Prefill, 30K | 6 reqs, total |
 |---|---|---|---|---:|---:|---:|---:|
-| `vram=100%` | 24,576 / 0 / 0 | 90.2 (63.3 / 19.3 / 7.6) | 12.8 GiB | 384 | 331 | 12,900 | 522 |
-| `vram=65%,ram=15%,ssd=20%` | 15,974 / 3,647 / 4,955 | 68.1 (41.2 / 19.3 / 7.6) | 23.6 GiB | 234 | 222 | 9,320 | 357 |
-| `vram=50%,ram=50%` | 12,288 / 12,288 / 0 | 58.6 (31.7 / 19.3 / 7.6) | 45.8 GiB | 264 | 243 | 7,960 | 406 |
-| `vram=50%,ssd=50%` | 12,288 / 1 / 12,287 | 58.6 (31.7 / 19.3 / 7.6) | 14.2 GiB | 70 | 70 | 3,940 | 182 |
+| `vram=100%` | 24,576 / 0 / 0 | 90.2 (63.3 / 19.3 / 7.6) | 11.3 GiB | 386 | 339 | 12,800 | 501 |
+| `vram=65%,ram=15%,ssd=20%`\* | 15,974 / 3,676 / 4,926 | 68.1 (41.2 / 19.3 / 7.7) | 22.5 GiB | 226 | 245 | 10,300 | 316 |
+| `vram=50%,ram=50%` | 12,288 / 12,228 / 60 | 58.7 (31.7 / 19.3 / 7.7) | 44.8 GiB | 259 | 224 | 7,910 | 411 |
+| `vram=50%,ram=0%,ssd=50%` | 12,288 / 0 / 12,288 | 58.7 (31.7 / 19.3 / 7.7) | 27.9 GiB | 65 | 57 | 4,210 | 161 |
 
-Switching back to `vram=100%` measured 380 / 319 / 12,900 / 523 (switches take 1.6–6.9 s).
+Switching back to `vram=100%` measured 384 / 316 / 12,600 / 510 (switches take 0.5–4.1 s).
+\*Flagged `DISTURBED` by `bench_infernix.py`: after `prefill30k` sweeps cold SSD experts, measured
+`short_C1` (226 tok/s) runs slower than the fresh post-switch warm pass (250 tok/s) at equal
+acceptance. Agentic frontier (`vram=100%`, C1–C6, 150 s/level, 0 errors): 89.8–91.3% cache hit,
+0.18–0.23 s p50 TTFT, SLA pick C4 (332.8 total tok/s at 159.7 med / 93.0 p10 tok/s/user; C1 317.0
+tok/s/user, C6 319.5 total at 164.4 tok/s/user).
 
 ## Build
 

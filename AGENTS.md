@@ -24,9 +24,11 @@ commit from Infernix commit `accbd1e3` ([Wallawalla47/Infernix](https://github.c
     VRAM/RAM/SSD placement (`--experts`, `--expert-placement`), live `POST /admin/expert-placement`
     switching, LFRU-Blend adaptive swapping, and client reserve policy in `infernix-monitor`.
   - **GLM-5.3-Flash (`glm5_next`, default)** (`docs/maintainer/glm5_3-flash-design.md`): KDA,
-    sparse MLA + 1M pooled DSA indexer, mHC, NVFP4 / GGUF K-quant experts, DFlash2 `auto`,
-    incremental KV reservation with pause/Replay over a unified KV pool, chunk-grid prefix cache
-    with auto-sized Host tier, and `--vision` (`--vision-offload` via `src/models/common/vision/`).
+    sparse MLA + 1M pooled DSA indexer, mHC, NVFP4 / GGUF K-quant experts, online per-batch
+    DFlash2 `auto`, incremental KV reservation with pause/Replay over a unified KV pool,
+    centralized 3-tier prefix cache (`src/models/common/prefix/`: idle-lane GPU + auto-sized Host
+    RAM + optional cuFile Disk), decode-beside-prefill pacing with 1-chunk walk & stepped vision,
+    and `--vision` (`--vision-offload` via `src/models/common/vision/`).
   - **Qwen3.8-Flash-Next (`qwen4_exp`)** (`docs/maintainer/qwen3_8-flash-next-design.md`):
     construction-exact recipe C (`gdn-compensated` fast path), batched DFlash2 with online cost
     fit, mixed rounds (`--prefill-chunk-beside-decode`), fresh one-call tail tap, value-gated

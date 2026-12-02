@@ -327,7 +327,7 @@ artifact's `target_config`:
 |---|---|---|---|
 | **Qwen3.5 (`qwen3_5`)** | Bundled DFlash / DFlash2 | Chain or lattice tree (`--draft-tree-nodes`), `K <= 15` | `src/models/qwen3_5/execution/draft.cpp`, [tree verification](tree-verification.md) |
 | **Qwen3.8-Flash-Next (`qwen4_exp`)** | Companion DFlash2 (Q8 projections, text or `--lm-head-draft` Q4 proposal head) | Chain (`K <= 7`), batched drafting at any concurrency under `adaptive-speculation` | [Qwen3.8-Flash-Next §11](qwen3_8-flash-next-design.md#11-speculative-decoding) |
-| **GLM-5.3-Flash (`glm5_next`)** | Companion DFlash2 (resident BF16, full text head) | Chain (`K <= 7`, `auto` `0..5`), one-row rounds only (multi-row plain) | [GLM-5.3-Flash §10](glm5_3-flash-design.md#10-speculative-decoding) |
+| **GLM-5.3-Flash (`glm5_next`)** | Companion DFlash2 (resident BF16, full text head) | Chain (`K <= 7`, `auto` `0..5` on 1-row; online per-batch `RoundCostModel` on 2..6 rows with plain fallback) | [GLM-5.3-Flash §10](glm5_3-flash-design.md#10-speculative-decoding) |
 
 ## Execution flow
 

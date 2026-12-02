@@ -632,6 +632,10 @@ def server_flags(args, cfg, experts_spec):
         spec = cfg.get("spec")
     draft_model = os.path.expanduser(args.draft_model) if args.draft_model else cfg.get("draft-model")
     experts = experts_spec if experts_spec is not None else cfg.get("experts")
+    kv_capacity = getattr(args, "kv_capacity", None)
+    if kv_capacity is None:
+        kv_capacity = cfg.get("kv-capacity")
+    chat_template = cfg.get("chat-template")
     flags = [
         artifact,
         "--kv-dtype", args.kv_dtype or cfg.get("kv-dtype", "fp8"),
@@ -641,6 +645,8 @@ def server_flags(args, cfg, experts_spec):
         "--ram-headroom-mib", str(args.ram_headroom_mib),
         "--host", args.host, "--port", str(args.port),
     ]
+    if kv_capacity is not None:
+        flags += ["--kv-capacity", str(kv_capacity)]
     if spec:
         flags += ["--spec", str(spec), "--draft-tokens", str(cfg.get("draft-tokens", "auto"))]
         if draft_model:
@@ -649,6 +655,10 @@ def server_flags(args, cfg, experts_spec):
         flags += ["--ngram-volume", ngram]
     if cfg.get("lm-head-draft"):
         flags += ["--lm-head-draft"]
+    if cfg.get("vision"):
+        flags += ["--vision"]
+    if chat_template:
+        flags += ["--chat-template", os.path.expanduser(str(chat_template))]
     if experts:
         flags += ["--experts", str(experts)]
     if args.server_args:
@@ -689,6 +699,7 @@ def main():
     ap.add_argument("--out", default=None)
     ap.add_argument("--kv-dtype", default=None)
     ap.add_argument("--max-context", type=int, default=None)
+    ap.add_argument("--kv-capacity", default=None)
     ap.add_argument("--max-concurrency", type=int, default=None)
     ap.add_argument("--ram-headroom-mib", type=int, default=16384)
     ap.add_argument("--artifact", default=None)

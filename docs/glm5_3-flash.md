@@ -103,14 +103,16 @@ Key options specific to GLM-5.3-Flash:
 
 ## Performance
 
-Measured T3 HTTP serving matrices (`make t3 FAMILY=glm5_next`, commit `b57026de9`, RTX PRO 6000
-Blackwell, DFlash2 `auto`, INT8 KV, 4 lanes × 262K; see
-[GLM-5.3-Flash design §1](maintainer/glm5_3-flash-design.md#1-status-and-measured-performance) for
-full four-placement matrices and conditions):
+Measured T3 HTTP serving matrices (`make t3 FAMILY=glm5_next`) and agentic concurrency frontier
+(`make t3-frontier`, `--concurrency 1,2,4,6 --seconds 150`) on commit `a894e68a7` (2026-12-02,
+RTX PRO 6000 Blackwell, DFlash2 `auto`, INT8 KV, 6 lanes × 524K over a 1M unified KV pool,
+`--vision`; full four-placement and frontier tables in
+[GLM-5.3-Flash design §1](maintainer/glm5_3-flash-design.md#1-status-and-measured-performance)):
 
-- **NVFP4 (`vram=40%,ram=60%`):** `short_C1` 53 tok/s, `ctx30k_C1` 51 tok/s, `prefill30k`
-  5,850 tok/s, `C6_agg` 61 tok/s (steady 4-lane batch decode 75.2 tok/s; `engine_bench` plain
-  1-request 44.0 tok/s, DFlash2 `auto` 56.8–57.9 tok/s).
-- **GSQ-Q4 (`vram=59%,ram=41%`):** `short_C1` 97 tok/s, `ctx30k_C1` 93 tok/s, `prefill30k`
-  4,500 tok/s, `C6_agg` 120 tok/s (steady 4-lane batch decode 152–160 tok/s; `engine_bench` plain
-  1-request 70.0 tok/s, DFlash2 `auto` 97.7–100.0 tok/s).
+- **NVFP4 (`vram=39%,ram=61%`, 89.4 GiB VRAM):** `short_C1` 51 tok/s (return 49), `ctx30k_C1`
+  45 tok/s, `prefill30k` 5,820 tok/s, `C6_agg` 64–65 tok/s; agentic frontier (C1–C6, 0 errors):
+  79.5–84.5% cache hit, SLA pick C1 (37.8 med / 28.9 p10 tok/s/user, 36.4 total; peak 41.8 total
+  at C4).
+- **GSQ-Q4 (`vram=59%,ram=41%`, 90.4 GiB VRAM):** `short_C1` 98 tok/s (return 96), `ctx30k_C1`
+  91–93 tok/s, `prefill30k` 4,560 tok/s, `C6_agg` 151 tok/s; agentic frontier (C1–C6, 0 errors):
+  78.9–84.1% cache hit, SLA pick C6 (45.4 med / 30.5 p10 tok/s/user, 85.2 total, 1.99 s p50 TTFT).
