@@ -136,8 +136,10 @@ struct LanePrefix {
         0; // the capture whose image the lane's staging slot still holds
     std::vector<runtime::prefix_cache::PlannedTap> taps;
     std::vector<runtime::prefix_cache::TapHint> hints; // the prompt's (the generation opener)
-    // Block lookup hashes: the prompt's, extended by publication over the generated blocks.
+    // Block lookup hashes and per-block cumulative Vision keys: the prompt's, extended by
+    // publication with trailing_extra for any block past the prompt.
     std::vector<std::uint64_t> hashes;
+    std::vector<std::uint64_t> extras;
     std::uint64_t trailing_extra = 0;
     // The admission's diagnostics: the prompt prefix held as cached blocks, and the bytes its
     // restore copied back from the Host tier.

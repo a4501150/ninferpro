@@ -179,6 +179,7 @@ runtime::ResourceReservation ProgramImpl::start_binding(const RequestBasePlan& b
     if (selection) {
         lane.prefix.reuse          = b.summary.publish_continuation;
         lane.prefix.hashes         = data.block_hashes;
+        lane.prefix.extras         = data.block_extras;
         // The key every block after the prompt carries: the prompt's every media item.
         lane.prefix.trailing_extra = common::prefix::all_vision_key(data.vision_items);
         lane.prefix.hints          = data.tap_hints.hints;
@@ -336,6 +337,7 @@ runtime::ResourceReservation ProgramImpl::bind_replay(const BasePlanImpl& b, std
         // or decode tokens back into the prefix cache.
         lane.prefix.reuse          = false;
         lane.prefix.hashes         = ledger.block_hashes;
+        lane.prefix.extras         = ledger.block_extras;
         lane.prefix.trailing_extra = common::prefix::all_vision_key(prompt.vision_items);
         lane.prefix.hints.clear();
         pc_make_room(selection->need);

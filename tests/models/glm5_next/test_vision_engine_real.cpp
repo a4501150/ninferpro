@@ -184,6 +184,40 @@ int main() {
                   "a prompt resumed from another's image prefix gives its cold tokens");
             check(shared.reused_prompt_tokens == 512,
                   "the shared prompt resumes at the call boundary inside the image");
+
+            // Media introduced after block 0 (> 64 leading text tokens): pre-media blocks carry
+            // extra=0 while media and post-media blocks carry the cumulative vision key. A
+            // follow-up turn must walk past the pre-media blocks and resume past the image.
+            std::string lead;
+            for (int i = 0; i < 16; ++i) {
+                lead += "Context paragraph " + std::to_string(i) +
+                        " before the attached chart image arrives in the conversation. ";
+            }
+            std::string after_image;
+            for (int i = 0; i < 36; ++i) {
+                after_image += "Shared follow-up discussion note " + std::to_string(i) +
+                               " recorded after the chart image was attached. ";
+            }
+            const auto late_media = [&](const std::string& question) {
+                return std::vector{text(lead), media("visual_chart.png"),
+                                   text(after_image + question)};
+            };
+            const auto late_first = engine.generate(
+                prompt_of(engine, late_media("What is the title at the top of this image?")),
+                greedy(16, true));
+            const auto late_cold = engine.generate(
+                prompt_of(engine, late_media("How many red circles are in this image?")),
+                greedy(16, false));
+            const auto late_next = engine.generate(
+                prompt_of(engine, late_media("How many red circles are in this image?")),
+                greedy(16, true));
+            std::printf("late media follow-up: %u of %u prompt tokens reused (first had %u)\n",
+                        late_next.reused_prompt_tokens, late_next.prompt.prompt_tokens,
+                        late_first.prompt.prompt_tokens);
+            check(late_next.generated_token_ids == late_cold.generated_token_ids,
+                  "a follow-up after late media gives its cold tokens");
+            check(late_next.reused_prompt_tokens >= 1024,
+                  "a follow-up after late media resumes past the image on the chunk grid");
         }
         {
             infernix::Engine engine(engine_options(artifact, 4096, infernix::VisionOffload::Off));

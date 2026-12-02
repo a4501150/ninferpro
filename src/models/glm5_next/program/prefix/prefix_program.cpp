@@ -560,13 +560,15 @@ void ProgramImpl::prefix_publish(Lane& lane, std::uint32_t frontier) {
         const auto b = static_cast<std::uint32_t>(lane.prefix.path.size());
         const pc::NodeRef parent = b == 0 ? pc::NodeRef{} : lane.prefix.path.back();
         const std::span<const TokenId> tokens(lane.history.data() + static_cast<std::size_t>(b) * kBlock, kBlock);
+        const std::uint64_t extra =
+            b < lane.prefix.extras.size() ? lane.prefix.extras[b] : lane.prefix.trailing_extra;
         if (b >= lane.prefix.hashes.size()) {
             const std::uint64_t previous = b == 0 ? pc::kRootLookupHash : lane.prefix.hashes[b - 1];
-            lane.prefix.hashes.push_back(pc::block_lookup_hash(previous, tokens, lane.prefix.trailing_extra));
+            lane.prefix.hashes.push_back(pc::block_lookup_hash(previous, tokens, extra));
         }
         DeviceKVPageLease& lease = lane.pages.at(b - lane.prefix.page_base);
         const pc::InsertResult result =
-            prefix_->insert_block(parent, lane.prefix.hashes[b], tokens, lane.prefix.trailing_extra, lease, true);
+            prefix_->insert_block(parent, lane.prefix.hashes[b], tokens, extra, lease, true);
         lane.prefix.path.push_back(result.node);
     }
 }
@@ -752,8 +754,11 @@ void ProgramImpl::prefix_release(Lane& lane) noexcept {
     lane.prefix.deepest   = 0;
     lane.prefix.reuse     = false;
     lane.prefix.captured  = false;
-    lane.prefix.capture   = 0;
+    lane.prefix.capture          = 0;
     lane.prefix.resident_capture = 0;
+    lane.prefix.hashes.clear();
+    lane.prefix.extras.clear();
+    lane.prefix.trailing_extra = 0;
     lane.prefix.cached_tokens    = 0;
     lane.prefix.restored_bytes   = 0;
 }
