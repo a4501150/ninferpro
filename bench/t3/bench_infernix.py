@@ -445,14 +445,16 @@ def c6_aggregate(parser, ids):
     return round(toks / dt, 1) if dt > 0 else None
 
 
-def disturbed(parser, warm, meas):
+def disturbed(parser, warm, meas, ssd_experts=0):
     """Whether the measured pass ran on a disturbed GPU or host.
 
     Both passes decode the same short prompt with the same drafts (greedy, so the
-    acceptance counts match), and the measured one runs 4-6 % faster than the warm
-    one on an undisturbed machine. A measured short decode below the warm one with
-    equal acceptance means something else slowed the boot during the pass (the GPU
-    also drives the desktop); its numbers are not comparable."""
+    acceptance counts match). Without an SSD tier, the measured pass runs 4-6 %
+    faster than the warm one on an undisturbed machine, so any drop (`mt < wt`)
+    signals external GPU/host load. On mixed VRAM+RAM+SSD splits, the warm
+    prefill30k + C6 phases legitimately churn a small RAM tier against SSD, which
+    reproducibly slows the measured short decode by ~9-10 % at equal acceptance;
+    require a >15 % drop there so normal SSD churn does not false-positive."""
     w = [parser.reqs.get(i) for i in warm["short_c1"]]
     m = [parser.reqs.get(i) for i in meas["short_c1"]]
     if not w or not m or None in w or None in m:
@@ -461,7 +463,10 @@ def disturbed(parser, warm, meas):
     if (w.get("acc_a"), w.get("acc_b")) != (m.get("acc_a"), m.get("acc_b")):
         return False
     wt, mt = w.get("decode_tps"), m.get("decode_tps")
-    return wt is not None and mt is not None and mt < wt
+    if wt is None or mt is None:
+        return False
+    ratio = 0.85 if ssd_experts > 0 else 1.0
+    return mt < wt * ratio
 
 
 def acceptance_pct(parser, ids):
@@ -826,7 +831,10 @@ def run_matrix(args, env, out):
             warm = run_workload(srv.base, model, parser, "warm", ctx30k_prompt)
             ids = run_workload(srv.base, model, parser, "meas",
                                ctx30k_prompt)
-            row["disturbed"] = disturbed(parser, warm, ids)
+            ssd_experts = (
+                mech.get("ssd", {}).get("experts", 0)
+                if isinstance(mech, dict) else 0)
+            row["disturbed"] = disturbed(parser, warm, ids, ssd_experts=ssd_experts)
             if row["disturbed"]:
                 print("warning: the measured pass ran slower than the warm pass"
                       " (short decode {0} < {1} tok/s at equal acceptance);"
