@@ -730,10 +730,11 @@ selector_rank 256, selector_top_k 16, mask_token_id 154856, target_layer_ids [5,
 and successor codebooks [154880, 256].
 
 It has the structure of Qwen3.8-Flash-Next's drafter ([dflash.md](dflash.md)), so the engine's
-DFlash2 path serves it at hidden 4096 as a companion artifact. A target layer's feature is the mean
-of the four mHC streams of its completed residual (`ops::hyper_connection_stream_mean`), the
-Flash-Next convention; the measured acceptance (§10.3) confirms it. The drafter's weights are all
-BF16 and resident; it never touches the expert tiers.
+DFlash2 path serves it at hidden 4096 as a companion artifact (`glm5_3_flash_dflash2`, ≈ 1.26 GiB:
+`q8_g32_fp16` projections with BF16 dynamic-conv kernel projections, selector, and norms). A target
+layer's feature is the mean of the four mHC streams of its completed residual
+(`ops::hyper_connection_stream_mean`), the Flash-Next convention; the measured acceptance (§10.3)
+confirms it. The drafter stays resident in VRAM and never touches the expert tiers.
 
 ### 10.2 Draft policy
 
