@@ -117,4 +117,15 @@ void kimi_delta_attention_fold(const Tensor& k, const Tensor& v, const Tensor& g
                                std::span<const KimiDeltaAttentionFoldRow> rows,
                                cudaStream_t stream);
 
+/**
+ * Device-indexed in-place form of kimi_delta_attention_fold for CUDA Graph capture. `slots` and
+ * `columns` are contiguous device I32 [B]: row b folds its first columns[b] tokens (in [0,W];
+ * zero leaves the slot untouched) from and into states slot slots[b] in place. Active slots are
+ * valid and distinct; neither selector overlaps states.
+ */
+void kimi_delta_attention_fold(const Tensor& k, const Tensor& v, const Tensor& g,
+                               const Tensor& beta, const Tensor& A_log, const Tensor& dt_bias,
+                               float lower_bound, Tensor& states, const Tensor& slots,
+                               const Tensor& columns, cudaStream_t stream);
+
 } // namespace infernix::ops

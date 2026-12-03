@@ -73,10 +73,25 @@ struct FoldRows {
     std::int32_t source[8];
     std::int32_t destination[8];
     std::int32_t columns[8];
+
+    __host__ __device__ std::int32_t source_slot(int b) const { return source[b]; }
+    __host__ __device__ std::int32_t destination_slot(int b) const { return destination[b]; }
+    __host__ __device__ std::int32_t count(int b) const { return columns[b]; }
+};
+
+// Device-indexed in-place fold rows (B <= 8), for CUDA Graph capture.
+struct DeviceFoldRows {
+    const std::int32_t* slots;
+    const std::int32_t* columns;
+
+    __host__ __device__ std::int32_t source_slot(int b) const { return slots[b]; }
+    __host__ __device__ std::int32_t destination_slot(int b) const { return slots[b]; }
+    __host__ __device__ std::int32_t count(int b) const { return columns[b]; }
 };
 
 // Arguments::tokens is W; state_out holds the slot pool; q and out are unused.
 void launch_fold(const Arguments& args, const FoldRows& rows, int batch, cudaStream_t stream);
+void launch_fold(const Arguments& args, const DeviceFoldRows& rows, int batch, cudaStream_t stream);
 void launch_prepare(const Arguments& args, Chunk* workspace, cudaStream_t stream);
 void launch_chunk_recurrence(const Arguments& args, const Chunk* workspace,
                              DeviceExecutionView execution);

@@ -443,4 +443,18 @@ void causal_conv1d_commit_window_launch(const Tensor& x, Tensor& conv_states,
     CUDA_CHECK(cudaGetLastError());
 }
 
+void causal_conv1d_commit_window_launch(const Tensor& x, Tensor& conv_states, const Tensor& slots,
+                                        const Tensor& columns, cudaStream_t stream) {
+    constexpr int kBlock = 256;
+    const std::int32_t C = x.ne[0];
+    const CausalConvDeviceCommitRows rows{static_cast<const std::int32_t*>(slots.data),
+                                          static_cast<const std::int32_t*>(columns.data)};
+    const dim3 grid(static_cast<unsigned>((C + kBlock - 1) / kBlock),
+                    static_cast<unsigned>(x.ne[2]));
+    causal_conv1d_commit_window_kernel<<<grid, kBlock, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(x.data), static_cast<__nv_bfloat16*>(conv_states.data),
+        rows, C, x.ne[1], static_cast<std::int64_t>(C) * 3);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 } // namespace infernix::ops::detail

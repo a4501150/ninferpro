@@ -90,6 +90,11 @@ inline __m512i scales16_avx512(const std::uint8_t* s) {
 // rows 8-15: high nibbles moved into the second 256 bits). Per block and column: lo and mid bytes
 // (unsigned) times signed codes, hi bytes (signed) times biased codes, P = lo + 256 mid + 65536 hi
 // in wrapping int32 (exact: |P| < 2^31), then P * Sw into int64 per row.
+//
+// For N <= 2 all 5*N accumulators fit comfortably alongside decode temporaries. For N >= 3,
+// keeping plo/pmid/phi[N] live across all columns overflows the 32 ZMM registers (peaking at 5*8+6
+// at N = 8); instead we decode the four quads' ws[4]/wb[4] and scales once per block and stream
+// one column at a time through three accumulators, keeping live ZMMs within the register file.
 template <int N>
 INFERNIX_TARGET("avx512f,avx512bw,avx512vnni")
 void row_sums_avx512(const std::uint8_t* matrix, int blocks, int rg_begin, int rg_end, const A16Block* const* acts,
@@ -103,29 +108,65 @@ void row_sums_avx512(const std::uint8_t* matrix, int blocks, int rg_begin, int r
         for (int b = 0; b < blocks; ++b) {
             const std::uint8_t* unit = matrix + (static_cast<std::size_t>(rg) * blocks + b) * kUnitBytes;
             prefetch_unit(unit, prefetch_bytes);
-            __m512i plo[N], pmid[N], phi[N];
-            for (int c = 0; c < N; ++c) { plo[c] = pmid[c] = phi[c] = _mm512_setzero_si512(); }
-            for (int q = 0; q < 4; ++q) {
-                __m512i v = _mm512_broadcast_i64x4(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(unit + 32 * q)));
-                v         = _mm512_mask_srli_epi16(v, 0xFFFF0000U, v, 4); // upper half: high nibbles
-                v         = _mm512_and_si512(v, low4);
-                const __m512i ws = _mm512_shuffle_epi8(lut_s, v);
-                const __m512i wb = _mm512_shuffle_epi8(lut_b, v);
+            if constexpr (N <= 2) {
+                __m512i plo[N], pmid[N], phi[N];
+                for (int c = 0; c < N; ++c) { plo[c] = pmid[c] = phi[c] = _mm512_setzero_si512(); }
+                for (int q = 0; q < 4; ++q) {
+                    __m512i v =
+                        _mm512_broadcast_i64x4(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(unit + 32 * q)));
+                    v                = _mm512_mask_srli_epi16(v, 0xFFFF0000U, v, 4); // upper half: high nibbles
+                    v                = _mm512_and_si512(v, low4);
+                    const __m512i ws = _mm512_shuffle_epi8(lut_s, v);
+                    const __m512i wb = _mm512_shuffle_epi8(lut_b, v);
+                    for (int c = 0; c < N; ++c) {
+                        const A16Block& a = acts[c][b];
+                        plo[c]            = _mm512_dpbusd_epi32(plo[c], _mm512_set1_epi32(quad_word(a.lo, q)), ws);
+                        pmid[c]           = _mm512_dpbusd_epi32(pmid[c], _mm512_set1_epi32(quad_word(a.mid, q)), ws);
+                        phi[c]            = _mm512_dpbusd_epi32(phi[c], wb, _mm512_set1_epi32(quad_word(a.hi, q)));
+                    }
+                }
+                const __m512i sw     = scales16_avx512(unit + 128);
+                const __m512i sw_odd = _mm512_srli_epi64(sw, 32);
+                for (int c = 0; c < N; ++c) {
+                    const __m512i hi = _mm512_sub_epi32(phi[c], _mm512_set1_epi32(kBias * acts[c][b].hi_sum));
+                    const __m512i p  = _mm512_add_epi32(_mm512_add_epi32(plo[c], _mm512_slli_epi32(pmid[c], 8)),
+                                                        _mm512_slli_epi32(hi, 16));
+                    even[c]          = _mm512_add_epi64(even[c], _mm512_mul_epi32(p, sw));
+                    odd[c]           = _mm512_add_epi64(odd[c], _mm512_mul_epi32(_mm512_srli_epi64(p, 32), sw_odd));
+                }
+            } else {
+                const __m512i sw     = scales16_avx512(unit + 128);
+                const __m512i sw_odd = _mm512_srli_epi64(sw, 32);
+                __m512i ws[4], wb[4];
+                for (int q = 0; q < 4; ++q) {
+                    __m512i v =
+                        _mm512_broadcast_i64x4(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(unit + 32 * q)));
+                    v     = _mm512_mask_srli_epi16(v, 0xFFFF0000U, v, 4);
+                    v     = _mm512_and_si512(v, low4);
+                    ws[q] = _mm512_shuffle_epi8(lut_s, v);
+                    wb[q] = _mm512_shuffle_epi8(lut_b, v);
+                }
+#if defined(__GNUC__) && !defined(__clang__)
+#    pragma GCC unroll 8
+#elif defined(__clang__)
+#    pragma unroll
+#endif
                 for (int c = 0; c < N; ++c) {
                     const A16Block& a = acts[c][b];
-                    plo[c]  = _mm512_dpbusd_epi32(plo[c], _mm512_set1_epi32(quad_word(a.lo, q)), ws);
-                    pmid[c] = _mm512_dpbusd_epi32(pmid[c], _mm512_set1_epi32(quad_word(a.mid, q)), ws);
-                    phi[c]  = _mm512_dpbusd_epi32(phi[c], wb, _mm512_set1_epi32(quad_word(a.hi, q)));
+                    __m512i plo       = _mm512_setzero_si512();
+                    __m512i pmid      = _mm512_setzero_si512();
+                    __m512i phi       = _mm512_setzero_si512();
+                    for (int q = 0; q < 4; ++q) {
+                        plo  = _mm512_dpbusd_epi32(plo, _mm512_set1_epi32(quad_word(a.lo, q)), ws[q]);
+                        pmid = _mm512_dpbusd_epi32(pmid, _mm512_set1_epi32(quad_word(a.mid, q)), ws[q]);
+                        phi  = _mm512_dpbusd_epi32(phi, wb[q], _mm512_set1_epi32(quad_word(a.hi, q)));
+                    }
+                    const __m512i hi = _mm512_sub_epi32(phi, _mm512_set1_epi32(kBias * a.hi_sum));
+                    const __m512i p  = _mm512_add_epi32(_mm512_add_epi32(plo, _mm512_slli_epi32(pmid, 8)),
+                                                        _mm512_slli_epi32(hi, 16));
+                    even[c]          = _mm512_add_epi64(even[c], _mm512_mul_epi32(p, sw));
+                    odd[c]           = _mm512_add_epi64(odd[c], _mm512_mul_epi32(_mm512_srli_epi64(p, 32), sw_odd));
                 }
-            }
-            const __m512i sw     = scales16_avx512(unit + 128);
-            const __m512i sw_odd = _mm512_srli_epi64(sw, 32);
-            for (int c = 0; c < N; ++c) {
-                const __m512i hi = _mm512_sub_epi32(phi[c], _mm512_set1_epi32(kBias * acts[c][b].hi_sum));
-                const __m512i p  = _mm512_add_epi32(_mm512_add_epi32(plo[c], _mm512_slli_epi32(pmid[c], 8)),
-                                                    _mm512_slli_epi32(hi, 16));
-                even[c] = _mm512_add_epi64(even[c], _mm512_mul_epi32(p, sw));
-                odd[c]  = _mm512_add_epi64(odd[c], _mm512_mul_epi32(_mm512_srli_epi64(p, 32), sw_odd));
             }
         }
         for (int c = 0; c < N; ++c) {

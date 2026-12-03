@@ -105,4 +105,13 @@ struct CausalConvCommitRow {
 void causal_conv1d_commit_window(const Tensor& x, Tensor& conv_states,
                                  std::span<const CausalConvCommitRow> rows, cudaStream_t stream);
 
+/**
+ * Device-indexed in-place form of causal_conv1d_commit_window for CUDA Graph capture. `slots` and
+ * `columns` are contiguous device I32 [B]: row b commits its first columns[b] columns (in [0,W];
+ * zero leaves the window untouched) from and into conv_states slot slots[b] in place. Active slots
+ * are valid and distinct; neither selector overlaps conv_states.
+ */
+void causal_conv1d_commit_window(const Tensor& x, Tensor& conv_states, const Tensor& slots,
+                                 const Tensor& columns, cudaStream_t stream);
+
 } // namespace infernix::ops

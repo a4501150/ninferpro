@@ -77,11 +77,23 @@ CpuExpertTeam::CpuExpertTeam(Options options)
         hg_.resize(static_cast<std::size_t>(max_jobs_) * kMaxColumns * (geometry_.intermediate / 32));
     }
     if (activation_ == ExpertActivation::kA16) {
+        const std::size_t max_cols = static_cast<std::size_t>(max_jobs_) * kMaxColumns;
         x16_.resize(xs_index(geometry_, max_jobs_, 0));
         h16_.resize(h_index(geometry_, max_jobs_, 0));
-        hv_.resize(static_cast<std::size_t>(max_jobs_) * kMaxColumns * geometry_.intermediate);
-        x_exp_.resize(static_cast<std::size_t>(max_jobs_) * kMaxColumns);
-        h_exp_.resize(static_cast<std::size_t>(max_jobs_) * kMaxColumns);
+        hv_.resize(max_cols * geometry_.intermediate);
+        h_exp_.resize(max_cols);
+        std::size_t table_sz = 64;
+        int log2_sz          = 6;
+        while (table_sz < max_cols * 2) {
+            table_sz <<= 1;
+            ++log2_sz;
+        }
+        x_dedup_.resize(table_sz);
+        x_dedup_mask_  = table_sz - 1;
+        x_dedup_shift_ = 64 - log2_sz;
+        unique_x_.reserve(max_cols);
+        unique_x_exp_.resize(max_cols);
+        col_x_id_.resize(max_cols);
     } else {
         x_gate_.resize(xs_index(geometry_, max_jobs_, 0));
         x_up_.resize(xs_index(geometry_, max_jobs_, 0));
@@ -123,22 +135,20 @@ void CpuExpertTeam::barrier() {
 void CpuExpertTeam::work_a16(int w) {
     const int n_jobs = static_cast<int>(jobs_.size());
     constexpr int kRowsPerItem = 4;
+    const int gate_up_blocks   = geometry_.gate_up_blocks();
     const auto column = [](int job, int col) { return static_cast<std::size_t>(job) * kMaxColumns + col; };
 
-    // Phase 0: x encoded in slices of a column's blocks. Every slice derives the column exponent
-    // itself (a whole-column scan), so no slice waits for another; slice 0 stores it.
+    // Phase 0: each unique x vector encoded once across kSlices parallel slices using its exponent
+    // computed once in run().
     constexpr int kSlices  = 8;
-    const int kSliceBlocks = geometry_.gate_up_blocks() / kSlices;
-    const int encode_items = static_cast<int>(round_columns_.size()) * kSlices;
+    const int encode_items = static_cast<int>(unique_x_.size()) * kSlices;
     for (int i = next_quantize_.fetch_add(1, std::memory_order_relaxed); i < encode_items;
          i = next_quantize_.fetch_add(1, std::memory_order_relaxed)) {
-        const int slice = i % kSlices, packed = round_columns_[static_cast<std::size_t>(i / kSlices)];
-        const int j = packed / kMaxColumns, c = packed % kMaxColumns;
-        const CpuExpertJob& job = jobs_[static_cast<std::size_t>(j)];
-        const int emax          = canon::a16_column_exponent(job.x[c], geometry_.hidden);
-        if (slice == 0) { x_exp_[column(j, c)] = emax; }
-        encode_a16_blocks(job.x[c], emax, slice * kSliceBlocks, (slice + 1) * kSliceBlocks,
-                          &x16_[xs_index(geometry_, j, c)]);
+        const int slice = i % kSlices, id = i / kSlices;
+        const int b0 = (slice * gate_up_blocks) / kSlices;
+        const int b1 = ((slice + 1) * gate_up_blocks) / kSlices;
+        encode_a16_blocks(unique_x_[static_cast<std::size_t>(id)], unique_x_exp_[static_cast<std::size_t>(id)], b0, b1,
+                          &x16_[static_cast<std::size_t>(id) * gate_up_blocks]);
         beat(w);
     }
     barrier();
@@ -151,12 +161,15 @@ void CpuExpertTeam::work_a16(int w) {
         const CpuExpertJob& job = jobs_[static_cast<std::size_t>(j)];
         const canon::A16Block* xb[kMaxColumns];
         std::uint16_t* hv[kMaxColumns];
+        int x_exp[kMaxColumns];
         for (int c = 0; c < job.ncols; ++c) {
-            xb[c] = &x16_[xs_index(geometry_, j, c)];
-            hv[c] = &hv_[column(j, c) * geometry_.intermediate];
+            const int id = col_x_id_[column(j, c)];
+            xb[c]        = &x16_[static_cast<std::size_t>(id) * gate_up_blocks];
+            x_exp[c]     = unique_x_exp_[static_cast<std::size_t>(id)];
+            hv[c]        = &hv_[column(j, c) * geometry_.intermediate];
         }
-        gate_up_units_a16(isa_, job.record, job.scales, xb, &x_exp_[column(j, 0)], job.ncols, u,
-                          u + 1, hv, prefetch_bytes_, geometry_);
+        gate_up_units_a16(isa_, job.record, job.scales, xb, x_exp, job.ncols, u, u + 1, hv, prefetch_bytes_,
+                          geometry_);
         beat(w);
     }
     barrier();
@@ -186,24 +199,25 @@ void CpuExpertTeam::work_a16(int w) {
     }
 }
 
-// A round of GGUF records (ggml_expert.h): x encoded per column, the gate/up 16-intermediate
-// units with SwiGLU (h in BF16), h encoded per column (its exponent spans every intermediate), then
-// the down rows in groups of 64. Every output is an exact sum rounded once, so the item split changes
-// no bit.
+// A round of GGUF records (ggml_expert.h): each unique x encoded once across parallel slices, the
+// gate/up 16-intermediate units with SwiGLU (h in BF16), each active column's h encoded under its
+// exponent, then the down rows in groups of 64. Every output is an exact sum rounded once, so the
+// item split changes no bit.
 void CpuExpertTeam::work_ggml(int w) {
     const int n_jobs = static_cast<int>(jobs_.size());
-    constexpr int kUnitSize = 16, kRowsPerItem = 64;
+    constexpr int kUnitSize = 16, kRowsPerItem = 64, kSlices = 8;
     const int hidden = geometry_.hidden, inter = geometry_.intermediate;
     const int kUnits = inter / kUnitSize, kRowItems = hidden / kRowsPerItem;
     const int x_slices = hidden / 32, h_slices = inter / 32;
-    const auto column = [](int job, int col) { return static_cast<std::size_t>(job) * kMaxColumns + col; };
-    const int column_items = n_jobs * kMaxColumns;
-    for (int i = next_quantize_.fetch_add(1, std::memory_order_relaxed); i < column_items;
+    const auto column      = [](int job, int col) { return static_cast<std::size_t>(job) * kMaxColumns + col; };
+    const int encode_items = static_cast<int>(unique_x_.size()) * kSlices;
+    for (int i = next_quantize_.fetch_add(1, std::memory_order_relaxed); i < encode_items;
          i = next_quantize_.fetch_add(1, std::memory_order_relaxed)) {
-        const int j = i / kMaxColumns, c = i % kMaxColumns;
-        const CpuExpertJob& job = jobs_[static_cast<std::size_t>(j)];
-        if (c >= job.ncols) { continue; }
-        x_exp_[column(j, c)] = ggml_encode_column(job.x[c], hidden, &xg_[column(j, c) * x_slices]);
+        const int slice = i % kSlices, id = i / kSlices;
+        const int s0 = (slice * x_slices) / kSlices;
+        const int s1 = ((slice + 1) * x_slices) / kSlices;
+        ggml_encode_slices(unique_x_[static_cast<std::size_t>(id)], unique_x_exp_[static_cast<std::size_t>(id)], s0,
+                           s1, &xg_[static_cast<std::size_t>(id) * x_slices]);
         beat(w);
     }
     barrier();
@@ -214,19 +228,23 @@ void CpuExpertTeam::work_ggml(int w) {
         const CpuExpertJob& job = jobs_[static_cast<std::size_t>(j)];
         const CpuLimbSlice* xs[kMaxColumns];
         std::uint16_t* hv[kMaxColumns];
+        int x_exp[kMaxColumns];
         for (int c = 0; c < job.ncols; ++c) {
-            xs[c] = &xg_[column(j, c) * x_slices];
-            hv[c] = &hv_[column(j, c) * inter];
+            const int id = col_x_id_[column(j, c)];
+            xs[c]        = &xg_[static_cast<std::size_t>(id) * x_slices];
+            x_exp[c]     = unique_x_exp_[static_cast<std::size_t>(id)];
+            hv[c]        = &hv_[column(j, c) * inter];
         }
-        ggml_gate_up(isa_, job.record, job.ggml, xs, &x_exp_[column(j, 0)], job.ncols, kUnitSize * u, kUnitSize * u + kUnitSize, hv,
-                     geometry_);
+        ggml_gate_up(isa_, job.record, job.ggml, xs, x_exp, job.ncols, kUnitSize * u, kUnitSize * u + kUnitSize, hv,
+                     geometry_, prefetch_bytes_);
         beat(w);
     }
     barrier();
-    for (int i = next_encode_h_.fetch_add(1, std::memory_order_relaxed); i < column_items;
+    const int h_items = static_cast<int>(round_columns_.size());
+    for (int i = next_encode_h_.fetch_add(1, std::memory_order_relaxed); i < h_items;
          i = next_encode_h_.fetch_add(1, std::memory_order_relaxed)) {
-        const int j = i / kMaxColumns, c = i % kMaxColumns;
-        if (c >= jobs_[static_cast<std::size_t>(j)].ncols) { continue; }
+        const int packed = round_columns_[static_cast<std::size_t>(i)];
+        const int j = packed / kMaxColumns, c = packed % kMaxColumns;
         h_exp_[column(j, c)] = ggml_encode_column(&hv_[column(j, c) * inter], inter, &hg_[column(j, c) * h_slices]);
         beat(w);
     }
@@ -238,7 +256,8 @@ void CpuExpertTeam::work_ggml(int w) {
         const CpuExpertJob& job = jobs_[static_cast<std::size_t>(j)];
         const CpuLimbSlice* hs[kMaxColumns];
         for (int c = 0; c < job.ncols; ++c) { hs[c] = &hg_[column(j, c) * h_slices]; }
-        ggml_down(isa_, job.record, job.ggml, hs, &h_exp_[column(j, 0)], job.ncols, r, r + kRowsPerItem, job.y, geometry_);
+        ggml_down(isa_, job.record, job.ggml, hs, &h_exp_[column(j, 0)], job.ncols, r, r + kRowsPerItem, job.y,
+                  geometry_, prefetch_bytes_);
         beat(w);
     }
 }
@@ -339,12 +358,52 @@ void CpuExpertTeam::run(std::span<const CpuExpertJob> jobs, CpuExpertHeartbeat h
             (ggml && (!ggml_ || !ggml_cpu_supported(job.ggml, geometry_)))) {
             throw std::invalid_argument("CpuExpertTeam: invalid job");
         }
+        for (int c = 0; c < job.ncols; ++c) {
+            if (!job.x[c] || !job.y[c]) { throw std::invalid_argument("CpuExpertTeam: invalid job"); }
+        }
     }
     jobs_      = jobs;
     heartbeat_ = heartbeat;
-    if (!ggml) { // the NVFP4 rounds' real columns, published by the epoch below (capacity reserved: no
-                 // allocation here); the GGUF rounds' per-column phases walk every job's slots
-        round_columns_.clear();
+    // Every round's active columns (published by the epoch below; capacities reserved: no
+    // allocation here). A16 and GGUF rounds also deduplicate shared job.x[c] pointers and compute
+    // each unique column's exponent once.
+    round_columns_.clear();
+    if (activation_ == ExpertActivation::kA16) {
+        if (++x_dedup_gen_ == 0) {
+            for (auto& e : x_dedup_) { e.gen = 0; }
+            x_dedup_gen_ = 1;
+        }
+        unique_x_.clear();
+        for (std::size_t j = 0; j < jobs.size(); ++j) {
+            for (int c = 0; c < jobs[j].ncols; ++c) {
+                const auto packed = static_cast<std::int32_t>(j * kMaxColumns + static_cast<std::size_t>(c));
+                round_columns_.push_back(packed);
+                const std::uint16_t* p = jobs[j].x[c];
+                const std::uint64_t h =
+                    static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(p)) * 11400714819323198485ULL;
+                std::size_t slot = static_cast<std::size_t>(h >> x_dedup_shift_) & x_dedup_mask_;
+                std::int32_t id  = -1;
+                for (;;) {
+                    DedupEntry& e = x_dedup_[slot];
+                    if (e.gen != x_dedup_gen_) {
+                        id    = static_cast<std::int32_t>(unique_x_.size());
+                        e.ptr = p;
+                        e.gen = x_dedup_gen_;
+                        e.id  = id;
+                        unique_x_.push_back(p);
+                        unique_x_exp_[static_cast<std::size_t>(id)] = canon::a16_column_exponent(p, geometry_.hidden);
+                        break;
+                    }
+                    if (e.ptr == p) {
+                        id = e.id;
+                        break;
+                    }
+                    slot = (slot + 1) & x_dedup_mask_;
+                }
+                col_x_id_[static_cast<std::size_t>(packed)] = id;
+            }
+        }
+    } else {
         a4_x_columns_.clear();
         for (std::size_t j = 0; j < jobs.size(); ++j) {
             const bool up = jobs[j].scales.input_up != jobs[j].scales.input_gate;

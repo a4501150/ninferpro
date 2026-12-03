@@ -88,10 +88,10 @@ Key options specific to GLM-5.3-Flash:
   over a 1M INT8 pool), clamped against spare Host RAM after RAM experts.
 - **Speculative decoding (`--spec dflash2 --draft-model FILE --draft-tokens auto`).** Uses a
   per-batch-size online `RoundCostModel` over calibrated draft probabilities: one-row rounds verify
-  0..5 drafts (0 falls back to plain decode), and multi-row rounds (batch 2..6) gate shared
-  drafting on measured per-batch verify cost vs plain decode (disabling automatically when
-  multi-row expert misses erase the gain). Fixed `--draft-tokens 1..7` and `--spec-min-p P` are
-  supported.
+  0..5 drafts (0 falls back to plain decode), and multi-row rounds (batch 2..4, capped at
+  `batch * (k + 1) <= 8`; batch 5+ decode plainly) gate shared drafting on measured per-batch verify
+  cost vs plain decode (disabling automatically when multi-row expert misses erase the gain). Fixed
+  `--draft-tokens 1..7` and `--spec-min-p P` are supported.
 - **Prefill (`--prefill-chunk`, `--prefill-expert-stream`).** Defaults to 4,096-token chunks with
   the streamed expert ring on; layer-major walks activate automatically on long prompts to avoid
   re-reading cold experts per chunk. Wide prefill expert calls run `WideA16::kA4Residual` (NVFP4)

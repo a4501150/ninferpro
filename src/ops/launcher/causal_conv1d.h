@@ -59,10 +59,26 @@ struct CausalConvCommitRows {
     std::int32_t source[8];
     std::int32_t destination[8];
     std::int32_t columns[8];
+
+    __host__ __device__ std::int32_t source_slot(int b) const { return source[b]; }
+    __host__ __device__ std::int32_t destination_slot(int b) const { return destination[b]; }
+    __host__ __device__ std::int32_t count(int b) const { return columns[b]; }
+};
+
+// Device-indexed in-place commit rows (B <= 8), for CUDA Graph capture.
+struct CausalConvDeviceCommitRows {
+    const std::int32_t* slots;
+    const std::int32_t* columns;
+
+    __host__ __device__ std::int32_t source_slot(int b) const { return slots[b]; }
+    __host__ __device__ std::int32_t destination_slot(int b) const { return slots[b]; }
+    __host__ __device__ std::int32_t count(int b) const { return columns[b]; }
 };
 
 void causal_conv1d_commit_window_launch(const Tensor& x, Tensor& conv_states,
                                         const CausalConvCommitRows& rows, int batch,
                                         cudaStream_t stream);
+void causal_conv1d_commit_window_launch(const Tensor& x, Tensor& conv_states, const Tensor& slots,
+                                        const Tensor& columns, cudaStream_t stream);
 
 } // namespace infernix::ops::detail

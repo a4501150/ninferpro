@@ -516,8 +516,14 @@ grid entries are read by scalar loads, not vpgather (microcoded and slow on hybr
 efficiency cores): the scalar loads measured 0.9 % faster end to end (RTX 5090 host, IQ3_S
 artifact, MTP 4 + n-gram 7 at 4K: 202.0 against 200.2 tok/s, 2026-10-16). Each
 kernel is a template on the column count: a record's codes are decoded once and reused for
-all columns. Software prefetch runs a configurable distance ahead along the unit stream (a
-host probe sweeps it; the default is a starting point, the tuned value a family constant).
+all columns. In `w4a16_expert.cpp`'s AVX-512 path, `N >= 3` decodes each unit's scales and four
+quad weight vectors once per block and streams columns sequentially (unrolled up to `N = 8`)
+through three accumulators so live ZMMs stay within the 32-register file instead of spilling at
+`N >= 5`. In `ggml_expert.cpp`, the AVX-512 K-quant paths (`Q4_K`, `Q3_K`, `Q2_K`) run 4-block
+batched block loops with SIMD sub-scale permutation (`vpermw`) and fused `vpmuldq` min terms
+(`Q4_K`, `Q2_K`), and every GGUF format prefetches ahead at batch granularity. Software prefetch
+runs a configurable distance ahead along the unit/block stream (a host probe sweeps it; the default
+is a starting point, the tuned value a family constant).
 The CPU sources compile with `-ffp-contract=off -fno-fast-math`. The per-format decode paths
 (W4A4 quads, W4A16 byte limbs, ggml block planes, FP8 tiles) live with the format trait in
 `src/ops/offloaded_sparse_moe/cpu/`; the family document records them. Measured capacity of
@@ -539,10 +545,13 @@ pinning is supported but a Program that starts the service unpinned gets unpinne
 Work is handed out by atomic counters, not static ownership: x quantization (8 block slices
 per column; gate and up scales separately when distinct), a barrier, the gate/up
 intermediate units with SwiGLU and the activation quantization of h, a barrier, then the down
-row groups. A16 rounds add an h-encoding phase; ggml rounds run four phases of their own.
-The per-column phases hand out only the round's real columns, published with the epoch (a
-one-column job no longer walks its eight slots a phase; a contended counter increment each).
-SwiGLU runs as canonical vector code (`swiglu_bf16_n`, `swiglu_bf16_clamped_n`): 16-lane AVX-512
+row groups. A16 and ggml rounds deduplicate shared `job.x[c]` pointers per round through a
+generation-stamped flat hash table, compute each unique column's exponent once in `run()`, slice
+unique-x encoding across 8 parallel items (`encode_a16_blocks` / `ggml_encode_slices`), and add an
+h-encoding phase. Every round's per-column phases hand out only the round's active columns
+(`round_columns_`, published with the epoch, so neither NVFP4 nor GGUF rounds take contended
+atomic increments on empty job slots). SwiGLU runs as canonical vector code (`swiglu_bf16_n`,
+`swiglu_bf16_clamped_n`) across both NVFP4 and GGUF gate/up paths: 16-lane AVX-512
 on AVX-512 hosts with 8-lane AVX2 fallback, executing the scalar functions' exact IEEE operations
 (`exp_c`, `silu_c`, BF16 RNE) in the same order so every element equals `canon::swiglu_bf16` /
 `canon::swiglu_bf16_clamped` bit for bit (exhaustively verified over all 65,536 BF16 values plus

@@ -378,4 +378,29 @@ void kimi_delta_attention_fold(const Tensor& k, const Tensor& v, const Tensor& g
         packed, geometry.batch, stream);
 }
 
+void kimi_delta_attention_fold(const Tensor& k, const Tensor& v, const Tensor& g,
+                               const Tensor& beta, const Tensor& a_log, const Tensor& dt_bias,
+                               float lower_bound, Tensor& states, const Tensor& slots,
+                               const Tensor& columns, cudaStream_t stream) {
+    const auto geometry =
+        validate_rows(nullptr, k, v, g, beta, a_log, dt_bias, lower_bound, states, nullptr);
+    require_dtype(slots, DType::I32, "slots must be I32");
+    require_dtype(columns, DType::I32, "columns must be I32");
+    require_shape(slots, geometry.batch, 1, 1, 1, "slots");
+    require_shape(columns, geometry.batch, 1, 1, 1, "columns");
+    require_contiguous_nonnull(slots, "slots");
+    require_contiguous_nonnull(columns, "columns");
+    if (overlaps(slots, states) || overlaps(columns, states)) {
+        throw std::invalid_argument("kimi_delta_attention_fold: selector overlaps ssm_states");
+    }
+    const detail::kimi_delta_attention::DeviceFoldRows rows{
+        static_cast<const std::int32_t*>(slots.data),
+        static_cast<const std::int32_t*>(columns.data)};
+    Tensor unused_out = v;
+    detail::kimi_delta_attention::launch_fold(
+        arguments(k, k, v, g, beta, a_log, dt_bias, lower_bound,
+                  1.0F / std::sqrt(static_cast<float>(kStateDim)), states, states, unused_out),
+        rows, geometry.batch, stream);
+}
+
 } // namespace infernix::ops

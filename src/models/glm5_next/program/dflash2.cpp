@@ -393,14 +393,12 @@ CommitResult ProgramImpl::commit_verified(PendingBatch&& pending,
     const std::int32_t W = round_width_;
     CommitResult out;
     out.row_count = rows.size();
-    std::array<std::int32_t, kMaximumConcurrency> slots{};
     std::int32_t* commit = dflash_host(io.commit);
     for (std::int32_t row = 0; row < batch; ++row) {
         const auto index = ContractAccess::lane(rows[static_cast<std::size_t>(row)]);
         Lane& lane       = lanes_.at(index);
         const auto& d    = decisions[static_cast<std::size_t>(row)];
-        slots[static_cast<std::size_t>(row)] = static_cast<std::int32_t>(index);
-        commit[row]                          = 0;
+        commit[row]      = 0;
         auto& result                         = out.rows[static_cast<std::size_t>(row)];
         result.speculative_counters          = speculative_counters(lane.speculative);
         if (d.cancelled || d.failed) {
@@ -426,11 +424,8 @@ CommitResult ProgramImpl::commit_verified(PendingBatch&& pending,
             result.disposition = runtime::CommitDisposition::Active;
         }
     }
-    // The KDA blocks fold each row's committed columns; the drafter's ring takes their context.
-    forward_->commit_verified(
-        records_, batch, W,
-        std::span<const std::int32_t>(slots.data(), static_cast<std::size_t>(batch)),
-        std::span<const std::int32_t>(commit, static_cast<std::size_t>(batch)));
+    // The KDA blocks fold each row's committed columns and the drafter's ring takes their context,
+    // both captured in one graph per (batch, W).
     upload_pinned(dflash_device(io.commit), commit, 4ULL * batch, s);
     auto* io_base         = static_cast<std::byte*>(io_device_.p);
     const Tensor features = feature_columns(batch * W);
@@ -441,7 +436,10 @@ CommitResult ProgramImpl::commit_verified(PendingBatch&& pending,
         .slots     = Tensor(io_base + plan_.io.slots, DType::I32, {batch}),
         .min_count = 0,
         .max_count = static_cast<std::uint32_t>(W)};
-    replay(graph(context_graphs_, batch, W), [&] { drafter_->materialize(call); });
+    replay(graph(context_graphs_, batch, W), [&] {
+        forward_->commit_verified(records_, batch, W, call.slots, call.counts);
+        drafter_->materialize(call);
+    });
     for (std::int32_t row = 0; row < batch; ++row) {
         const auto& d = decisions[static_cast<std::size_t>(row)];
         if (d.cancelled || d.failed) {

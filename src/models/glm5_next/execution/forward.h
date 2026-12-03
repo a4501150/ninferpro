@@ -187,11 +187,11 @@ public:
     [[nodiscard]] static std::size_t workspace_bytes(const TextConfig& config, std::int32_t columns,
                                                      std::int32_t max_context);
 
-    // Commits a verified call's KDA blocks: row b of the call (its lane slots[b] on the host)
-    // folds its first columns[b] columns into its state and convolution window; zero leaves it.
+    // Commits a verified call's KDA blocks in place: device I32 `slots` [batch] and `columns`
+    // [batch] fold row b's first columns[b] columns into its state and convolution window (zero
+    // leaves it). Capturable inside a CUDA Graph.
     void commit_verified(const std::vector<KdaVerifyRecord>& records, std::int32_t batch,
-                         std::int32_t width, std::span<const std::int32_t> slots,
-                         std::span<const std::int32_t> columns);
+                         std::int32_t width, const Tensor& slots, const Tensor& columns);
 
     // Drafter-training capture without a bound drafter: the layers whose stream-mean residuals
     // ForwardBatch::draft_features receives (a bound drafter's target layers otherwise).

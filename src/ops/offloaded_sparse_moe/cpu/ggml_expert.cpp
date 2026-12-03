@@ -4,6 +4,7 @@
 #include "ops/offloaded_sparse_moe/cpu/fp8_expert.h"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -56,6 +57,14 @@ void row_sums_scalar(const std::uint8_t* matrix, int row_bytes, int slices, int 
 
 #if defined(INFERNIX_GGML_X86)
 
+template <int Bytes>
+inline void prefetch_span(const std::uint8_t* ptr, int distance) {
+    if (distance > 0) {
+        const char* p = reinterpret_cast<const char*>(ptr) + distance;
+        for (int off = 0; off < Bytes; off += 64) { _mm_prefetch(p + off, _MM_HINT_T0); }
+    }
+}
+
 // ------------------------------------------------------------------------- AVX2 slice decoding
 
 struct Decoded {
@@ -63,6 +72,11 @@ struct Decoded {
     int sub0, sub1; // elements 0-15, 16-31
     std::uint16_t d;
 };
+
+// Formats whose sub-scale is identically 1 (no code * sub multiply needed).
+template <QType F>
+inline constexpr bool kUnitSub =
+    F == QType::GGML_Q8_0 || F == QType::GGML_IQ4_NL || F == QType::GGML_Q2_0;
 
 // Formats whose two slice halves can have different sub-scales.
 template <QType F>
@@ -290,9 +304,10 @@ inline void add_min_terms(const std::uint8_t* w, int slices, const CpuLimbSlice*
     template <QType F, int NC>                                                                                         \
     INFERNIX_TARGET(Target)                                                                                            \
     void Name##_n(const std::uint8_t* matrix, int row_bytes, int slices, int row_begin, int row_end,                   \
-                  const CpuLimbSlice* const* columns, int c0, int ncols, ggml::I128* r) {                              \
+                  const CpuLimbSlice* const* columns, int c0, int ncols, ggml::I128* r, int prefetch_bytes) {          \
         constexpr int kUnit          = kUnitSlices<F>;                                                                 \
         constexpr int kUnitsPerBlock = block_slices(F) / kUnit;                                                        \
+        constexpr int kBlockBytes    = static_cast<int>(ggml_block_bytes(F));                                          \
         static_assert(8 % kUnitsPerBlock == 0, "a batch holds whole blocks");                                         \
         const int units = slices / kUnit;                                                                              \
         for (int row = row_begin; row < row_end; ++row) {                                                              \
@@ -301,6 +316,7 @@ inline void add_min_terms(const std::uint8_t* w, int slices, const CpuLimbSlice*
             __m256i batch_lo[NC][8], batch_hi[NC][8];                                                                  \
             std::uint16_t batch_d[8];                                                                                  \
             int n = 0;                                                                                                 \
+            prefetch_span<(8 / kUnitsPerBlock) * kBlockBytes>(w, prefetch_bytes);                                      \
             for (int u = 0; u < units; ++u) {                                                                          \
                 __m256i lo[NC], hi[NC];                                                                                \
                 for (int k = 0; k < NC; ++k) { lo[k] = hi[k] = _mm256_setzero_si256(); }                               \
@@ -342,6 +358,10 @@ inline void add_min_terms(const std::uint8_t* w, int slices, const CpuLimbSlice*
                         }                                                                                              \
                     }                                                                                                  \
                     n = 0;                                                                                             \
+                    if (u + 1 < units) {                                                                               \
+                        prefetch_span<(8 / kUnitsPerBlock) * kBlockBytes>(                                             \
+                            w + static_cast<std::size_t>((u + 1) / kUnitsPerBlock) * kBlockBytes, prefetch_bytes);     \
+                    }                                                                                                  \
                 }                                                                                                      \
             }                                                                                                          \
             if constexpr (kMinTerms<F>) { add_min_terms<F, NC>(w, slices, columns, c0, out); }                         \
@@ -350,13 +370,13 @@ inline void add_min_terms(const std::uint8_t* w, int slices, const CpuLimbSlice*
     }                                                                                                                  \
     template <QType F>                                                                                                 \
     void Name(const std::uint8_t* matrix, int row_bytes, int slices, int row_begin, int row_end,                       \
-              const CpuLimbSlice* const* columns, int ncols, ggml::I128* r) {                                          \
+              const CpuLimbSlice* const* columns, int ncols, ggml::I128* r, int prefetch_bytes) {                      \
         for (int c0 = 0; c0 < ncols; c0 += 4) {                                                                        \
             switch (std::min(4, ncols - c0)) {                                                                         \
-            case 1: Name##_n<F, 1>(matrix, row_bytes, slices, row_begin, row_end, columns, c0, ncols, r); break;       \
-            case 2: Name##_n<F, 2>(matrix, row_bytes, slices, row_begin, row_end, columns, c0, ncols, r); break;       \
-            case 3: Name##_n<F, 3>(matrix, row_bytes, slices, row_begin, row_end, columns, c0, ncols, r); break;       \
-            default: Name##_n<F, 4>(matrix, row_bytes, slices, row_begin, row_end, columns, c0, ncols, r); break;      \
+            case 1: Name##_n<F, 1>(matrix, row_bytes, slices, row_begin, row_end, columns, c0, ncols, r, prefetch_bytes); break; \
+            case 2: Name##_n<F, 2>(matrix, row_bytes, slices, row_begin, row_end, columns, c0, ncols, r, prefetch_bytes); break; \
+            case 3: Name##_n<F, 3>(matrix, row_bytes, slices, row_begin, row_end, columns, c0, ncols, r, prefetch_bytes); break; \
+            default: Name##_n<F, 4>(matrix, row_bytes, slices, row_begin, row_end, columns, c0, ncols, r, prefetch_bytes); break; \
             }                                                                                                          \
         }                                                                                                              \
     }
@@ -376,143 +396,333 @@ INFERNIX_GGML_ROW_SUMS(row_sums_avxvnni, "avx2,avxvnni", AvxVnniMad)
 INFERNIX_TARGET("avx2,avx512f,avx512bw")
 inline __m256i fold16(__m512i v) { return _mm256_add_epi32(_mm512_castsi512_si256(v), _mm512_extracti64x4_epi64(v, 1)); }
 
+// Index tables for vpermw: broadcast sub-scale pair (2*s, 2*s+1) into (0..15, 16..31) for Q3_K/Q2_K,
+// or splat sub-scale s across all 32 int16 lanes for Q4_K.
+constexpr std::array<std::array<std::int16_t, 32>, 8> make_pair_perm() {
+    std::array<std::array<std::int16_t, 32>, 8> t{};
+    for (int s = 0; s < 8; ++s) {
+        for (int i = 0; i < 16; ++i) {
+            t[s][i]      = static_cast<std::int16_t>(2 * s);
+            t[s][16 + i] = static_cast<std::int16_t>(2 * s + 1);
+        }
+    }
+    return t;
+}
+constexpr std::array<std::array<std::int16_t, 32>, 8> make_splat_perm() {
+    std::array<std::array<std::int16_t, 32>, 8> t{};
+    for (int s = 0; s < 8; ++s) {
+        for (int i = 0; i < 32; ++i) { t[s][i] = static_cast<std::int16_t>(s); }
+    }
+    return t;
+}
+alignas(64) constexpr auto kPairPerm  = make_pair_perm();
+alignas(64) constexpr auto kSplatPerm = make_splat_perm();
+
+INFERNIX_TARGET("avx2,avx512f")
+inline std::int64_t dot16_min_avx512(__m512i mn32, const CpuLimbSlice* col) {
+    const auto s64 = [&](int s) {
+        long long v;
+        std::memcpy(&v, col[s].sum, 8);
+        return v;
+    };
+    const __m512i sums   = _mm512_set_epi64(s64(7), s64(6), s64(5), s64(4), s64(3), s64(2), s64(1), s64(0));
+    const __m512i even_p = _mm512_mul_epi32(mn32, sums);
+    const __m512i odd_p  = _mm512_mul_epi32(_mm512_srli_epi64(mn32, 32), _mm512_srli_epi64(sums, 32));
+    return _mm512_reduce_add_epi64(_mm512_add_epi64(even_p, odd_p));
+}
+
+// K-quant block loop (Q4_K, Q3_K, Q2_K: 8 slices = 2 units per 256-element block). Looping by block
+// in 4-block batches unpacks all block sub-scales into one vector register (vpermw per slice, zero
+// scalar GPR spills), loads Q3_K's high-bit mask once per block, and fuses Q4_K/Q2_K min terms via
+// vpmuldq into the batch flush while out[NC] is already live and the 4 blocks are hot in L1d.
 template <QType F, int NC>
 INFERNIX_TARGET("avx2,avx512f,avx512bw,avx512vl,avx512vnni")
-void row_sums_avx512_n(const std::uint8_t* matrix, int row_bytes, int slices, int row_begin, int row_end,
-                       const CpuLimbSlice* const* columns, int ncols, ggml::I128* r) {
-    constexpr int kUnit          = kUnitSlices<F>;
-    constexpr int kUnitsPerBlock = block_slices(F) / kUnit;
-    static_assert(8 % kUnitsPerBlock == 0, "a batch holds whole blocks");
-    const int units = slices / kUnit;
+void row_sums_avx512_kquant_n(const std::uint8_t* matrix, int row_bytes, int slices, int row_begin, int row_end,
+                              const CpuLimbSlice* const* columns, int ncols, ggml::I128* r, int prefetch_bytes) {
+    constexpr int kBlockBytes = static_cast<int>(ggml_block_bytes(F));
+    const int blocks          = slices / 8;
     for (int row = row_begin; row < row_end; ++row) {
         const std::uint8_t* w = matrix + static_cast<std::size_t>(row) * row_bytes;
         ggml::I128 out[NC];
-        __m256i batch_lo[NC][8], batch_hi[NC][8];
-        std::uint16_t batch_d[8];
-        int n = 0;
-        for (int u = 0; u < units; ++u) {
-            __m512i lo[NC], hi[NC];
-            for (int k = 0; k < NC; ++k) { lo[k] = hi[k] = _mm512_setzero_si512(); }
-            std::uint16_t d = 0;
-            if constexpr (F == QType::GGML_Q3_K) {
-                const std::uint8_t* b = w + static_cast<std::size_t>(u / 2) * 110;
-                const int half        = u & 1;
-                d                     = u16(b + 108);
-                const __m256i q       = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + 32 + 32 * half));
-                const __m256i hm_raw  = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b));
-                const __m256i hm      = half != 0 ? _mm256_srli_epi16(hm_raw, 4) : hm_raw;
-                const __m256i mask3   = _mm256_set1_epi8(3);
-                const __m256i mask1   = _mm256_set1_epi8(1);
-                const __m256i bias4   = _mm256_set1_epi8(4);
-#define INFERNIX_Q3K_SUB(idx)                                                                                          \
-    ((((b[96 + (idx) % 8] >> (4 * ((idx) / 8))) & 0xF) | (((b[104 + (idx) % 4] >> (2 * ((idx) / 4))) & 3) << 4)) - 32)
-#define INFERNIX_Q3K_STEP(P)                                                                                           \
+        for (int blk0 = 0; blk0 < blocks; blk0 += 4) {
+            const int nb = std::min(4, blocks - blk0);
+            __m256i batch_lo[NC][8], batch_hi[NC][8];
+            std::uint16_t batch_d[4];
+            std::uint16_t batch_dmin[4];
+            std::int64_t batch_min[NC][4];
+            prefetch_span<4 * kBlockBytes>(w + static_cast<std::size_t>(blk0) * kBlockBytes, prefetch_bytes);
+            for (int bi = 0; bi < nb; ++bi) {
+                const int blk         = blk0 + bi;
+                const std::uint8_t* b = w + static_cast<std::size_t>(blk) * kBlockBytes;
+                if constexpr (F == QType::GGML_Q4_K) {
+                    batch_d[bi]    = u16(b);
+                    batch_dmin[bi] = u16(b + 2);
+                    const std::uint32_t w0  = u32(b + 4);
+                    const std::uint32_t w1  = u32(b + 8);
+                    const std::uint32_t w2  = u32(b + 12);
+                    const std::uint32_t sc0 = w0 & 0x3F3F3F3FU;
+                    const std::uint32_t sc1 = (w2 & 0x0F0F0F0FU) | ((w0 >> 2) & 0x30303030U);
+                    const std::uint32_t mn0 = w1 & 0x3F3F3F3FU;
+                    const std::uint32_t mn1 = ((w2 >> 4) & 0x0F0F0F0FU) | ((w1 >> 2) & 0x30303030U);
+                    const __m128i sc8       = _mm_cvtsi64_si128(
+                        static_cast<long long>(static_cast<std::uint64_t>(sc0) | (static_cast<std::uint64_t>(sc1) << 32)));
+                    const __m128i mn8 = _mm_cvtsi64_si128(
+                        static_cast<long long>(static_cast<std::uint64_t>(mn0) | (static_cast<std::uint64_t>(mn1) << 32)));
+                    const __m512i sc_zmm = _mm512_castsi128_si512(_mm_cvtepu8_epi16(sc8));
+                    const __m256i mask4  = _mm256_set1_epi8(0x0F);
+#define INFERNIX_Q4K_HALF(H)                                                                                           \
     do {                                                                                                               \
-        const int s       = u * 4 + (P);                                                                               \
-        const __m256i ql  = (P) == 0 ? q : _mm256_srli_epi16(q, 2 * (P));                                              \
-        const __m256i qh  = (P) == 0 ? hm : _mm256_srli_epi16(hm, (P));                                                \
-        const __m256i q8  = _mm256_sub_epi8(                                                                           \
+        __m512i lo[NC], hi[NC];                                                                                        \
+        for (int k = 0; k < NC; ++k) { lo[k] = hi[k] = _mm512_setzero_si512(); }                                       \
+        for (int p = 0; p < 2; ++p) {                                                                                  \
+            const __m256i q   = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + 16 + 64 * (H) + 32 * p));      \
+            const int sb0     = 4 * (H) + 2 * p;                                                                       \
+            const __m512i sub0 = _mm512_permutexvar_epi16(                                                             \
+                _mm512_load_si512(reinterpret_cast<const __m512i*>(kSplatPerm[sb0].data())), sc_zmm);                  \
+            const __m512i sub1 = _mm512_permutexvar_epi16(                                                             \
+                _mm512_load_si512(reinterpret_cast<const __m512i*>(kSplatPerm[sb0 + 1].data())), sc_zmm);              \
+            const __m512i sw0 = _mm512_mullo_epi16(_mm512_cvtepi8_epi16(_mm256_and_si256(q, mask4)), sub0);            \
+            const __m512i sw1 = _mm512_mullo_epi16(                                                                    \
+                _mm512_cvtepi8_epi16(_mm256_and_si256(_mm256_srli_epi16(q, 4), mask4)), sub1);                         \
+            const int s0 = 8 * blk + sb0;                                                                              \
+            for (int k = 0; k < NC; ++k) {                                                                             \
+                const CpuLimbSlice& l0 = columns[k][s0];                                                               \
+                lo[k]                  = _mm512_dpwssd_epi32(lo[k], sw0, _mm512_loadu_si512(l0.lo));                   \
+                hi[k]                  = _mm512_dpwssd_epi32(hi[k], sw0, _mm512_loadu_si512(l0.hi));                   \
+                const CpuLimbSlice& l1 = columns[k][s0 + 1];                                                           \
+                lo[k]                  = _mm512_dpwssd_epi32(lo[k], sw1, _mm512_loadu_si512(l1.lo));                   \
+                hi[k]                  = _mm512_dpwssd_epi32(hi[k], sw1, _mm512_loadu_si512(l1.hi));                   \
+            }                                                                                                          \
+        }                                                                                                              \
+        for (int k = 0; k < NC; ++k) {                                                                                 \
+            batch_lo[k][2 * bi + (H)] = fold16(lo[k]);                                                                 \
+            batch_hi[k][2 * bi + (H)] = fold16(hi[k]);                                                                 \
+        }                                                                                                              \
+    } while (false)
+                    INFERNIX_Q4K_HALF(0);
+                    INFERNIX_Q4K_HALF(1);
+#undef INFERNIX_Q4K_HALF
+                    const __m512i mn32 = _mm512_cvtepu8_epi32(_mm_unpacklo_epi8(mn8, mn8));
+                    for (int k = 0; k < NC; ++k) { batch_min[k][bi] = dot16_min_avx512(mn32, columns[k] + 8 * blk); }
+                } else if constexpr (F == QType::GGML_Q3_K) {
+                    batch_d[bi]          = u16(b + 108);
+                    const __m256i hm_raw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b));
+                    const __m128i lo_raw = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(b + 96));
+                    const __m128i lo16 =
+                        _mm_and_si128(_mm_unpacklo_epi64(lo_raw, _mm_srli_epi16(lo_raw, 4)), _mm_set1_epi8(0x0F));
+                    const __m128i hi_raw = _mm_set1_epi32(static_cast<int>(u32(b + 104)));
+                    const __m128i hi16 =
+                        _mm_slli_epi16(_mm_and_si128(_mm_srlv_epi32(hi_raw, _mm_setr_epi32(0, 2, 4, 6)),
+                                                     _mm_set1_epi8(3)),
+                                       4);
+                    const __m512i sc_zmm = _mm512_castsi256_si512(
+                        _mm256_sub_epi16(_mm256_cvtepu8_epi16(_mm_or_si128(lo16, hi16)), _mm256_set1_epi16(32)));
+                    const __m256i mask3 = _mm256_set1_epi8(3);
+                    const __m256i mask1 = _mm256_set1_epi8(1);
+                    const __m256i bias4 = _mm256_set1_epi8(4);
+#define INFERNIX_Q3K_STEP(H, P)                                                                                        \
+    do {                                                                                                               \
+        const int s      = 8 * blk + 4 * (H) + (P);                                                                    \
+        const __m256i ql = (P) == 0 ? q : _mm256_srli_epi16(q, 2 * (P));                                               \
+        const __m256i qh = (P) == 0 ? hm : _mm256_srli_epi16(hm, (P));                                                 \
+        const __m256i q8 = _mm256_sub_epi8(                                                                            \
             _mm256_or_si256(_mm256_and_si256(ql, mask3), _mm256_slli_epi16(_mm256_and_si256(qh, mask1), 2)), bias4);   \
-        const int s0      = INFERNIX_Q3K_SUB(8 * half + 2 * (P));                                                      \
-        const int s1      = INFERNIX_Q3K_SUB(8 * half + 2 * (P) + 1);                                                  \
-        const __m512i sub = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_set1_epi16(static_cast<short>(s0))),      \
-                                               _mm256_set1_epi16(static_cast<short>(s1)), 1);                          \
-        const __m512i sw  = _mm512_mullo_epi16(_mm512_cvtepi8_epi16(q8), sub);                                         \
+        const __m512i sub = _mm512_permutexvar_epi16(                                                                  \
+            _mm512_load_si512(reinterpret_cast<const __m512i*>(kPairPerm[4 * (H) + (P)].data())), sc_zmm);             \
+        const __m512i sw = _mm512_mullo_epi16(_mm512_cvtepi8_epi16(q8), sub);                                          \
         for (int k = 0; k < NC; ++k) {                                                                                 \
             const CpuLimbSlice& l = columns[k][s];                                                                     \
             lo[k]                 = _mm512_dpwssd_epi32(lo[k], sw, _mm512_loadu_si512(l.lo));                          \
             hi[k]                 = _mm512_dpwssd_epi32(hi[k], sw, _mm512_loadu_si512(l.hi));                          \
         }                                                                                                              \
     } while (false)
-                INFERNIX_Q3K_STEP(0);
-                INFERNIX_Q3K_STEP(1);
-                INFERNIX_Q3K_STEP(2);
-                INFERNIX_Q3K_STEP(3);
-#undef INFERNIX_Q3K_STEP
-#undef INFERNIX_Q3K_SUB
-            } else if constexpr (F == QType::GGML_Q2_K) {
-                const std::uint8_t* b = w + static_cast<std::size_t>(u / 2) * 84;
-                const int half        = u & 1;
-                d                     = u16(b + 80);
-                const __m256i q       = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + 16 + 32 * half));
-                const __m256i mask3   = _mm256_set1_epi8(3);
-#define INFERNIX_Q2K_STEP(P)                                                                                           \
+#define INFERNIX_Q3K_HALF(H)                                                                                           \
     do {                                                                                                               \
-        const int s       = u * 4 + (P);                                                                               \
+        __m512i lo[NC], hi[NC];                                                                                        \
+        for (int k = 0; k < NC; ++k) { lo[k] = hi[k] = _mm512_setzero_si512(); }                                       \
+        const __m256i q  = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + 32 + 32 * (H)));                    \
+        const __m256i hm = (H) != 0 ? _mm256_srli_epi16(hm_raw, 4) : hm_raw;                                           \
+        INFERNIX_Q3K_STEP(H, 0);                                                                                       \
+        INFERNIX_Q3K_STEP(H, 1);                                                                                       \
+        INFERNIX_Q3K_STEP(H, 2);                                                                                       \
+        INFERNIX_Q3K_STEP(H, 3);                                                                                       \
+        for (int k = 0; k < NC; ++k) {                                                                                 \
+            batch_lo[k][2 * bi + (H)] = fold16(lo[k]);                                                                 \
+            batch_hi[k][2 * bi + (H)] = fold16(hi[k]);                                                                 \
+        }                                                                                                              \
+    } while (false)
+                    INFERNIX_Q3K_HALF(0);
+                    INFERNIX_Q3K_HALF(1);
+#undef INFERNIX_Q3K_HALF
+#undef INFERNIX_Q3K_STEP
+                } else { // QType::GGML_Q2_K
+                    batch_d[bi]          = u16(b + 80);
+                    batch_dmin[bi]       = u16(b + 82);
+                    const __m128i sm     = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b));
+                    const __m128i m4     = _mm_set1_epi8(0x0F);
+                    const __m512i sc_zmm = _mm512_castsi256_si512(_mm256_cvtepu8_epi16(_mm_and_si128(sm, m4)));
+                    const __m128i mn_u8  = _mm_and_si128(_mm_srli_epi16(sm, 4), m4);
+                    const __m256i mask3  = _mm256_set1_epi8(3);
+#define INFERNIX_Q2K_STEP(H, P)                                                                                        \
+    do {                                                                                                               \
+        const int s       = 8 * blk + 4 * (H) + (P);                                                                   \
         const __m256i ql  = (P) == 0 ? q : _mm256_srli_epi16(q, 2 * (P));                                              \
         const __m256i q8  = _mm256_and_si256(ql, mask3);                                                               \
-        const int s0      = b[8 * half + 2 * (P)] & 0xF;                                                               \
-        const int s1      = b[8 * half + 2 * (P) + 1] & 0xF;                                                           \
-        const __m512i sub = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_set1_epi16(static_cast<short>(s0))),      \
-                                               _mm256_set1_epi16(static_cast<short>(s1)), 1);                          \
-        const __m512i sw  = _mm512_mullo_epi16(_mm512_cvtepi8_epi16(q8), sub);                                         \
+        const __m512i sub = _mm512_permutexvar_epi16(                                                                  \
+            _mm512_load_si512(reinterpret_cast<const __m512i*>(kPairPerm[4 * (H) + (P)].data())), sc_zmm);             \
+        const __m512i sw = _mm512_mullo_epi16(_mm512_cvtepi8_epi16(q8), sub);                                          \
         for (int k = 0; k < NC; ++k) {                                                                                 \
             const CpuLimbSlice& l = columns[k][s];                                                                     \
             lo[k]                 = _mm512_dpwssd_epi32(lo[k], sw, _mm512_loadu_si512(l.lo));                          \
             hi[k]                 = _mm512_dpwssd_epi32(hi[k], sw, _mm512_loadu_si512(l.hi));                          \
         }                                                                                                              \
     } while (false)
-                INFERNIX_Q2K_STEP(0);
-                INFERNIX_Q2K_STEP(1);
-                INFERNIX_Q2K_STEP(2);
-                INFERNIX_Q2K_STEP(3);
+#define INFERNIX_Q2K_HALF(H)                                                                                           \
+    do {                                                                                                               \
+        __m512i lo[NC], hi[NC];                                                                                        \
+        for (int k = 0; k < NC; ++k) { lo[k] = hi[k] = _mm512_setzero_si512(); }                                       \
+        const __m256i q = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + 16 + 32 * (H)));                     \
+        INFERNIX_Q2K_STEP(H, 0);                                                                                       \
+        INFERNIX_Q2K_STEP(H, 1);                                                                                       \
+        INFERNIX_Q2K_STEP(H, 2);                                                                                       \
+        INFERNIX_Q2K_STEP(H, 3);                                                                                       \
+        for (int k = 0; k < NC; ++k) {                                                                                 \
+            batch_lo[k][2 * bi + (H)] = fold16(lo[k]);                                                                 \
+            batch_hi[k][2 * bi + (H)] = fold16(hi[k]);                                                                 \
+        }                                                                                                              \
+    } while (false)
+                    INFERNIX_Q2K_HALF(0);
+                    INFERNIX_Q2K_HALF(1);
+#undef INFERNIX_Q2K_HALF
 #undef INFERNIX_Q2K_STEP
-            } else {
+                    const __m512i mn32 = _mm512_cvtepu8_epi32(mn_u8);
+                    for (int k = 0; k < NC; ++k) { batch_min[k][bi] = dot16_min_avx512(mn32, columns[k] + 8 * blk); }
+                }
+            }
+            std::int64_t d_mant[4], m_mant[4];
+            int d_shift[4], m_shift[4];
+            for (int bi = 0; bi < nb; ++bi) {
+                std::int64_t mant;
+                int shift;
+                bool negative;
+                ggml::f16_parts(batch_d[bi], mant, shift, negative);
+                d_mant[bi]  = negative ? -mant : mant;
+                d_shift[bi] = shift;
+                if constexpr (kMinTerms<F>) {
+                    ggml::f16_parts(batch_dmin[bi], mant, shift, negative);
+                    m_mant[bi]  = negative ? mant : -mant;
+                    m_shift[bi] = shift;
+                }
+            }
+            for (int k = 0; k < NC; ++k) {
+                for (int i = 2 * nb; i < 8; ++i) { batch_lo[k][i] = batch_hi[k][i] = _mm256_setzero_si256(); }
+                alignas(32) std::int32_t sl[8], sh[8];
+                _mm256_store_si256(reinterpret_cast<__m256i*>(sl), hsum8(batch_lo[k]));
+                _mm256_store_si256(reinterpret_cast<__m256i*>(sh), hsum8(batch_hi[k]));
+                for (int bi = 0; bi < nb; ++bi) {
+                    const std::int64_t p = (static_cast<std::int64_t>(sh[2 * bi]) * 2048 + sl[2 * bi]) +
+                                           (static_cast<std::int64_t>(sh[2 * bi + 1]) * 2048 + sl[2 * bi + 1]);
+                    ggml::add_shifted(out[k], d_mant[bi] * p, d_shift[bi]);
+                    if constexpr (kMinTerms<F>) {
+                        ggml::add_shifted(out[k], m_mant[bi] * batch_min[k][bi], m_shift[bi]);
+                    }
+                }
+            }
+        }
+        for (int k = 0; k < NC; ++k) { r[static_cast<std::size_t>(row - row_begin) * ncols + k] = out[k]; }
+    }
+}
+
+template <QType F, int NC>
+INFERNIX_TARGET("avx2,avx512f,avx512bw,avx512vl,avx512vnni")
+void row_sums_avx512_n(const std::uint8_t* matrix, int row_bytes, int slices, int row_begin, int row_end,
+                       const CpuLimbSlice* const* columns, int ncols, ggml::I128* r, int prefetch_bytes) {
+    if constexpr (F == QType::GGML_Q4_K || F == QType::GGML_Q3_K || F == QType::GGML_Q2_K) {
+        row_sums_avx512_kquant_n<F, NC>(matrix, row_bytes, slices, row_begin, row_end, columns, ncols, r,
+                                        prefetch_bytes);
+    } else {
+        constexpr int kUnit          = kUnitSlices<F>;
+        constexpr int kUnitsPerBlock = block_slices(F) / kUnit;
+        constexpr int kBlockBytes    = static_cast<int>(ggml_block_bytes(F));
+        constexpr int kBatchBytes    = (8 / kUnitsPerBlock) * kBlockBytes;
+        static_assert(8 % kUnitsPerBlock == 0, "a batch holds whole blocks");
+        static_assert(!kMinTerms<F>, "min-term formats use row_sums_avx512_kquant_n");
+        const int units = slices / kUnit;
+        for (int row = row_begin; row < row_end; ++row) {
+            const std::uint8_t* w = matrix + static_cast<std::size_t>(row) * row_bytes;
+            ggml::I128 out[NC];
+            __m256i batch_lo[NC][8], batch_hi[NC][8];
+            std::uint16_t batch_d[8];
+            int n = 0;
+            prefetch_span<kBatchBytes>(w, prefetch_bytes);
+            for (int u = 0; u < units; ++u) {
+                __m512i lo[NC], hi[NC];
+                for (int k = 0; k < NC; ++k) { lo[k] = hi[k] = _mm512_setzero_si512(); }
+                std::uint16_t d = 0;
                 for (int j = 0; j < kUnit; ++j) {
                     const int s      = u * kUnit + j;
                     const Decoded dw = decode<F>(w, s);
-                    __m512i sub;
-                    if constexpr (kHalfSubs<F>) { // elements 0-15 and 16-31 have their own sub-scales
-                        sub = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_set1_epi16(static_cast<short>(dw.sub0))),
-                                                 _mm256_set1_epi16(static_cast<short>(dw.sub1)), 1);
-                    } else {
-                        sub = _mm512_set1_epi16(static_cast<short>(dw.sub0));
+                    __m512i sw       = _mm512_cvtepi8_epi16(dw.q);
+                    if constexpr (!kUnitSub<F>) {
+                        __m512i sub;
+                        if constexpr (kHalfSubs<F>) { // elements 0-15 and 16-31 have their own sub-scales
+                            sub = _mm512_inserti64x4(
+                                _mm512_castsi256_si512(_mm256_set1_epi16(static_cast<short>(dw.sub0))),
+                                _mm256_set1_epi16(static_cast<short>(dw.sub1)), 1);
+                        } else {
+                            sub = _mm512_set1_epi16(static_cast<short>(dw.sub0));
+                        }
+                        sw = _mm512_mullo_epi16(sw, sub);
                     }
-                    const __m512i sw = _mm512_mullo_epi16(_mm512_cvtepi8_epi16(dw.q), sub);
-                    d                = dw.d;
+                    d = dw.d;
                     for (int k = 0; k < NC; ++k) {
                         const CpuLimbSlice& l = columns[k][s];
                         lo[k] = _mm512_dpwssd_epi32(lo[k], sw, _mm512_loadu_si512(l.lo));
                         hi[k] = _mm512_dpwssd_epi32(hi[k], sw, _mm512_loadu_si512(l.hi));
                     }
                 }
-            }
-            for (int k = 0; k < NC; ++k) {
-                batch_lo[k][n] = fold16(lo[k]);
-                batch_hi[k][n] = fold16(hi[k]);
-            }
-            batch_d[n++] = d;
-            if (n == 8 || u + 1 == units) {
                 for (int k = 0; k < NC; ++k) {
-                    for (int b = n; b < 8; ++b) { batch_lo[k][b] = batch_hi[k][b] = _mm256_setzero_si256(); }
-                    alignas(32) std::int32_t sl[8], sh[8];
-                    _mm256_store_si256(reinterpret_cast<__m256i*>(sl), hsum8(batch_lo[k]));
-                    _mm256_store_si256(reinterpret_cast<__m256i*>(sh), hsum8(batch_hi[k]));
-                    for (int b = 0; b < n; b += kUnitsPerBlock) {
-                        std::int64_t p = 0;
-                        for (int i = 0; i < kUnitsPerBlock; ++i) { p += static_cast<std::int64_t>(sh[b + i]) * 2048 + sl[b + i]; }
-                        std::int64_t mant;
-                        int shift;
-                        bool negative;
-                        ggml::f16_parts(batch_d[b], mant, shift, negative);
-                        ggml::add_shifted(out[k], (negative ? -mant : mant) * p, shift);
+                    batch_lo[k][n] = fold16(lo[k]);
+                    batch_hi[k][n] = fold16(hi[k]);
+                }
+                batch_d[n++] = d;
+                if (n == 8 || u + 1 == units) {
+                    for (int k = 0; k < NC; ++k) {
+                        for (int b = n; b < 8; ++b) { batch_lo[k][b] = batch_hi[k][b] = _mm256_setzero_si256(); }
+                        alignas(32) std::int32_t sl[8], sh[8];
+                        _mm256_store_si256(reinterpret_cast<__m256i*>(sl), hsum8(batch_lo[k]));
+                        _mm256_store_si256(reinterpret_cast<__m256i*>(sh), hsum8(batch_hi[k]));
+                        for (int b = 0; b < n; b += kUnitsPerBlock) {
+                            std::int64_t p = 0;
+                            for (int i = 0; i < kUnitsPerBlock; ++i) { p += static_cast<std::int64_t>(sh[b + i]) * 2048 + sl[b + i]; }
+                            std::int64_t mant;
+                            int shift;
+                            bool negative;
+                            ggml::f16_parts(batch_d[b], mant, shift, negative);
+                            ggml::add_shifted(out[k], (negative ? -mant : mant) * p, shift);
+                        }
+                    }
+                    n = 0;
+                    if (u + 1 < units) {
+                        prefetch_span<kBatchBytes>(
+                            w + static_cast<std::size_t>((u + 1) / kUnitsPerBlock) * kBlockBytes, prefetch_bytes);
                     }
                 }
-                n = 0;
             }
+            for (int k = 0; k < NC; ++k) { r[static_cast<std::size_t>(row - row_begin) * ncols + k] = out[k]; }
         }
-        if constexpr (kMinTerms<F>) { add_min_terms<F, NC>(w, slices, columns, 0, out); }
-        for (int k = 0; k < NC; ++k) { r[static_cast<std::size_t>(row - row_begin) * ncols + k] = out[k]; }
     }
 }
 
 template <QType F>
 void row_sums_avx512(const std::uint8_t* matrix, int row_bytes, int slices, int row_begin, int row_end,
-                     const CpuLimbSlice* const* columns, int ncols, ggml::I128* r) {
+                     const CpuLimbSlice* const* columns, int ncols, ggml::I128* r, int prefetch_bytes) {
     static_assert(kMaxColumns == 8, "one pass serves up to eight columns");
     switch (ncols) {
 #    define INFERNIX_GGML_NC(n)                                                                                        \
-    case n: row_sums_avx512_n<F, n>(matrix, row_bytes, slices, row_begin, row_end, columns, ncols, r); return;
+    case n:                                                                                                            \
+        row_sums_avx512_n<F, n>(matrix, row_bytes, slices, row_begin, row_end, columns, ncols, r, prefetch_bytes);     \
+        return;
         INFERNIX_GGML_NC(1)
         INFERNIX_GGML_NC(2)
         INFERNIX_GGML_NC(3)
@@ -520,7 +730,9 @@ void row_sums_avx512(const std::uint8_t* matrix, int row_bytes, int slices, int 
         INFERNIX_GGML_NC(5)
         INFERNIX_GGML_NC(6)
         INFERNIX_GGML_NC(7)
-    default: row_sums_avx512_n<F, 8>(matrix, row_bytes, slices, row_begin, row_end, columns, ncols, r); return;
+    default:
+        row_sums_avx512_n<F, 8>(matrix, row_bytes, slices, row_begin, row_end, columns, ncols, r, prefetch_bytes);
+        return;
 #    undef INFERNIX_GGML_NC
     }
 }
@@ -529,16 +741,17 @@ void row_sums_avx512(const std::uint8_t* matrix, int row_bytes, int slices, int 
 
 template <QType F>
 void row_sums_format(CpuIsa isa, const std::uint8_t* matrix, int row_bytes, int slices, int row_begin, int row_end,
-                     const CpuLimbSlice* const* columns, int ncols, ggml::I128* r) {
+                     const CpuLimbSlice* const* columns, int ncols, ggml::I128* r, int prefetch_bytes) {
     switch (isa) {
 #if defined(INFERNIX_GGML_X86)
-    case CpuIsa::kAvx2: row_sums_avx2<F>(matrix, row_bytes, slices, row_begin, row_end, columns, ncols, r); return;
-    case CpuIsa::kAvxVnni: row_sums_avxvnni<F>(matrix, row_bytes, slices, row_begin, row_end, columns, ncols, r); return;
+    case CpuIsa::kAvx2: row_sums_avx2<F>(matrix, row_bytes, slices, row_begin, row_end, columns, ncols, r, prefetch_bytes); return;
+    case CpuIsa::kAvxVnni: row_sums_avxvnni<F>(matrix, row_bytes, slices, row_begin, row_end, columns, ncols, r, prefetch_bytes); return;
     case CpuIsa::kAvx512Vnni:
-        row_sums_avx512<F>(matrix, row_bytes, slices, row_begin, row_end, columns, ncols, r);
+        row_sums_avx512<F>(matrix, row_bytes, slices, row_begin, row_end, columns, ncols, r, prefetch_bytes);
         return;
 #endif
     default:
+        (void)prefetch_bytes;
         row_sums_scalar<F>(matrix, row_bytes, slices, row_begin, row_end, columns, ncols, r);
         return;
     }
@@ -575,27 +788,46 @@ bool ggml_cpu_supported(const GgmlExpertFormat& format, const Geometry& geometry
            format.down_row_bytes == inter / ggml_block_elems(format.down) * ggml_block_bytes(format.down);
 }
 
+void ggml_encode_slices(const std::uint16_t* v, int emax, int slice_begin, int slice_end, CpuLimbSlice* out) {
+    for (int s = slice_begin; s < slice_end; ++s) {
+        CpuLimbSlice& l = out[s];
+        if (emax == canon::kA16NonFinite) {
+            std::memset(&l, 0, sizeof(l));
+            continue;
+        }
+        const std::uint16_t* vs = v + static_cast<std::size_t>(s) * 32;
+        std::int32_t sum0 = 0, sum1 = 0;
+        for (int k = 0; k < 16; ++k) {
+            const std::int32_t x = canon::a16_value(vs[k], emax);
+            l.lo[k]              = static_cast<std::int16_t>(x & 2047);
+            l.hi[k]              = static_cast<std::int16_t>(x >> 11);
+            sum0 += x;
+        }
+        for (int k = 16; k < 32; ++k) {
+            const std::int32_t x = canon::a16_value(vs[k], emax);
+            l.lo[k]              = static_cast<std::int16_t>(x & 2047);
+            l.hi[k]              = static_cast<std::int16_t>(x >> 11);
+            sum1 += x;
+        }
+        l.sum[0] = sum0;
+        l.sum[1] = sum1;
+    }
+}
+
 int ggml_encode_column(const std::uint16_t* v, int n, CpuLimbSlice* out) {
     require(n % 32 == 0, "a column is whole 32-element slices");
     const int emax = canon::a16_column_exponent(v, n);
-    for (int j = 0; j < n; ++j) {
-        const std::int32_t x = emax == canon::kA16NonFinite ? 0 : canon::a16_value(v[j], emax);
-        CpuLimbSlice& l      = out[j / 32];
-        l.lo[j % 32] = static_cast<std::int16_t>(x & 2047);
-        l.hi[j % 32] = static_cast<std::int16_t>(x >> 11);
-        if (j % 16 == 0) { l.sum[j % 32 / 16] = 0; }
-        l.sum[j % 32 / 16] += x;
-    }
+    ggml_encode_slices(v, emax, 0, n / 32, out);
     return emax;
 }
 
 void ggml_row_sums(CpuIsa isa, QType format, const std::uint8_t* matrix, int row_bytes, int slices, int row_begin,
-                   int row_end, const CpuLimbSlice* const* columns, int ncols, ggml::I128* r) {
+                   int row_end, const CpuLimbSlice* const* columns, int ncols, ggml::I128* r, int prefetch_bytes) {
     require(cpu_isa_supported(isa), "unsupported CPU ISA");
 #define INFERNIX_GGML_FORMAT(Q)                                                                                        \
     case Q:                                                                                                            \
-        require(slices % (block_slices(Q) > 4 ? 4 : block_slices(Q)) == 0, "K is not whole units");                  \
-        row_sums_format<Q>(isa, matrix, row_bytes, slices, row_begin, row_end, columns, ncols, r);                     \
+        require(slices % block_slices(Q) == 0, "K is not whole blocks");                                               \
+        row_sums_format<Q>(isa, matrix, row_bytes, slices, row_begin, row_end, columns, ncols, r, prefetch_bytes);     \
         return;
     switch (format) {
         INFERNIX_GGML_FORMAT(QType::GGML_IQ2_S)
@@ -616,7 +848,7 @@ void ggml_row_sums(CpuIsa isa, QType format, const std::uint8_t* matrix, int row
 
 void ggml_gate_up(CpuIsa isa, const std::uint8_t* record, const GgmlExpertFormat& format,
                   const CpuLimbSlice* const* x, const int* x_emax, int ncols, int i_begin, int i_end,
-                  std::uint16_t* const* h, const Geometry& geometry) {
+                  std::uint16_t* const* h, const Geometry& geometry, int prefetch_bytes) {
     if (format.gate_up == QType::FP8_E4M3FN_B128) {
         fp8_gate_up(isa, record, x, x_emax, ncols, i_begin, i_end, h);
         return;
@@ -627,15 +859,21 @@ void ggml_gate_up(CpuIsa isa, const std::uint8_t* record, const GgmlExpertFormat
     const std::uint8_t* up = record + static_cast<std::size_t>(geometry.intermediate) * row_bytes;
     const float limit      = geometry.swiglu_limit;
     for (int i0 = i_begin; i0 < i_end; i0 += kUnit) {
-        const int i1 = std::min(i_end, i0 + kUnit);
-        ggml_row_sums(isa, format.gate_up, record, row_bytes, geometry.hidden / 32, i0, i1, x, ncols, g);
-        ggml_row_sums(isa, format.gate_up, up, row_bytes, geometry.hidden / 32, i0, i1, x, ncols, u);
-        for (int i = i0; i < i1; ++i) {
-            for (int c = 0; c < ncols; ++c) {
-                const std::size_t at   = static_cast<std::size_t>(i - i0) * ncols + c;
-                const std::uint16_t gv = ggml::output_bf16(g[at], x_emax[c], format.gate_up);
-                const std::uint16_t uv = ggml::output_bf16(u[at], x_emax[c], format.gate_up);
-                h[c][i] = limit > 0.0F ? canon::swiglu_bf16_clamped(gv, uv, limit) : canon::swiglu_bf16(gv, uv);
+        const int i1    = std::min(i_end, i0 + kUnit);
+        const int count = i1 - i0;
+        ggml_row_sums(isa, format.gate_up, record, row_bytes, geometry.hidden / 32, i0, i1, x, ncols, g, prefetch_bytes);
+        ggml_row_sums(isa, format.gate_up, up, row_bytes, geometry.hidden / 32, i0, i1, x, ncols, u, prefetch_bytes);
+        for (int c = 0; c < ncols; ++c) {
+            std::uint16_t gv[kUnit], uv[kUnit];
+            for (int i = 0; i < count; ++i) {
+                const std::size_t at = static_cast<std::size_t>(i) * ncols + c;
+                gv[i]                = ggml::output_bf16(g[at], x_emax[c], format.gate_up);
+                uv[i]                = ggml::output_bf16(u[at], x_emax[c], format.gate_up);
+            }
+            if (limit > 0.0F) {
+                swiglu_bf16_clamped_n(isa, gv, uv, count, &h[c][i0], limit);
+            } else {
+                swiglu_bf16_n(isa, gv, uv, count, &h[c][i0]);
             }
         }
     }
@@ -643,7 +881,7 @@ void ggml_gate_up(CpuIsa isa, const std::uint8_t* record, const GgmlExpertFormat
 
 void ggml_down(CpuIsa isa, const std::uint8_t* record, const GgmlExpertFormat& format, const CpuLimbSlice* const* h,
                const int* h_emax, int ncols, int row_begin, int row_end, std::uint16_t* const* y,
-               const Geometry& geometry) {
+               const Geometry& geometry, int prefetch_bytes) {
     if (format.down == QType::FP8_E4M3FN_B128) {
         fp8_down(isa, record, h, h_emax, ncols, row_begin, row_end, y);
         return;
@@ -654,7 +892,7 @@ void ggml_down(CpuIsa isa, const std::uint8_t* record, const GgmlExpertFormat& f
     for (int r0 = row_begin; r0 < row_end; r0 += kRows) {
         const int r1 = std::min(row_end, r0 + kRows);
         ggml_row_sums(isa, format.down, down, static_cast<int>(format.down_row_bytes), geometry.intermediate / 32, r0, r1,
-                      h, ncols, r);
+                      h, ncols, r, prefetch_bytes);
         for (int row = r0; row < r1; ++row) {
             for (int c = 0; c < ncols; ++c) {
                 y[c][row] = ggml::output_bf16(r[static_cast<std::size_t>(row - r0) * ncols + c], h_emax[c], format.down);
@@ -664,7 +902,8 @@ void ggml_down(CpuIsa isa, const std::uint8_t* record, const GgmlExpertFormat& f
 }
 
 void ggml_expert_forward(CpuIsa isa, const std::uint8_t* record, const GgmlExpertFormat& format, int ncols,
-                         const std::uint16_t* const* x, std::uint16_t* const* y, const Geometry& geometry) {
+                         const std::uint16_t* const* x, std::uint16_t* const* y, const Geometry& geometry,
+                         int prefetch_bytes) {
     require(ncols >= 1 && ncols <= kMaxColumns && ggml_cpu_supported(format, geometry), "unsupported expert or width");
     const int hidden = geometry.hidden, inter = geometry.intermediate;
     static thread_local std::vector<CpuLimbSlice> xs, hs;
@@ -682,13 +921,13 @@ void ggml_expert_forward(CpuIsa isa, const std::uint8_t* record, const GgmlExper
         xp[c]            = xc;
         hvp[c]           = &hv[static_cast<std::size_t>(c) * inter];
     }
-    ggml_gate_up(isa, record, format, xp, x_emax, ncols, 0, inter, hvp, geometry);
+    ggml_gate_up(isa, record, format, xp, x_emax, ncols, 0, inter, hvp, geometry, prefetch_bytes);
     for (int c = 0; c < ncols; ++c) {
         CpuLimbSlice* hc = &hs[static_cast<std::size_t>(c) * (inter / 32)];
         h_emax[c]        = ggml_encode_column(hvp[c], inter, hc);
         hp[c]            = hc;
     }
-    ggml_down(isa, record, format, hp, h_emax, ncols, 0, hidden, y, geometry);
+    ggml_down(isa, record, format, hp, h_emax, ncols, 0, hidden, y, geometry, prefetch_bytes);
 }
 
 } // namespace infernix::ops::offloaded_moe

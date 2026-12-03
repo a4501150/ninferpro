@@ -93,22 +93,36 @@ private:
     std::vector<canon::A4Block> x_gate_; // [job][col][kGateUpBlocks]
     std::vector<canon::A4Block> x_up_;
     std::vector<canon::A4Block> h_; // [job][col][kHBlocks], shared between the phases
-    std::vector<canon::A16Block> x16_; // A16 jobs: [job][col][kGateUpBlocks]
+    std::vector<canon::A16Block> x16_; // A16 jobs: [unique_x][kGateUpBlocks]
     std::vector<canon::A16Block> h16_; // A16 jobs: [job][col][kHBlocks]
     std::vector<std::uint16_t> hv_;    // A16 jobs: BF16 h [job][col][kIntermediate]
-    std::vector<int> x_exp_, h_exp_;   // A16 jobs: column exponents [job][col]
-    std::vector<CpuLimbSlice> xg_, hg_; // ggml jobs: [job][col][kGgmlXSlices], [job][col][kGgmlHSlices]
+    std::vector<int> h_exp_;           // A16/ggml jobs: h column exponents [job][col]
+    std::vector<CpuLimbSlice> xg_, hg_; // ggml jobs: [unique_x][x_slices], [job][col][h_slices]
     ExpertActivation activation_;
     bool ggml_ = false;
     Geometry geometry_ = kDefaultGeometry; // the non-ggml jobs' record geometry
     std::span<const CpuExpertJob> jobs_;
     CpuExpertHeartbeat heartbeat_;
-    // NVFP4 rounds' per-column phases hand out only the round's real columns (set by run()): every
+    // Every round's per-column phases hand out only the round's real columns (set by run()): every
     // column as job * kMaxColumns + col, and the A4 round's x encodes as
     // (job * kMaxColumns + col) * 2 + up (up only for an expert whose up input scale differs from
     // its gate's). Walking every job's kMaxColumns slots instead took a contended counter increment
     // per empty slot (a one-column job used 8 of the A4 round's 128).
     std::vector<std::int32_t> round_columns_, a4_x_columns_;
+    // Generation-stamped pointer table deduplicating job.x[c] across jobs for A16 and GGUF rounds
+    // (whose x encoding depends only on the activation vector, not per-expert scales).
+    struct DedupEntry {
+        const std::uint16_t* ptr = nullptr;
+        std::uint32_t gen        = 0;
+        std::int32_t id          = 0;
+    };
+    std::vector<DedupEntry> x_dedup_;
+    std::size_t x_dedup_mask_  = 0;
+    int x_dedup_shift_         = 0;
+    std::uint32_t x_dedup_gen_ = 0;
+    std::vector<const std::uint16_t*> unique_x_;
+    std::vector<int> unique_x_exp_;
+    std::vector<std::int32_t> col_x_id_; // [job * kMaxColumns + col] -> index into unique_x_
 
     alignas(64) std::atomic<std::uint64_t> epoch_{0};
     alignas(64) std::atomic<int> sleepers_{0};

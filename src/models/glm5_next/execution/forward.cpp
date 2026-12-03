@@ -392,24 +392,16 @@ Tensor Forward::kda(const KdaParameters& p, const Tensor& x, std::uint32_t index
 }
 
 void Forward::commit_verified(const std::vector<KdaVerifyRecord>& records, std::int32_t batch,
-                              std::int32_t width, std::span<const std::int32_t> slots,
-                              std::span<const std::int32_t> columns) {
+                              std::int32_t width, const Tensor& slots, const Tensor& columns) {
     const auto& k        = config_.kda;
     const std::int32_t W = dim(k.width()), NH = dim(k.heads), D = dim(k.head_dim), C = 3 * W,
                        T = batch * width;
-    if (records.size() != config_.kda_layers || slots.size() != static_cast<std::size_t>(batch) ||
-        columns.size() != slots.size() || batch < 1 || batch > 8 || width < 1 || width > 16) {
+    if (records.size() != config_.kda_layers || slots.dtype != DType::I32 ||
+        columns.dtype != DType::I32 || slots.ne[0] != batch || columns.ne[0] != batch ||
+        batch < 1 || batch > 8 || width < 1 || width > 16) {
         throw std::invalid_argument(
             "Glm5Next forward: the verified commit does not match its call");
     }
-    std::array<ops::KimiDeltaAttentionFoldRow, 8> fold{};
-    std::array<ops::CausalConvCommitRow, 8> window{};
-    for (std::int32_t b = 0; b < batch; ++b) {
-        const auto i = static_cast<std::size_t>(b);
-        fold[i]      = {slots[i], slots[i], columns[i]};
-        window[i]    = {slots[i], slots[i], columns[i]};
-    }
-    const auto rows = static_cast<std::size_t>(batch);
     for (std::uint32_t l = 0; l < config_.num_hidden_layers; ++l) {
         if (config_.layer_types[l] != MixerKind::Kda) { continue; }
         const auto& p          = std::get<KdaParameters>(parameters_.layers[l].mixer);
@@ -422,9 +414,9 @@ void Forward::commit_verified(const std::vector<KdaVerifyRecord>& records, std::
         ops::kimi_delta_attention_fold(rows4(r.key, NH), rows4(r.value, NH), rows4(r.forget, NH),
                                        r.beta.slice(1, 0, T).view({NH, width, batch}), p.a_log,
                                        p.dt_bias.view({D, NH}), k.lower_bound, layer.recurrent,
-                                       std::span(fold.data(), rows), device_.stream);
+                                       slots, columns, device_.stream);
         ops::causal_conv1d_commit_window(r.qkv.slice(1, 0, T).view({C, width, batch}), layer.conv,
-                                         std::span(window.data(), rows), device_.stream);
+                                         slots, columns, device_.stream);
     }
 }
 

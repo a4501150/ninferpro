@@ -540,10 +540,11 @@ CPU-served misses default to 14 workers (`cpu_expert_workers`), up to 16 jobs pe
 landing hot misses into VRAM faster) on narrow calls (`cpu_link_share256` / `cpu_ggml_link_share256`),
 stepping from `T >= 4` (`cpu_wide_link_share_from` / `cpu_ggml_wide_link_share_from` = 4) to
 `cpu_wide_link_share256` = 120/256 (~46.9 % on PCIe) for NVFP4 and `cpu_ggml_wide_link_share256` =
-104/256 (~40.6 % on PCIe, ~59.4 % on CPU) for GGUF K-quant banks (tuned alongside AVX-512 VNNI
-block-half unrolling in `cpu/ggml_expert.cpp`, a 32-CTA × 32 KiB staging window in `moe_layer.cu`,
-and fused route/dispatch/plan with inline `encode_x_acts` / `ggml_encode_x` and fast-skip
-`fetch_plan`, MoE §5.4-§5.6). The CPU
+104/256 (~40.6 % on PCIe, ~59.4 % on CPU) for GGUF K-quant banks (alongside 4-block batched
+AVX-512 VNNI K-quant decoding with SIMD sub-scales, fused min terms, vectorized SwiGLU, and batch
+prefetching in `cpu/ggml_expert.cpp`, deduplicated CPU `x` encoding in `cpu/expert_team.cpp`, a
+32-CTA × 32 KiB staging window in `moe_layer.cu`, and fused route/dispatch/plan with inline
+`encode_x_acts` / `ggml_encode_x` and fast-skip `fetch_plan`, MoE §5.2-§5.6). The CPU
 computes any column count without changing a bit, since every W4A16 and exact ggml route is
 bit-exact. While the host computes a call's misses the device runs the shared expert and warms the
 next layer's attention mix and projection chain into L2 (budget scaled to `7/8` of device L2 at one
@@ -689,7 +690,9 @@ The KV host tier is not built (§17.2).
   equals j + 1 decode steps bit for bit; `causal_conv1d_silu_from_states_split` for the
   convolution). The Program records, per KDA block and verify column, the convolution input and the
   recurrence's k, v, g and β (≈ 98 KB), and the commit folds each row's accepted prefix into its
-  lane (`kimi_delta_attention_fold`, `causal_conv1d_commit_window`).
+  lane in place via the device-indexed `kimi_delta_attention_fold` and `causal_conv1d_commit_window`
+  overloads, captured together with `drafter_->materialize` inside `context_graphs_[batch, W]` (one
+  graph launch instead of 68 eager commit launches per round).
 - **State per lane:** 136 MiB of recurrence plus 5 MB of convolution state; a BF16 state is
   rejected (§17.1).
 
@@ -734,21 +737,21 @@ BF16 and resident; it never touches the expert tiers.
 
 ### 10.2 Draft policy
 
-No trees. Both one-row and multi-row rounds (up to 6 lanes) can draft under `--draft-tokens auto`,
-each gated by its own per-batch-size online `RoundCostModel` (`batch_cost_[batch]`,
-`src/models/common/draft_length.h`):
+No trees. Both one-row and multi-row rounds (batch 2..4, capped by `kForkColumns = 8`; batch 5+
+decode plainly) can draft under `--draft-tokens auto`, each gated by its own per-batch-size online
+`RoundCostModel` (`batch_cost_[batch]`, `src/models/common/draft_length.h`):
 
 - `--draft-tokens N` (1-7) verifies all N on one-row rounds, or with `--spec-min-p P` those before
   the first whose selector probability (the candidate selector's temperature-1 softmax at the
   drafted rank) is below P.
 - `--draft-tokens auto` proposes up to 5 (`kDraftTokensAuto`) on one-row rounds and up to
-  `min(kDraftTokensAuto, 8 / batch - 1)` on multi-row rounds (so `batch * (k + 1) <= 8` or higher
-  within staging capacity; batch 2..6 verify 1..3 shared drafts when profitable), choosing `k` that
-  maximizes expected tokens / `T(k)` from the batch's `RoundCostModel` (`kDecay = 0.97`, separating
-  plain `k = 0` EMA from `k >= 1` linear OLS with fixed verify/commit overhead bounded by
-  `kMaxVerifyFx`, resetting on expert placement switches, RAM-tier rebuilds, and resident refills).
-  Multi-row rounds fall back to plain decode automatically (`k = 0`) whenever measured per-batch
-  verify cost exceeds the acceptance gain.
+  `min(kDraftTokensAuto, 8 / batch - 1)` on multi-row rounds (so `batch * (k + 1) <= 8`: batch 2
+  verifies up to 3 shared drafts, batch 3–4 verify 1 shared draft, and batch 5+ decode plainly),
+  choosing `k` that maximizes expected tokens / `T(k)` from the batch's `RoundCostModel`
+  (`kDecay = 0.97`, separating plain `k = 0` EMA from `k >= 1` linear OLS with fixed verify/commit
+  overhead bounded by `kMaxVerifyFx`, resetting on expert placement switches, RAM-tier rebuilds, and
+  resident refills). Multi-row rounds fall back to plain decode automatically (`k = 0`) whenever
+  measured per-batch verify cost exceeds the acceptance gain.
 
 Greedy output equals plain decoding either way; a sampled row's verification is the same sparse
 rejection sampling against the selector's laws on a prefix of its drafts.

@@ -612,6 +612,73 @@ int verify_fold_case(const Case& shape, int width, const std::vector<int>& sourc
     }
     failures += pool.verify_guards(label + " pool");
     failures += verify_inputs_unchanged(label, in, device);
+
+    // Device-indexed in-place overload captured inside a CUDA Graph and replayed twice with
+    // distinct device slots and column counts (including a zero-column row).
+    if (sources == destinations) {
+        GuardedDeviceBuffer graph_pool(initial.size() * sizeof(float));
+        DeviceBuffer dev_slots(static_cast<std::size_t>(batch) * sizeof(std::int32_t));
+        DeviceBuffer dev_cols(static_cast<std::size_t>(batch) * sizeof(std::int32_t));
+        Tensor graph_states(graph_pool.data(), DType::FP32,
+                            {kStateDim, kStateDim, shape.heads, slots});
+        Tensor slots_t(dev_slots.p, DType::I32, {batch});
+        Tensor cols_t(dev_cols.p, DType::I32, {batch});
+        cudaStream_t stream = nullptr;
+        CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+        graph_pool.copy_from_host(initial.data(), graph_pool.bytes());
+        dev_slots.copy_from_host(sources.data(), dev_slots.bytes);
+        dev_cols.copy_from_host(columns.data(), dev_cols.bytes);
+        CUDA_CHECK(cudaStreamSynchronize(nullptr));
+        CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+        ops::kimi_delta_attention_fold(k, v, g, beta, a_log, dt_bias, shape.lower_bound,
+                                       graph_states, slots_t, cols_t, stream);
+        cudaGraph_t graph = nullptr;
+        CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+        cudaGraphExec_t exec = nullptr;
+        CUDA_CHECK(cudaGraphInstantiate(&exec, graph, 0));
+
+        // Replay 0: original slots & columns, bit-equal to the host-span fold above.
+        CUDA_CHECK(cudaGraphLaunch(exec, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        failures += verify_exact((label + " graph device fold replay 0").c_str(),
+                                 from_device<float>(graph_pool.data(), initial.size()), folded);
+
+        // Replay 1: reset pool, alter columns (zero out row 0, bump remaining rows within [0,W]).
+        std::vector<std::int32_t> cols2 = columns;
+        cols2[0]                        = 0;
+        for (int b = 1; b < batch; ++b) { cols2[b] = (columns[b] + 1) % (width + 1); }
+        graph_pool.copy_from_host(initial.data(), graph_pool.bytes());
+        dev_cols.copy_from_host(cols2.data(), dev_cols.bytes);
+        CUDA_CHECK(cudaStreamSynchronize(nullptr));
+        CUDA_CHECK(cudaGraphLaunch(exec, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        const auto folded2 = from_device<float>(graph_pool.data(), initial.size());
+        std::vector<bool> written2(static_cast<std::size_t>(slots), false);
+        for (int b = 0; b < batch; ++b) {
+            if (cols2[b] == 0) { continue; }
+            const auto begin =
+                folded2.begin() + static_cast<std::ptrdiff_t>(sources[b] * state_size);
+            failures += verify_exact(
+                (label + " graph device fold replay 1 row " + std::to_string(b)).c_str(),
+                std::vector<float>(begin, begin + static_cast<std::ptrdiff_t>(state_size)),
+                published[b][cols2[b]]);
+            written2[sources[b]] = true;
+        }
+        for (int s = 0; s < slots; ++s) {
+            if (written2[s]) { continue; }
+            const auto offset = static_cast<std::ptrdiff_t>(s * state_size);
+            failures += verify_exact(
+                (label + " graph device fold replay 1 leaves slot " + std::to_string(s)).c_str(),
+                std::vector<float>(folded2.begin() + offset,
+                                   folded2.begin() + offset + static_cast<std::ptrdiff_t>(state_size)),
+                std::vector<float>(initial.begin() + offset,
+                                   initial.begin() + offset + static_cast<std::ptrdiff_t>(state_size)));
+        }
+        failures += graph_pool.verify_guards(label + " graph pool");
+        CUDA_CHECK(cudaGraphExecDestroy(exec));
+        CUDA_CHECK(cudaGraphDestroy(graph));
+        CUDA_CHECK(cudaStreamDestroy(stream));
+    }
     return failures;
 }
 
@@ -664,6 +731,27 @@ int verify_fold_rejection_cases() {
     expect(fold_rejects({{0, 2, 1}, {1, 2, 1}}), "a repeated fold destination");
     expect(fold_rejects({{0, 1, 1}, {1, 2, 1}}), "a fold over another row's source");
     expect(fold_rejects({{0, 4, 1}}), "a fold slot outside the pool");
+    {
+        Tensor x(vectors.p, DType::BF16, {kStateDim, heads, 4, 2});
+        Tensor beta(beta_buffer.p, DType::BF16, {heads, 4, 2});
+        Tensor bad_dtype(slot_buffer.p, DType::FP32, {2});
+        Tensor bad_shape(slot_buffer.p, DType::I32, {3});
+        Tensor good(slot_buffer.p, DType::I32, {2});
+        Tensor overlapping(state_buffer.p, DType::I32, {2});
+        const auto dev_rejects = [&](const Tensor& s_t, const Tensor& c_t) {
+            try {
+                ops::kimi_delta_attention_fold(x, x, x, beta, a_log, dt_bias, kLowerBound, states,
+                                               s_t, c_t, nullptr);
+            } catch (const std::invalid_argument&) { return true; }
+            cuda_synchronize();
+            return false;
+        };
+        expect(dev_rejects(bad_dtype, good), "device fold with FP32 slots");
+        expect(dev_rejects(good, bad_dtype), "device fold with FP32 columns");
+        expect(dev_rejects(bad_shape, good), "device fold with mismatched slots shape");
+        expect(dev_rejects(good, bad_shape), "device fold with mismatched columns shape");
+        expect(dev_rejects(overlapping, good), "device fold with slots overlapping states");
+    }
     return failures;
 }
 
@@ -854,6 +942,8 @@ int main() {
     // commits, an untouched row and a full one.
     failures +=
         verify_fold_case({"GLM", 64, 1}, 8, {3, 0, 5, 1}, {3, 6, 5, 2}, {8, 3, 0, 1}, 7, 64801U);
+    failures +=
+        verify_fold_case({"GLM-inplace", 64, 1}, 6, {4, 1, 6, 2}, {4, 1, 6, 2}, {6, 2, 0, 1}, 7, 64802U);
     failures += verify_fold_case({"GLM", 64, 1}, 2, {0}, {0}, {1}, 1, 64201U);
     failures += verify_fold_case({"GLM", 64, 1}, 16, {1, 0}, {1, 0}, {16, 9}, 2, 64161U);
     {

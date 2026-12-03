@@ -283,18 +283,20 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2) recurrent_batch_verif
     }
 }
 
-// Row b (blockIdx.y) replays its first columns[b] tokens from source[b] into destination[b].
+// Row b (blockIdx.y) replays its first rows.count(b) tokens from source_slot(b) into
+// destination_slot(b).
+template <class RowIndex>
 __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2) recurrent_fold_kernel(
     const __nv_bfloat16* __restrict__ k, const __nv_bfloat16* __restrict__ v,
     const __nv_bfloat16* __restrict__ g, const __nv_bfloat16* __restrict__ beta,
     const float* __restrict__ a_log, const float* __restrict__ dt_bias, float* states,
-    const __grid_constant__ FoldRows rows, std::int32_t qk_heads, std::int32_t heads, std::int32_t width,
-    std::int64_t state_slot_stride, float lower_bound) {
+    const __grid_constant__ RowIndex rows, std::int32_t qk_heads, std::int32_t heads,
+    std::int32_t width, std::int64_t state_slot_stride, float lower_bound) {
     __shared__ GateStage gate_stage;
 
     const int batch            = static_cast<int>(blockIdx.y);
-    const std::int32_t columns = rows.columns[batch];
-    if (columns == 0) { return; }
+    const std::int32_t columns = rows.count(batch);
+    if (columns <= 0) { return; }
     const int lane       = threadIdx.x;
     const int warp       = threadIdx.y;
     const int thread     = warp * kWarpSize + lane;
@@ -306,7 +308,7 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2) recurrent_fold_kernel
 
     __align__(16) float state[kDvPerWarp][kQkPerLane];
     load_state(state,
-               states + static_cast<std::int64_t>(rows.source[batch]) * state_slot_stride +
+               states + static_cast<std::int64_t>(rows.source_slot(batch)) * state_slot_stride +
                    head_offset,
                dv_base, dqk_base);
 
@@ -327,7 +329,7 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2) recurrent_fold_kernel
     }
 
     store_state(state,
-                states + static_cast<std::int64_t>(rows.destination[batch]) * state_slot_stride +
+                states + static_cast<std::int64_t>(rows.destination_slot(batch)) * state_slot_stride +
                     head_offset,
                 dv_base, dqk_base);
 }

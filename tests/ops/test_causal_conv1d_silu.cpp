@@ -1,3 +1,4 @@
+#include "core/device.h"
 #include "infernix/ops/causal_conv1d_silu.h"
 #include "ops/op_tester.h"
 
@@ -829,9 +830,70 @@ int commit_window_case(std::int32_t C, std::int32_t width, const std::vector<std
     }
     ops::causal_conv1d_commit_window(tx, ts, rows, nullptr);
     cuda_synchronize();
-    return verify_bits("causal_conv1d commit window C=" + std::to_string(C) +
-                           " W=" + std::to_string(width) + " B=" + std::to_string(batch),
-                       device_states.p, bf16_bits(expected));
+    int failures = verify_bits("causal_conv1d commit window C=" + std::to_string(C) +
+                                   " W=" + std::to_string(width) + " B=" + std::to_string(batch),
+                               device_states.p, bf16_bits(expected));
+    // Device-indexed in-place overload captured inside a CUDA Graph and replayed twice with
+    // mutated device column counts (including a zero-column row).
+    if (sources == destinations) {
+        DeviceBuffer graph_states = to_device(bf16_bits(states));
+        DeviceBuffer dev_slots    = to_device(sources);
+        DeviceBuffer dev_cols     = to_device(columns);
+        Tensor gts(graph_states.p, DType::BF16, {C, 3, slots});
+        Tensor slots_t(dev_slots.p, DType::I32, {batch});
+        Tensor cols_t(dev_cols.p, DType::I32, {batch});
+        cudaStream_t stream = nullptr;
+        CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+        CUDA_CHECK(cudaStreamSynchronize(nullptr));
+        CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+        ops::causal_conv1d_commit_window(tx, gts, slots_t, cols_t, stream);
+        cudaGraph_t graph = nullptr;
+        CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+        cudaGraphExec_t exec = nullptr;
+        CUDA_CHECK(cudaGraphInstantiate(&exec, graph, 0));
+
+        // Replay 0: original slots & columns.
+        CUDA_CHECK(cudaGraphLaunch(exec, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        failures += verify_bits("causal_conv1d graph device commit replay 0 C=" + std::to_string(C) +
+                                    " W=" + std::to_string(width) + " B=" + std::to_string(batch),
+                                graph_states.p, bf16_bits(expected));
+
+        // Replay 1: reset states and mutate columns (zero row 0, shift remaining rows within [0,W]).
+        std::vector<std::int32_t> cols2 = columns;
+        cols2[0]                        = 0;
+        for (std::int32_t b = 1; b < batch; ++b) { cols2[b] = (columns[b] + 1) % (width + 1); }
+        std::vector<float> expected2 = states;
+        for (std::int32_t b = 0; b < batch; ++b) {
+            if (cols2[b] == 0) { continue; }
+            for (std::int32_t c = 0; c < C; ++c) {
+                std::vector<float> sequence;
+                for (int i = 0; i < 3; ++i) {
+                    sequence.push_back(states[(static_cast<std::size_t>(sources[b]) * 3 + i) * C + c]);
+                }
+                for (std::int32_t j = 0; j < cols2[b]; ++j) {
+                    sequence.push_back(input.x[offset(c, b * width + j, C)]);
+                }
+                for (int i = 0; i < 3; ++i) {
+                    expected2[(static_cast<std::size_t>(sources[b]) * 3 + i) * C + c] =
+                        sequence[sequence.size() - 3 + i];
+                }
+            }
+        }
+        const auto init_bits = bf16_bits(states);
+        graph_states.copy_from_host(init_bits.data(), init_bits.size() * sizeof(std::uint16_t));
+        dev_cols.copy_from_host(cols2.data(), cols2.size() * sizeof(std::int32_t));
+        CUDA_CHECK(cudaStreamSynchronize(nullptr));
+        CUDA_CHECK(cudaGraphLaunch(exec, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        failures += verify_bits("causal_conv1d graph device commit replay 1 C=" + std::to_string(C) +
+                                    " W=" + std::to_string(width) + " B=" + std::to_string(batch),
+                                graph_states.p, bf16_bits(expected2));
+        CUDA_CHECK(cudaGraphExecDestroy(exec));
+        CUDA_CHECK(cudaGraphDestroy(graph));
+        CUDA_CHECK(cudaStreamDestroy(stream));
+    }
+    return failures;
 }
 
 int commit_window_rejection_cases() {
@@ -859,6 +921,26 @@ int commit_window_rejection_cases() {
     expect(rejects({{0, 1, 1}, {1, 2, 1}}), "a destination over another row's source");
     expect(rejects({{0, 4, 1}}), "a slot outside the pool");
     expect(rejects(std::vector<ops::CausalConvCommitRow>(9, {0, 0, 0})), "nine rows");
+    {
+        DeviceBuffer sel(9 * sizeof(std::int32_t));
+        Tensor tx(x.p, DType::BF16, {C, width, 2});
+        Tensor good(sel.p, DType::I32, {2});
+        Tensor bad_dtype(sel.p, DType::FP32, {2});
+        Tensor bad_shape(sel.p, DType::I32, {3});
+        Tensor overlapping(states.p, DType::I32, {2});
+        const auto dev_rejects = [&](const Tensor& s_t, const Tensor& c_t) {
+            try {
+                ops::causal_conv1d_commit_window(tx, ts, s_t, c_t, nullptr);
+            } catch (const std::invalid_argument&) { return true; }
+            cuda_synchronize();
+            return false;
+        };
+        expect(dev_rejects(bad_dtype, good), "device commit with FP32 slots");
+        expect(dev_rejects(good, bad_dtype), "device commit with FP32 columns");
+        expect(dev_rejects(bad_shape, good), "device commit with mismatched slots shape");
+        expect(dev_rejects(good, bad_shape), "device commit with mismatched columns shape");
+        expect(dev_rejects(overlapping, good), "device commit with slots overlapping states");
+    }
     return failures;
 }
 
@@ -963,6 +1045,8 @@ int main() {
     // moved, empty and full rows.
     failures += commit_window_case(kEqualThirdsChannels, 8, {3, 0, 5, 1}, {3, 6, 5, 2},
                                    {8, 3, 0, 1}, 7, 8201U);
+    failures += commit_window_case(kEqualThirdsChannels, 6, {4, 1, 6, 2}, {4, 1, 6, 2},
+                                   {6, 2, 0, 1}, 7, 8204U);
     failures += commit_window_case(kEqualThirdsChannels, 1, {0}, {0}, {1}, 1, 8202U);
     failures += commit_window_case(kQwen35Channels, 2, {1, 0}, {1, 0}, {2, 1}, 2, 8203U);
     failures += commit_window_rejection_cases();

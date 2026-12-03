@@ -535,4 +535,32 @@ void causal_conv1d_commit_window(const Tensor& x, Tensor& conv_states,
     detail::causal_conv1d_commit_window_launch(x, conv_states, packed, batch, stream);
 }
 
+void causal_conv1d_commit_window(const Tensor& x, Tensor& conv_states, const Tensor& slots,
+                                 const Tensor& columns, cudaStream_t stream) {
+    if (x.dtype != DType::BF16 || conv_states.dtype != DType::BF16 || slots.dtype != DType::I32 ||
+        columns.dtype != DType::I32) {
+        throw std::invalid_argument("causal_conv1d: commit operands must be BF16 with I32 selectors");
+    }
+    const std::int32_t width = x.ne[1], batch = x.ne[2];
+    if (x.ne[0] <= 0 || width <= 0 || batch <= 0 || batch > 8 || x.ne[3] != 1 ||
+        !x.is_contiguous() || !conv_states.is_contiguous()) {
+        throw std::invalid_argument("causal_conv1d: unsupported commit [C,W,B] shape");
+    }
+    if (conv_states.ne[0] != x.ne[0] || conv_states.ne[1] != 3 || conv_states.ne[2] <= 0 ||
+        conv_states.ne[3] != 1) {
+        throw std::invalid_argument("causal_conv1d: conv_states must have shape [C,3,S]");
+    }
+    require_selector_shape(slots, batch, "slots");
+    require_selector_shape(columns, batch, "columns");
+    require_accessible(x, "x");
+    require_accessible(conv_states, "conv_states");
+    require_metadata_accessible(slots, "slots");
+    require_metadata_accessible(columns, "columns");
+    if (overlaps(x, conv_states) || overlaps(slots, conv_states) ||
+        overlaps(columns, conv_states)) {
+        throw std::invalid_argument("causal_conv1d: commit operands must not overlap conv_states");
+    }
+    detail::causal_conv1d_commit_window_launch(x, conv_states, slots, columns, stream);
+}
+
 } // namespace infernix::ops
