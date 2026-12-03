@@ -48,19 +48,7 @@ Q8Launch select_q8_a16_launch(std::int32_t n, std::int32_t k, std::int32_t t, Li
 Q8Launch select_q8_launch(std::int32_t n, std::int32_t k, std::int32_t t, LinearPolicy policy,
                           LinearRoutes routes) {
     if (!valid_linear_policy(policy)) throw std::invalid_argument("q8 linear: unsupported policy");
-    if (column_invariant(policy)) {
-        if (t <= 0) throw std::invalid_argument("q8 linear: T must be positive");
-        const Q8ShapeEntry* entry = find_shape(n, k);
-        if (entry == nullptr || entry->invariant == nullptr)
-            throw std::invalid_argument("q8 linear: no column-invariant route for this problem");
-        return entry->invariant(t);
-    }
     return select_q8_a16_launch(n, k, t, routes);
-}
-
-bool q8_column_invariant_supported(std::int32_t n, std::int32_t k) noexcept {
-    const Q8ShapeEntry* entry = find_shape(n, k);
-    return entry != nullptr && entry->invariant != nullptr;
 }
 
 void q8_dispatch(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,

@@ -19,16 +19,11 @@ bool aligned_to(const void* pointer, std::uintptr_t alignment) {
     return pointer != nullptr && (reinterpret_cast<std::uintptr_t>(pointer) & (alignment - 1)) == 0;
 }
 
-void validate_policy(LinearPolicy policy, QType qtype) {
-    if (column_invariant(policy) && qtype != QType::NVFP4 &&
-        qtype != QType::FP8_E4M3FN_ROW_BF16) {
-        throw std::invalid_argument("linear_swiglu: the weight format registers no column-invariant route");
-    }
+void validate_policy(LinearPolicy policy) {
     switch (policy) {
     case LinearPolicy::A16Only:
     case LinearPolicy::AllowA8:
     case LinearPolicy::AllowA4:
-    case LinearPolicy::A16ColumnInvariant:
     case LinearPolicy::AllowA4Residual:
     case LinearPolicy::AllowA8Residual:
         return;
@@ -42,7 +37,7 @@ std::size_t linear_swiglu_workspace_capacity_bytes(QType qtype, std::int32_t gat
                                                    std::int32_t input_rows, LinearPolicy policy,
                                                    std::int32_t min_tokens,
                                                    std::int32_t max_tokens, LinearRoutes routes) {
-    validate_policy(policy, qtype);
+    validate_policy(policy);
     if (!valid_linear_routes(routes)) {
         throw std::invalid_argument("linear_swiglu workspace: invalid route flags");
     }
@@ -65,7 +60,7 @@ std::size_t linear_swiglu_workspace_capacity_bytes(QType qtype, std::int32_t gat
     }
     if (qtype == QType::Q4_G64_FP16) {
         return detail::q4_linear_swiglu_capacity_workspace_bytes(
-            gate_up_rows, gate_up_rows / 2, input_rows, input_rows, min_tokens, max_tokens, routes);
+            gate_up_rows, gate_up_rows / 2, input_rows, input_rows, min_tokens, max_tokens);
     }
     if (qtype == QType::NVFP4 && gate_up_rows == 34816 && input_rows == 5120) {
         return detail::nvfp4_linear_swiglu_workspace_capacity_bytes(policy, min_tokens, max_tokens);
@@ -85,7 +80,7 @@ std::size_t linear_swiglu_workspace_capacity_bytes(QType qtype, std::int32_t gat
 
 void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, LinearPolicy policy,
                    WorkspaceArena& ws, cudaStream_t stream, LinearRoutes routes) {
-    validate_policy(policy, gate_up_weight.qtype);
+    validate_policy(policy);
     if (!valid_linear_routes(routes)) {
         throw std::invalid_argument("linear_swiglu: invalid route flags");
     }
@@ -167,7 +162,7 @@ void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, L
     if (q8_weight) {
         detail::q8_linear_swiglu_dispatch(x, gate_up_weight, out, stream);
     } else {
-        detail::q4_linear_swiglu_dispatch(x, gate_up_weight, out, ws, stream, routes);
+        detail::q4_linear_swiglu_dispatch(x, gate_up_weight, out, ws, stream);
     }
 }
 

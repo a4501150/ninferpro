@@ -1,8 +1,7 @@
 // Qwen4Exp with a DFlash2 drafter (--spec dflash2 --draft-model) on the real artifacts. Skips unless
 // INFERNIX_QWEN4_ARTIFACT names a Qwen4Exp artifact and INFERNIX_QWEN4_DFLASH2 its DFlash2 companion
 // (tools.convert --components dflash2); INFERNIX_QWEN4_NGRAM names its n-gram volume (default
-// <artifact>.ngram), INFERNIX_QWEN4_KV the KV storage (default int8). Every engine runs the exact
-// route (--disable-fast-paths).
+// <artifact>.ngram), INFERNIX_QWEN4_KV the KV storage (default int8).
 //
 //   greedy        Two prompts, 256 greedy tokens: DFlash2 7 (text head, and the proposal head with
 //                 --lm-head-draft when the artifact has one) gives plain decoding's tokens, and its
@@ -165,7 +164,6 @@ infernix::EngineOptions engine_options(const Setup& setup, Drafter drafter, std:
     options.kv_cache             = kv != nullptr ? infernix::test::parse_kv_cache_storage(kv) : infernix::KvCacheStorage::Int8Group64;
     options.max_concurrency      = concurrency;
     options.max_pending_requests = 2 * concurrency;
-    options.fast_paths           = false;
     if (drafter != Drafter::None) {
         options.speculative.backend      = infernix::SpeculativeBackend::DFlash2;
         options.speculative.draft_tokens = kDrafts;
@@ -258,7 +256,6 @@ int zero_token_resume(const Setup& setup) {
     options.kv_capacity                       = infernix::KvCapacityPolicy::explicit_capacity(4608);
     options.prefill_chunk                     = 512;
     options.context_cache.host_capacity_bytes = 2ULL << 30;
-    options.fast_path_candidates              = {infernix::FastPath::FreeCacheResume};
     infernix::Engine engine(std::move(options));
     const Tokens p = synthetic_tokens(1500, 41);
     const auto first  = engine.generate(engine.prepare_tokens(p), request(0.0F, 0, 96, true));
@@ -288,7 +285,6 @@ int tap_resume(const Setup& setup) {
     options.kv_capacity                       = infernix::KvCapacityPolicy::explicit_capacity(4608);
     options.prefill_chunk                     = 512;
     options.context_cache.host_capacity_bytes = 2ULL << 30;
-    options.fast_path_candidates              = {infernix::FastPath::FreeCacheResume};
     infernix::Engine engine(std::move(options));
     // A leaves a tap at 1024; B shares 1,400 tokens, resumes at 1024 and prefills 1024..1536..1700.
     const Tokens a = synthetic_tokens(1500, 11);
@@ -394,11 +390,9 @@ int main(int argc, char** argv) {
             // give its tokens per column (the invariance the pair policy also relies on), and both
             // may flip near-ties against plain one-column decoding, as any verify round of another
             // width can.
-            std::printf("== DFlash2 1, four lanes, the adaptive-speculation fast path\n");
+            std::printf("== DFlash2 1, four lanes\n");
             infernix::EngineOptions options = engine_options(setup, Drafter::TextHead, 4);
             options.speculative.draft_tokens = 1;
-            options.fast_paths               = true;
-            options.fast_path_candidates      = {infernix::FastPath::AdaptiveSpeculation};
             infernix::Engine engine(std::move(options));
             std::vector<Tokens> one_lane;
             for (const char* text : kGreedyPrompts) {

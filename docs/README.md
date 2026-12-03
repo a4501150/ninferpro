@@ -57,7 +57,7 @@ top-level authority.
 | [Paged KV context store](maintainer/paged-kv-cache.md) | typed pools, pages, replicas, address spaces, reservations, and consumer views |
 | [ReplaySSM GDN](maintainer/replayssm-gdn.md) | raw transition records and faithful commitment of verified state prefixes |
 | [Op development](maintainer/op-development.md) | semantic boundaries, source ownership, FP32/FP64 oracle qualification, and performance evidence |
-| [Model-level numerical quality](maintainer/model-quality.md) | rounding noise at model scale, numerical acceptance policy, statistical gate, and authoritative fast-path registry |
+| [Model-level numerical quality](maintainer/model-quality.md) | rounding noise at model scale, centralized verification model (Op oracles, T1/T2, perplexity), and recorded quality comparisons |
 | [Operational logging](maintainer/logging.md) | log ownership, presentation, severity, and data policy |
 | [Decode profiling tiers](maintainer/round-bench.md) | per-family T1/T2 contract: round-bench options, speed-of-light byte model, and decode-step profiling |
 | [Linear benchmark](maintainer/linear-benchmark.md) | pure Linear measurement, metrics, and suites |
@@ -68,7 +68,7 @@ top-level authority.
 | Document | Responsibility |
 |---|---|
 | [GLM-5.3-Flash design](maintainer/glm5_3-flash-design.md) | `glm5_next` (`configs/GLM-5.3-Flash*.toml`): KDA, sparse MLA + 1M pooled DSA indexer, mHC, NVFP4/GGUF K-quant experts, online multi-row DFlash2 `auto`, incremental KV + pause/Replay, centralized 3-tier prefix cache (idle-lane GPU + auto Host + optional Disk), stepped vision/prefill, and T3/frontier results |
-| [Qwen3.8-Flash-Next design](maintainer/qwen3_8-flash-next-design.md) | `qwen4_exp` (`configs/Qwen3.8-Flash-Next.toml`): NVFP4 W4A4/W4A16, IQ3_S GGUF, FP8 experts, PLE n-gram volume, QSA + YaRN, construction-exact recipe C, MTP/DFlash2, mixed rounds, Disk prefix tier, and vision |
+| [Qwen3.8-Flash-Next design](maintainer/qwen3_8-flash-next-design.md) | `qwen4_exp` (`configs/Qwen3.8-Flash-Next.toml`): NVFP4 W4A4/W4A16, IQ3_S GGUF, FP8 experts, PLE n-gram volume, QSA + YaRN, unified production route with INT8 KV, MTP/DFlash2, mixed rounds, Disk prefix tier, and vision |
 | [Qwen3.5 model](maintainer/qwen3_5-model.md) | `qwen3_5`: Dense/MoE mathematics, instance config, logical parameters, MTP, Vision, and state semantics |
 
 [`model-cards/`](../model-cards/) holds versioned Hugging Face model card sources.

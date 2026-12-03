@@ -331,15 +331,6 @@ int main(int argc, char** argv) {
         int failures = 0;
         if (plain) { failures += run_mode(artifact, ngram, false); }
         if (mtp) { failures += run_mode(artifact, ngram, true); }
-        // The exact route's own engine: a resumed prompt reads bit for bit what its cold run reads
-        // (the strict arm; the fast route's drift is documented above and in /v1/decide).
-        if (plain) {
-            std::printf("== exact route\n");
-            infernix::EngineOptions options = base_options(artifact, ngram, false);
-            options.fast_paths               = false;
-            infernix::Engine engine(options);
-            failures += readout(engine, false, 0.0, "readout (exact)");
-        }
         std::printf(failures == 0 ? "qwen4_exp decide checks passed\n" : "FAIL: %d checks failed\n", failures);
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {

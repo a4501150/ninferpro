@@ -3,7 +3,6 @@
 #include "ops/linear/q8/q8_launch.h"
 #include "ops/linear/q8/q8_mma_launch.cuh"
 #include "ops/linear/q8/q8_shapes.h"
-#include "ops/linear/q8/q8_sliced_k_invariant.cuh"
 
 namespace infernix::ops::detail {
 
@@ -57,13 +56,6 @@ Q8Launch select_q8_n2560_k6144_fast(std::int32_t tokens) {
     // Beyond 128 columns NInfer's table measured slower than the exact routes at every width
     // (the sweep ratios are in RESEARCH_NOTES.md, "Q8 MMA tile choices"), so the exact routes serve them.
     return select_q8_n2560_k6144(tokens);
-}
-
-// A16ColumnInvariant (the MTP attention output): the 8-K-warp sliced-K contraction at every T,
-// which measured faster than the MMA tiles' single K chain at every width it runs (the per-width
-// numbers are in RESEARCH_NOTES.md, "Q8 MMA tile choices").
-Q8Launch select_q8_n2560_k6144_invariant(std::int32_t tokens) {
-    return select_q8_sliced_k_invariant<6144, 8>(tokens);
 }
 
 } // namespace infernix::ops::detail

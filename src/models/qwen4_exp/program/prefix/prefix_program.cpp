@@ -65,11 +65,11 @@ void ProgramImpl::create_prefix_cache() {
         options_.prefix_disk_bytes);
     prefix_->set_compute_stream(device_.stream);
     prefix_->set_diagnostics(options_.diagnostics);
-    if (options_.free_cache_resume) {
-        // The zero-token resume's prompt-end captures stage their image through fixed Device slots
-        // (a lane's replayed decode graphs cannot wait on capture events): two cover a burst of
-        // concurrent prompt ends, a third skips and counts. Their bytes come out of the expert
-        // frames, which are sized after this from the memory the fixed allocations leave.
+    // The zero-token resume's prompt-end captures stage their image through fixed Device slots
+    // (a lane's replayed decode graphs cannot wait on capture events): two cover a burst of
+    // concurrent prompt ends, a third skips and counts. Their bytes come out of the expert
+    // frames, which are sized after this from the memory the fixed allocations leave.
+    {
         const std::uint32_t slots = std::min(lanes, 2U);
         std::vector<std::byte*> bytes;
         prompt_end_staging_.reserve(slots);
@@ -233,13 +233,8 @@ std::optional<PrefixSelection> ProgramImpl::prefix_select(const qwen_common::Pre
         cached_tokens = static_cast<std::uint32_t>(match.path.size()) * kBlock;
         // A frontier strictly inside a Vision item would resume half an image (design §16.4).
         const std::vector<pc::TapExclusion> spans = prefix_exclusions(prompt);
-        // Without free cache resume a request resumes only from prefill-computed state on the
-        // 16-token grid: a tap, never an endpoint (its state is decode's).
-        const bool grid = !options_.free_cache_resume;
         std::erase_if(match.candidates, [&](const pc::MatchCandidate& c) {
-            return c.filling_blocks != 0 || pc::inside_exclusion(c.frontier, spans) ||
-                   (grid && (c.frontier % kResumeGrid != 0 ||
-                             index.snapshot(c.snapshot).kind == pc::SnapshotKind::Endpoint));
+            return c.filling_blocks != 0 || pc::inside_exclusion(c.frontier, spans);
         });
         // Any GPU idle-lane snapshot or landed Disk fetch needs no PCIe/Disk image transfer.
         (void)lane;
@@ -416,11 +411,9 @@ bool ProgramImpl::prefix_disk_pending(const qwen_common::PreparedPromptData& pro
     pc::MatchResult match       = index.match(prompt.token_ids, prompt.block_hashes, prompt.block_extras, n);
     if (prefix_->disk_capture_pending(match.path, prompt.token_ids)) { return true; }
     const std::vector<pc::TapExclusion> spans = prefix_exclusions(prompt);
-    const bool grid                           = !options_.free_cache_resume;
     std::erase_if(match.candidates, [&](const pc::MatchCandidate& c) {
         return c.filling_blocks != 0 || pc::inside_exclusion(c.frontier, spans) ||
                prefix_->disk_unreadable(c.snapshot) ||
-               (grid && (c.frontier % kResumeGrid != 0 || index.snapshot(c.snapshot).kind == pc::SnapshotKind::Endpoint)) ||
                (c.frontier == n && !c.head_residual) || c.frontier > maximum_frontier;
     });
     for (pc::MatchCandidate& c : match.candidates) {
@@ -474,8 +467,6 @@ std::uint64_t ProgramImpl::hybrid_cache_epoch() const noexcept {
 // Qwen3.5 hybrid cache, hybrid-prefix-cache-spec): a /v1/decide fan-out's questions over one state,
 // or concurrent requests over one image, prefill the shared part once.
 bool ProgramImpl::prefix_await_sibling(const qwen_common::PreparedPromptData& prompt, std::uint32_t reuse) {
-    // Coalescing waits on another request and inserts its tap into this one's prefill.
-    if (!options_.free_cache_resume) { return false; }
     if (options_.prefix_coalesce_wait_seconds <= 0.0) { return false; }
     const auto n = static_cast<std::uint32_t>(prompt.token_ids.size());
     if (n < 2) { return false; }
@@ -762,47 +753,28 @@ runtime::prefix_cache::CallPlan ProgramImpl::plan_prefill(const qwen_common::Pre
                                                   .boundary = true});
             }
         }
-        if (!options_.free_cache_resume) {
-            // Each tap moves to the grid position at or before it, so it cuts a call on the grid.
-            for (pc::PlannedTap& tap : planned) { tap.position = tap.position / kResumeGrid * kResumeGrid; }
-            std::erase_if(planned, [&](const pc::PlannedTap& tap) {
-                return tap.position <= frontier || pc::inside_exclusion(tap.position, spans);
-            });
-            planned.erase(std::unique(planned.begin(), planned.end(),
-                                      [](const pc::PlannedTap& a, const pc::PlannedTap& b) {
-                                          return a.position == b.position;
-                                      }),
-                          planned.end());
-        }
-        // The single-chunk tail tap, in both resume modes. A flexible tap (the protocol's
-        // generation opener, demoted by its cost) realizes at the start of its final call, so a
-        // span of two or more calls publishes a snapshot at its last inner boundary — at most
-        // one chunk short of the end — that repeats, forks and continuations resume from; with
-        // free cache resume that is the opener's realization, and a tail tap beside it would
-        // only absorb it (the opener would realize at the tail split instead, stranding sharers
-        // that diverge before it). A span that fits one call has no inner boundary for the
-        // opener to realize at, and the finish endpoint (free cache resume only) covers the
-        // whole generated turn, so a continuation takes it but a repeat of the prompt alone
-        // cannot (the endpoint sits past the prompt's own length): such a prompt publishes
-        // nothing a repeat or fork could resume from and starts from the root. Without free
-        // cache resume the opener is grid-floored and demoted, and never realizes at all, so
-        // every span needs the tail tap; with it, only a fresh one-call span does (a resumed
-        // request's tail was published by its original prefill, and splitting the resumed span
-        // would change the arithmetic path its preemption and replay equivalences are checked
-        // on). An exact boundary tap at the grid frontier at or before the prompt's last token
-        // splits a final call of at most kResumeGrid tokens off the plan: its snapshot is the
-        // prompt's own tail, which
-        // any later prompt sharing the prefix resumes from at the cost of one short tail call.
-        // Taps it covers (they realize at the boundary at or past their position, never deeper)
-        // are dropped; an exact boundary tap within one separation below it already cuts there
-        // (an explicit client breakpoint).
+        // The single-chunk tail tap. A flexible tap (the protocol's generation opener, demoted by
+        // its cost) realizes at the start of its final call, so a span of two or more calls
+        // publishes a snapshot at its last inner boundary — at most one chunk short of the end —
+        // that repeats, forks and continuations resume from; a tail tap beside it would only absorb
+        // it (the opener would realize at the tail split instead, stranding sharers that diverge
+        // before it). A fresh span that fits one call has no inner boundary for the opener to
+        // realize at, and the finish endpoint covers the whole generated turn, so a continuation
+        // takes it but a repeat of the prompt alone cannot (the endpoint sits past the prompt's own
+        // length): such a prompt publishes nothing a repeat or fork could resume from and starts
+        // from the root. An exact boundary tap at the grid frontier at or before the prompt's last
+        // token splits a final call of at most kResumeGrid tokens off the plan: its snapshot is the
+        // prompt's own tail, which any later prompt sharing the prefix resumes from at the cost of
+        // one short tail call. Taps it covers (they realize at the boundary at or past their
+        // position, never deeper) are dropped; an exact boundary tap within one separation below it
+        // already cuts there (an explicit client breakpoint).
         const std::uint32_t tail = (n - 1U) / kResumeGrid * kResumeGrid;
         const bool single_call   = n - frontier <= static_cast<std::uint32_t>(chunk_);
         const auto tail_cut = [&](const pc::PlannedTap& tap) {
             return tap.placement == pc::TapPlacement::Exact && tap.boundary &&
                    tap.position + pc::kMinimumTapSeparation > tail;
         };
-        if ((!options_.free_cache_resume || (single_call && frontier == 0U)) && tail > frontier &&
+        if (single_call && frontier == 0U && tail > frontier &&
             tail >= frontier + kBlock && !pc::inside_exclusion(tail, spans) &&
             !std::any_of(planned.begin(), planned.end(), tail_cut) &&
             !std::any_of(existing.begin(), existing.end(),
@@ -933,8 +905,6 @@ std::uint32_t ProgramImpl::prefix_frontier(const Lane& lane, bool finishing) con
 
 void ProgramImpl::prefix_publish(Lane& lane, std::uint32_t frontier) {
     if (!prefix_ || !lane.prefix.reuse) { return; }
-    // Without free cache resume only blocks prefill computed are published: decode's KV differs.
-    if (!options_.free_cache_resume) { frontier = std::min(frontier, lane.prompt_tokens); }
     pc::PrefixCacheIndex& cache = prefix_->index();
     // Blocks past the prompt (generated output) chain their lookup hash from the previous block's
     // and carry the prompt's trailing Vision key, as Qwen3.5's publication does.
@@ -1097,7 +1067,6 @@ void ProgramImpl::prefix_after_prefill_call(Lane& lane, std::uint32_t index, boo
 // saves (design §15.4). A span whose opener demoted to its last inner boundary (the
 // multi-call re-fill loss, up to chunk - 1 tokens) is past the separation and still captures.
 void ProgramImpl::prefix_prompt_end_capture(Lane& lane, std::uint32_t index) {
-    if (!options_.free_cache_resume) { return; }
     const std::uint32_t n = lane.state_tokens, k = n / kBlock;
     // MR1 at the transition: the cells end at n - 1, or at n after a replay whose ledger knows the
     // token at n (either way the resume rewrites cell n - 1 privately).
@@ -1167,12 +1136,6 @@ void ProgramImpl::prefix_finish(Lane& lane, std::uint32_t index) {
     }
     const std::uint32_t F = lane.state_tokens;
     const bool full_blocks = !lane.mtp_live || lane.mtp_cells >= F / kBlock * kBlock;
-    // An endpoint holds decode-computed state: published only with free cache resume.
-    if (!options_.free_cache_resume) {
-        prefix_->write_blocks(lane.prefix.path, device_.stream);
-        lane.prefix.resident_capture = lane.prefix.deepest == F ? lane.prefix.capture : 0;
-        return;
-    }
     if (F >= lane.prefix.deepest + kBlock && full_blocks && lane.prefix.path.size() >= F / kBlock) {
         prefix_capture(lane, index, pc::SnapshotKind::Endpoint, true);
     } else if (!full_blocks) {

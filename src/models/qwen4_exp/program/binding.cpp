@@ -51,13 +51,7 @@ bool ProgramImpl::feasible(const RequestBasePlan& base) const noexcept {
 }
 
 std::uint32_t ProgramImpl::binding_pages(const BasePlanImpl& base, std::uint32_t end) const noexcept {
-    std::uint32_t positions = std::min(base.positions, end + round_positions());
-    // Without preemption the request holds its whole extent from admission (less a page of the
-    // pool), so no unit of it grows and nothing pauses it.
-    if (!options_.preemption) {
-        const std::uint32_t pool = pool_->capacity_pages() > 1 ? pool_->capacity_pages() - 1U : 1U;
-        positions = std::max(positions, std::min(base.positions, pool * static_cast<std::uint32_t>(kPagedKVPageSize)));
-    }
+    const std::uint32_t positions = std::min(base.positions, end + round_positions());
     return (positions + kPagedKVPageSize - 1) / kPagedKVPageSize;
 }
 

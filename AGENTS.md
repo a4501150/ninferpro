@@ -30,9 +30,10 @@ commit from Infernix commit `accbd1e3` ([Wallawalla47/Infernix](https://github.c
     RAM + optional cuFile Disk), decode-beside-prefill pacing with 1-chunk walk & stepped vision,
     and `--vision` (`--vision-offload` via `src/models/common/vision/`).
   - **Qwen3.8-Flash-Next (`qwen4_exp`)** (`docs/maintainer/qwen3_8-flash-next-design.md`):
-    construction-exact recipe C (`gdn-compensated` fast path), batched DFlash2 with online cost
-    fit, mixed rounds (`--prefill-chunk-beside-decode`), fresh one-call tail tap, value-gated
-    zero-token prompt-end resume, and optional cuFile Disk prefix tier (`--prefix-cache-disk`).
+    single production route across recipe C / NVFP4 / IQ3_S / FP8 with `int8` KV default,
+    batched DFlash2 with online cost fit, mixed rounds (`--prefill-chunk-beside-decode`),
+    fresh one-call tail tap, value-gated zero-token prompt-end resume, and optional cuFile Disk
+    prefix tier (`--prefix-cache-disk`).
   - **Serving & platform fixes**: `--served-model-name` aliases, tool-call grammar preventing
     unquoted openers in reasoning/Markdown code, Linux VRAM spill fix (no WDDM budget).
 
@@ -191,13 +192,15 @@ inputs are independently decoded with their stored scales. Qualify production ro
 against that oracle, not another kernel or plausible model output. Private arithmetic need not
 reproduce unfused materializations unless an intermediate is an observable semantic boundary.
 [Op development](docs/maintainer/op-development.md) defines the full qualification contract.
-The exact route (`--disable-fast-paths`) stays bit-exact from release to release and, where the
-artifact's formats allow, request-invariant (other requests, concurrency, cache state and resource
-pressure do not change a request's output); a change that alters it for speed ships as a fast
-path, qualified under the
-[numerical acceptance policy](docs/maintainer/model-quality.md#6-numerical-acceptance-policy-and-fast-paths)
-for the kernels it changes (a configuration is the set of kernels an artifact runs, so artifacts
-with the same kernels share a qualification) and registered only where it is measured faster.
+Every model family runs one production route unconditionally (no exact-vs-fast split or
+per-configuration qualification registry) and prefers `int8` (`INT8-G64`) KV cache as the
+production default. Correctness across all current and future families is established by T0 Op
+FP32/FP64 or exact oracles, T1 deterministic replay and golden hashes, T2 Engine smoke with golden
+tokens and bit-exact placement-switch invariance, and standalone `infernix-perplexity` checks when
+comparing weight recipes or KV formats ([model quality](docs/maintainer/model-quality.md#6-verification-and-correctness-model)).
+Shared architectural cores (single production route, `int8` KV over unified incremental KV pools,
+3-tier MoE offload, centralized 3-tier prefix cache, vision streaming, online per-batch DFlash2)
+are centralized in [Engine architecture](docs/maintainer/engine-architecture.md#12-shared-design-cores).
 
 Measure performance at the claimed scope. An Op microbenchmark establishes an Op result, not an
 end-to-end improvement. Use whole-inference profiling when an in-scope end-to-end attribution is
@@ -234,19 +237,19 @@ family's decode are in [Decode profiling tiers](docs/maintainer/round-bench.md).
 | Tier | Command | What it establishes | Time |
 |---|---|---|---|
 | T0 | `make t0 [R=regex] [T0_JOBS=14] [T0_THREADS=6]` | unit, Op and contract tests: CTest without the `real` label (`T0_JOBS`/`T0_THREADS` separate test concurrency and per-test host oracle threads from compile `JOBS`) | ~7 min |
-| T1 | `make t1 [SHAPE=1x1,6x1,1x4,6x2,6x3,6x2+1024]`, `make t1-exact`, `make t1 PROFILE=1 [SHAPE=6x2] [METRICS=1]` | one generation round of each shape on the real artifact through the production Forward and its CUDA Graph (`bench/models/qwen4_exp/round_bench.cpp`), and a mixed shape (`6x2+1024`: the round and a prefill chunk in one call, on the exact route equal to the two calls): device time, commit time, the speed of light (bytes the round must move over the measured read rate), `--sections` per layer half, per-kernel table (with `METRICS=1` also the DRAM bandwidth each kernel leaves unused), and the logits and lane-state hashes against `bench/models/qwen4_exp/round_hashes.txt`; every shape also replays 2 or more times from one state and fails on differing bits (`--determinism N`) | about 10 s |
+| T1 | `make t1 [SHAPE=1x1,6x1,1x4,6x2,6x3,6x2+1024]`, `make t1 PROFILE=1 [SHAPE=6x2] [METRICS=1]` | one generation round of each shape on the real artifact through the production Forward and its CUDA Graph (`bench/models/qwen4_exp/round_bench.cpp`), and a mixed shape (`6x2+1024`: the round and a prefill chunk in one call): device time, commit time, the speed of light (bytes the round must move over the measured read rate), `--sections` per layer half, per-kernel table (with `METRICS=1` also the DRAM bandwidth each kernel leaves unused), and the logits and lane-state hashes against `bench/models/qwen4_exp/round_hashes.txt`; every shape also replays 2 or more times from one state and fails on differing bits (`--determinism N`) | about 10 s |
 | T1 sweep | `make t1 SWEEP=1 [CONTEXTS="1024 131072,1024"]` | the T1 round and its speed of light against context length, uniform and skewed (one long lane beside short ones); no hash check | a few minutes |
-| T2 | `make t2`, `make t2-record` | start-up and correctness smoke test (`tests/models/qwen4_exp/test_smoke_real.cpp`): the public Engine in process with production's options on the real artifacts (six concurrent requests, DFlash2 drafting, prefix-cache resume, an expert-placement switch and back), then the exact route's greedy tokens against `tests/models/qwen4_exp/smoke_golden.txt`, alone, six in flight, beside a long prompt's mixed rounds, resumed and after the switch | about a minute |
+| T2 | `make t2`, `make t2-record` | start-up and correctness smoke test (`tests/models/qwen4_exp/test_smoke_real.cpp`): the public Engine in process with production's options on the real artifacts (six concurrent requests, DFlash2 drafting, mixed rounds, prefix-cache resume, vision, and an expert-placement switch and back), then deterministic greedy tokens on the production route without the drafter against `tests/models/qwen4_exp/smoke_golden.txt`, including prefix-cache resume and bit-exact placement-switch invariance | about a minute |
 | T2 bench | `make t2-bench [ARGS="--repeat 5"]` | aggregate tok/s of six concurrent 256-token requests through the Engine in process (`bench/models/qwen4_exp/engine_bench.cpp`): the DFlash2 policy, host work and the Forward together, without a server boot | about a minute |
 | T2 step | `make t2-bench PROFILE=1` | one T2 bench set under Nsight Systems: each decode round split into the Engine thread's phases (the drafter's proposal and wait, the target's launch and wait), GPU idle time by what the host was doing, and GPU work by launch site | a few minutes |
-| T3 | `make t3 ARGS=...` | promotion: `bench/t3/bench_infernix.py` and the quality gate against the server build; the only tier for policy behaviour that depends on live timing (the DFlash2 cost fit, placement swaps, scheduling) | many minutes |
+| T3 | `make t3 ARGS=...` | promotion: `bench/t3/bench_infernix.py` against the server build; the only tier for policy behaviour that depends on live timing (the DFlash2 cost fit, placement swaps, scheduling) | many minutes |
 | T3 frontier | `make t3-frontier [ARGS="--concurrency 1,4,8"]` | one boot, a concurrency sweep of production-shaped agentic traffic (`bench/agentic_ab`): total output tok/s against per-user decode speed, and the best point at an SLA (`bench/t3/bench_infernix_frontier.py`) | about 30 minutes at the defaults (five levels of 300 s) |
 
 - Kernel and Forward work: T1 for every change. A change meant to keep the bits must pass `make t1`
-  and `make t1-exact` unchanged; an intended numerical change records new hashes with
-  `make t1-record` in the same commit, and states why they changed. T1 leaves out the DFlash2
-  drafter, acceptance, sampling and host work; claim only Forward and commit time from it, and use
-  `make t2-bench PROFILE=1` for the rest of a decode step.
+  unchanged; an intended numerical change records new hashes with `make t1-record` in the same
+  commit, and states why they changed. T1 leaves out the DFlash2 drafter, acceptance, sampling and
+  host work; claim only Forward and commit time from it, and use `make t2-bench PROFILE=1` for the
+  rest of a decode step.
 - Op microbenchmarks (`build/bench/infernix_<op>_bench`) stay the tool for one Op's alternatives.
 - T1 and T2 place every expert in VRAM, so they need the GPU production uses: stop production first.
   A T1 nondeterminism is a bug to fix, not noise; `--determinism N`, `--no-fork` and

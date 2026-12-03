@@ -11,9 +11,9 @@ order to use the tiers in when bringing up or tuning a family's decode.
 
 | Piece | Path | Used by |
 |---|---|---|
-| Settings | `bench/models/<family>/tiers.mk` | the Makefile: `ARTIFACT` and the family's other artifacts, `MODEL_ENV` (the environment its real-artifact tests and Engine bench read), `ROUND_ARGS` (the round bench's artifact arguments), `T1_FAST` and `T1_EXACT` (the golden shapes), `SWEEP_SHAPE`, `SWEEP_CONTEXTS`, `SWEEP_CHUNK` |
-| Round bench | `infernix_<family>_round_bench`, `bench/models/<family>/round_bench.cpp` | `t1` (and its `SWEEP=1` and `PROFILE=1` modes), `t1-exact`, `t1-record` |
-| Golden hashes | `bench/models/<family>/round_hashes.txt` | `t1`, `t1-exact`, `t1-record` |
+| Settings | `bench/models/<family>/tiers.mk` | the Makefile: `ARTIFACT` and the family's other artifacts, `MODEL_ENV` (the environment its real-artifact tests and Engine bench read), `ROUND_ARGS` (the round bench's artifact arguments), `T1_FAST` (the golden shapes), `SWEEP_SHAPE`, `SWEEP_CONTEXTS`, `SWEEP_CHUNK` |
+| Round bench | `infernix_<family>_round_bench`, `bench/models/<family>/round_bench.cpp` | `t1` (and its `SWEEP=1` and `PROFILE=1` modes), `t1-record` |
+| Golden hashes | `bench/models/<family>/round_hashes.txt` | `t1`, `t1-record` |
 | Smoke test | `infernix_<family>_smoke_real_test`, golden tokens in `tests/models/<family>/smoke_golden.txt` | `t2`, `t2-record` |
 | Engine bench | `infernix_<family>_engine_bench` | `t2-bench` (and its `PROFILE=1` mode) |
 
@@ -27,11 +27,10 @@ targets do not run for `qwen3_5`.
 graph, CPU-served misses, sampling and commit) after warm rounds, reporting the expert hit rate
 instead of a speed of light; its hash covers every row's greedy tokens, and `--replays` (or
 `--determinism`) repeats a shape from a fresh binding. A shape `1xW` with W >= 2 is a one-row
-DFlash2 round drafting W - 1 tokens. Both GLM fast paths (`expert-a4-residual` on NVFP4 and
-`ggml-bf16-prefill` on GGUF) touch wide prefill only and leave decode arithmetic identical to the
-exact route, so `T1_EXACT` is empty (`make t1-exact` refuses) and the smoke test's golden tokens
-record the default route without the drafter (`--disable-fast-paths` checks the exact route);
-`make t1 SWEEP=1` and `PROFILE=1` do not apply (no speed-of-light fields, no `--sections`).
+DFlash2 round drafting W - 1 tokens. Both families run one production route; their T2 smoke tests
+record deterministic golden tokens on the production route without the drafter and verify bit-exact
+invariance across live expert-placement switches. On `glm5_next`, `make t1 SWEEP=1` and `PROFILE=1`
+do not apply (no speed-of-light fields, no `--sections`).
 
 ## The round bench
 
@@ -44,7 +43,6 @@ every routed expert resident, without the Engine. Options every family's round b
 | `--context N[xK][,N[xK]...]` | each lane's tokens before the round, in lane order, K lanes per value, the last value filling the rest; one value for every lane (default 1024) |
 | `--prefill-chunk N` | the prefill calls that build each lane's context (part of the hash key when not the default) |
 | `--replays N`, `--accept K`, `--kv FORMAT` | timed replays; committed columns per row; KV storage |
-| `--exact` | the exact route (`--disable-fast-paths`) |
 | `--check FILE`, `--record FILE` | compare with, or record, the golden hashes of the logits and the lane state |
 | `--determinism N` | replay each shape N times from one state; differing bits fail the run |
 | `--sections` | each section (embedding, every layer's mixer and MoE halves, the head) as its own graph |
@@ -58,7 +56,7 @@ Its output lines start with `device read rate`, `shape`, `  forward graph`, `  c
 ### Report lines
 
 Every shape appends one JSON object: `bench` (the family), `shape`, `rows`, `width`, `prefill`,
-`contexts` (the round's rows), `kv`, `route` (`fast` or `exact`), `accept`, and then
+`contexts` (the round's rows), `kv`, `route` (`default`), `accept`, and then
 
 - a plain shape: `forward_us`, `commit_us`, `round_us` (medians), `bytes` {`dense`, `experts`,
   `kv`, `state`, `total`}, `distinct_experts` (per layer, mean), `read_gbs`, `ideal_us`;
@@ -90,8 +88,8 @@ document's hand budget should agree with it.
 ## The Engine bench
 
 The public Engine in process with production's options: C concurrent requests of N greedy output
-tokens, one warm-up set, then `--repeat` sets (`--concurrency`, `--tokens`, `--repeat`,
-`--fast-path`). `--profile` brackets the measured sets with `cudaProfilerStart`/`Stop`.
+tokens, one warm-up set, then `--repeat` sets (`--concurrency`, `--tokens`, `--repeat`).
+`--profile` brackets the measured sets with `cudaProfilerStart`/`Stop`.
 
 `make t2-bench PROFILE=1` runs one set under Nsight Systems through `tools/tiers/step.py`. It splits
 each round's window (one Engine `decode` range's start to the next) into the Engine thread's time

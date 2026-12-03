@@ -23,7 +23,7 @@ make t3 FAMILY=glm5_next T3_CONFIG=configs/GLM-5.3-Flash-GSQ.toml \
 ## Qwen3.8-Flash-Next
 
 The four-placement live-switch table (`vram=100%`, `65/15/20`, `50/50`, `50/0/50`, return to
-`100%`, DFlash2 `auto`, BF16 n-gram volume, FP8 KV, 6 lanes × 262K, `--vision`) and agentic
+`100%`, DFlash2 `auto`, BF16 n-gram volume, INT8 KV, 6 lanes × 262K, `--vision`) and agentic
 frontier summary live in [README.md](../README.md#measured). Reproduce with production stopped:
 
 ```bash
@@ -58,6 +58,6 @@ in one server boot, plotting aggregate throughput against per-user decode speed 
 
 - [Iteration tiers](../AGENTS.md#iteration-tiers) and [Decode profiling tiers](maintainer/round-bench.md):
   lower-tier T0/T1/T2 measurements (Forward time, speed of light, in-process engine bench).
-- [Engine and Op benchmarks](../bench/README.md): microbenchmark and decode-quality runners.
+- [Engine and Op benchmarks](../bench/README.md): CLI product benchmark and Op microbenchmarks.
 - [Perplexity](perplexity.md): offline causal-scoring evaluation.
 - [Capability evaluation](../eval/README.md): task evaluation workflow.

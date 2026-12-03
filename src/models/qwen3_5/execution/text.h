@@ -209,13 +209,7 @@ private:
     // The parameters a phase's projections run with (Parameters::decode_text for decode and
     // verification).
     [[nodiscard]] const TextParameters& phase_text(Phase phase) const noexcept {
-        return phase == Phase::Verify
-                   ? parameters_.decode_text(execution_schedule_.column_invariant_decode,
-                                             {execution_schedule_.a8_decode,
-                                              execution_schedule_.a4_decode,
-                                              execution_schedule_.a8_residual_decode,
-                                              execution_schedule_.a4_residual_decode})
-                   : parameters_.text;
+        return phase == Phase::Verify ? parameters_.decode_text() : parameters_.text;
     }
     template <class Tap>
     void run_layers(Tensor& x, Phase phase, Tap& tap);

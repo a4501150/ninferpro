@@ -25,7 +25,7 @@ const Q8ShapeEntry q8_shapes[] = {
     {14336, 5120, select_q8_n14336_k5120},
     {17408, 5120, select_q8_n17408_k5120},
     {34816, 5120, select_q8_n34816_k5120},
-    {248320, 5120, select_q8_n248320_k5120, nullptr, select_q8_n248320_k5120_invariant},
+    {248320, 5120, select_q8_n248320_k5120},
 };
 const std::size_t q8_shapes_count = sizeof(q8_shapes) / sizeof(q8_shapes[0]);
 

@@ -63,18 +63,6 @@ using Q8N248320K5120 = Q8LinearGeometry<248320, 5120>;
 [[nodiscard]] Q8Launch select_q8_n4096_k16384(std::int32_t tokens);
 [[nodiscard]] Q8Launch select_q8_n16384_k1536(std::int32_t tokens);
 [[nodiscard]] Q8Launch select_q8_n24576_k4096(std::int32_t tokens);
-// A16ColumnInvariant for the output head: one 8-K-warp sliced-K family for every T.
-[[nodiscard]] Q8Launch select_q8_n248320_k5120_invariant(std::int32_t tokens);
-// A16ColumnInvariant for Qwen3.8-Flash-Next's hyper-connection and PLE problems: the MMA tiles at every T.
-[[nodiscard]] Q8Launch select_q8_n10240_k320_invariant(std::int32_t tokens);
-[[nodiscard]] Q8Launch select_q8_n12800_k2560_invariant(std::int32_t tokens);
-[[nodiscard]] Q8Launch select_q8_n324_k10240_invariant(std::int32_t tokens);
-[[nodiscard]] Q8Launch select_q8_n320_k10240_invariant(std::int32_t tokens);
-[[nodiscard]] Q8Launch select_q8_n13952_k2560_invariant(std::int32_t tokens);
-[[nodiscard]] Q8Launch select_q8_n2560_k2560_invariant(std::int32_t tokens);
-[[nodiscard]] Q8Launch select_q8_n1280_k2560_invariant(std::int32_t tokens);
-[[nodiscard]] Q8Launch select_q8_n2560_k6144_invariant(std::int32_t tokens);
-[[nodiscard]] Q8Launch select_q8_n2560_k640_invariant(std::int32_t tokens);
 // Qwen3.8-Flash-Next's dense Q8 classes (register-streamed route up to 64 columns).
 [[nodiscard]] Q8Launch select_q8_n16384_k2560(std::int32_t tokens);
 [[nodiscard]] Q8Launch select_q8_n12800_k2560(std::int32_t tokens);
@@ -117,10 +105,8 @@ struct Q8ShapeEntry {
     std::int32_t n;
     std::int32_t k;
     Q8Launch (*select)(std::int32_t);
-    // The shape's fast-path routes (LinearRoutes::Q8SlicedK), or null where it has none.
+    // The shape's Q8SlicedK routes, or null where it has none.
     Q8Launch (*fast)(std::int32_t) = nullptr;
-    // The shape's A16ColumnInvariant routes, or null where it registers none.
-    Q8Launch (*invariant)(std::int32_t) = nullptr;
     // The shape's LinearRoutes::Q8HcSlicedK routes, or null where it has none.
     Q8Launch (*hc_fast)(std::int32_t) = nullptr;
 };

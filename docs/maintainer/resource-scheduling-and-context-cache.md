@@ -146,12 +146,11 @@ runs the Prefill chunk inside the Decode round's Forward when it can (`Program::
 prompt's last call, a layer walk's, a replay's or an image prompt's, not an MTP or a scoring
 Program, and no context transaction open — under `--spec mtp` no mixed round runs at all):
 one call, whose pending batch holds the decode rows only, then the chunk's progress. Graphs use the actual member count and execution
-profile. With the `idle-wide-prefill` fast path a Prefill permit reserved while no other lane is
+profile. On `qwen3_5` generation, a Prefill permit reserved while no other lane is
 generating covers the startup-planned idle width (a multiple of the chunk) instead of one chunk,
 when its extra KV pages are free or evictable cache; a held permit keeps its width until its step
 runs. A binding's first step takes it only when the free pages alone hold it (and every reused
-block, counted as restored); Replay and recovering requests keep one chunk
-([model quality §6.7](model-quality.md#67-fast-path-registry)).
+block, counted as restored); Replay and recovering requests keep one chunk.
 
 The fresh queue keeps FIFO tickets, and each blocked request can be successfully bypassed by at most C
 younger requests. Each scan checks the queue head and at most C following candidates; failed checks do

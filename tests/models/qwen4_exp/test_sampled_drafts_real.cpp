@@ -126,7 +126,7 @@ std::vector<double> compare(const Samples& a, const Samples& b, std::size_t toke
     return out;
 }
 
-infernix::EngineOptions engine_options(const char* artifact, const char* ngram, bool mtp, bool sampled_drafts,
+infernix::EngineOptions engine_options(const char* artifact, const char* ngram, bool mtp,
                                        std::uint32_t concurrency) {
     infernix::EngineOptions options;
     options.artifact_path = artifact;
@@ -136,8 +136,6 @@ infernix::EngineOptions engine_options(const char* artifact, const char* ngram, 
     options.kv_cache        = kv != nullptr ? infernix::test::parse_kv_cache_storage(kv) : infernix::KvCacheStorage::Int8Group64;
     options.max_concurrency = concurrency;
     options.max_pending_requests = 2 * concurrency;
-    options.fast_paths      = false;
-    if (sampled_drafts) { options.fast_path_candidates = {infernix::FastPath::SampledMtpDrafts}; }
     if (mtp) {
         options.speculative.backend      = infernix::SpeculativeBackend::Mtp;
         options.speculative.draft_tokens = 4;
@@ -231,29 +229,17 @@ int main(int argc, char** argv) {
         if (!greedy_only) {
             std::printf("== plain decoding (C = %u): %u requests at T 1.0 and at T 0.8, %u tokens\n", concurrency,
                         trials, tokens);
-            infernix::Engine engine(engine_options(artifact, ngram, false, false, concurrency));
+            infernix::Engine engine(engine_options(artifact, ngram, false, concurrency));
             prompt = engine.tokenize_text(kPrompt);
             plain  = sample(engine, prompt, 1.0F, 1, trials, tokens, concurrency);
             cold   = sample(engine, prompt, 0.8F, 3ULL * trials + 1, trials, tokens, concurrency);
         }
-        std::vector<std::vector<infernix::TokenId>> greedy_one_hot, greedy_sampled;
-        {
-            std::printf("== MTP 4, one-hot drafts (C = %u)\n", concurrency);
-            infernix::Engine engine(engine_options(artifact, ngram, true, false, concurrency));
-            greedy_one_hot = greedy(engine);
-            if (!greedy_only) {
-                const Arm one_hot = sample(engine, prompt, 1.0F, trials + 1ULL, trials, tokens, concurrency);
-                std::printf("  rounds %llu, accepted %llu of %llu drafts\n",
-                            static_cast<unsigned long long>(one_hot.speculative.rounds),
-                            static_cast<unsigned long long>(one_hot.speculative.accepted_tokens),
-                            static_cast<unsigned long long>(one_hot.speculative.drafted_tokens));
-                failures += report("one-hot drafts", compare(plain.samples, one_hot.samples, tokens), alpha, true);
-            }
-        }
+        std::vector<std::vector<infernix::TokenId>> greedy_first, greedy_second;
         {
             std::printf("== MTP 4, sampled drafts (C = %u)\n", concurrency);
-            infernix::Engine engine(engine_options(artifact, ngram, true, true, concurrency));
-            greedy_sampled = greedy(engine);
+            infernix::Engine engine(engine_options(artifact, ngram, true, concurrency));
+            greedy_first  = greedy(engine);
+            greedy_second = greedy(engine);
             if (!greedy_only) {
                 const Arm drafts = sample(engine, prompt, 1.0F, 2ULL * trials + 1, trials, tokens, concurrency);
                 std::printf("  rounds %llu, accepted %llu of %llu drafts\n",
@@ -267,9 +253,9 @@ int main(int argc, char** argv) {
             }
         }
         if (!greedy_only) { failures += report("plain T 0.8", compare(plain.samples, cold.samples, tokens), alpha, false); }
-        for (std::size_t i = 0; i < greedy_one_hot.size(); ++i) {
-            failures += check(greedy_sampled[i] == greedy_one_hot[i],
-                              "greedy prompt " + std::to_string(i) + ": sampled drafts give the one-hot tokens");
+        for (std::size_t i = 0; i < greedy_first.size(); ++i) {
+            failures += check(greedy_second[i] == greedy_first[i],
+                              "greedy prompt " + std::to_string(i) + ": MTP greedy decoding is deterministic");
         }
         std::printf(failures == 0 ? "all sampled-draft checks passed\n" : "%d sampled-draft check(s) failed\n", failures);
         return failures == 0 ? 0 : 1;

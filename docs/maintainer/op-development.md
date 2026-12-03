@@ -466,23 +466,14 @@ Different production routes use different criteria only when their arithmetic or
 profiles differ materially. Widening a criterion requires a numerical reason and requalification
 of its complete affected domain; one failing implementation is not sufficient justification.
 
-Op qualification does not show what a change does to a whole model's output. On artifacts with
-4-bit activations even reordered arithmetic moves the output distribution measurably, so a
-model-level claim follows [Model-level numerical quality](model-quality.md): several prefill chunk
-sizes, KL divergence to the 16-bit-activation reference, and the decode-quality judge for decode
-paths.
-
-The oracle leaves private arithmetic free, but the product does not: the exact route's output is
-bit-exact from release to release ([acceptance policy](model-quality.md#6-numerical-acceptance-policy-and-fast-paths)).
-A schedule or route change that alters an exact-route Op's output bits for speed is a fast path
-(`infernix::FastPath`). The Op exposes it through an envelope or policy field named for the path
-(for example `CausalAttentionExecutionEnvelope::decode_split64`) that model planning sets from the
-configuration's fast-path selection (`models/qwen3_5/program/planning/fast_paths.h`), sizes its
-workspace from the same field, and qualifies it in its suite against the same oracle and criterion
-as the exact schedule. Without the field the exact schedule is unchanged. Its model-level approval
-follows the kernels it changes, not a model: every artifact that runs the kernel on the same
-formats shares it, and each configuration needs its own measured speedup
-([kernel-based approval](model-quality.md#61-the-exact-route-and-the-fast-paths)).
+Op qualification proves each kernel against its independent mathematical or exact oracle over the
+full conformance domain. Every model family runs its single best production route unconditionally
+(there is no exact-vs-fast split or fast-path qualification registry). Whole-model numerical
+correctness and determinism follow [Model-level numerical quality](model-quality.md#6-verification-and-correctness-model):
+per-block/offline FP64 checks during model bring-up, T1 deterministic replay and golden hashes, T2
+Engine smoke with golden tokens and bit-exact placement-switch invariance, and standalone
+`infernix-perplexity` (`--save-top-tokens` / `--kl-reference` across chunk sizes) when comparing
+weight recipes or KV formats.
 
 ## 7. Performance evidence
 

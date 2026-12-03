@@ -17,7 +17,6 @@
 #include "models/offload/expert_placement.h"
 #include "models/offload/expert_placement_runtime.h"
 #include "models/qwen4_exp/memory_plan.h"
-#include "models/qwen4_exp/execution/fast_path_flags.h"
 #include "infernix/types.h"
 #include "runtime/contract/execution.h"
 #include "runtime/contract/request.h"
@@ -378,18 +377,12 @@ struct ProgramOptions {
     std::uint32_t prefill_chunk   = 1024;
     // Prompt tokens per call while another lane decodes; 0 or at least prefill_chunk: no cap.
     std::uint32_t prefill_chunk_beside_decode = 0;
-    // A prompt's calls may ride in the decode rounds' Forward (Program::mixed). Only where it keeps
-    // the route's contract: the column-invariant exact route (bit for bit) or a request-coupled fast
-    // route (the decode rows' columns take the mixed width's routes).
-    bool mixed_calls = false;
     // Main KV capacity in tokens, shared by every lane.
     std::uint32_t kv_capacity_tokens = 0;
     KvCacheStorage kv_cache          = KvCacheStorage::Int8Group64;
     // The head's logits the sampler, verification, constraints and the prompt readout read:
     // FP32 (the default), or each sum rounded once to BF16 for comparisons (EngineOptions::logits_dtype).
     bool bf16_logits = false;
-    // The fast paths the Forward runs (fast_paths.h); all off on the exact route.
-    execution::ForwardFastPaths fast_paths;
     std::filesystem::path ngram_volume;
     // The table that volume holds (resolve_ngram_volume): another volume, in any format, replaces the
     // artifact's table. Empty: the artifact's table.
@@ -465,28 +458,6 @@ struct ProgramOptions {
     // candidate-selector probability (temperature 1); 0 verifies every draft. 0.5 is the measured MTP
     // value the Engine passes with the automatic draft length, 0 with a fixed one.
     double draft_min_p = 0.5;
-    // The request-coupling fast paths (FastPath; docs/maintainer/model-quality.md section 6.7). Each
-    // is off unless selected, and with all three off a request's output does not depend on the other
-    // requests (concurrency, cache contents, KV pressure):
-    // - pair_speculation (adaptive-speculation): multi-row rounds draft one shared length -- two-row
-    //   rounds with MTP (choose_pair_draft_length), rounds of any size with DFlash2
-    //   (choose_batch_dflash_length, its cost measured online per round size); without it rounds of
-    //   two or more rows decode plain;
-    // - free_cache_resume (free-cache-resume, or a construction-exact exact route, where it changes no
-    //   bits: FastPathSelection::construction_exact): prefill calls, taps and resumes at any position,
-    //   sibling coalescing, and endpoints and blocks holding decode-computed state; without it every
-    //   call boundary, tap and resume is a multiple of 16 tokens (the chunked GDN prefill's sub-chunk)
-    //   and only prompt blocks and taps are published;
-    // - preemption (preemption): KV pages grow per unit and a short pool pauses residents (replay
-    //   recomputes generated tokens as prefill); without it a request holds its whole extent from
-    //   admission.
-    bool pair_speculation  = false;
-    bool free_cache_resume = false;
-    bool preemption        = false;
-    // sampled-mtp-drafts (FastPath::SampledMtpDrafts): a sampled row's MTP drafts are drawn from the
-    // draft head's top tokens under its sampler and verified by sparse rejection sampling, and its
-    // one-row rounds verify every draft (no draft_min_p cut). Greedy rows are unchanged.
-    bool sampled_mtp_drafts = false;
     // CPU-served misses (design section 10): host expert-engine workers (0 disables), the most
     // experts one layer call hands to them, and the share kept on the PCIe stage (misses / divisor;
     // 0 derives it from the measured link and CPU rates, design §10.5).

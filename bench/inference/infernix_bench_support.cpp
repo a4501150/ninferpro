@@ -320,15 +320,6 @@ void append_timings_json(std::ostringstream& out, const GenerationTimings& timin
         << "\"total_seconds\": " << number(timings.total_seconds) << '}';
 }
 
-// The fast paths the Engine runs, comma-separated; "off" on the exact route, "none" when none is
-// qualified for the configuration.
-std::string fast_path_list(const BenchEnvironment& env) {
-    std::string out;
-    for (const std::string& path : env.load.fast_paths) { out += (out.empty() ? "" : ",") + path; }
-    if (out.empty()) { out = env.load.fast_paths_disabled ? "off" : "none"; }
-    return out;
-}
-
 const char* ngram_residency_name(NgramResidency residency) {
     switch (residency) {
     case NgramResidency::Ram: return "ram";
@@ -410,15 +401,6 @@ std::string usage_text(std::string_view program) {
         << "  --kv-dtype <bf16|int8|fp8|nvfp4|k8v4|vq2|k4v2>  KV cache storage (default: bf16)\n"
         << "  --logits-dtype <fp32|bf16>  the head's logits (default: fp32; bf16 rounds each once,\n"
         << "                              as Transformers returns them, for comparisons)\n"
-        << "  --use-original-int8-prefill-kernel  original INT8-KV prompt kernel at the\n"
-        << "                              requested chunk (default: fast kernel, wave-aligned\n"
-        << "                              chunks); requires --kv-dtype int8\n"
-        << "  --use-original-nvfp4-prefill-kernel  tiled NVFP4-KV prompt kernel (default:\n"
-        << "                              fast kernel); requires --kv-dtype nvfp4\n"
-        << "  --disable-fast-paths        the exact route (default: every fast path qualified\n"
-        << "                              for the configuration, the artifact's kernels and KV)\n"
-        << "  --fast-path <name>          qualification: also run this fast path, qualified\n"
-        << "                              or not (a registry name; repeatable)\n"
         << "  --prefill-split-workspace-mib <n>  prompt-attention split workspace (default: "
         << kDefaultPrefillSplitWorkspaceMiB << ";\n"
         << "                              128-384 recommended, 0 = no splitting)\n"
@@ -426,8 +408,7 @@ std::string usage_text(std::string_view program) {
         << "  --draft-tokens <n>|auto    MTP 1..7 (Qwen3.5/3.6 1..5); DFlash/DFlash2 1..15\n"
         << "                             (Qwen3.8-Flash-Next DFlash2 1..7); n drafts n every round,\n"
         << "                             auto lets MTP (and Qwen3.8-Flash-Next DFlash2) pick each\n"
-        << "                             round's length (0..7; Qwen3.5/3.6 1..5 by adaptive-mtp where\n"
-        << "                             qualified, else the model's fastest fixed length)\n"
+        << "                             round's length (0..7; Qwen3.5/3.6 1..5)\n"
         << "  --draft-model <path>       Qwen3.8-Flash-Next DFlash2: the drafter's companion artifact\n"
         << "  --spec-min-p <p>           Qwen3.8-Flash-Next MTP draft-confidence gate 0..1\n"
         << "                             (default 0.5 with --draft-tokens auto, else 0 (every draft))\n"
@@ -589,25 +570,9 @@ BenchOptions parse_args(int argc, char** argv) {
             options.kv_cache = parse_kv_cache(value("--kv-dtype"));
         } else if (arg == "--logits-dtype") {
             options.logits_dtype = product::parse_logits_dtype(value("--logits-dtype"));
-        } else if (arg == "--use-original-int8-prefill-kernel") {
-            options.original_int8_prefill_kernel = true;
         } else if (arg == "--prefill-split-workspace-mib") {
             options.prefill_split_workspace_mib =
                 parse_u32(value("--prefill-split-workspace-mib"), "prefill-split-workspace-mib", true);
-        } else if (arg == "--use-original-nvfp4-prefill-kernel") {
-            options.original_nvfp4_prefill_kernel = true;
-        } else if (arg == "--disable-fast-paths") {
-            options.fast_paths = false;
-        } else if (arg == "--fast-path") {
-            const std::string name(value("--fast-path"));
-            const std::optional<FastPath> path = parse_fast_path(name);
-            if (!path) { throw std::invalid_argument("unknown fast path: " + name); }
-            options.fast_path_candidates.push_back(*path);
-        } else if (arg == "--no-fast-path") {
-            const std::string name(value("--no-fast-path"));
-            const std::optional<FastPath> path = parse_fast_path(name);
-            if (!path) { throw std::invalid_argument("unknown fast path: " + name); }
-            options.fast_path_exclusions.push_back(*path);
         } else if (arg == "--spec") {
             options.speculative.backend = product::parse_speculative_backend(value("--spec"));
         } else if (arg == "--draft-tokens") {
@@ -888,10 +853,7 @@ std::string format_table(const BenchEnvironment& env, const std::vector<TestResu
         << "  config:     max_context=" << env.max_context << " prefill_chunk=" << env.prefill_chunk
         << " concurrency=" << env.concurrency << " constraint=" << constraint_name(env.constraint)
         << (env.mixed_constraints ? " (mixed)" : "")
-        << " original_int8_prefill_kernel=" << (env.original_int8_prefill_kernel ? "on" : "off")
         << " prefill_split_workspace_mib=" << env.prefill_split_workspace_mib
-        << " original_nvfp4_prefill_kernel=" << (env.original_nvfp4_prefill_kernel ? "on" : "off")
-        << " fast_paths=" << fast_path_list(env)
         << " expert_tail_skip=" << env.expert_tail_skip
         << " ngram_volume=" << (env.ngram_volume_path.empty() ? "default" : env.ngram_volume_path)
         << " ngram_residency=" << ngram_residency_name(env.ngram_residency)
@@ -1036,12 +998,7 @@ std::string format_json(const BenchEnvironment& env, const std::string& command,
         << "    \"max_context\": " << env.max_context << ",\n"
         << "    \"rope_yarn_factor\": " << env.rope_yarn_factor << ",\n"
         << "    \"prefill_chunk\": " << env.prefill_chunk << ",\n"
-        << "    \"original_int8_prefill_kernel\": "
-        << (env.original_int8_prefill_kernel ? "true" : "false") << ",\n"
         << "    \"prefill_split_workspace_mib\": " << env.prefill_split_workspace_mib << ",\n"
-        << "    \"original_nvfp4_prefill_kernel\": "
-        << (env.original_nvfp4_prefill_kernel ? "true" : "false") << ",\n"
-        << "    \"fast_paths\": \"" << fast_path_list(env) << "\",\n"
         << "    \"expert_tail_skip\": " << env.expert_tail_skip << ",\n"
         << "    \"ngram_volume\": \"" << json_escape(env.ngram_volume_path) << "\",\n"
         << "    \"ngram_residency\": \"" << ngram_residency_name(env.ngram_residency) << "\",\n"

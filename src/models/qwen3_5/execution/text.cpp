@@ -996,7 +996,7 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
              dimension(config_.attention->num_key_value_heads)},
             static_cast<float>(1.0 / std::sqrt(static_cast<double>(config_.attention->head_dim))),
             text_kv_layer(static_cast<std::uint32_t>(fidx)),
-            execution_schedule_.verify(*active_causal_attention_envelope_),
+            execution_schedule_.apply(*active_causal_attention_envelope_),
             work_, a_batch, ctx_.execution_view());
     } else {
         ops::causal_softmax_attention(
@@ -1178,9 +1178,8 @@ void TextContext::mlp_tail(const BlockParameters& weights, Tensor& x, Phase ph,
     ops::rmsnorm(x, weights.post_attention_norm, config_.rms_norm_eps, true, h, ctx_.stream);
     const std::int32_t width = row_width(x.ne[1]);
     ffn(h, weights.ffn, x, hints, work_, ctx_.execution_view(), false,
-        wide_residual_verification(ph, width, width), execution_schedule_.linear_routes,
-        ph == Phase::Verify && execution_schedule_.wide_down_tile ? ops::LinearRoutes::WideDownTile
-                                                                   : ops::LinearRoutes::Exact);
+        wide_residual_verification(ph, width, width), ops::LinearRoutes::Exact,
+        ph == Phase::Verify ? ops::LinearRoutes::WideDownTile : ops::LinearRoutes::Exact);
 }
 
 template <class Tap>

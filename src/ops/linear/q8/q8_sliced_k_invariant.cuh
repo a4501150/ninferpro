@@ -1,8 +1,6 @@
 #pragma once
-// The sliced-K column-invariant route family (A16ColumnInvariant): KWarps K warps of 64 at every width.
-// Each output's K is split the same way and its FP32 partials reduced in the same order whatever the
-// token tile, row tiles or stages, so a column's bits do not depend on the call's width. Included by
-// the shape files that register it; each instantiates its own K.
+// Fixed-KWarps sliced-K route family: KWarps K warps of 64 at every width.
+// Included by shape files that instantiate a uniform K-split across widths (such as Q8 HC down).
 #include "ops/linear/q8/q8_launch.h"
 #include "ops/linear/q8/q8_sliced_k_launch.cuh"
 

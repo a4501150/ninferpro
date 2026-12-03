@@ -1,8 +1,7 @@
 #pragma once
 
-// idle-wide-prefill (FastPath::IdleWidePrefill): the width of a staged prefill step taken while no
-// other lane waits to decode. The rules here are pure so that startup planning, the Program and the
-// tests share them.
+// Idle wide prefill: the width of a staged prefill step taken while no other lane waits to decode.
+// The rules here are pure so that startup planning, the Program and the tests share them.
 
 #include <algorithm>
 #include <array>

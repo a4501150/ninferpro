@@ -153,11 +153,6 @@ infernix_add_op_test(infernix_attn_input_proj_test
   LIBRARIES infernix_ops)
 set_tests_properties(infernix_attn_input_proj_test PROPERTIES COST 25)
 
-# LinearPolicy::A16ColumnInvariant: a column's bits do not depend on the call's other columns.
-infernix_add_op_test(infernix_column_invariant_projections_test
-  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_column_invariant_projections.cpp"
-  LIBRARIES infernix_ops)
-
 infernix_add_op_test(infernix_attn_input_proj_fused_rmsnorm_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_attn_input_proj_fused_rmsnorm.cpp"
   LIBRARIES infernix_ops)
@@ -348,13 +343,3 @@ infernix_add_op_test(infernix_offloaded_moe_geometry_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_offloaded_moe_geometry.cu"
   LIBRARIES infernix_ops)
 set_tests_properties(infernix_offloaded_moe_geometry_test PROPERTIES TIMEOUT 900)
-
-# Width equality of the construction-exact route (model-quality.md section 6.8): every Op Flash-Next's
-# recipe C exact route runs, on its column-invariant routes, at width W against width 1, and the
-# stateful Ops' one-call against split-call and decode decompositions, byte for byte. Without
-# --invariant the binary prints the default routes' divergences as a table.
-infernix_add_op_test(infernix_width_equality_test
-  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_width_equality.cpp"
-  LIBRARIES infernix_ops infernix_linear_test_support
-  ARGS --invariant --strict)
-set_tests_properties(infernix_width_equality_test PROPERTIES TIMEOUT 1800 COST 20)

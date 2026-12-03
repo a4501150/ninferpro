@@ -160,11 +160,6 @@ infernix::EngineOptions base_options(const char* artifact, const char* ngram) {
     options.max_concurrency      = 1;
     options.max_pending_requests = 1;
     options.context_cache.host_capacity_bytes = 2ULL << 30;
-    // Resumes equal cold runs on the exact route (model-quality.md §6.1); the default route's
-    // qualified paths make a column's bits depend on its call. The artifact's exact route is
-    // construction-exact (recipe C, bf16, int8 or fp8 KV; model-quality.md §6.8), so it resumes, taps and
-    // publishes endpoints at any position itself, and every resume below equals a cold run.
-    options.fast_paths           = false;
     return options;
 }
 

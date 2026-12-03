@@ -94,9 +94,7 @@ policy does not prove that a particular accelerator route ran, so roofline evide
 and measure the implementation that production dispatch actually selects. These are completion
 requirements for the large-extent region, not a mandatory position in the development order.
 
-Three more linear-family route choices, measured: the FP8 column-invariant route's narrow tile
-(`Fp8A16TmaT16R64`, eight warps of 8 rows, twice the CTAs of the 32-column tile) runs within 0-2 us
-of the A16 route's GEMV at T = 1 on recipe C's shapes (2026-10-23 sweep, RTX PRO 6000); the BF16
+Two more linear-family route choices, measured: the BF16
 general fallback's skinny chunked route exists because a 12-column DFlash2 verification round's
 ~640-row BF16 attention projection took 217 us in the unchunked `bf16_general_gemm` (RTX PRO 6000,
 2026-10-21); and the NVFP4 A4 linear-add projection takes its TMA route past 512 tokens (RTX 5090,

@@ -15,8 +15,6 @@ struct LoadOptions {
     SpeculativeBackend speculative         = SpeculativeBackend::None;
     ProposalHead proposal_head             = ProposalHead::Full;
     float rope_yarn_factor                 = 1.0F;
-    // Every Use binds A16Only, whatever activation precision the artifact permits.
-    bool a16_activations = false;
     // Qwen4Exp: the routed expert banks stay in the artifact and are read in place by the SSD
     // expert tier (design §9.5) instead of being pinned in host memory.
     bool stream_experts = false;
@@ -79,7 +77,6 @@ struct LoadOptions {
             .speculative              = options.speculative.backend,
             .proposal_head            = options.speculative.proposal_head,
             .rope_yarn_factor         = options.rope_yarn_factor,
-            .a16_activations          = options.a16_activations,
             .draft_model              = options.speculative.draft_model};
 }
 

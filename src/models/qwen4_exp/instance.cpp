@@ -14,7 +14,6 @@
 #include "models/qwen4_exp/memory_plan.h"
 #include "models/qwen4_exp/options.h"
 #include "models/offload/expert_state.h"
-#include "models/qwen4_exp/program/fast_paths.h"
 #include "models/qwen4_exp/program/ngram_volume.h"
 #include "models/qwen4_exp/sampling_defaults.h"
 #include "models/offload/route_trace.h"
@@ -98,20 +97,6 @@ void validate(const EngineOptions& options) {
         std::any_of(options.speculative.draft_tree_nodes.begin(), options.speculative.draft_tree_nodes.end(),
                     [](std::uint32_t nodes) { return nodes != 0; })) {
         throw std::invalid_argument("Qwen3.8-Flash-Next verifies chains: --draft-tree-nodes is not supported");
-    }
-    // 16-bit activations run every linear A16 and every expert bank W4A16 (the exact W4A16
-    // arithmetic of design §17.3): the quality reference, so causal scoring only, on the exact
-    // route.
-    if (options.a16_activations && options.purpose != EnginePurpose::CausalScoring) {
-        throw std::invalid_argument(
-            "Qwen3.8-Flash-Next runs 16-bit activations (the quality reference) for causal scoring only");
-    }
-    if (options.a16_activations && options.fast_paths) {
-        throw std::invalid_argument(
-            "16-bit activations (the quality reference) run the exact route: disable fast paths");
-    }
-    if (options.a16_activations && !options.fast_path_candidates.empty()) {
-        throw std::invalid_argument("16-bit activations (the quality reference) run no fast path");
     }
     if (options.max_concurrency == 0 || options.max_concurrency > kMaximumConcurrency) {
         throw std::invalid_argument("Engine max_concurrency must be in [1,8]");
@@ -422,12 +407,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
 
     // The VRAM check (design §9.7), before the weights are read: the dense weights, the
     // Program's fixed allocations, the reserve for graph executables and the display headroom
-    // must leave room for the expert cache. Fast paths are selected once the weights are bound, so
-    // the check counts sampled-mtp-drafts' draft graphs whenever it could be selected.
-    program_options.sampled_mtp_drafts =
-        options.speculative.backend == SpeculativeBackend::Mtp &&
-        (options.fast_paths || std::find(options.fast_path_candidates.begin(), options.fast_path_candidates.end(),
-                                         FastPath::SampledMtpDrafts) != options.fast_path_candidates.end());
+    // must leave room for the expert cache.
     const auto device_plan =
         models::qwen4_exp::Program::plan_device(program_options, plan.config(), plan.public_token_count());
     const std::uint64_t dense = plan.device_bytes();
@@ -469,15 +449,6 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     StartupPhaseScope frontend(options.startup_observer, StartupPhase::FrontendInitialize);
     auto instance = std::make_unique<Qwen4ExpInstance>(std::move(model), options);
     frontend.complete();
-
-    // The fast paths qualified for this configuration (docs/maintainer/model-quality.md section 6.7).
-    const models::qwen4_exp::FastPathSelection fast = models::qwen4_exp::select_fast_paths(instance->parameters, options);
-    program_options.fast_paths        = fast.forward();
-    program_options.mixed_calls       = program_options.fast_paths.column_invariant || !fast.request_invariant();
-    program_options.pair_speculation  = fast.selected(FastPath::AdaptiveSpeculation);
-    program_options.free_cache_resume = fast.selected(FastPath::FreeCacheResume) || fast.construction_exact();
-    program_options.preemption        = fast.selected(FastPath::Preemption);
-    program_options.sampled_mtp_drafts = fast.selected(FastPath::SampledMtpDrafts);
 
     StartupPhaseScope program(options.startup_observer, StartupPhase::ProgramInitialize);
     instance->program =
@@ -584,13 +555,6 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     summary.host_object_count    = stats.host_object_count;
     summary.weight_formats       = {"bf16", "fp32", "nvfp4_mul"};
     summary.prefix_disk          = std::move(disk);
-    summary.fast_path_configuration = models::qwen4_exp::describe(fast.configuration);
-    for (const FastPath path : fast.paths) { summary.fast_paths.emplace_back(fast_path_name(path)); }
-    summary.fast_paths_disabled        = !options.fast_paths;
-    summary.request_invariance_capable = true;
-    // Tail skip makes the output depend on which experts the cache holds.
-    summary.request_invariant          = fast.request_invariant() && options.expert_tail_skip == 0;
-    summary.column_invariant_kernels   = fast.forward().column_invariant;
 
     ModelMetadata metadata;
     metadata.model_id       = instance->model->info().name;

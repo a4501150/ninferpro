@@ -111,7 +111,7 @@ void ProgramImpl::split_beside_decode(Lane& lane, std::uint32_t index) {
 }
 
 std::int32_t ProgramImpl::mixable_width(Lane& lane, std::uint32_t index) {
-    if (!options_.mixed_calls || mtp_ || scoring_ || walk_.active || lane.phase != Phase::Prefill || lane.replay ||
+    if (mtp_ || scoring_ || walk_.active || lane.phase != Phase::Prefill || lane.replay ||
         lane.vision || lane.calls.empty() || lane.next_call >= lane.calls.size() ||
         lane.calls[lane.next_call] <= lane.state_tokens) {
         return 0;
@@ -407,22 +407,19 @@ PendingBatch ProgramImpl::decode(std::span<const SequenceHandle> sequences,
     //   below the 7-column fork and CPU-job limits; the shared length couples the rows, and a
     //   pair round's output differed from the rows alone in a small share of segments
     //   (design §11.5);
-    // - DFlash2 rows of any size, with the fast path: one shared length for the round
-    //   (choose_batch_dflash_length). The drafter proposes every row's block in one pass, so
-    //   the proposal does not grow with the round, and the policy reads the size's measured
-    //   round times (batch_cost_), so it stays off by itself where wide rounds lose -- the
-    //   offloaded setups the priors were measured on. A block past 8 columns takes the MMA
-    //   dense routes, so a greedy row may flip at a near-tie against decoding alone, as a pair
-    //   round's can (the exact route disables the fast path and decodes plain);
+    // - DFlash2 rows of any size: one shared length for the round (choose_batch_dflash_length).
+    //   The drafter proposes every row's block in one pass, so the proposal does not grow with the
+    //   round, and the policy reads the size's measured round times (batch_cost_), so it stays off
+    //   by itself where wide rounds lose -- the offloaded setups the priors were measured on;
     // - otherwise (MTP at three or more rows) rounds decode plain (one draft each measured
     //   slower at four rows).
     // A plain round's W = 1 catch-up keeps each drafter current.
     const std::int32_t pair_k =
-        mtp_ && batch == 2 && options_.pair_speculation
+        mtp_ && batch == 2
             ? choose_pair_draft_length(lanes_[lanes[0]], lanes_[lanes[1]])
             : 0;
     const std::int32_t batch_k =
-        dflash2_ && batch > 1 && options_.pair_speculation
+        dflash2_ && batch > 1
             ? choose_batch_dflash_length(std::span<const std::uint32_t>(lanes.data(), static_cast<std::size_t>(batch)))
             : 0;
     // The round's shared multi-row draft length (an MTP pair's or a DFlash2 batch's).

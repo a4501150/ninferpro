@@ -11,7 +11,7 @@
 
 namespace infernix::models::qwen3_5::detail {
 
-// Draft-length policy of the adaptive-mtp fast path (FastPath::AdaptiveMtp).
+// Adaptive MTP draft-length policy (--draft-tokens auto).
 //
 // An MTP round of draft length K verifies the drafts the previous round proposed (at most K of
 // them, on K + 1 target columns) and proposes K drafts for the next round. Every length the policy

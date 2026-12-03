@@ -57,23 +57,8 @@ void validate_engine_options(const EngineOptions& options, const FamilyOptionRul
     if (options.media_preprocess_threads > 64) {
         throw std::invalid_argument("Engine media_preprocess_threads must be in [0,64]");
     }
-    // The prompt-kernel choice exists only for INT8 KV; accepting it elsewhere would select a
-    // kernel that never runs.
-    if (options.original_int8_prefill_kernel && options.kv_cache != KvCacheStorage::Int8Group64) {
-        throw std::invalid_argument(
-            "the original INT8 prefill kernel requires the INT8 KV cache (--kv-dtype int8)");
-    }
     if (options.prefill_split_workspace_mib > kMaximumPrefillSplitWorkspaceMiB) {
         throw std::invalid_argument("Engine prefill_split_workspace_mib must be in [0,16384]");
-    }
-    if (options.original_nvfp4_prefill_kernel && options.kv_cache != KvCacheStorage::Nvfp4Group16) {
-        throw std::invalid_argument(
-            "the original NVFP4 prefill kernel requires the NVFP4 KV cache (--kv-dtype nvfp4)");
-    }
-    // 16-bit activations are the reference the fast paths are measured against.
-    if (options.a16_activations && (options.fast_paths || !options.fast_path_candidates.empty())) {
-        throw std::invalid_argument(
-            "16-bit activations (the quality reference) run the exact route: disable fast paths");
     }
     if (family.validate_logits_dtype != nullptr) { family.validate_logits_dtype(options); }
     // Every model refuses a malformed --experts, whether or not it has an expert cache.
@@ -101,11 +86,6 @@ std::string hybrid_cache_fingerprint(const EngineOptions& options, const std::st
     out += ";chunk=" + std::to_string(options.prefill_chunk);
     out += ";host_state=" +
            std::to_string(static_cast<int>(options.context_cache.hybrid.host_state_precision));
-    // Fast paths change the numbers cached KV and state hold.
-    out += ";fast=" + std::to_string(options.fast_paths ? 1 : 0);
-    for (const FastPath path : options.fast_path_candidates) { out += std::string(",") + fast_path_name(path); }
-    for (const FastPath path : options.fast_path_exclusions) { out += std::string(";no-") + fast_path_name(path); }
-    if (options.width_routed_kernels) { out += ";width-routed"; }
     out += ";build=" + options.context_cache.hybrid.persistent_identity;
     return out;
 }
@@ -152,19 +132,11 @@ EngineOptions normalize_engine_options(EngineOptions options, const FamilyOption
                                                   : options.prefill_chunk;
     }
     if (family.validate_expert_tail_skip != nullptr) { family.validate_expert_tail_skip(options); }
-    // An approximation whose output depends on the cache state: never on the exact route.
-    if (options.expert_tail_skip != 0 && !options.fast_paths) {
-        throw std::invalid_argument("--expert-tail-skip is approximate; the exact route (--disable-fast-paths) refuses it");
-    }
     if (options.speculative.draft_tokens_auto) {
         if (family.validate_draft_backend != nullptr) { family.validate_draft_backend(options); }
         if (options.speculative.draft_tokens == 0) {
             options.speculative.draft_tokens = family.draft_tokens_auto;
         }
-    } else if (std::find(options.fast_path_candidates.begin(), options.fast_path_candidates.end(),
-                         FastPath::AdaptiveMtp) != options.fast_path_candidates.end()) {
-        throw std::invalid_argument("--fast-path adaptive-mtp is the policy of --draft-tokens auto; "
-                                    "a fixed --draft-tokens N drafts N");
     }
     // A family without the draft-confidence gate refuses it rather than ignoring a tuning value.
     if (const auto& p = options.speculative.draft_min_p) {
@@ -189,12 +161,6 @@ EngineOptions normalize_engine_options(EngineOptions options, const FamilyOption
         cache.host_capacity_auto         = !host_explicit;
         const bool host_tier             = *cache.host_capacity_bytes != 0;
         HybridPrefixCacheOptions& hybrid = cache.hybrid;
-        // Whether a turn resumes from lossy Host state depends on what eviction left, so the exact
-        // route's output would depend on load (model-quality 6.1).
-        if (!options.fast_paths && hybrid.host_state_precision != HybridHostStatePrecision::Fp32) {
-            throw std::invalid_argument(
-                "--cache-host-state fp24 and bf16 are lossy; --disable-fast-paths requires fp32");
-        }
         if (!hybrid.disk_directory.empty()) {
 #ifdef _WIN32
             throw std::invalid_argument("the prefix cache Disk tier (--prefix-cache-disk) needs cuFile, which has no "

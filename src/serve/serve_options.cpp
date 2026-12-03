@@ -53,12 +53,7 @@ constexpr std::array kServeOptionArities{
     ServeOptionArity{"--max-http-clients"},
     ServeOptionArity{"--prefill-chunk"},
     ServeOptionArity{"--prefill-chunk-beside-decode"},
-    ServeOptionArity{"--use-original-int8-prefill-kernel", false},
     ServeOptionArity{"--prefill-split-workspace-mib"},
-    ServeOptionArity{"--use-original-nvfp4-prefill-kernel", false},
-    ServeOptionArity{"--disable-fast-paths", false},
-    ServeOptionArity{"--fast-path", true, true},
-    ServeOptionArity{"--no-fast-path", true, true},
     ServeOptionArity{"--context-cost-presets"},
     ServeOptionArity{"--log-stats-interval-ms"},
     ServeOptionArity{"--log-colours"},
@@ -313,13 +308,6 @@ std::string serve_usage_text(const char* argv0) {
            "  --prefill-chunk-beside-decode N\n"
            "                             Qwen3.8-Flash-Next prefill call size while another\n"
            "                             request decodes, multiple of 128 (default 1024)\n"
-           "  --use-original-int8-prefill-kernel\n"
-           "                             prefill INT8 KV with the original prompt kernel at\n"
-           "                             the requested chunk (default: the fast kernel, chunk\n"
-           "                             rounded down to whole attention waves)\n"
-           "  --use-original-nvfp4-prefill-kernel\n"
-           "                             prefill NVFP4 KV with the tiled prompt kernel\n"
-           "                             (default: the fast kernel)\n"
            "  --prefill-split-workspace-mib N\n"
            "                             memory for splitting prompt attention across SMs\n"
            "                             (default " +
@@ -327,15 +315,6 @@ std::string serve_usage_text(const char* argv0) {
            "; 128-384 recommended). Less frees KV cache but\n"
            "                             slows 1-2K-token chunks over long context (64: up\n"
            "                             to 27% slower attention; 0: no splitting)\n"
-           "  --disable-fast-paths       run the exact route: without it, every faster\n"
-           "                             path qualified and measured faster for this\n"
-           "                             artifact's kernels and KV type runs (within\n"
-           "                             Infernix's numerical quality policy; startup\n"
-           "                             lists them; docs/serving.md)\n"
-           "  --fast-path NAME           also run this fast path, qualified or not\n"
-           "                             (qualification and timing runs; repeatable)\n"
-           "  --no-fast-path NAME        run without this fast path even where qualified\n"
-           "                             (attribution runs; repeatable)\n"
            "  --no-cuda-graph            disable CUDA-graph decode rounds (on by default)\n"
            "  --default-max-tokens N     default max_tokens when a request omits it\n"
            "                             (default " +
@@ -446,9 +425,8 @@ std::string serve_usage_text(const char* argv0) {
            "  --expert-tail-skip R       Qwen3.8-Flash-Next: trade quality for decode speed by\n"
            "                             skipping a routed expert missing from VRAM that every\n"
            "                             token of a decode round routes at top-10 rank R or\n"
-           "                             lower (1-9; 9 skips least). Changes the output; not\n"
-           "                             with --disable-fast-paths. Default off; Strata's\n"
-           "                             default is 7\n"
+           "                             lower (1-9; 9 skips least). Changes the output.\n"
+           "                             Default off; Strata's default is 7\n"
            "  --kv-dtype T               KV storage: bf16 (default) | int8 | fp8 | nvfp4 | k8v4 |\n"
            "                             vq2 | k4v2\n"
            "  --logits-dtype T           fp32 (default) | bf16: the head's logits the sampler,\n"
@@ -804,25 +782,9 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             if (options.prefill_chunk_beside_decode == 0) {
                 throw std::invalid_argument("--prefill-chunk-beside-decode must be a positive multiple of 128");
             }
-        } else if (arg == "--use-original-int8-prefill-kernel") {
-            options.original_int8_prefill_kernel = true;
         } else if (arg == "--prefill-split-workspace-mib") {
             options.prefill_split_workspace_mib = static_cast<std::uint32_t>(parse_nonnegative_int(
                 require_value("--prefill-split-workspace-mib"), "prefill-split-workspace-mib"));
-        } else if (arg == "--use-original-nvfp4-prefill-kernel") {
-            options.original_nvfp4_prefill_kernel = true;
-        } else if (arg == "--disable-fast-paths") {
-            options.fast_paths = false;
-        } else if (arg == "--fast-path") {
-            const std::string name(require_value("--fast-path"));
-            const std::optional<FastPath> path = parse_fast_path(name);
-            if (!path) { throw std::invalid_argument("unknown fast path: " + name); }
-            options.fast_path_candidates.push_back(*path);
-        } else if (arg == "--no-fast-path") {
-            const std::string name(require_value("--no-fast-path"));
-            const std::optional<FastPath> path = parse_fast_path(name);
-            if (!path) { throw std::invalid_argument("unknown fast path: " + name); }
-            options.fast_path_exclusions.push_back(*path);
         } else if (arg == "--context-cost-presets") {
             options.context_cost_presets = product::expand_user_path(require_value("--context-cost-presets"));
             if (options.context_cost_presets.empty()) {

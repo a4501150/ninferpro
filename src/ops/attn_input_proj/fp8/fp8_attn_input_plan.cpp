@@ -11,7 +11,6 @@ namespace infernix::ops::detail {
 namespace {
 
 enum class Fp8AttnInputRoute : std::uint8_t {
-    ColumnInvariantA16,
     A16,
     A8,
     A8Residual,
@@ -19,7 +18,6 @@ enum class Fp8AttnInputRoute : std::uint8_t {
 
 Fp8AttnInputRoute resolve_route(LinearPolicy policy, std::int32_t tokens) {
     if (tokens <= 0) { throw std::invalid_argument("fp8 attn_input_proj: T must be positive"); }
-    if (column_invariant(policy)) { return Fp8AttnInputRoute::ColumnInvariantA16; }
     if (policy == LinearPolicy::A16Only || allows_a4_residual(policy)) {
         return Fp8AttnInputRoute::A16;
     }
@@ -56,7 +54,6 @@ std::size_t fp8_attn_input_workspace_capacity_bytes(LinearPolicy policy, std::in
                                                fp8_attn_input_partial_capacity_bytes(max_tokens));
     case Fp8AttnInputRoute::A8Residual:
         return fp8_a8_workspace_capacity_bytes(max_tokens, Fp8N14336K5120::kInputRows, 0, true);
-    case Fp8AttnInputRoute::ColumnInvariantA16:
     case Fp8AttnInputRoute::A16:
         break;
     }
@@ -67,10 +64,6 @@ void fp8_attn_input_dispatch(const Tensor& x, const Weight& weight, Tensor& q, T
                              Tensor& k, Tensor& v, LinearPolicy policy, WorkspaceArena* workspace,
                              cudaStream_t stream) {
     const Fp8AttnInputRoute route = resolve_route(policy, x.ne[1]);
-    if (route == Fp8AttnInputRoute::ColumnInvariantA16) {
-        fp8_attn_input_invariant_launch(x, weight, q, gate, k, v, stream);
-        return;
-    }
     if (route == Fp8AttnInputRoute::A16) {
         launch_a16(x, weight, q, gate, k, v, stream);
         return;

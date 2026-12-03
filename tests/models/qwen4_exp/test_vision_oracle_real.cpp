@@ -110,10 +110,9 @@ infernix::EngineOptions oracle_options(const char* artifact, const char* ngram) 
     options.kv_cache            = infernix::KvCacheStorage::BFloat16;
     options.max_context         = 8192;
     options.kv_capacity         = infernix::KvCapacityPolicy::explicit_capacity(8192);
-    options.max_concurrency     = 1;
+    options.max_concurrency      = 1;
     options.max_pending_requests = 1;
-    options.fast_paths          = false; // the exact route: request-invariant, reference-comparable
-    options.enable_vision       = true;
+    options.enable_vision        = true;
     return options;
 }
 

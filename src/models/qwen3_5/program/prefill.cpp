@@ -594,8 +594,7 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                    hybrid_lane->next_tap < hybrid_lane->taps.size();
         };
         const auto next_hybrid_split = [&]() -> std::optional<std::uint32_t> {
-            // Without free cache resume prefill splits only on the chunk grid.
-            if (!hybrid_taps_left() || execution_schedule.grid_cache) { return std::nullopt; }
+            if (!hybrid_taps_left()) { return std::nullopt; }
             for (std::size_t tap = hybrid_lane->next_tap; tap < hybrid_lane->taps.size(); ++tap) {
                 const runtime::prefix_cache::PlannedTap& planned = hybrid_lane->taps[tap];
                 if (planned.placement == runtime::prefix_cache::TapPlacement::Exact &&

@@ -510,16 +510,12 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
     }
     // As for DFlash, a round with at least one copy proposal verifies at the narrowest n-gram
     // window that holds its longest copy and an all-neural round at the MTP window, each on the
-    // frame viewed at that width. Without adaptive speculation the width is the configuration's:
-    // every round verifies at the n-gram window when n-gram drafting is configured, else at the MTP
-    // window, so a row's verification does not depend on the other rows' proposals. With
-    // adaptive-mtp (only where speculation is adaptive) an all-neural round runs the draft length
-    // the policy picks from the rows' learned acceptance (one common length for several rows). A
+    // frame viewed at that width. With adaptive-mtp an all-neural round runs the draft length the
+    // policy picks from the rows' learned acceptance (one common length for several rows). A
     // neural round proposes the next round's drafts at its own length, a copy round at the
     // configured MTP depth.
-    const bool fixed_width        = execution_schedule.fixed_speculation;
-    std::uint32_t neural_drafts   = neural_draft_window;
-    const bool policy_round = !fixed_width && execution_schedule.adaptive_mtp && mtp_draft_policy && !any_ngram;
+    std::uint32_t neural_drafts = neural_draft_window;
+    const bool policy_round     = execution_schedule.adaptive_mtp && mtp_draft_policy && !any_ngram;
     if (mtp_draft_policy) {
         // The previous policy round's start-to-start cycle at its length teaches the round cost.
         const auto batch = static_cast<std::uint32_t>(lanes.size());
@@ -543,11 +539,8 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
         mtp_cost_round.drafts = neural_drafts;
     }
     SpeculativeRoundFamily& family =
-        fixed_width ? (ngram_draft_window != 0
-                           ? round_family(SpeculativeRoundKind::Ngram, ngram_draft_window)
-                           : round_family(SpeculativeRoundKind::Neural, neural_draft_window))
-        : any_ngram ? round_family(SpeculativeRoundKind::Ngram, longest_copy)
-                    : round_family(SpeculativeRoundKind::Neural, neural_drafts);
+        any_ngram ? round_family(SpeculativeRoundKind::Ngram, longest_copy)
+                  : round_family(SpeculativeRoundKind::Neural, neural_drafts);
     const std::uint32_t verify_drafts = family.shape.verify_drafts;
     const std::uint32_t mtp_ar_depth  = mtp_proposal_drafts(family.shape, neural_draft_window);
     const std::uint32_t width         = verify_drafts + 1;
@@ -831,14 +824,8 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_dflash_batch(
         constrained |= masks && masks->constrained(row);
     }
     const auto batch_rows    = static_cast<std::uint32_t>(lanes.size());
-    // Without adaptive speculation every round verifies the configuration's chain at a fixed width
-    // (the n-gram window when n-gram drafting is configured, else the drafter's), and the drafter
-    // runs for every row: no tree tables or controller, and nothing taken from the other rows.
-    const bool fixed_width   = execution_schedule.fixed_speculation;
     std::uint32_t tree_nodes = 0;
-    if (fixed_width) {
-        tree_nodes = 0;
-    } else if (!any_ngram && !constrained && tree_controller) {
+    if (!any_ngram && !constrained && tree_controller) {
         const std::uint32_t columns = tree_controller->choose(batch_rows, maximum_frontier);
         tree_nodes                  = columns == neural_draft_window + 1U ? 0U : columns;
     } else if (!any_ngram && !constrained) {
@@ -846,14 +833,11 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_dflash_batch(
     }
     const bool tree_round = tree_nodes != 0U;
     SpeculativeRoundFamily& family =
-        fixed_width  ? (ngram_draft_window != 0
-                            ? round_family(SpeculativeRoundKind::Ngram, ngram_draft_window)
-                            : round_family(SpeculativeRoundKind::Neural, neural_draft_window))
-        : any_ngram  ? round_family(SpeculativeRoundKind::Ngram, longest_copy)
+        any_ngram  ? round_family(SpeculativeRoundKind::Ngram, longest_copy)
         : tree_round ? round_family(SpeculativeRoundKind::Tree, tree_nodes - 1U)
                      : round_family(SpeculativeRoundKind::Neural, neural_draft_window);
     const std::uint32_t verify_drafts = family.shape.verify_drafts;
-    const bool drafter_runs           = fixed_width || !any_ngram || lanes.size() > 1;
+    const bool drafter_runs           = !any_ngram || lanes.size() > 1;
     const bool dflash2_backend        = speculative_backend == SpeculativeBackend::DFlash2;
     qwen3_5::DFlashDecodeState& frame = *io.dflash_decode;
     for (std::size_t row = 0; row < lanes.size(); ++row) {

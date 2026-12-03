@@ -9,7 +9,6 @@
 #include "models/qwen3_5/load.h"
 #include "models/qwen3_5/measurement.h"
 #include "models/qwen3_5/options.h"
-#include "models/qwen3_5/program/planning/fast_paths.h"
 #include "runtime/diagnostics.h"
 #include "runtime/engine/engine_backend_for.h"
 
@@ -119,13 +118,6 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device) 
     frontend.complete();
     std::optional<StartupPhaseScope> planning;
     planning.emplace(options.startup_observer, StartupPhase::TargetFinalize);
-    // --draft-tokens auto where adaptive-mtp does not run: the configuration's fastest fixed length.
-    if (const std::uint32_t fixed = models::qwen3_5::resolve_auto_draft_length(instance->parameters, options)) {
-        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                           "--draft-tokens auto: adaptive-mtp is not selected for this artifact (or fast paths "
-                           "are disabled), so every round drafts %u, its fastest fixed length",
-                           fixed);
-    }
     const auto signature = models::qwen3_5::prefill_signature(*instance->model);
     auto context_cost    = resolve_context_machine_cost(
         {.hardware_class =
@@ -238,17 +230,8 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device) 
         }
     }
     summary.weight_formats.assign(formats.begin(), formats.end());
-    {
-        const models::qwen3_5::FastPathSelection fast = models::qwen3_5::select_fast_paths(
-            *instance->model, options, instance->parameters.invariant_text.has_value());
-        summary.fast_path_configuration = models::qwen3_5::describe(fast.configuration);
-        for (const FastPath path : fast.paths) { summary.fast_paths.emplace_back(fast_path_name(path)); }
-        summary.fast_paths_disabled = !options.fast_paths;
-        summary.request_invariant   = fast.request_invariant();
-        summary.request_invariance_capable = fast.invariant_capable;
-        summary.prefill_chunk       = planned_prefill_chunk;
-        if (fast.selected(FastPath::IdleWidePrefill)) { summary.idle_prefill_width = planned_idle_width; }
-    }
+    summary.prefill_chunk = planned_prefill_chunk;
+    if (options.purpose == EnginePurpose::Generation) { summary.idle_prefill_width = planned_idle_width; }
     summary.load_seconds         = std::chrono::duration<double>(Clock::now() - start).count();
     summary.upload_seconds       = stats.upload_seconds;
     summary.artifact_bytes_read  = stats.read_bytes;

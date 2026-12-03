@@ -13,7 +13,6 @@ namespace infernix::ops::detail {
 namespace {
 
 enum class Fp8LinearSwiGluRoute : std::uint8_t {
-    ColumnInvariantA16,
     A16,
     A8,
     A8Residual,
@@ -21,7 +20,6 @@ enum class Fp8LinearSwiGluRoute : std::uint8_t {
 
 Fp8LinearSwiGluRoute resolve_route(LinearPolicy policy, std::int32_t tokens) {
     if (tokens <= 0) { throw std::invalid_argument("fp8 linear_swiglu: T must be positive"); }
-    if (column_invariant(policy)) { return Fp8LinearSwiGluRoute::ColumnInvariantA16; }
     if (policy == LinearPolicy::A16Only || allows_a4_residual(policy)) {
         return Fp8LinearSwiGluRoute::A16;
     }
@@ -64,10 +62,6 @@ void fp8_linear_swiglu_dispatch(const Tensor& x, const Weight& weight, Tensor& o
                                 LinearPolicy policy, WorkspaceArena& workspace,
                                 cudaStream_t stream) {
     const Fp8LinearSwiGluRoute route = resolve_route(policy, x.ne[1]);
-    if (route == Fp8LinearSwiGluRoute::ColumnInvariantA16) {
-        fp8_linear_swiglu_invariant_launch(x, weight, out, stream);
-        return;
-    }
     if (route == Fp8LinearSwiGluRoute::A16) {
         launch_a16(x, weight, out, stream);
         return;

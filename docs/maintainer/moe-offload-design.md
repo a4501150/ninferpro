@@ -67,8 +67,8 @@ the op, like a stream or a workspace.
 
 **Neighbouring authorities.** [Engine architecture](engine-architecture.md) owns ownership and
 boundaries; [op development](op-development.md) owns op qualification and the
-placement-invariance exception; [model quality](model-quality.md#6-numerical-acceptance-policy-and-fast-paths)
-§6 owns the acceptance policy and the fast-path gate; [hybrid prefix cache](hybrid-prefix-cache-spec.md)
+placement-invariance exception; [model quality](model-quality.md#6-verification-and-correctness-model)
+§6 owns the centralized 4-tier verification model; [hybrid prefix cache](hybrid-prefix-cache-spec.md)
 owns the prefix cache; [paged KV cache](paged-kv-cache.md) owns KV. This document links them
 and does not copy them. [Tensor formats](tensor-formats.md) and [storage layouts](storage-layouts.md)
 own the record formats' representations.
@@ -81,17 +81,15 @@ own the record formats' representations.
    other programs' memory use, or keep headroom heuristics for the placement. Policies such as
    "leave N GB of VRAM and M GB of RAM free" live in the client. Which expert sits in which
    tier inside the client's counts is mechanism and stays in the engine.
-2. **Exactness.** The exact route is bit-exact from release to release. Placement and tier
-   never change bits: a routed expert's output is the same whether a VRAM frame, a staging
-   slot, the CPU engine or a streamed copy computed it, so the tiers can move an expert at any
-   boundary and a promotion landing mid-round changes no result. This placement invariance is
-   a deliberate exception to the rule that a contract must not freeze bitwise equality
+2. **Placement invariance.** Placement and tier never change decode bits: a routed expert's
+   output is the same whether a VRAM frame, a staging slot, the CPU engine or a streamed copy
+   computed it, so the tiers can move an expert at any boundary and a promotion landing
+   mid-round changes no result. This placement invariance is a deliberate exception to the rule
+   that a contract must not freeze bitwise equality
    ([op development §3](op-development.md#3-contract-headers)); without it the output would
-   depend on cache history and CPU load. Where the artifact's formats allow, the arithmetic is
-   also construction-exact and column-invariant, so a position's bits do not depend on how its
-   work was split into calls and rounds. A faster but inexact route ships only as a fast path,
-   qualified per configuration — the set of kernels an artifact runs — under the
-   [acceptance policy](model-quality.md#6-numerical-acceptance-policy-and-fast-paths).
+   depend on cache history and CPU load. Every family runs one production route verified by Op
+   FP64/exact oracles (T0), deterministic T1 replay, and T2 placement-switch smoke checks
+   ([model quality §6](model-quality.md#6-verification-and-correctness-model)).
 3. **Zero-cost sharing.** Sharing never costs runtime. The geometry is a plain struct of
    integers, the record format a compile-time kernel trait; there are no base classes, virtual
    model interfaces, plugin discovery or string-driven execution. Duplication between families
@@ -821,12 +819,11 @@ The checklist, in order:
    per bank format; the decode miss divisor's inputs (the startup probes measure them); the
    prefill split share and width cap; the prefill chunk; the assist caps; the LFRU halving
    period; the seed share; a warm start and a calibrated order (or none).
-7. **Qualification**: op oracles for each format's exact arithmetic against the independent
-   FP32/FP64 oracle ([op development](op-development.md)); round hashes at the family's T1;
-   every faster-but-inexact route under the
-   [acceptance policy](model-quality.md#6-numerical-acceptance-policy-and-fast-paths), qualified
-   per configuration; real-artifact tests through the public Engine, including a placement
-   switch and back with greedy ids unchanged across placements.
+7. **Qualification**: op oracles for each format's arithmetic against the independent
+   FP32/FP64 or exact oracle ([op development](op-development.md)); deterministic round hashes at
+   the family's T1; real-artifact T2 smoke tests through the public Engine, including a placement
+   switch and back with greedy ids unchanged across placements
+   ([model quality §6](model-quality.md#6-verification-and-correctness-model)).
 8. **Docs**: a family design document citing this document as "MoE §N" for the shared
    machinery and keeping the family's constants, kernels and measurements; a user guide
    (flags, placements, measured speeds) linked from `docs/README.md`.

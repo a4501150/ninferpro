@@ -110,8 +110,7 @@ Model-specific options:
 
 - **KV cache (`--kv-dtype`, `--rope-yarn-factor`).** Production uses `int8` (`INT8-G64`, 3.82 GB
   per 262K context across 13 KV layers; preferred across all models for higher accuracy than `fp8`
-  at minimal extra VRAM). Also supports `fp8` (3.74 GB per 262K; currently still gates four
-  recipe-C fast paths), `bf16`, `nvfp4`,
+  at minimal extra VRAM). Also supports `fp8` (3.74 GB per 262K), `bf16`, `nvfp4`,
   `k8v4`, `vq2`, and `k4v2`. Native context is 262,144; `--rope-yarn-factor F` (`1..4`) extends the
   ceiling to `262144 * F` (up to 1,048,576; set `--max-context` alongside it).
 - **Elastic KV under partial VRAM placements.** When not all experts sit in VRAM, startup maps
@@ -131,7 +130,7 @@ Model-specific options:
   non-leading system messages; pass `--chat-template tools/chat_templates/qwen3_8.jinja`.
 - **Approximate tail skip (`--expert-tail-skip R`, `1..9`, off by default).** On decode/verify
   misses, skips non-resident experts routed only at rank `R` or lower (top-10). Trades quality for
-  speed on memory-constrained placements; refused under `--disable-fast-paths`.
+  speed on memory-constrained placements.
 
 ## PLE n-gram table
 

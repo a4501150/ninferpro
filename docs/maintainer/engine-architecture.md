@@ -58,6 +58,40 @@ and the actual bindings. The file contract is in the [container specification](a
 the numerical interpretation and planes of weights are in [numeric formats](tensor-formats.md) and
 [storage layouts](storage-layouts.md).
 
+### 1.2 Shared design cores
+
+Current and future model families share six design cores established from the ground up in
+`glm5_next` and centralized across `src/models/offload/` and `src/models/common/`:
+
+1. **Single production route and tiered verification.** Every family runs its single best production
+   route unconditionally across all supported KV formats — there is no dual exact/fast route split
+   or per-configuration qualification registry. Correctness is verified by four layers
+   ([model quality §6](model-quality.md#6-verification-and-correctness-model)): independent FP32/FP64
+   or exact Op oracles (`make t0`), deterministic CUDA Graph replay and golden hashes (`make t1`),
+   public Engine smoke tests with golden tokens and placement-switch bit-exactness (`make t2`), and
+   live multi-placement serving benchmarks (`make t3`).
+2. **Preferred `int8` (`INT8-G64`) KV cache and unified incremental KV pool.** Serving profiles
+   prefer `int8` KV over `fp8` for higher accuracy at modest memory cost. Concurrent lanes share one
+   unified paged KV pool (`--kv-capacity`) with incremental per-unit reservation and pause/Replay
+   preemption under pressure ([resource scheduling](resource-scheduling-and-context-cache.md),
+   [paged KV cache](paged-kv-cache.md)).
+3. **Shared three-tier MoE expert offload (`src/models/offload/`).** VRAM, pinned RAM, and SSD
+   expert tiers share one residency manager (LFRU-Blend adaptive eviction, live
+   `POST /admin/expert-placement` switching, and bit-exact narrow GPU/CPU expert arithmetic so
+   residency tier never changes output bits). The engine owns mechanism; clients (`infernix-monitor`)
+   own memory-reserve policy ([MoE offload design](moe-offload-design.md)).
+4. **Centralized 3-tier prefix cache (`src/models/common/prefix/`) and decode-beside-prefill pacing.**
+   Idle-lane GPU residency, auto-sized Host RAM, and optional cuFile Disk storage share one prefix
+   index ([hybrid prefix cache](hybrid-prefix-cache-spec.md)). Long prefills interleave smoothly
+   beside active decode rounds via 1-chunk walk spans (or mixed rounds on `qwen4_exp`) and stepped
+   vision encoding.
+5. **Shared vision weight streaming (`src/models/common/vision/`).** Vision towers stream from pinned
+   RAM into temporary frame leases (`--vision-offload auto|on|off`), adding zero permanent VRAM when
+   multimodal requests are idle.
+6. **Online per-batch speculative decoding (`dflash.md`).** DFlash2 `--draft-tokens auto` fits round
+   cost online across active batch sizes and adapts draft verification depth per round without
+   offline calibration sweeps.
+
 ## 2. Ownership and call boundaries
 
 ```mermaid
@@ -163,12 +197,10 @@ parameters; when a complete FP8/NVFP4 parent stores Q/K/gate/V, a single weight 
 A View keeps the parent's geometry, planes and element ranges; shared objects are resident once and
 every use site keeps its own Use.
 Activation permissions are `A16Only={A16}`, `AllowA8={A16,A8}` and `AllowA4={A16,A8,A4}`; a fused call
-takes the intersection of the relevant permissions. Three runtime policies narrow a permission and
-are never stored: `A16ColumnInvariant` (one A16 schedule at every width, the exact route's decode),
-`AllowA4Residual` (A16, or NVFP4 activations as a sum of residual NVFP4 terms, which a projection
-permitted A4 may take under the `batched-a4-residual-decode` fast path) and `AllowA8Residual` (A16,
-or FP8 activations as two E4M3 terms, which an FP8 input projection or gate/up permitted A8 may
-take under `batched-a8-residual-decode`; output and down projections stay A16).
+takes the intersection of the relevant permissions. Two runtime policies narrow a permission and
+are never stored: `AllowA4Residual` (A16, or NVFP4 activations as a sum of residual NVFP4 terms for
+dense NVFP4 MLP decode) and `AllowA8Residual` (A16, or FP8 activations as two E4M3 terms for FP8
+input projections and gate/up; output and down projections stay A16).
 
 The reader, binder, native parameter preparation, capacity queries, warmup and execution each check
 the contracts they consume. The executable scope is determined by the actual consumers. The
@@ -225,15 +257,6 @@ At most one request is in this protected resume at a time; real new progress or 
 the permit, after which other resumes are attempted; other requests that hold permits can still
 execute.
 
-Replay recomputes generated tokens as prefill, whose bits differ from their decode, so a request
-that may not depend on the others (request invariance, the exact route's default) is never paused:
-without the `preemption` fast path the Program's binding reserves the request's whole KV extent
-(`RequestControl::held_extent`: prompt + output budget + one verify window, capped at the lane and
-the pool) and every unit settles back to it, so no unit needs new pages and the Engine's reclaim
-never chooses a victim. Admission waits for the extent instead. Without `free-cache-resume` the
-Program likewise splits prefill and publishes and resumes cached state only on the prefill chunk
-grid, and publishes no decode-computed endpoint ([numerical policy](model-quality.md#67-fast-path-registry)).
-
 ### 3.2 Outstanding capacity
 
 After a successful submit, a request with nonzero output takes one outstanding slot, and a pause does
@@ -270,8 +293,7 @@ resident requests, and decode batches use the actual `B`. On Qwen3.8-Flash-Next 
 that is not its prompt's last runs inside the decode round's Forward (a mixed round, `Program::mixed`):
 the Forward takes the chunk as a part after the round's columns (`ForwardBatch::prefill_part`),
 column-wise work runs once over both and the token mixers per part, eagerly (the chunk's width needs
-the wide arena, which no graph captures). Its exact route stays bit for bit the two calls' on
-construction-exact configurations, so only those and request-coupled fast routes mix.
+the wide arena, which no graph captures).
 
 The Program's `reserve_units` atomically acquires the typed incremental demand of one call set; the
 Engine calls it row by row to form the runnable subset. One row lacking resources does not stop other

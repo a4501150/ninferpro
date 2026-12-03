@@ -11,8 +11,8 @@ comparative measurements.
 Built: the Engine, `infernix`, `infernix-serve`, `infernix_bench` and causal scoring; NVFP4
 W4A16 and GGUF K-quant (Q4_K/Q3_K/Q2_K) routed experts in any VRAM : RAM : SSD ratio; BF16 and
 INT8-G64 latent caches; online per-batch DFlash2 speculation (`--draft-tokens auto`, 1–6 lanes);
-prefill by streamed experts, layer-major walk spans (1-chunk beside-decode stepping) and qualified
-fast paths (`expert-a4-residual`, `ggml-bf16-prefill`); centralized 3-tier prefix cache (idle-lane
+prefill by streamed experts, layer-major walk spans (1-chunk beside-decode stepping) and wide
+tensor-core expert routes (`WideA16::kA4Residual`, `WideA16::kGgmlBf16`); centralized 3-tier prefix cache (idle-lane
 GPU + auto Host RAM + optional cuFile Disk); stepped image and video prompts. This family is the default serving
 profile (`configs/GLM-5.3-Flash.toml`, loaded via `build/apps/infernix-monitor load` or
 `build/apps/infernix-serve --config configs/GLM-5.3-Flash.toml`), with
@@ -379,11 +379,8 @@ The routed experts take 118.1 GiB against the NVFP4 artifact's 159.5 GiB. The ex
 A16 ggml arithmetic (`src/ops/ggml/ggml_exact.h`; Q2_K's per-16 minimum term reads each column's
 16-element X sums) on the GPU and on the CPU miss lane, so a miss's route never changes the bits.
 Up to 8 columns (`moe::kMaxColumns`) run the exact narrow dp4a kernels (`ggml_dp4a.cuh`, block-level
-4-lane cooperative `add_block_quad` with `cp.async` row/block staging); wider calls (prefill) on the
-exact route run the same arithmetic on tensor cores (`ggml_tile.cuh` decode-in-loop tiles, which form
-the X sums from the activation limbs, at this family's H4096 x I2048 geometry with the clamped
-SwiGLU), bit-equal to the narrow route. By default the `ggml-bf16-prefill` fast path (§14) runs
-BF16 tensor-core tiles (`ggml_bf16_tile.cuh` `compute_decode`, persistent one-CTA-per-SM grid over
+4-lane cooperative `add_block_quad` with `cp.async` row/block staging). Wide calls (prefill) run
+BF16 tensor-core tiles (`WideA16::kGgmlBf16`, `ggml_bf16_tile.cuh` `compute_decode`, persistent one-CTA-per-SM grid over
 (tile, row block) items with templated 128/64/32/16-column warp layouts, natural-K swizzled `sm.x`
 with `ldmatrix_x4`, 1-warp-per-row `cp.async`, CTA-wide `compute_xsum`, `__byte_perm` unsigned BF16
 decode, and SMEM-transposed `uint4` epilogue stores): calls of 64 or more columns
@@ -493,16 +490,14 @@ Every routed expert, on every route and processor, computes the same bits (MoE �
 1. **Dequantization.** FP4 nibbles decode through the E2M1 table; each 16-weight group multiplies
    its FP8 E4M3 scale and the matrix's FP32 global scale, giving BF16 weights. The operation is
    fixed-order and identical everywhere.
-2. **Dot products.** On the exact route, BF16 activations are encoded into 24-bit fixed-point
-   limbs per column and accumulated in exact int64 row sums: narrow calls (`T <= 128`) run the
-   dp4a row kernels (`gate_up_rows_kernel_a16`, `down_rows_kernel_a16`, streaming double-buffered
+2. **Dot products.** Narrow calls (`T <= 128` or narrow jobs `<= 8` entries) encode BF16 activations
+   into 24-bit fixed-point limbs per column and accumulate exact int64 row sums: GPU narrow dp4a
+   row kernels (`gate_up_rows_kernel_a16`, `down_rows_kernel_a16`, streaming double-buffered
    weight chunks decoded once and reused across up to 4 columns with direct `__ldg` activations and
-   pre-wait `w0` down-weight preloading at the 4096 × 2048 geometry), wider exact calls run the
-   limb-tile tensor-core kernels (`grouped_kernel_a16`), and the CPU lane runs the bit-exact W4A16
-   AVX-512 path (`src/ops/offloaded_sparse_moe/cpu/w4a16_expert.cpp`). On the default INT8-KV
-   route, wide NVFP4 calls run the qualified `expert-a4-residual` 3-term residual FP4 Tensor Core
-   tiles (§14; GGUF K-quant banks run `ggml_dp4a` / `ggml_tile` or `ggml-bf16-prefill` BF16 tiles,
-   §3.3).
+   pre-wait `w0` down-weight preloading at the 4096 × 2048 geometry) and the bit-exact CPU W4A16
+   AVX-512 path (`src/ops/offloaded_sparse_moe/cpu/w4a16_expert.cpp`). Wide prefill calls run
+   3-term residual FP4 Tensor Core tiles (`WideA16::kA4Residual`, §14) on NVFP4 banks and BF16
+   tensor-core tiles (`WideA16::kGgmlBf16`, §3.3) on GGUF K-quant banks.
 3. **Clamp and SwiGLU.** gate and up outputs are clamped as exact operations on BF16 values,
    SwiGLU runs in FP32 and h rounds to BF16. The combine is `y = bf16(Σ_i w_i · y_i + y_shared)` in
    FP32, in ascending expert id, so placement cannot change it.
@@ -819,7 +814,7 @@ nothing while a span is active. Prefix taps due at an inner chunk end on the blo
 captured in place (§12); only a due tap off the block grid ends the span.
 `ProgramOptions::prefill_walk` turns walks off.
 
-With the qualified prefill fast paths (`expert-a4-residual` on NVFP4, `ggml-bf16-prefill` on
+With the wide prefill expert routes (`WideA16::kA4Residual` on NVFP4, `WideA16::kGgmlBf16` on
 GSQ-Q4), 16-warp `mla_sparse_attention`, double-buffered `mhc` and `MmaR128T128` Q8 dense
 prefill (§1):
 
@@ -862,14 +857,13 @@ prompt unchanged because the ring returns before decode).
 | Part | Route |
 |---|---|
 | Dense GEMMs and head | BF16 tensor cores (the existing dense kernels), bit-identical to the decode route; shapes at H = 4,096 registered in `src/models/shapes.cpp` |
-| Routed experts | `expert-a4-residual` 3-term residual FP4 Tensor Core tiles on INT8 KV (all active non-CPU jobs at 64+ columns with in-place `h_rows` reuse, > 8-entry jobs at 9-63 columns; exact W4A16 limb tiles under `--disable-fast-paths` or BF16 KV) for NVFP4; exact A16 tiles or `ggml-bf16-prefill` BF16 tiles (GGUF, §3.3) |
+| Routed experts | `WideA16::kA4Residual` 3-term residual FP4 Tensor Core tiles on NVFP4 (all active non-CPU jobs at 64+ columns with in-place `h_rows` reuse, > 8-entry jobs at 9-63 columns); `WideA16::kGgmlBf16` BF16 tiles on GGUF (§3.3) |
 | MLA, indexer | §7.2-§7.3 |
 | KDA | chunked route |
 
 The dense classes are BF16 already (the GGUF recipe binds its Q8_0 dense classes `A16Only`); wide
-routed-expert activation precision is controlled by `expert-a4-residual` (NVFP4) and
-`ggml-bf16-prefill` (GGUF), both on by default with INT8 KV and disabled by `--disable-fast-paths`
-(§14).
+routed-expert prefill runs `WideA16::kA4Residual` (NVFP4) and `WideA16::kGgmlBf16` (GGUF)
+unconditionally across all KV formats (§14).
 
 ### 11.4 Prefill beside decode
 
@@ -958,38 +952,36 @@ Beside it sit the pinned token embedding (1.18 GiB), the auto-sized prefix Host 
 
 ## 14. Numerics and qualification
 
-The engine's three-layer contract — the canonical arithmetic, the exact route, fast paths under
-the [acceptance policy](model-quality.md#6-numerical-acceptance-policy-and-fast-paths) — applies
-in a reduced form here. The exact route (`--disable-fast-paths`; `--a16-activations` selects it too,
-as the quality gate's reference) is canonical, and its prefill bits do not depend on the chunk size
-(§7.2). The family has two qualified prefill fast paths, each on by default with INT8 KV (BF16 KV is
-not gated and stays exact):
+`glm5_next` runs one production route across all KV formats, verified under the centralized
+4-tier verification model ([model quality §6](model-quality.md#6-verification-and-correctness-model)):
+Op FP64/exact oracles (T0), deterministic round replay and golden hashes (T1), in-process Engine
+smoke and placement-switch bit-exactness (T2), and T3 serving checks. Narrow decode and
+verification calls (`<= 8` columns, or `<= 8`-entry jobs up to 63 columns) run the exact
+placement-invariant dp4a/CPU routes, so expert placement (VRAM, RAM, SSD) never alters output bits.
+Wide prefill calls use two unconditional tensor-core routes:
 
-- **`expert-a4-residual` (NVFP4 artifact).** Wide expert calls encode BF16 activations into 3-term
+- **`WideA16::kA4Residual` (NVFP4 artifact).** Wide expert calls encode BF16 activations into 3-term
   NVFP4 residuals and run native SM120 FP4 Tensor Core MMA tiles (`wide_expert.cuh` `ScheduleResidual`)
   at the 4096 × 2048 geometry with clamped SwiGLU (limit 10). Calls of 64 or more columns
   (`kA4ResidualAllJobsMinColumns`) route every active non-CPU job through it, skipping limb encoding
   and the narrow dp4a pass, and rewrite `h_rows` in place into `h_terms_plane` (`4096 B/row >=
   3456 B/row`, aliasing `x_token_terms` onto `h_rows`) for zero extra serving VRAM (`work peak
-  1.16 GiB`); calls of 9-63 columns route jobs of more than 8 entries through it. Qualified
-  2026-11-27 ([model quality §6.7](model-quality.md#67-fast-path-registry); mean KL excess
-  -1.72e-4, top-1 excess -0.016 pts, PPL ratio 0.99967, p99.9 ratio 0.992), lifting `pp16384`
-  from 3.47k exact to 5.56k tok/s (+60.2 %; 5.75k / +65.6 % with the MLA and `mhc` prefill
-  optimizations, §1) and `pp32768` from 3.40k exact to 5.41k tok/s (+59.1 %; 5.68k / +67.1 % with
-  MLA and `mhc`, §1).
-- **`ggml-bf16-prefill` (GGUF artifact, §3.3).** Calls of 64 or more columns run every active
+  1.16 GiB`); calls of 9-63 columns route jobs of more than 8 entries through it. Measured on
+  2026-11-27 (mean KL excess -1.72e-4 against exact W4A16, top-1 excess -0.016 pts, PPL ratio
+  0.99967, p99.9 ratio 0.992), lifting `pp16384` from 3.47k to 5.56k tok/s (+60.2 %; 5.75k /
+  +65.6 % with the MLA and `mhc` prefill optimizations, §1) and `pp32768` from 3.40k to 5.41k
+  tok/s (+59.1 %; 5.68k / +67.1 % with MLA and `mhc`, §1).
+- **`WideA16::kGgmlBf16` (GGUF artifact, §3.3).** Calls of 64 or more columns run every active
   non-CPU expert job on BF16 tiles directly from BF16 x (skipping limb encoding and narrow dp4a),
-  while calls of 9-63 columns route jobs of more than 8 entries to BF16 tiles. Qualified 2026-11-26
-  ([model quality §6.7](model-quality.md#67-fast-path-registry)). One layer's expert call at 4,096
-  tokens (288 experts, top-8, every record resident; `infernix_offloaded_moe_ggml_test --bench-glm
-  4096 bf16`, 2026-11-27) takes 9.51-12.59 ms (131.0-173.3 effective TOPS) against the exact
-  tiles' 28.47-37.26 ms.
+  while calls of 9-63 columns route jobs of more than 8 entries to BF16 tiles. Measured on 2026-11-26
+  (mean KL excess -1.4e-4, top-1 excess -0.06 pts, p99.9 ratio 0.98). One layer's expert call at
+  4,096 tokens (288 experts, top-8, every record resident; `infernix_offloaded_moe_ggml_test
+  --bench-glm 4096 bf16`, 2026-11-27) takes 9.51-12.59 ms (131.0-173.3 effective TOPS) against the
+  exact tiles' 28.47-37.26 ms.
 
-Under either path a prompt's bits depend on its call widths (the chunk size, and the 1,024-token
-calls beside another lane's decode), so neither artifact is request-invariant with fast paths on.
-Decode and verification calls (≤ 8 columns, or narrow jobs up to 63 columns) keep the exact narrow
-dp4a routes, so neither path changes decode arithmetic. Each artifact accepts only its own fast path
-and refuses the other or unknown names.
+Under wide prefill routes a prompt's bits depend on its call widths (the chunk size, and the
+1,024-token calls beside another lane's decode), while decode and verification remain bit-identical
+across expert placements.
 
 ### 14.1 Op oracles
 
@@ -1136,9 +1128,8 @@ sizing headrooms (`--vram-headroom-mib`, `--ram-headroom-mib`) are shared. This 
 | `--reasoning-effort low\|high\|max` | max | Template default; requests may override |
 
 Refused at startup, each naming the reason: `--spec` other than `dflash2`, n-gram drafting
-(`--ngram-draft-tokens`, `--ngram-archive-mib`, `--ngram-volume`), draft trees, fast-path
-candidates and exclusions other than `expert-a4-residual` (NVFP4 artifact) and `ggml-bf16-prefill`
-(GGUF artifact), `--expert-tail-skip`, and for the
+(`--ngram-draft-tokens`, `--ngram-archive-mib`, `--ngram-volume`), draft trees,
+`--expert-tail-skip`, and for the
 prefix cache save files (`--prefix-cache-file`), dedicated Device snapshot slots, packed Host state
 and tool-call holds.
 

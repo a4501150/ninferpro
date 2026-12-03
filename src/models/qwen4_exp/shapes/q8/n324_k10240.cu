@@ -33,15 +33,6 @@ Q8Launch select_q8_n324_k10240(std::int32_t tokens) {
     return launch_q8_a16_mma_r64_t128;
 }
 
-// A16ColumnInvariant: the 16-K-warp sliced-K contraction at every T. The MMA tiles' single K chain
-// (640 dependent k16 steps over 11 to 21 CTAs) took 104 us at T = 1, 17 times the A16 route; sixteen K
-// warps against eight (2026-10-23, RTX PRO 6000) took 10.2 against 14.3 us at T = 1, 152 against 125 us
-// at T = 2048. Two row tiles above 64 columns spill 8-48 bytes of stack; one row tile does not, but
-// took 61 against 41 us at T = 512 and 201 against 152 us at T = 2048.
-Q8Launch select_q8_n324_k10240_invariant(std::int32_t tokens) {
-    return select_q8_sliced_k_invariant<10240, 16>(tokens);
-}
-
 namespace {
 template <int KWarps, int Tokens, int RowTiles = 1>
 constexpr Q8Launch kSlicedK = launch_q8_sliced_k_invariant<Q8SlicedKInvariant<10240, KWarps, Tokens, RowTiles>>;

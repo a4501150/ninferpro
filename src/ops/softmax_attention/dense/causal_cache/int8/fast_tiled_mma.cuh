@@ -2,8 +2,7 @@
 
 // Fast INT8-cache causal prompt kernel for the registered head geometries, selected per launch by
 // CausalAttentionExecutionEnvelope::fast_prompt_kernel in place of the tiled kernel in
-// tiled_mma.cuh. The model selects it for INT8 KV unless --use-original-int8-prefill-kernel asks
-// for the tiled kernel.
+// tiled_mma.cuh.
 //
 //   * Each warp owns 16 query rows of one head for the whole key sweep (eight warps per CTA, or
 //     four for launches too narrow to occupy every SM with 128-row CTAs), so

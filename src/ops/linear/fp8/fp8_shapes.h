@@ -11,8 +11,6 @@ struct Fp8LinearShape {
     void (*a8)(const Tensor&, const Weight&, Tensor&, Fp8A8Workspace, cudaStream_t);
     bool (*uses_a8)(std::int32_t min_tokens, std::int32_t max_tokens);
     std::size_t (*partial_capacity_bytes)(std::int32_t max_tokens) = nullptr;
-    // A16ColumnInvariant: one schedule for every T; null where the shape registers none.
-    Fp8Launch invariant = nullptr;
     // fp8-a8-pair (LinearRoutes::Fp8A8Pair): the two-term E4M3 activation route, selected at
     // T >= pair_min_tokens when the flag is set and no single-term A8 route is selected; null
     // where the problem registers none.

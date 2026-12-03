@@ -1154,48 +1154,6 @@ int main() {
     failures += check(!secret_present, "startup argv retained the API key");
     failures += check(redaction_present, "startup argv omitted the API-key redaction marker");
 
-    failures += check(!archive.original_int8_prefill_kernel,
-                      "the original INT8 prefill kernel must default off");
-    failures += check(parse({"infernix-serve", "model.ninfer", "--use-original-int8-prefill-kernel"})
-                          .original_int8_prefill_kernel,
-                      "--use-original-int8-prefill-kernel was not preserved");
-    failures += check(serve_usage_text("infernix-serve").find("--use-original-int8-prefill-kernel") !=
-                          std::string::npos,
-                      "serve help omits --use-original-int8-prefill-kernel");
-    failures += check(!archive.original_nvfp4_prefill_kernel,
-                      "the original NVFP4 prefill kernel must default off");
-    failures += check(parse({"infernix-serve", "model.ninfer", "--use-original-nvfp4-prefill-kernel"})
-                          .original_nvfp4_prefill_kernel,
-                      "--use-original-nvfp4-prefill-kernel was not preserved");
-    failures += check(serve_usage_text("infernix-serve").find("--use-original-nvfp4-prefill-kernel") !=
-                          std::string::npos,
-                      "serve help omits --use-original-nvfp4-prefill-kernel");
-    failures += check(archive.fast_paths, "fast paths must default on");
-    failures += check(!parse({"infernix-serve", "model.ninfer", "--disable-fast-paths"}).fast_paths,
-                      "--disable-fast-paths was not preserved");
-    failures += check(serve_usage_text("infernix-serve").find("--disable-fast-paths") != std::string::npos,
-                      "serve help omits --disable-fast-paths");
-    {
-        const auto timed = parse({"infernix-serve", "model.ninfer", "--disable-fast-paths", "--fast-path",
-                                  "free-cache-resume", "--fast-path", "adaptive-speculation"});
-        failures += check(timed.fast_path_candidates == std::vector<infernix::FastPath>{
-                                                            infernix::FastPath::FreeCacheResume,
-                                                            infernix::FastPath::AdaptiveSpeculation},
-                          "--fast-path candidates were not kept in order");
-        bool rejected = false;
-        try {
-            (void)parse({"infernix-serve", "model.ninfer", "--fast-path", "no-such-path"});
-        } catch (const std::invalid_argument&) { rejected = true; }
-        failures += check(rejected, "an unknown --fast-path name was accepted");
-        const auto attributed = parse({"infernix-serve", "model.ninfer", "--no-fast-path", "fp8-a8-pair",
-                                       "--no-fast-path", "gdn-compensated"});
-        failures += check(attributed.fast_path_exclusions == std::vector<infernix::FastPath>{
-                                                                 infernix::FastPath::Fp8A8Pair,
-                                                                 infernix::FastPath::GdnCompensated},
-                          "--no-fast-path exclusions were not kept in order");
-        failures += check(serve_usage_text("infernix-serve").find("--no-fast-path") != std::string::npos,
-                          "serve help omits --no-fast-path");
-    }
     failures += check(serve_usage_text("infernix-serve").find("prefill-8bit-pv") == std::string::npos,
                       "serve help still lists the removed 8-bit prefill P*V flags");
     failures += check(archive.prefill_split_workspace_mib == infernix::kDefaultPrefillSplitWorkspaceMiB,
@@ -1324,10 +1282,8 @@ int main() {
         // A repeatable option takes an array; the command line's values add to the file's.
         const ServeOptions repeated =
             parse({"infernix-serve", "model.ninfer", "--config",
-                   write_config("fast-path = [\"sampled-mtp-drafts\"]\n"), "--fast-path", "preemption"});
-        failures += check(repeated.fast_path_candidates ==
-                              std::vector<infernix::FastPath>{infernix::FastPath::SampledMtpDrafts,
-                                                              infernix::FastPath::Preemption},
+                   write_config("served-model-name = [\"alias-a\"]\n"), "--served-model-name", "alias-b"});
+        failures += check(repeated.served_model_names == std::vector<std::string>{"alias-a", "alias-b"},
                           "--config's array of a repeatable option did not reach the option in order");
 
         // Leading ~/ expands to HOME on path options without touching relative paths or other strings.
@@ -1372,7 +1328,7 @@ int main() {
                  {"max_context = 4096", "option names use dashes"},
                  {"port = true", "'port' takes a string or a number"},
                  {"port = [8080, 8081]", "'port' takes one value, not an array"},
-                 {"fast-path = [true]", "'fast-path' takes strings or numbers"},
+                 {"served-model-name = [true]", "'served-model-name' takes strings or numbers"},
                  {"max-context = 2026-10-19", "'max-context' takes a string or a number"},
                  {"greedy = \"yes\"", "'greedy' is a flag"},
                  {"greedy = 1", "'greedy' is a flag"},

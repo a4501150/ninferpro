@@ -246,7 +246,7 @@ pressure, the prefix cache, preemption, `/v1/decide` and recovery from a failed 
 
 The multimodal wiring oracle (`infernix_qwen4_exp_vision_oracle_real_test`) runs in two steps. The
 CTest entry dumps the prepared media prompt's token ids, M-RoPE positions, Vision patches and patch
-grid, plus the exact route's first greedy tokens, into
+grid, plus the production route's first greedy tokens, into
 `build/tests/vision_oracle_dump` (which it creates), checking only its own
 invariants. The FP64 comparison itself is a separate step, `tools/flash_next/vision_oracle.py`,
 which replays the same prompt through the independent FP64 reference; run it after the test exits
@@ -383,8 +383,9 @@ The shared messages are in
 `infernix_qwen4_exp_smoke_real_test` starts the public Engine in process with production's options
 on the real artifacts (`INFERNIX_QWEN4_ARTIFACT`, `INFERNIX_QWEN4_DFLASH2`, `INFERNIX_QWEN4_NGRAM`)
 and checks start-up, concurrent DFlash2 generation, a prefix-cache resume and an expert-placement
-switch, then the exact route's greedy tokens against `models/qwen4_exp/smoke_golden.txt`. `make t2`
-runs it with production's artifact paths, `make t2-record` rewrites the golden tokens.
+switch, then deterministic greedy tokens (without the drafter) against `models/qwen4_exp/smoke_golden.txt`
+plus placement-switch bit-exactness. `make t2` runs it with production's artifact paths, `make t2-record`
+rewrites the golden tokens.
 
 ## What belongs here
 

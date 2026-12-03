@@ -2,7 +2,6 @@
 #include "models/qwen3_5/execution/ffn.h"
 #include "models/qwen3_5/execution/gdn.h"
 #include "models/qwen3_5/execution/mtp.h"
-#include "models/qwen3_5/program/planning/fast_paths.h"
 #include "models/qwen3_5/program/planning/graph_profiles.h"
 #include "models/qwen3_5/program/planning/idle_prefill.h"
 #include "models/qwen3_5/program/internal.h"
@@ -414,17 +413,14 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
     const auto chunk  = static_cast<std::int32_t>(chunk_u32);
     const auto drafts = static_cast<std::int32_t>(plan.draft_window);
     const auto verify = drafts + 1;
-    // Every launch takes the schedule's fast-path permission, which sizes partials (see
+    // Every launch takes the schedule's decode split setting, which sizes partials (see
     // execution/text.cpp).
     const ops::CausalAttentionExecutionEnvelope text_envelope =
         plan.execution_schedule.apply({1, plan.capacity});
     // Prefill chunks run the selected prompt kernel, which may split keys into workspace.
     const ops::CausalAttentionExecutionEnvelope prefill_envelope =
         plan.execution_schedule.envelope(1, plan.capacity);
-    // Target verification only: the drafters' attention runs text_envelope, since proposals need
-    // no column invariance, and its workspace must be planned with the envelope it runs.
-    const ops::CausalAttentionExecutionEnvelope verify_envelope =
-        plan.execution_schedule.verify({1, plan.capacity});
+    const ops::CausalAttentionExecutionEnvelope verify_envelope = text_envelope;
 
     const auto matrix  = [](WorkspaceLayoutBuilder& layout, DType dtype, std::int32_t rows,
                            std::int32_t tokens) { (void)layout.alloc(dtype, {rows, tokens}); };
@@ -462,13 +458,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                                  ops::CausalAttentionExecutionEnvelope envelope) {
         const bool wide_verification = wide_residual_verification(phase, min_width, max_width);
         const execution::TextParameters& text =
-            phase == TextPhase::Verify
-                ? parameters.decode_text(plan.execution_schedule.column_invariant_decode,
-                                         {plan.execution_schedule.a8_decode,
-                                          plan.execution_schedule.a4_decode,
-                                          plan.execution_schedule.a8_residual_decode,
-                                          plan.execution_schedule.a4_residual_decode})
-                : parameters.text;
+            phase == TextPhase::Verify ? parameters.decode_text() : parameters.text;
         for (const auto& block : text.layers) {
             {
                 auto stage = layout.scope();
@@ -487,14 +477,10 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                     add_scratch(layout, attention->output, first, last, wide_verification);
                 } else {
                     const auto& gdn = std::get<execution::GdnParameters>(block.mixer);
-                    const auto* control = std::get_if<execution::LinearParameters>(&gdn.control);
                     (void)workspace::gdn_control(layout, config, last);
                     scratch(layout, ops::gdn_norm_gating_proj_workspace_capacity_bytes(
                                         dimension(config.gdn->linear_num_value_heads),
-                                        dimension(config.hidden_size),
-                                        control != nullptr ? control->policy
-                                                           : ops::LinearPolicy::A16Only,
-                                        first, last));
+                                        dimension(config.hidden_size), first, last));
                     (void)workspace::gdn_projection(layout, config, last);
                     if (path == GdnWorkspacePath::Snapshot) {
                         scratch(layout, execution::gdn_snapshot_workspace_bytes(
@@ -521,12 +507,10 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
             }
             auto stage = layout.scope();
             (void)workspace::post_mixer_hidden(layout, config, last);
-            const ops::LinearRoutes ffn_routes = plan.execution_schedule.linear_routes;
             scratch(layout,
                     std::max(execution::ffn_workspace_bytes(block.ffn, first, last, false,
-                                                            wide_verification, ffn_routes),
-                             execution::ffn_workspace_bytes(block.ffn, first, last, false, false,
-                                                            ffn_routes)));
+                                                            wide_verification),
+                             execution::ffn_workspace_bytes(block.ffn, first, last, false, false)));
         }
         if (!plan.causal_scoring) { linear_scratch(layout, text.output_head, first, last); }
     };
@@ -1153,65 +1137,43 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
 } // namespace
 
 namespace {
-// INT8 KV prefills with the fast prompt kernel unless the original kernel was selected.
-bool uses_fast_int8_prefill(const EngineOptions& options) {
-    return options.kv_cache == KvCacheStorage::Int8Group64 && !options.original_int8_prefill_kernel;
-}
-
 static_assert(std::size_t{kDefaultPrefillSplitWorkspaceMiB} << 20 ==
               ops::kCausalPromptSplitWorkspaceDefaultBytes);
 
-// INT8 and NVFP4 KV prefill with their fast prompt kernels unless the original was selected.
-// Prompt P*V runs in FP16 unless the prompt-pv8 fast path is selected, and single-column decode
-// keeps 128-key splits unless decode-split64 is (fast_paths.h). The MLP gate/up takes the q4-w4a8
-// route at prefill widths when that path is selected.
-ExecutionSchedule execution_schedule(const execution::Parameters& parameters,
-                                     const EngineOptions& options) {
-    // Request invariance is possible where every Text projection registers a column-invariant
-    // route (docs/maintainer/model-quality.md, 6.1); each request-coupling fast
-    // path gives up one part of it.
-    const FastPathSelection fast_paths =
-        select_fast_paths(parameters.model, options, parameters.invariant_text.has_value());
-    return {.fast = uses_fast_int8_prefill(options) ||
-                    (options.kv_cache == KvCacheStorage::Nvfp4Group16 &&
-                     !options.original_nvfp4_prefill_kernel),
-            .pv8                     = fast_paths.selected(FastPath::PromptPv8),
-            .split_workspace_bytes   = std::size_t{options.prefill_split_workspace_mib} << 20,
-            .decode_split64          = fast_paths.selected(FastPath::DecodeSplit64),
-            .column_invariant_decode = fast_paths.invariant(FastPath::BatchedDecode),
-            .a8_decode =
-                !fast_paths.invariant_capable || fast_paths.selected(FastPath::BatchedA8Decode),
-            .a4_decode =
-                !fast_paths.invariant_capable || fast_paths.selected(FastPath::BatchedA4Decode),
-            .a8_residual_decode      = fast_paths.selected(FastPath::BatchedA8ResidualDecode),
-            .a4_residual_decode      = fast_paths.selected(FastPath::BatchedA4ResidualDecode),
-            .row_invariant_partition = fast_paths.invariant(FastPath::BatchSplitAttention),
-            .fixed_speculation       = fast_paths.invariant(FastPath::AdaptiveSpeculation),
-            .grid_cache              = fast_paths.invariant(FastPath::FreeCacheResume),
-            .held_extent             = fast_paths.invariant(FastPath::Preemption),
-            .adaptive_mtp            = fast_paths.selected(FastPath::AdaptiveMtp) &&
-                                       !fast_paths.invariant(FastPath::AdaptiveSpeculation),
-            .linear_routes           = fast_paths.selected(FastPath::Q4W4A8) ? ops::LinearRoutes::Q4W4A8
-                                                                             : ops::LinearRoutes::Exact,
-            .wide_down_tile          = fast_paths.selected(FastPath::BatchedDecode),
-            .gdn_arithmetic          = fast_paths.selected(FastPath::GdnF16Accumulate)
-                                           ? ops::GdnChunkArithmetic::Fp16Accumulate
-                                           : ops::GdnChunkArithmetic::Exact};
-}
-// The fast INT8, NVFP4, VQ2 and K4V2 prompt kernels and the MXFP8 tiled kernel of FP8 and K8V4 KV
-// run one 128-row CTA of one query head per SM; BF16 KV and the original INT8 and NVFP4 kernels use
-// other tiles.
-bool prefill_attention_runs_waves(const EngineOptions& options) {
-    switch (options.kv_cache) {
-    case KvCacheStorage::Int8Group64: return !options.original_int8_prefill_kernel;
-    case KvCacheStorage::Nvfp4Group16: return !options.original_nvfp4_prefill_kernel;
-    case KvCacheStorage::Fp8E4M3Row256:
+bool prompt_pv8_supported(KvCacheStorage kv) noexcept {
+    switch (kv) {
+    case KvCacheStorage::Int8Group64:
+    case KvCacheStorage::Nvfp4Group16:
     case KvCacheStorage::Fp8KeyNvfp4Value:
     case KvCacheStorage::Vq2:
     case KvCacheStorage::Q4KeyVq2Value: return true;
-    case KvCacheStorage::BFloat16: return false;
+    case KvCacheStorage::BFloat16:
+    case KvCacheStorage::Fp8E4M3Row256: return false;
     }
     return false;
+}
+
+ExecutionSchedule execution_schedule(const execution::Parameters& parameters,
+                                     const EngineOptions& options) {
+    const auto& attention = parameters.model.config().text.attention;
+    const std::uint32_t query_heads =
+        attention ? static_cast<std::uint32_t>(attention->num_attention_heads) : 0U;
+    return {.fast = options.kv_cache == KvCacheStorage::Int8Group64 ||
+                    options.kv_cache == KvCacheStorage::Nvfp4Group16,
+            .pv8                   = prompt_pv8_supported(options.kv_cache),
+            .split_workspace_bytes = std::size_t{options.prefill_split_workspace_mib} << 20,
+            .decode_split64 =
+                options.kv_cache == KvCacheStorage::Int8Group64 && query_heads == 24U,
+            .adaptive_mtp = options.speculative.backend == SpeculativeBackend::Mtp &&
+                            options.speculative.draft_tokens_auto,
+            .gdn_arithmetic = query_heads == 24U ? ops::GdnChunkArithmetic::Fp16Accumulate
+                                                 : ops::GdnChunkArithmetic::Exact};
+}
+
+// The INT8, NVFP4, VQ2, K4V2, FP8, and K8V4 prompt kernels run one 128-row CTA of one query head
+// per SM; BF16 KV uses other tiles.
+bool prefill_attention_runs_waves(const EngineOptions& options) {
+    return options.kv_cache != KvCacheStorage::BFloat16;
 }
 } // namespace
 
@@ -1237,36 +1199,13 @@ std::uint32_t effective_prefill_chunk(const execution::Parameters& parameters,
 
 std::vector<std::uint32_t> idle_prefill_widths_impl(const execution::Parameters& parameters,
                                                     const EngineOptions& options) {
-    if (options.purpose != EnginePurpose::Generation ||
-        !select_fast_paths(parameters.model, options, parameters.invariant_text.has_value())
-             .selected(FastPath::IdleWidePrefill)) {
-        return {};
-    }
+    if (options.purpose != EnginePurpose::Generation) { return {}; }
     // Each width is taken as the chunk is (prefill_step_width), then kept on the chunk's grid.
     std::array<std::uint32_t, kIdlePrefillRequestedWidths.size()> steps{};
     for (std::size_t i = 0; i < steps.size(); ++i) {
         steps[i] = prefill_step_width(parameters, options, kIdlePrefillRequestedWidths[i]);
     }
     return idle_prefill_width_ladder(effective_prefill_chunk(parameters, options), steps);
-}
-
-std::uint32_t resolve_auto_draft_length_impl(const execution::Parameters& parameters,
-                                             EngineOptions& options) {
-    if (!options.speculative.draft_tokens_auto || execution_schedule(parameters, options).adaptive_mtp) {
-        return 0;
-    }
-    // adaptive-mtp acts only where speculation is adaptive; a qualification run that names it must
-    // also name adaptive-speculation on an artifact that can be request-invariant.
-    if (std::find(options.fast_path_candidates.begin(), options.fast_path_candidates.end(),
-                  FastPath::AdaptiveMtp) != options.fast_path_candidates.end()) {
-        throw std::invalid_argument("--fast-path adaptive-mtp acts only where speculation is adaptive: "
-                                    "add --fast-path adaptive-speculation");
-    }
-    const FastPathSelection fast =
-        select_fast_paths(parameters.model, options, parameters.invariant_text.has_value());
-    options.speculative.draft_tokens_auto = false;
-    options.speculative.draft_tokens      = auto_fixed_draft_tokens(fast.configuration);
-    return options.speculative.draft_tokens;
 }
 
 std::unique_ptr<qwen3_5::detail::SequencePlannerImpl>
@@ -1280,20 +1219,10 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
                                         "these options");
         }
     }
-    TreeWidthPlan tree_widths = resolve_tree_widths(parameters, options);
-    // Fixed speculation (the exact route of an invariance-capable artifact) verifies the chain at a
-    // fixed width every round and never picks a tree (decode_mtp/dflash rounds), so no tree family is
-    // planned or captured: its column-invariant attention workspace does not hold the tree route.
-    if (execution_schedule(parameters, options).fixed_speculation) { tree_widths = TreeWidthPlan{}; }
-    const bool adaptive_mtp = execution_schedule(parameters, options).adaptive_mtp;
-    // resolve_auto_draft_length made --draft-tokens auto a fixed length wherever adaptive-mtp does
-    // not act; without it the rounds would silently draft the ceiling.
-    if (options.speculative.draft_tokens_auto && !adaptive_mtp) {
-        throw std::logic_error("--draft-tokens auto reached planning without adaptive-mtp; "
-                               "resolve_auto_draft_length was not applied");
-    }
+    TreeWidthPlan tree_widths       = resolve_tree_widths(parameters, options);
+    const ExecutionSchedule sched   = execution_schedule(parameters, options);
     const std::vector<SpeculativeRoundShape> round_shapes =
-        speculative_round_shapes(options, tree_widths, adaptive_mtp);
+        speculative_round_shapes(options, tree_widths, sched.adaptive_mtp);
     std::uint32_t draft_window = 0;
     for (const SpeculativeRoundShape& shape : round_shapes) {
         draft_window = std::max(draft_window, shape.verify_drafts);
@@ -1311,7 +1240,7 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
         .prefill_chunk       = effective_prefill_chunk(parameters, options),
         .idle_prefill_width  = idle_prefill_width != 0 ? idle_prefill_width
                                                        : effective_prefill_chunk(parameters, options),
-        .execution_schedule   = execution_schedule(parameters, options),
+        .execution_schedule   = sched,
         .draft_window         = draft_window,
         .speculative_backend  = options.speculative.backend,
         .kv_storage           = options.kv_cache,

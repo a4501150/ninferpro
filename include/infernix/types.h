@@ -61,200 +61,6 @@ enum class LogitsDtype : std::uint8_t {
     BF16,
 };
 
-// A fast path: a route whose arithmetic differs from the default route's, run only under
-// EngineOptions::fast_paths and only for the configurations it is qualified for
-// (docs/maintainer/model-quality.md section 6.7 lists each with its evidence).
-enum class FastPath : std::uint8_t {
-    // Prompt attention runs P*V in 8 bits where the KV format's prompt kernel has that form: the
-    // fast INT8 kernel rounds each probability times its key's V group scale to a u8 code per
-    // 64-key tile; the fast NVFP4 kernel (over more than 768 visible keys) and K8V4's tiled kernel
-    // round probabilities and decoded V to E4M3; the VQ2 and K4V2 prompt kernel uses its integer
-    // form over the tile's INT8 V rows. The default route runs FP16 P*V.
-    PromptPv8,
-    // INT8 KV with 24 query heads: single-column decode rows split their keys from 64 rather than
-    // 128 (a different softmax merge order).
-    DecodeSplit64,
-    // Qwen3.8-Flash-Next with Q8 dense weights: the GDN q/k/v/z [16384,2560] and the GDN and QSA
-    // output [2560,6144] projections run NInfer's GEMV, sliced-K and grouped sliced-K routes
-    // (ops::LinearRoutes::Q8SlicedK), which accumulate in a different order, so a column's bits depend on
-    // how many columns share the call: it couples a request's decode to the other requests of its
-    // round (LoadSummary::request_invariant is false with it).
-    Q8SlicedK,
-    // Qwen3.8-Flash-Next with Q8 dense weights: the GDN projection feeds its causal convolution the
-    // current token's FP32 q/k/v instead of their BF16 rounding (one fused kernel; the convolution
-    // history stays the BF16 state).
-    GdnConvFused,
-    // Qwen3.8-Flash-Next: one kernel per QSA layer normalizes and rotates Q, K and the index query,
-    // appends K/V and the index keys, keeping FP32 between those steps instead of BF16.
-    QsaPrepareFused,
-    // FP8 weights whose permission is 16-bit activations: prefill-width projections carry the
-    // activation as two E4M3 terms on the 8-bit Tensor Core path (ops::LinearRoutes::Fp8A8Pair).
-    Fp8A8Pair,
-    // Groupwise Q4 gate/up weights: prefill-width projections quantize activations to int8 per token
-    // and fold each group's weight scale into its accumulator (ops::LinearRoutes::Q4W4A8).
-    Q4W4A8,
-    // Qwen3.8-Flash-Next MTP: a sampled request's drafts are drawn from the draft head's four most
-    // probable tokens under the request's sampler and verified by speculative rejection sampling
-    // against that proposal (ops::speculative_sample_sparse_drafts), and its rounds verify every
-    // draft (no --spec-min-p cut). The output distribution stays the sampler's; a seeded sampled
-    // request's text changes, greedy requests are unchanged. Without it the drafts are the head's
-    // argmax (one-hot proposals).
-    SampledMtpDrafts,
-    // Chunked Gated DeltaNet calls (prefill and other calls of 16 or more tokens) store the
-    // normalized Q/K in FP16 and run the state products with FP16 operands, accumulating each pair
-    // of k16 products in FP16 before the FP32 carry (ops::GdnChunkArithmetic::Fp16Accumulate).
-    // Without it they keep BF16/TF32 operands with FP32 accumulators.
-    GdnF16Accumulate,
-    // Qwen3.8-Flash-Next's DFlash2 drafter: a prepare call of H 2560 and at most 16 columns runs
-    // the norm, the coefficient projection and both public writes in one kernel, which factors
-    // the RMS scale out of the projection and keeps FP32 between the steps, instead of the exact
-    // route's three launches (RMSNorm, split-K projection, reduction). A column's bits differ from
-    // the exact route's, in an order that does not depend on the call's width or batch; the
-    // drafts it steers change, the verification's output distribution does not. Without it the
-    // three launches run.
-    Dflash2PrepareFused,
-    // The paths below couple a request's arithmetic to the other requests of the Engine. Without
-    // them a request's outputs depend only on the request, the artifact, the options and the build
-    // (LoadSummary::request_invariant); they apply where the exact route is request-invariant.
-    //
-    // Decode and verify projections choose their route by the round's column count (single-column
-    // GEMVs, small-T SIMT, MMA tiles), all at 16-bit activations, and the GDN input projection
-    // rounds to BF16 at more than one row. Without it every width runs one column-invariant
-    // 16-bit-activation route per projection.
-    BatchedDecode,
-    // With batched-decode, wide decode and verify rounds of FP8 projections take the artifact's
-    // 8-bit activations (from 5 columns, or 17 in wide verification). Without it they stay at 16
-    // bits.
-    BatchedA8Decode,
-    // With batched-decode, wide decode and verify rounds of NVFP4 projections take the artifact's
-    // 4-bit activations (the MLP gate/up from 5 columns, down from 8). Without it they stay at 16 bits.
-    BatchedA4Decode,
-    // With batched-decode, decode and verify rounds of 9 or more columns take the A4 residual
-    // profile in the NVFP4 MLP projections where the artifact permits 4-bit activations: each
-    // column as a sum of NVFP4 terms, each encoding what the earlier ones left
-    // (ops::LinearPolicy::AllowA4Residual). batched-a4-decode takes precedence. Without either they
-    // stay at 16 bits.
-    BatchedA4ResidualDecode,
-    // With batched-decode, wide decode and verify rounds (17+ columns) of the FP8 attention and GDN
-    // input projections and gate/up take the A8 residual profile where the artifact permits 8-bit
-    // activations: each token as two E4M3 terms, the second encoding what the first left
-    // (ops::LinearPolicy::AllowA8Residual); output and down projections stay at 16 bits.
-    // batched-a8-decode takes precedence. Without either they stay at 16 bits.
-    BatchedA8ResidualDecode,
-    // Qwen3.8-Flash-Next W4A16 experts (weight-only exports): calls of more than eight columns per
-    // expert (prefill, wide verification) take each x and h row as the A4 residual profile of two
-    // NVFP4 terms with an FP32 row scale, on the FP4 Tensor Cores, instead of the exact integer limb
-    // route. A column's result then depends on its expert's column count in the call, which other
-    // requests' columns share in batched rounds. Without it W4A16 experts are exact on every route.
-    ExpertA4Residual,
-    // Decode attention sizes each row's key partition from the round's batch. Without it a row's
-    // partition depends only on its own keys.
-    BatchSplitAttention,
-    // Speculative rounds size their verify width and topology from all rows' proposals: DFlash2
-    // tree tables and controller, the round's longest n-gram copy. Without it each round verifies
-    // the configured chain at a fixed width.
-    AdaptiveSpeculation,
-    // With adaptive-speculation and --draft-tokens auto (draft_tokens_auto), Qwen3.8-27B / 35B MTP
-    // rounds choose their draft length from the rows' learned acceptance and the round costs (one
-    // common length for several rows). Without it they draft the configured length.
-    AdaptiveMtp,
-    // The prefix cache resumes from any tap or endpoint and splits prefill at taps and sibling
-    // boundaries. Without it prefill splits and the cache publishes and resumes only on the
-    // prefill chunk grid, and decode-computed endpoints are not published. On a construction-exact
-    // configuration the column-invariant arithmetic keeps a request's bits through any resume, so
-    // the path couples only timing there.
-    FreeCacheResume,
-    // KV pages grow with each unit and a short pool pauses residents, which replay their generated
-    // tokens as prefill. Without it a request holds its whole KV extent from admission. On a
-    // construction-exact configuration the column-invariant arithmetic keeps a paused request's
-    // bits through its snapshot restore or replay, so the path couples only timing there.
-    Preemption,
-    // Prefill steps take a wider chunk while no request is waiting to decode (the chunk boundaries,
-    // and with them the prefill arithmetic, depend on load).
-    IdleWidePrefill,
-    // GGUF imports. Qwen3.8-Flash-Next: dense projections of prefill calls of 32 or more columns run on
-    // BF16 tensor cores (each code exact in BF16, x as stored, FP32 sums of each sub-block scaled by
-    // d * sub; ops::LinearRoutes::GgmlBf16Wide) instead of the exact A16 integer tiles, and the GGUF
-    // expert banks' MoE calls of 14,336 or more columns run the same tiles over decoded expert planes.
-    // GLM-5.3-Flash: the GGUF expert banks' jobs of more than 8 entries in wide calls run BF16 tiles
-    // that decode their rows in the K loop. A prompt's arithmetic then depends on where its calls
-    // start and how the layer walk groups them (a narrower tail call stays exact), which prefix-cache
-    // resumes share between requests. Without it every GGUF projection and expert is exact.
-    GgmlBf16Prefill,
-    // Qwen3.8-Flash-Next where the exact route is construction-exact (its GDN prefill runs the
-    // recurrent arithmetic at every width): GDN calls of 16 or more tokens run the compensated chunked
-    // arithmetic (ops::GdnChunkArithmetic::Compensated: every chunk product of high/low operand pairs,
-    // the recurrent arithmetic's error order at about 2.5 times its speed on prefill). A prompt's
-    // arithmetic then depends on where its calls start, which prefix-cache resumes share between
-    // requests. Without it those calls stay recurrent.
-    GdnCompensated,
-    // Qwen3.8-Flash-Next with FP8 dense kernels: the Q8 hyper-connection mix ([324,10240] and
-    // [320,10240]) of calls of 6-2048 columns runs sliced-K routes (ops::LinearRoutes::Q8HcSlicedK)
-    // whose K split depends on the call's width, instead of the exact MMA tiles. A column's bits then
-    // depend on its call's width. Without it the mix stays on the exact tiles.
-    HcSlicedK,
-    // Qwen3.8-Flash-Next with FP8 dense kernels: the BF16 QSA index projection ([640,2560]) of calls
-    // of 9 or more columns runs the BF16 tensor-core tiles (ops::LinearRoutes::Bf16IndexMma) instead
-    // of the runtime-shape GEMM's FP32 chain. A column's bits then depend on its call's width.
-    // Without it the projection keeps the runtime-shape GEMM.
-    Bf16IndexMma,
-};
-
-inline constexpr std::array<FastPath, 26> kFastPaths{
-    FastPath::PromptPv8,           FastPath::DecodeSplit64,
-    FastPath::Q8SlicedK,           FastPath::GdnConvFused,
-    FastPath::QsaPrepareFused,     FastPath::Fp8A8Pair,
-    FastPath::Q4W4A8,              FastPath::SampledMtpDrafts,
-    FastPath::GdnF16Accumulate,   FastPath::Dflash2PrepareFused,
-    FastPath::BatchedDecode,       FastPath::BatchedA8Decode,
-    FastPath::BatchedA4Decode,     FastPath::BatchedA4ResidualDecode,
-    FastPath::BatchedA8ResidualDecode, FastPath::ExpertA4Residual,
-    FastPath::BatchSplitAttention, FastPath::AdaptiveSpeculation,
-    FastPath::AdaptiveMtp,         FastPath::FreeCacheResume,
-    FastPath::Preemption,          FastPath::IdleWidePrefill,
-    FastPath::GgmlBf16Prefill,     FastPath::GdnCompensated,
-    FastPath::HcSlicedK,           FastPath::Bf16IndexMma};
-
-[[nodiscard]] constexpr const char* fast_path_name(FastPath path) noexcept {
-    switch (path) {
-    case FastPath::PromptPv8: return "prompt-pv8";
-    case FastPath::DecodeSplit64: return "decode-split64";
-    case FastPath::BatchedDecode: return "batched-decode";
-    case FastPath::BatchedA8Decode: return "batched-a8-decode";
-    case FastPath::BatchedA4Decode: return "batched-a4-decode";
-    case FastPath::BatchedA4ResidualDecode: return "batched-a4-residual-decode";
-    case FastPath::BatchedA8ResidualDecode: return "batched-a8-residual-decode";
-    case FastPath::ExpertA4Residual: return "expert-a4-residual";
-    case FastPath::BatchSplitAttention: return "batch-split-attention";
-    case FastPath::AdaptiveSpeculation: return "adaptive-speculation";
-    case FastPath::AdaptiveMtp: return "adaptive-mtp";
-    case FastPath::FreeCacheResume: return "free-cache-resume";
-    case FastPath::Preemption: return "preemption";
-    case FastPath::Q8SlicedK: return "q8-sliced-k";
-    case FastPath::GdnConvFused: return "gdn-conv-fused";
-    case FastPath::QsaPrepareFused: return "qsa-prepare-fused";
-    case FastPath::IdleWidePrefill: return "idle-wide-prefill";
-    case FastPath::Fp8A8Pair: return "fp8-a8-pair";
-    case FastPath::Q4W4A8: return "q4-w4a8";
-    case FastPath::SampledMtpDrafts: return "sampled-mtp-drafts";
-    case FastPath::GdnF16Accumulate: return "gdn-f16-accumulate";
-    case FastPath::Dflash2PrepareFused: return "dflash2-prepare-fused";
-    case FastPath::GgmlBf16Prefill: return "ggml-bf16-prefill";
-    case FastPath::GdnCompensated: return "gdn-compensated";
-    case FastPath::HcSlicedK: return "hc-sliced-k";
-    case FastPath::Bf16IndexMma: return "bf16-index-mma";
-    }
-    return "unknown";
-}
-
-// The fast path named by fast_path_name, or empty.
-[[nodiscard]] constexpr std::optional<FastPath> parse_fast_path(std::string_view name) noexcept {
-    for (const FastPath path : kFastPaths) {
-        if (name == fast_path_name(path)) { return path; }
-    }
-    return std::nullopt;
-}
-
 enum class EnginePurpose : std::uint8_t {
     Generation,
     CausalScoring,
@@ -636,49 +442,12 @@ struct EngineOptions {
     // narrower call keeps the decoding requests streaming at some cost to the prefilling one; at
     // prefill_chunk or above it changes nothing.
     std::uint32_t prefill_chunk_beside_decode = 0;
-    // INT8 KV prefills with the fast prompt-attention kernel and rounds prefill_chunk down to whole
-    // prompt-attention waves. True selects the original INT8 prompt kernel at the requested chunk;
-    // it requires the INT8 KV cache.
-    bool original_int8_prefill_kernel  = false;
     // Workspace (MiB, [0,16384]) the FP32 partials of one prompt-attention launch may take when
-    // it splits its keys across SMs (the INT8 and NVFP4 fast prompt kernels, FP8 and K8V4).
+    // it splits its keys across SMs (INT8, NVFP4, FP8, and K8V4 prompt kernels).
     // Larger budgets speed up prompt chunks of about 1-2K tokens over long cached context and take
-    // device memory from the KV cache; BF16 KV and the original INT8/NVFP4 kernels ignore it.
+    // device memory from the KV cache; BF16 KV ignores it.
     std::uint32_t prefill_split_workspace_mib = kDefaultPrefillSplitWorkspaceMiB;
-    // NVFP4 KV prefills over more than 768 visible keys with the fast prompt-attention kernel
-    // (block-scaled FP4 QK). True selects the tiled NVFP4 prompt kernel; it requires the NVFP4
-    // KV cache.
-    bool original_nvfp4_prefill_kernel = false;
-    // Every linear projection computes with 16-bit activations, even where the artifact permits
-    // 8- or 4-bit activation compute. Same weights, no activation quantization: the reference for
-    // measuring what activation quantization costs (infernix-perplexity --a16-activations, the
-    // decode-quality judge). On the Qwen3.8-27B NVFP4 artifacts prefill is at least 3x slower.
-    bool a16_activations               = false;
-    // Run every fast path qualified for this configuration (model geometry, activation precision
-    // and KV format): routes whose arithmetic differs from the exact route but whose measured cost
-    // stays within Infernix's numerical acceptance policy (docs/maintainer/model-quality.md
-    // section 6; the registry is 6.7). LoadSummary::fast_paths reports the selection. False
-    // (--disable-fast-paths) runs the exact route, which is bit-exact from release to release and
-    // is the quality reference's route; 16-bit activations (a16_activations) require it.
-    bool fast_paths                    = true;
-    // Qualification only (the quality tools, never a product route): also run these fast paths
-    // whether or not they are qualified for this configuration, so their cost can be measured.
-    // Each must apply to the configuration (its kernel must run in it).
-    std::vector<FastPath> fast_path_candidates;
-    // Quality attribution (the quality tools): run without these fast paths even where they are
-    // qualified. Each must apply to the configuration, and none may also be a candidate. A
-    // width-keyed path's exact counterpart stays width-routed while any other width-keyed path
-    // still runs (the selection loses column invariance for the whole forward pass), so arms that
-    // attribute one path must mind the coupling.
-    std::vector<FastPath> fast_path_exclusions;
-    // Quality measurement only (the quality tools): where the exact route runs column-invariant
-    // kernels (LoadSummary::column_invariant_kernels), run their width-routed counterparts instead,
-    // with the same arithmetic otherwise. The column-invariant kernels round like the reference and
-    // like no width-routed fast route, so the gate's default role against a width-routed fast run
-    // runs these, and its kernel-switch control scores both sets against a reference on each
-    // (model-quality.md 6.2). Elsewhere it is refused.
-    bool width_routed_kernels          = false;
-    KvCacheStorage kv_cache            = KvCacheStorage::BFloat16;
+    KvCacheStorage kv_cache                   = KvCacheStorage::BFloat16;
     // The head's logits on every route (--logits-dtype): FP32, or BF16 for comparisons with engines
     // and references that round them; a startup choice (the round buffers and CUDA Graphs are planned
     // for it).
@@ -2000,23 +1769,8 @@ struct LoadSummary {
     std::size_t device_object_count    = 0;
     std::size_t host_object_count      = 0;
     ContextCostSummary context_cost;
-    // The configuration fast paths are qualified by (for example "24 heads, 4-bit activations,
-    // int8 KV"), the fast paths this Engine runs (fast_path_name; empty when none is qualified or
-    // they are disabled), and whether EngineOptions::fast_paths was off.
-    std::string fast_path_configuration;
-    std::vector<std::string> fast_paths;
-    bool fast_paths_disabled = false;
-    // Whether a request's output depends only on the request, the artifact, the options and the
-    // build: the artifact supports it (every Text projection registers a column-invariant route)
-    // and no request-coupling fast path (FastPath::BatchedDecode and after) runs.
-    bool request_invariant          = false;
-    bool request_invariance_capable = false;
-    // Whether the Forward runs its column-invariant kernels (Qwen3.8-Flash-Next's construction-exact
-    // configurations without width-keyed fast paths or EngineOptions::width_routed_kernels).
-    bool column_invariant_kernels   = false;
-    // Effective prefill chunk (tokens), and the width a prefill step takes while no request waits
-    // to decode when idle-wide-prefill runs: the widest that fit the memory plan, or the chunk when
-    // none wider fit. Zero when idle-wide-prefill is not selected (Qwen3.5 family only).
+    // Effective prefill chunk (tokens), and the wider step used while no request waits to decode
+    // (Qwen3.5 family only; 0 when no wider step fits or unsupported).
     std::uint32_t prefill_chunk      = 0;
     std::uint32_t idle_prefill_width = 0;
 

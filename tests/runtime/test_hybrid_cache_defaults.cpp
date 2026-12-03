@@ -174,7 +174,7 @@ int main() {
                           "a disabled prefix cache kept a tool-call hold");
     }
     // --draft-tokens auto takes the model's most drafts unless given a ceiling (Qwen3.8-Flash-Next 7,
-    // Qwen3.5 5); adaptive-mtp is auto's policy, so a fixed length refuses it.
+    // Qwen3.5 5).
     {
         EngineOptions options;
         options.speculative.backend           = infernix::SpeculativeBackend::Mtp;
@@ -186,17 +186,9 @@ int main() {
         options.speculative.draft_tokens = 3;
         failures += check(normalize_engine_options(options).speculative.draft_tokens == 3U,
                           "an automatic draft length lost its ceiling");
-        EngineOptions fixed               = options;
-        fixed.speculative.draft_tokens_auto = false;
-        fixed.fast_path_candidates        = {infernix::FastPath::AdaptiveMtp};
-        bool rejected = false;
-        try {
-            (void)normalize_engine_options(fixed);
-        } catch (const std::invalid_argument&) { rejected = true; }
-        failures += check(rejected, "adaptive-mtp was accepted with a fixed draft length");
-        EngineOptions dflash               = options;
-        dflash.speculative.backend         = infernix::SpeculativeBackend::DFlash2;
-        rejected = false;
+        EngineOptions dflash       = options;
+        dflash.speculative.backend = infernix::SpeculativeBackend::DFlash2;
+        bool rejected              = false;
         try {
             (void)normalize_engine_options(dflash);
         } catch (const std::invalid_argument&) { rejected = true; }
@@ -213,12 +205,6 @@ int main() {
         failures += check(rejected, "--expert-tail-skip was accepted on Qwen3.5");
         failures += check(normalize_engine_options(options, infernix::models::Architecture::Qwen4Exp).expert_tail_skip == 7U,
                           "--expert-tail-skip did not reach Qwen3.8-Flash-Next");
-        options.fast_paths = false;
-        rejected           = false;
-        try {
-            (void)normalize_engine_options(options, infernix::models::Architecture::Qwen4Exp);
-        } catch (const std::invalid_argument&) { rejected = true; }
-        failures += check(rejected, "--expert-tail-skip was accepted on the exact route");
     }
     for (int variant = 0; variant < 3; ++variant) {
         EngineOptions options;
@@ -230,22 +216,17 @@ int main() {
         } catch (const std::invalid_argument&) { rejected = true; }
         failures += check(rejected == (variant != 1), "a tool-call hold was misjudged");
     }
-    // Lossy Host state makes a resume depend on eviction, so the exact route refuses it.
+    // Qwen3.5 accepts every Host state precision (FP32, FP24, BF16).
     for (const auto precision :
          {infernix::HybridHostStatePrecision::Fp32, infernix::HybridHostStatePrecision::Fp24,
           infernix::HybridHostStatePrecision::Bf16}) {
-        for (const bool fast_paths : {true, false}) {
-            EngineOptions options;
-            options.context_cache.hybrid.host_state_precision = precision;
-            options.fast_paths                                = fast_paths;
-            bool rejected = false;
-            try {
-                (void)normalize_engine_options(options);
-            } catch (const std::invalid_argument&) { rejected = true; }
-            const bool lossy = precision != infernix::HybridHostStatePrecision::Fp32;
-            failures += check(rejected == (lossy && !fast_paths),
-                              "the exact route misjudged a Host state precision");
-        }
+        EngineOptions options;
+        options.context_cache.hybrid.host_state_precision = precision;
+        bool rejected = false;
+        try {
+            (void)normalize_engine_options(options);
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(!rejected, "Qwen3.5 rejected a supported Host state precision");
     }
     // Qwen3.8-Flash-Next refuses what its binding cannot serve: no Host tier, Device snapshot
     // slots, a tool-call hold and a packed Host state.

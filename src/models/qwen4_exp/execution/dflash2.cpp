@@ -79,10 +79,9 @@ void require_q8(const Weight& weight, const char* name) {
 
 DFlash2::DFlash2(const Parameters& parameters, const DFlash2Config& config, ProposalHead head, DeviceContext& device,
                  WorkspaceArena& work, std::vector<CyclicKVCacheLayerView> ring, std::uint32_t max_context,
-                 std::uint32_t* error, ops::LinearRoutes routes, ops::DynamicConvRoutes prepare_routes)
+                 std::uint32_t* error)
     : parameters_(parameters), p_(parameters.dflash2.value()), config_(config), text_(parameters.model.config().text),
-      head_(head), device_(device), work_(work), ring_(std::move(ring)), max_context_(max_context), error_(error),
-      routes_(routes), prepare_routes_(prepare_routes) {
+      head_(head), device_(device), work_(work), ring_(std::move(ring)), max_context_(max_context), error_(error) {
     if (ring_.size() != config_.layers || p_.layers.size() != config_.layers) {
         throw std::invalid_argument("Qwen4Exp DFlash2: one context ring layer per drafter layer");
     }
@@ -127,7 +126,8 @@ void DFlash2::materialize(const DFlash2ContextCall& call) {
     const nvtx::ScopedRange range(nvtx::Name::DFlashContextAppend, nvtx::Category::DFlash, static_cast<std::uint64_t>(W * B));
     work_.reset();
     Tensor projected = work_.alloc(DType::BF16, {H, W * B});
-    project(call.features.view({call.features.ne[0], W * B}), p_.feature_projection, projected, work_, s, routes_);
+    project(call.features.view({call.features.ne[0], W * B}), p_.feature_projection, projected, work_, s,
+            Forward::production_dense_routes());
     Tensor context = work_.alloc(DType::BF16, {H, W, B});
     Tensor flat    = context.view({H, W * B});
     ops::rmsnorm(projected, p_.context_norm, config_.rms_norm_eps, false, flat, s);
@@ -212,7 +212,7 @@ void DFlash2::propose(const DFlash2ProposalCall& call) {
             Tensor prepared  = work_.alloc(DType::BF16, {H, W, B});
             Tensor delta     = work_.alloc(DType::BF16, {G, 2, W, B});
             prepare(residual, layer.input_norm, config_.rms_norm_eps, layer.attention_base,
-                    layer.attention_projection.weight, prepared, delta, prepare_routes_, work_, s);
+                    layer.attention_projection.weight, prepared, delta, ops::DynamicConvRoutes::Exact, work_, s);
             Tensor q = work_.alloc(DType::BF16, {D, Hq, W, B});
             Tensor k = work_.alloc(DType::BF16, {D, Hk, W, B});
             Tensor v = work_.alloc(DType::BF16, {D, Hk, W, B});
@@ -236,7 +236,7 @@ void DFlash2::propose(const DFlash2ProposalCall& call) {
             Tensor prepared = work_.alloc(DType::BF16, {H, W, B});
             Tensor delta    = work_.alloc(DType::BF16, {G, 2, W, B});
             prepare(residual, layer.post_attention_norm, config_.rms_norm_eps, layer.mlp_base,
-                    layer.mlp_projection.weight, prepared, delta, prepare_routes_, work_, s);
+                    layer.mlp_projection.weight, prepared, delta, ops::DynamicConvRoutes::Exact, work_, s);
             Tensor product = work_.alloc(DType::BF16, {I, W, B});
             {
                 Tensor flat = product.view({I, columns});
@@ -255,7 +255,7 @@ void DFlash2::propose(const DFlash2ProposalCall& call) {
     Tensor scores     = work_.alloc(DType::FP32, {kCandidates, K * B});
     head_candidates(hidden, ids_flat, scores);
     Tensor projected = work_.alloc(DType::BF16, {dim(config_.selector_rank), K * B});
-    project(hidden, p_.selector_hidden, projected, work_, s, routes_);
+    project(hidden, p_.selector_hidden, projected, work_, s, Forward::production_dense_routes());
     Tensor drafts     = call.drafts;
     Tensor q          = call.proposal_q;
     Tensor confidence = call.confidence;

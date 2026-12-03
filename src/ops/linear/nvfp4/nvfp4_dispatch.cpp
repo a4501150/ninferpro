@@ -6,7 +6,7 @@
 namespace infernix::ops::detail {
 namespace {
 const Nvfp4LinearShape& resolve_shape(std::int32_t n, std::int32_t k, LinearPolicy policy) {
-    if (!valid_linear_policy(policy) || column_invariant(policy))
+    if (!valid_linear_policy(policy))
         throw std::invalid_argument("nvfp4 linear: unsupported policy");
     for (std::size_t s = 0; s < nvfp4_linear_shape_set_count; ++s) {
         const auto& set = nvfp4_linear_shape_sets[s];

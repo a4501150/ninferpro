@@ -43,10 +43,10 @@ struct PendingWeight {
 // Logical demands of the selected model; each parameter is declared exactly once.
 class Bindings {
 public:
-    // a16_activations binds every Use A16Only (LoadOptions::a16_activations). first_id: the
-    // WeightId of this binder's first parameter (a companion artifact's follow the main artifact's).
-    Bindings(artifact::Binder& binder, bool a16_activations, std::size_t first_id = 0)
-        : binder_(binder), a16_activations_(a16_activations), first_id_(first_id) {}
+    // first_id: the WeightId of this binder's first parameter (a companion artifact's follow the
+    // main artifact's).
+    explicit Bindings(artifact::Binder& binder, std::size_t first_id = 0)
+        : binder_(binder), first_id_(first_id) {}
 
     WeightId parameter(std::string name, Shape shape, std::string_view input = {},
                        std::optional<QType> exact_format = {},
@@ -62,8 +62,7 @@ public:
             if (!use.auxiliaries.empty()) {
                 throw ArtifactError(name + ": Glm5Next weights carry no Use auxiliaries");
             }
-            pending.policy = a16_activations_ ? ops::LinearPolicy::A16Only
-                                              : linear_policy(*use.activation_policy);
+            pending.policy = linear_policy(*use.activation_policy);
         }
         const WeightId id{first_id_ + weights.size()};
         ids_.emplace(std::move(name), id);
@@ -80,7 +79,6 @@ public:
 
 private:
     artifact::Binder& binder_;
-    bool a16_activations_ = false;
     std::size_t first_id_ = 0;
     std::map<std::string, WeightId, std::less<>> ids_;
 };
@@ -451,7 +449,7 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     }
     artifact::Binder binder(reader);
     out->resources = bind_resources(binder, out->config);
-    Bindings bindings(binder, options.a16_activations);
+    Bindings bindings(binder);
     out->weights = bind_text(bindings, out->config.text,
                              options.stream_experts ? Residency::Streamed : Residency::HostPinned);
     if (out->config.vision) {
@@ -504,7 +502,7 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
         // target head its drafts read.
         artifact::Binder draft_binder(*out->draft_reader);
         (void)draft_binder.use("text/output_head", "dflash2/final_hidden");
-        Bindings draft(draft_binder, options.a16_activations, out->pending.size());
+        Bindings draft(draft_binder, out->pending.size());
         out->draft_first     = out->pending.size();
         out->weights.dflash2 = bind_dflash2(draft, *out->config.dflash2, out->config.text);
         for (auto& weight : draft.weights) { out->pending.push_back(std::move(weight)); }

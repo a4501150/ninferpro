@@ -238,11 +238,7 @@ void hyper_connection_mix(const Tensor& residual, const Tensor& norm_weight, con
     }
     require(eps > 0, "mix epsilon must be positive");
     auto scope = workspace.scope();
-    // A16ColumnInvariant: the composed route at every T on the projections' invariant routes (the fused
-    // route's FP32 intermediates are its own arithmetic), the up projection and collapse fused at any
-    // width (bit-identical to the separate steps).
-    const bool invariant = column_invariant(policy);
-    if (!invariant && detail::hc_mix_fused_supported(down, up, norm_weight.data, hidden, streams, rank, T)) {
+    if (detail::hc_mix_fused_supported(down, up, norm_weight.data, hidden, streams, rank, T)) {
         const DeviceSpan partials = workspace.alloc_bytes(detail::hc_mix_fused_workspace_bytes(down.n, streams, T));
         detail::hc_mix_fused(residual, norm_weight, down, up, streams, rank, eps, x, inject, partials.data, stream);
         return;
@@ -253,8 +249,7 @@ void hyper_connection_mix(const Tensor& residual, const Tensor& norm_weight, con
     linear(normalized, down, z, policy, workspace, stream, routes);
     Tensor m = workspace.alloc(DType::BF16, {rank, T});
     hyper_connection_gates(z, rank, streams, m, inject, stream);
-    if (invariant ? detail::hc_up_collapse_supported(up, hidden, streams)
-                  : detail::hc_up_collapse_preferred(up, hidden, streams, T)) {
+    if (detail::hc_up_collapse_preferred(up, hidden, streams, T)) {
         // Q8 W_up beyond the fused decode route: u stays in the MMA tile (bit-identical, §3.1).
         detail::hc_up_collapse(m, up, normalized, streams, x, stream);
         return;
@@ -281,8 +276,7 @@ void hyper_connection_inject_mix(const Tensor& y, const Tensor& inject_in, Tenso
                                  Tensor& x, Tensor* inject_out, WorkspaceArena& workspace, cudaStream_t stream,
                                  LinearRoutes routes) {
     const std::int32_t T = residual.ne[1], hidden = x.ne[0];
-    const bool fused = !column_invariant(policy) &&
-                       detail::hc_mix_fused_supported(down, up, norm_weight.data, hidden, streams, rank, T) &&
+    const bool fused = detail::hc_mix_fused_supported(down, up, norm_weight.data, hidden, streams, rank, T) &&
                        detail::hc_mix_fused_injects(residual, norm_weight) && contiguous_2d(y, DType::BF16) &&
                        y.ne[0] == hidden && y.ne[1] == T && reinterpret_cast<std::uintptr_t>(y.data) % 16 == 0 &&
                        contiguous_2d(inject_in, DType::FP32) && inject_in.ne[0] == streams && inject_in.ne[1] == T;

@@ -24,25 +24,20 @@ namespace infernix::ops {
                                                                    std::int32_t max_tokens);
 
 // The arithmetic of calls at or above the chunked route's minimum T (shorter calls run the recurrent
-// route either way). Exact is the documented chunked route below. Recurrent runs the recurrent
-// arithmetic at every T, token by token bit-identical to gated_delta_net_batch_update and
-// gated_delta_net_replay_record from the same state, so outputs and the final state do not depend
-// on how a sequence is split into calls (or into decode steps and verifications); it needs no
-// workspace and is slower than the chunked route on long calls. Fp16Accumulate (the gdn-f16-accumulate fast
-// path) requires normalize_qk: the private Q/K packet holds FP16 instead of BF16, and the chunk
-// products of the state (the prediction K S^T, the readout Q S^T and the update K^T diag(suffix)
-// Delta) take FP16 operands (S and the scaled Delta rounded to FP16) and accumulate each pair of
-// k16 products (32 terms) in FP16 before adding it to an FP32 accumulator; the update's product is
-// rounded once and added to the decayed FP32 state. The control products and the master state stay
-// FP32. It runs the state products at the FP16-accumulate tensor rate. Compensated runs the chunked
-// algorithm with every chunk product compensated: the normalized Q/K carry a second BF16 packet
-// (each element minus its packet value), and the control dot products, the prediction K S^T, the
-// readout Q S^T, both products with the control matrices and the update K^T diag(suffix) Delta
-// split their FP32 operands into high/low pairs (BF16 pairs for the BF16 products, TF32 pairs for
-// the TF32 ones) and sum hi*hi + hi*lo + lo*hi in FP32, about three times the exact route's tensor
-// work. Its error against the FP64 oracle is the recurrent arithmetic's order, not the chunked
-// route's, and its bits depend on the call's chunk grid like the exact route's.
-enum class GdnChunkArithmetic : std::uint8_t { Exact, Fp16Accumulate, Recurrent, Compensated };
+// route either way). Exact is the documented chunked route below. Fp16Accumulate requires
+// normalize_qk: the private Q/K packet holds FP16 instead of BF16, and the chunk products of the
+// state (the prediction K S^T, the readout Q S^T and the update K^T diag(suffix) Delta) take FP16
+// operands (S and the scaled Delta rounded to FP16) and accumulate each pair of k16 products (32
+// terms) in FP16 before adding it to an FP32 accumulator; the update's product is rounded once and
+// added to the decayed FP32 state. The control products and the master state stay FP32. It runs
+// the state products at the FP16-accumulate tensor rate. Compensated runs the chunked algorithm
+// with every chunk product compensated: the normalized Q/K carry a second BF16 packet (each element
+// minus its packet value), and the control dot products, the prediction K S^T, the readout Q S^T,
+// both products with the control matrices and the update K^T diag(suffix) Delta split their FP32
+// operands into high/low pairs (BF16 pairs for the BF16 products, TF32 pairs for the TF32 ones) and
+// sum hi*hi + hi*lo + lo*hi in FP32, about three times the exact route's tensor work. Its error
+// against the FP64 oracle is the recurrent arithmetic's order, not the chunked route's.
+enum class GdnChunkArithmetic : std::uint8_t { Exact, Fp16Accumulate, Compensated };
 
 /**
  * Applies the Gated DeltaNet recurrence independently for each value head h. Let

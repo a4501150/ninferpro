@@ -211,10 +211,6 @@ struct RequestControl {
     std::uint32_t replay_target = 0;
     std::uint32_t replay_cursor = 0;
     Lifecycle resume_lifecycle  = Lifecycle::Empty;
-    // Without the preemption fast path, the KV extent the request holds from binding to release,
-    // so no unit of it waits for pages or pauses another resident (a replay recomputes generated
-    // tokens as prefill, which another request's arrival must not cause). Zero otherwise.
-    UnitDemand held_extent;
     // Constrained requests: the draws of the pending candidate (one per produced token, in
     // order) and the committed trace they move into.
     std::vector<ConstrainedDraw> constraint_round;
@@ -320,10 +316,6 @@ struct HybridLaneState {
     // restore if it may still be landing.
     std::uint64_t restore_ticket = 0;
     bool restore_layers_pending  = false;
-    // Without free cache resume, blocks publish only below this frontier: the last chunk-grid
-    // position prefill reached (state computed on the grid equals any other request's cold
-    // computation of the same prefix). Unbounded otherwise.
-    std::uint32_t publish_frontier = std::numeric_limits<std::uint32_t>::max();
 };
 
 class ProgramImpl {
@@ -407,10 +399,9 @@ public:
     const std::uint32_t max_concurrency;
     const ContextCacheOptions context_cache;
     const std::uint32_t prefill_chunk;
-    // The width a staged prefill step may take while no other lane waits to decode
-    // (FastPath::IdleWidePrefill): a multiple of prefill_chunk, and prefill_chunk itself when the
-    // fast path is off or no wider step fit the memory plan. prefill_hidden, the DFlash prefill
-    // features and the prefill workspace are planned at this width.
+    // The width a staged prefill step may take while no other lane waits to decode: a multiple of
+    // prefill_chunk, and prefill_chunk itself when no wider step fit the memory plan.
+    // prefill_hidden, the DFlash prefill features and the prefill workspace are planned at this width.
     const std::uint32_t idle_prefill_width;
     const ExecutionSchedule execution_schedule;
     const std::uint32_t draft_window;
@@ -421,8 +412,8 @@ public:
     const TreeWidthPlan tree_widths;
     const std::uint32_t draft_tree_paths;
     std::optional<TreeWidthController> tree_controller;
-    // The adaptive-mtp draft-length policy (FastPath::AdaptiveMtp): present when the plan captures
-    // a neural MTP family per draft length; each all-neural MTP round then runs the length it picks.
+    // The adaptive MTP draft-length policy: present when the plan captures a neural MTP family per
+    // draft length; each all-neural MTP round then runs the length it picks.
     std::optional<MtpDraftPolicy> mtp_draft_policy;
     // The last MTP round's start, all-neural draft length (0: not a policy round) and batch size,
     // closing its start-to-start cycle for the policy's round-cost learning.
@@ -567,7 +558,6 @@ public:
     std::vector<SpeculativeRoundFamily> round_families;
 
     [[nodiscard]] std::uint32_t initial_mtp_extent(const RequestBasePlanImpl&) const;
-    [[nodiscard]] UnitDemand held_extent(const RequestBasePlanImpl&) const;
     // The KV coverage of a staged prefill step of up to `step_tokens` prompt tokens from `cursor`.
     [[nodiscard]] UnitDemand prefill_unit(std::uint32_t prompt, std::uint32_t cursor,
                                           std::uint32_t mtp_extent,

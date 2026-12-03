@@ -178,10 +178,9 @@ gate; §14), ~25 PDL-chained kernels/layer (1,139 kernels per 6×1 round; 0.4 % 
    `gate_up_rows_kernel_a16` (held-weight `cp.async` staging, branchless FP32 A16 encoding,
    warp-shuffle SwiGLU with 16-byte `h_plane` write and one release per 8 elements) and
    `down_rows_kernel_a16`; CPU wait; `moe_combine_inject`.
-7. **LM head (`projection_fp32`):** fast route (`ProjectionFp32Route::Fast`) runs column-invariant
-   Q8 Tensor Core MMA (`Q8HeadSchedule16` for `T <= 16`, `Q8HeadSchedule32` for `T > 16`, both
-   `KWarps = 4`, PDL with stage-0 weight prefetch: 348.5 us = 96.4 % of measured read rate for
-   `[248320, 2560]`); exact route keeps `ProjectionFp32Route::Exact`.
+7. **LM head (`projection_fp32`):** runs Q8 Tensor Core MMA (`Q8HeadSchedule16` for `T <= 16`,
+   `Q8HeadSchedule32` for `T > 16`, both `KWarps = 4`, PDL with stage-0 weight prefetch: 348.5 us =
+   96.4 % of measured read rate for `[248320, 2560]`).
 
 On RTX PRO 6000 (recipe C, 2,013–2,020 GB/s measured read rate, T1): `1×1` = 4.66 ms (`1.54×` SOL),
 `6×1` = 8.29 ms (`1.33×` SOL, 75 % of read rate), `1×4` = 6.88 ms (`1.48×` SOL), `6×2` = 12.41 ms
@@ -248,15 +247,14 @@ neural `K <= 7` (`W <= 8`), n-gram copy up to 15.
   cut (default `0.5`).
 - **DFlash2 `auto` (1-row):** proposes 7 and verifies `k` maximizing calibrated decile acceptance
   over fixed prior `1 + 0.1 + 0.31 * k` (probe +1 every 8 rounds).
-- **Multi-row rounds (§11.5, `adaptive-speculation` fast path):** off on the exact route. MTP pairs
+- **Multi-row rounds (§11.5):** always active. MTP pairs
   draft shared `K ∈ [0, 2]` (`kPairWidthCost = 0.47`; B >= 3 plain). DFlash2 drafts shared `K` at
   any batch size via per-batch-size online plain EMA + verify regression (`batch_cost_`, 5 %
   margin `kBatchDraftMargin`, placement-aware warm-up priors `per_draft = 0.30` when resident vs
   `0.60` when offloaded, reset on placement switch/refill).
 - **Verification & fused kernels (§11.6):** greedy or sparse rejection sampling on FP32 logits;
-  `sampled-mtp-drafts` draws sampled MTP drafts from top-4; one-row verify (`W <= 16`) fuses
-  conv+gating+GDN record in `gated_delta_net_replay_record_conv` (bit-exact); `dflash2-prepare-fused`
-  remains opt-in candidate (`--fast-path-candidate`, not yet registered).
+  sampled MTP drafts draw from top-4; one-row verify (`W <= 16`) fuses
+  conv+gating+GDN record in `gated_delta_net_replay_record_conv` (bit-exact).
 - **N-gram copy proposals (§11.7):** request-local proposer (`ngram_proposer.h`, no cross-request
   archive), `1..15` drafts, match-length bucket EWMAs (priors 0.75/0.88/0.93/0.96).
 
@@ -280,9 +278,9 @@ neural `K <= 7` (`W <= 8`), n-gram copy up to 15.
 
 ## 13. Prefill
 
-- **Chunking & workspaces (§13.1):** default `--prefill-chunk 16384`, 16-token GDN grid (chunk-
-  invariant on exact route). Calls `<= 512` use the static arena; wider calls size `Forward::workspace_bytes`
-  by liveness peak (~3.3 GiB exact / ~4.5 GiB fast at 16,384) and halve the chunk at startup if it
+- **Chunking & workspaces (§13.1):** default `--prefill-chunk 16384`, 16-token GDN grid. Calls
+  `<= 512` use the static arena; wider calls size `Forward::workspace_bytes` by liveness peak
+  (~4.5 GiB at 16,384) and halve the chunk at startup if it
   cannot fit (`fit_wide_work_to_cache` / `fit_wide_work_to_free`).
 - **Layer walk (§13.2):** consecutive streamed calls (`>= 256` cols) run layer-major over spans up
   to `kWalkMaxTokens = 65,536` (`prefill_walk.cpp`), grouping `layer_moe` up to `kWalkMoeColumns =
@@ -291,9 +289,10 @@ neural `K <= 7` (`W <= 8`), n-gram copy up to 15.
 - **Streamed ring & wide routes (§13.3–§13.5):** `ExpertStream` copies non-resident experts 2 layers
   ahead (`CopyBatch` / `cudaMemcpyBatchAsync`, plus `kReadAhead = 2` SSD reads into stream slots).
   Experts with `> 8` cols (and equal gate/up input scales) take the wide grouped GEMM: TMA
-  `mxf4nvf4` for W4A4 (`wide_expert.cuh`), exact int8 tensor-core `wide_expert_a16.cuh` for W4A16
-  (`WideA16::kA4Residual` 3-term fast path), and `ggml-bf16-prefill` BF16 tiles (`>= 32` cols dense,
-  `>= 14,336` cols experts) for GGUF. Wide calls do not promote (MoE §7.3); calls `<= 8` cols
+  `mxf4nvf4` for W4A4 (`wide_expert.cuh`), 3-term residual FP4 Tensor Core tiles
+  (`WideA16::kA4Residual`) for NVFP4 W4A16, exact int8 tensor-core tiles for block-FP8, and BF16
+  tiles (`WideA16::kGgmlBf16`, `LinearRoutes::GgmlBf16Wide` at `>= 32` cols dense / `>= 14,336`
+  cols experts) for GGUF. Wide calls do not promote (MoE §7.3); calls `<= 8` cols
   promote at decode rate.
 
 ## 14. KV, attention and long context
@@ -318,8 +317,7 @@ through 1M+).
   invariance; wider decode calls target up to 3 CTAs/SM capped at 16 splits (10.2–16.4 us at 1K and
   16.4–28.7 us at 131K for FP8 KV across widths 1–18).
 - Wide calls (`2 * columns * kv_heads >= SMs`): unsplit Tensor Core `qsa_prompt_kernel` (1 or 2
-  stages, width-invariant). The construction-exact route runs `QsaAttentionRoute::ColumnInvariant`
-  (`qsa_prompt_attention`) at every width.
+  stages, width-invariant).
 
 ### 14.3 KV profiles
 
@@ -391,8 +389,7 @@ flush). Skipped within 64 tokens of the deepest published frontier.
 - **Preemption & mixed rounds (§15.7–§15.8):** pause publishes an Endpoint snapshot and holds it
   (Disk-first; restores without replay). While another lane decodes, a prefill splits to
   `--prefill-chunk-beside-decode` (1,024) and rides inside the decode round's Forward
-  (`ForwardBatch::prefill_part`, allowed on construction-exact exact routes and request-coupled fast
-  routes).
+  (`ForwardBatch::prefill_part`).
 
 ## 16. Vision
 
@@ -414,8 +411,9 @@ GLM-5.3-Flash:
 
 ## 17. Numerics and qualification
 
-Fast-path policy and registry live in [model-quality.md §6](model-quality.md#6-numerical-acceptance-policy-and-fast-paths);
-this section owns family arithmetic and invariance.
+The shared verification model lives in
+[model-quality.md §6](model-quality.md#6-verification-and-correctness-model);
+this section owns family arithmetic and production routes.
 
 ### 17.1 Op oracles
 
@@ -439,29 +437,37 @@ explicit `_rn` intrinsics). For `c2(c) = 2*e2m1(c)` and `Ŝ(w) = e4m3fn(w) * 2^9
 - **W4A16 (`a16_*` in `canonical_math.h`):** BF16 column encoded once to 21-bit signed integers
   `X_j = sign_j * rne(M_j * 2^13 / 2^(emax - e_j))`; exact int64 `S = Σ_b (Σ c2(w)*X) * Ŝ(ws)`,
   `y = bf16_rn((fl32_rn(S) * 2^(emax - 157)) * m)`. GPU narrow `<= 128` cols uses register-streamed
-  dp4a (3-byte limbs), wider narrow jobs and wide route (`wide_expert_a16.cuh`) use int8
-  `mma.m16n8k32` over `[8*c2 | c2]`, CPU uses `vpmaddubsw`; all routes bit-identical.
+  dp4a (3-byte limbs), wider exact jobs use int8 `mma.m16n8k32` over `[8*c2 | c2]`, CPU uses
+  `vpmaddubsw`; all exact routes are bit-identical across VRAM, RAM, and SSD placements.
 - **GGUF (`src/ops/ggml/ggml_exact.h`) & block-FP8 (`src/ops/fp8_block/fp8_exact.h`):** weights
   evaluated against `X` in exact int128 (`R`) rounded once to FP32 (`exact::to_f32_scaled_rn`) then
   BF16, making GPU narrow/wide and CPU AVX-512/AVX2 bit-identical at every width and placement.
 
-### 17.4 Construction-exact configurations and fast paths (§17.5)
+### 17.4 Production routes
 
-- `kConstructionExact` (`src/models/qwen4_exp/program/fast_paths.cpp`): recipe C with BF16, INT8,
-  or FP8 KV runs column-invariant projections, mixers, QSA prompt attention, MTP drafter, and
-  recurrent GDN prefill at every width, keeping exact-route output invariant across splits, resumes,
-  and mixed rounds (`infernix_qwen4_exp_forward_real_test --split-equality`).
-- Active fast paths for every Flash-Next configuration (`Dense8`, `IQ3_S`, `FP8`, recipe A, recipe C)
-  are governed by `kQualified` and listed once in [model-quality.md §6.7](model-quality.md#67-fast-path-registry).
+`qwen4_exp` runs a single production route across all KV formats (including preferred `int8` KV):
 
-### 17.6 Tests
+- **Dense projections (`Forward::production_dense_routes`):** `Q8SlicedK | Fp8A8Pair |
+  GgmlBf16Wide | Q8HcSlicedK | Bf16IndexMma` (with `GgmlBf16Wide` active on wide prefill chunks).
+- **QSA prepare & attention:** fused `ops::qsa_prepare` whenever `ops::qsa_prepare_supports`
+  covers the KV format (`bf16`, `int8`, `fp8`, `nvfp4`, `k8v4`); composed fallback for vector-quantized
+  codecs (`vq2`, `k4v2`). Width-routed QSA attention (`qsa_decode_mma_kernel` + `qsa_split_merge`
+  for decode/verify, `qsa_prompt_kernel` for wide calls).
+- **GDN:** fused Q8 decode conv+gating; chunked GDN selects `Compensated` for row-FP8 dense
+  (recipe C), `Fp16Accumulate` for GGUF/BF16 dense, and `Exact` for Q8 dense.
+- **Routed experts (`WideA16`):** `kA4Residual` for NVFP4 W4A16 banks, `kGgmlBf16` for GGUF banks
+  in wide prefill calls, and `kExact` for block-FP8 banks; narrow decode/verify stays placement-invariant.
+- **Scheduling:** mixed rounds, multi-row speculation, free prefix-cache resume, preemption, and
+  sampled MTP drafts are always enabled.
 
-`make t1` / `make t1-exact` (determinism + golden hashes), `make t2` (smoke + golden tokens across
-solo, 6-lane, mixed rounds, prefix resume, placement switch),
-`infernix_qwen4_exp_forward_real_test --split-equality`, `infernix_qwen4_exp_expert_fault_real_test`,
-prefix-cache and preemption real tests across all 7 KV profiles.
+### 17.5 Tests
 
-### 17.7 Precision boundaries and measured quality
+`make t1` (determinism + golden hashes on `int8` KV), `make t2` (production smoke + deterministic
+golden tokens + placement-switch bit-exactness), `infernix_qwen4_exp_forward_real_test`,
+`infernix_qwen4_exp_expert_fault_real_test`, prefix-cache and preemption real tests across KV
+profiles.
+
+### 17.6 Precision boundaries and measured quality
 
 BF16 residual stream kept (FP32 residual worsened chat NLL +0.051 nats); router and LM-head logits
 kept FP32 (`--logits-dtype fp32`, eliminating BF16 near-tie flips at zero speed cost);
@@ -480,7 +486,7 @@ and [expert-placement.md](../expert-placement.md).
 ## 19. Rejected and not built
 
 Shared offload rejections live in [MoE offload design §10](moe-offload-design.md#10-rejected-and-not-built);
-fast-path and quantization rejections live in [model-quality.md §7](model-quality.md#7-rejected-and-not-built).
+kernel and quantization rejections live in [model-quality.md §7](model-quality.md#7-rejected-and-not-built).
 Family-specific items:
 
 - **FP32 residual stream:** +0.030 nats overall (+0.051 chat) on real text; rejected.

@@ -74,13 +74,8 @@ struct BenchOptions {
     int warmup      = kDefaultWarmup;
     float rope_yarn_factor = 1.0F;
     std::optional<std::uint32_t> max_context;
-    bool original_int8_prefill_kernel = false;
     std::uint32_t prefill_split_workspace_mib = kDefaultPrefillSplitWorkspaceMiB;
-    bool original_nvfp4_prefill_kernel = false;
-    bool fast_paths                    = true;
-    std::vector<FastPath> fast_path_candidates;
-    std::vector<FastPath> fast_path_exclusions;
-    std::uint32_t prefill_chunk       = kDefaultPrefillChunk;
+    std::uint32_t prefill_chunk               = kDefaultPrefillChunk;
     KvCacheStorage kv_cache     = KvCacheStorage::BFloat16;
     LogitsDtype logits_dtype    = LogitsDtype::FP32;
     SpeculativeOptions speculative;
@@ -127,14 +122,11 @@ struct BenchEnvironment {
     LoadSummary load;
     MemorySummary memory;
 
-    float rope_yarn_factor      = 1.0F;
-    std::uint32_t max_context   = 0;
-    std::uint32_t prefill_chunk       = kDefaultPrefillChunk;
-    bool original_int8_prefill_kernel = false;
+    float rope_yarn_factor                    = 1.0F;
+    std::uint32_t max_context                 = 0;
+    std::uint32_t prefill_chunk               = kDefaultPrefillChunk;
     std::uint32_t prefill_split_workspace_mib = kDefaultPrefillSplitWorkspaceMiB;
-    bool original_nvfp4_prefill_kernel = false;
-    bool fast_paths                    = true;
-    std::uint32_t expert_tail_skip     = 0; // approximate: changes the output when set
+    std::uint32_t expert_tail_skip            = 0; // approximate: changes the output when set
     // Qwen3.8-Flash-Next placement (they move its throughput): empty paths and budgets are the defaults.
     std::string ngram_volume_path;
     NgramResidency ngram_residency = NgramResidency::Auto;

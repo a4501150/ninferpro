@@ -82,7 +82,7 @@ struct Options {
 
 // --fast-prompt: every envelope asks for the fast INT8/NVFP4 prompt kernel; --fast-prompt-pv8
 // additionally selects the 8-bit PV form; --split-workspace-mib bounds prompt key splits;
-// --decode-split64 runs the decode-split64 fast path (FastPath::DecodeSplit64).
+// --decode-split64 runs the 64-token split decode kernel.
 bool envelope_fast_prompt                 = false;
 bool envelope_fast_prompt_pv8             = false;
 bool envelope_decode_split64              = false;

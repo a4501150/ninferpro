@@ -42,11 +42,6 @@ DeviceLayout ProgramImpl::plan_device(const ProgramOptions& o, const Config& con
     d.mtp           = config.mtp;
     d.head_rows     = config.proposal_rows != 0 ? dim(config.proposal_rows) : dim(c.vocab_size);
     d.chunk         = static_cast<std::int32_t>(std::min(o.prefill_chunk, o.max_context));
-    // Without free cache resume every prefill call starts on the GDN prefill's 16-token grid.
-    if (!o.free_cache_resume) {
-        constexpr auto grid = static_cast<std::int32_t>(kResumeGrid);
-        d.chunk             = std::max(grid, d.chunk / grid * grid);
-    }
     d.mtp_k         = d.mtp ? static_cast<std::int32_t>(o.mtp_draft_tokens) : 0;
     d.dflash2       = config.dflash2.has_value();
     d.dflash_k      = d.dflash2 ? static_cast<std::int32_t>(o.dflash2_draft_tokens) : 0;
@@ -276,7 +271,7 @@ DeviceLayout ProgramImpl::plan_device(const ProgramOptions& o, const Config& con
     b.expert_frame_bytes   = d.frame_bytes;
     b.max_frames           = offload::ExpertResidency::max_frames(bank_geometry(c));
     b.graph_bound          = graph_bound(o.max_concurrency, static_cast<std::uint32_t>(W),
-                                         static_cast<std::uint32_t>(d.mtp_k), o.sampled_mtp_drafts && d.mtp,
+                                         static_cast<std::uint32_t>(d.mtp_k), d.mtp,
                                          static_cast<std::uint32_t>(d.dflash_k));
     return d;
 }
@@ -300,23 +295,16 @@ std::size_t ProgramImpl::kv_mapped_bytes(const DeviceLayout& d, std::uint32_t pa
     return static_cast<std::size_t>(std::count(need.begin(), need.end(), std::uint8_t{1})) * kKvChunkBytes;
 }
 
-ops::offloaded_moe::WideA16 ProgramImpl::wide_a16(const ProgramOptions& o) noexcept {
-    if (o.fast_paths.expert_a4_residual) { return ops::offloaded_moe::WideA16::kA4Residual; }
-    return ops::has_route(o.fast_paths.dense_routes, ops::LinearRoutes::GgmlBf16Wide) ? ops::offloaded_moe::WideA16::kGgmlBf16
-                                                                                      : ops::offloaded_moe::WideA16::kExact;
-}
-
 std::size_t ProgramImpl::workspace_bytes(const TextConfig& c, const ProgramOptions& o, const DeviceLayout& d,
                                          std::int32_t lanes, std::int32_t columns) {
     const std::int32_t W = d.max_width;
     std::size_t bytes =
-        execution::Forward::workspace_bytes(c, std::max(columns, lanes * W), dim(o.max_context), o.kv_cache,
-                                            wide_a16(o)) +
+        execution::Forward::workspace_bytes(c, std::max(columns, lanes * W), dim(o.max_context), o.kv_cache) +
         ops::sampling_workspace_capacity_bytes(d.token_domain, 1, lanes);
     if (W > 1) {
         std::size_t accept =
             ops::speculative_accept_greedy_drafts_workspace_capacity_bytes(d.token_domain, 1, W - 1, 1, lanes);
-        if (((o.sampled_mtp_drafts && d.mtp) || d.dflash2) && sparse_acceptance(d.token_domain, W, lanes)) {
+        if ((d.mtp || d.dflash2) && sparse_acceptance(d.token_domain, W, lanes)) {
             accept = std::max(accept, ops::speculative_accept_sparse_drafts_workspace_capacity_bytes(
                                           d.token_domain, ops::SpeculativeAcceptExecutionEnvelope{}, 1, W - 1, 1,
                                           lanes));
@@ -385,9 +373,9 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
     r_             = dim(c_.qsa.compress_ratio);
     draft_min_logprob_ = options_.draft_min_p > 0.0 ? std::log(options_.draft_min_p)
                                                     : -std::numeric_limits<double>::infinity();
-    sampled_drafts_ = options_.sampled_mtp_drafts && plan_.mtp && max_width_ > 1 &&
+    sampled_drafts_ = plan_.mtp && max_width_ > 1 &&
                       sparse_acceptance(plan_.token_domain, max_width_, plan_.lanes);
-    if (options_.sampled_mtp_drafts && plan_.mtp && !sampled_drafts_) {
+    if (plan_.mtp && !sampled_drafts_) {
         diagnostic("sampled MTP drafts need the sparse acceptance's token domain; drafts stay one-hot",
                    DiagnosticLevel::Warning);
     }
@@ -785,7 +773,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
                             .prefill_chunk      = static_cast<std::uint32_t>(chunk_)});
     }
     forward_ = std::make_unique<execution::Forward>(parameters_, device_, *work_, std::move(state), std::move(kv),
-                                                    std::move(experts), dim(options_.max_context), options_.fast_paths);
+                                                    std::move(experts), dim(options_.max_context));
     if (dflash2_) { create_dflash2_drafter(); }
     device_.synchronize();
     report_lane_cost(lanes, residency_->frame_bytes());

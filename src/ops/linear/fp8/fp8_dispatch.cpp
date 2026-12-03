@@ -39,9 +39,6 @@ std::size_t fp8_linear_workspace_capacity_bytes(std::int32_t n, std::int32_t k, 
     if (min_tokens <= 0 || max_tokens < min_tokens)
         throw std::invalid_argument("fp8 linear workspace: invalid token interval");
     const auto& shape = resolve_shape(n, k, policy);
-    if (column_invariant(policy) && shape.invariant == nullptr)
-        throw std::invalid_argument("fp8 linear: the shape registers no column-invariant route");
-    if (column_invariant(policy)) return 0; // one A16 schedule, no route flag applies
     const std::size_t single = allows_a8(policy) && shape.uses_a8(min_tokens, max_tokens)
                                    ? fp8_a8_workspace_capacity_bytes(
                                          max_tokens, k,
@@ -57,21 +54,11 @@ std::size_t fp8_linear_workspace_capacity_bytes(std::int32_t n, std::int32_t k, 
     return std::max(single, pair);
 }
 
-bool fp8_column_invariant_supported(std::int32_t n, std::int32_t k) noexcept {
-    const Fp8LinearShape* shape = find_shape(n, k);
-    return shape != nullptr && shape->invariant != nullptr;
-}
-
 void fp8_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearPolicy policy,
                   LinearRoutes routes, WorkspaceArena* workspace, cudaStream_t stream) {
     validate_fp8_weight(weight, "fp8 linear");
     if (x.ne[1] <= 0) throw std::invalid_argument("fp8 linear: T must be positive");
     const auto& shape = resolve_shape(weight.n, weight.k, policy);
-    if (column_invariant(policy)) {
-        if (shape.invariant == nullptr)
-            throw std::invalid_argument("fp8 linear: the shape registers no column-invariant route");
-        return shape.invariant(x, weight, out, stream);
-    }
     if (uses_pair(shape, policy, routes, x.ne[1])) {
         if (workspace == nullptr)
             throw std::invalid_argument("fp8 A8 pair linear requires caller workspace");
@@ -94,7 +81,6 @@ bool fp8_dispatch_rows(const Tensor& x, const Weight& weight, const LinearBf16Ro
     validate_fp8_weight(weight, "fp8 linear");
     if (x.ne[1] <= 0) throw std::invalid_argument("fp8 linear: T must be positive");
     const auto& shape = resolve_shape(weight.n, weight.k, policy);
-    if (column_invariant(policy)) return false;
     if (uses_pair(shape, policy, routes, x.ne[1])) {
         if (shape.pair_rows == nullptr) return false;
         if (workspace == nullptr) throw std::invalid_argument("fp8 A8 pair linear requires caller workspace");

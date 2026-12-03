@@ -8,10 +8,9 @@
 //
 //   infernix_qwen4_exp_round_bench [--artifact PATH] [--ngram-volume PATH] [--shape RxW[,RxW...]]
 //       [--context N[xK][,N[xK]...]] [--prefill-chunk N] [--replays N] [--kv bf16|int8|fp8|nvfp4|k8v4]
-//       [--experts N|all] [--accept K] [--sections] [--layers] [--exact] [--profile]
+//       [--experts N|all] [--accept K] [--sections] [--layers] [--profile]
 //       [--check FILE | --record FILE] [--report FILE] [--dram-gbs X]
 //       [--determinism N] [--no-fork] [--no-shared-stream] [--miss-route] [--staging-slots N]
-//       [--fast-path NAME]...
 //
 // A shape R x W is R rows of W columns: W = 1 a plain decode round, W >= 2 a verification round of
 // W - 1 drafts per row followed by the commit of K columns per row (--accept, default W). Each row
@@ -21,9 +20,8 @@
 // --prefill-chunk calls (default 512), the round runs the first R. --experts N (default 64) reads the first N
 // records of every layer from the artifact and fills the other frames with copies of them, so every
 // expert still has its own frame (the same bytes moved per round) at a fraction of the read time;
-// --experts all reads every record (about 68 GB). The logits hash depends on that choice, on the KV
-// storage and on the fast paths (--exact runs the exact route), and is compared between builds with
-// the same options. --sections times each section (embedding, every layer's mixer and MoE halves, the
+// --experts all reads every record (about 68 GB). The logits hash depends on that choice and on the
+// KV storage, and is compared between builds with the same options. --sections times each section (embedding, every layer's mixer and MoE halves, the
 // head) as its own graph; --layers prints them per layer. --profile brackets the timed replays with
 // cudaProfilerStart/Stop for tools/tiers/kernels.py. --check FILE fails (exit 2) when a shape's
 // hash differs from the one FILE records for the same artifact and options; --record FILE writes them.
@@ -39,13 +37,11 @@
 // `--experts vram=100%`; --miss-route runs them as a partial placement's calls run with no miss to
 // serve: the miss staging of --staging-slots N (default 80, production's top_k x (1 + 7 DFlash2
 // drafts) without the SSD tier), the fork route of calls of at most N jobs, and the landing tables.
-// --fast-path NAME adds the path to the fast route before its registry entry (it must apply).
 //
 // A mixed shape R x W + P (e.g. 6x2+1024, R <= 7) adds a P-token prefill chunk of the last lane after
 // its --context tokens, run once as the decode round's graph followed by the chunk's own call and once
-// as one mixed call (ForwardBatch::prefill_part). It reports both device times and fails (exit 2) on
-// the exact route when the mixed call's logits or lane state differ from the separate calls'. On the
-// fast route they differ in low bits (the decode columns take the routes of the mixed call's width).
+// as one mixed call (ForwardBatch::prefill_part). It reports both device times and compares top-1
+// agreement against the separate calls.
 //
 // Not included: the DFlash2 drafter's calls and catch-up, the acceptance kernels, sampling and the
 // host's round work (the server's GPU is busy about 98% of a round, the drafter included).
@@ -70,7 +66,6 @@
 #include "models/offload/expert_store.h"
 #include "models/qwen4_exp/frontend/ngram_hash.h"
 #include "models/qwen4_exp/load.h"
-#include "models/qwen4_exp/program/fast_paths.h"
 #include "models/qwen4_exp/program/ngram_volume.h"
 #include "models/qwen4_exp/program/prefix/state_image.h"
 #include "models/qwen4_exp/program/rope_positions.h"
@@ -147,15 +142,13 @@ struct Options {
     std::int32_t determinism = 2; // replays from the same state whose hashes must agree
     std::int32_t sample_experts = 64; // 0: every record
     std::string kv_name = "int8";
-    bool sections = false, layers = false, exact = false, profile = false;
+    bool sections = false, layers = false, profile = false;
     std::filesystem::path check, record; // golden hashes: compare with, or write into
     std::filesystem::path report;        // JSON lines, one per shape
     double dram_gbs = 0;                 // 0: measure the device read rate
     bool no_fork = false, no_shared_stream = false; // run the MoE fork / the shared expert in order
     std::int32_t staging_slots = 80;
     bool miss_route = false;
-    std::vector<FastPath> fast_path_candidates; // --fast-path: run before its registry entry
-    std::vector<FastPath> fast_path_exclusions; // --no-fast-path: run without it even where qualified
 };
 
 std::vector<Shape> parse_shapes(const std::string& text) {
@@ -258,8 +251,6 @@ Options parse(int argc, char** argv) {
             o.sections = true;
         } else if (arg == "--layers") {
             o.sections = o.layers = true;
-        } else if (arg == "--exact") {
-            o.exact = true;
         } else if (arg == "--profile") {
             o.profile = true;
         } else if (arg == "--determinism") {
@@ -274,16 +265,6 @@ Options parse(int argc, char** argv) {
             o.staging_slots = std::max(0, std::stoi(value()));
         } else if (arg == "--miss-route") {
             o.miss_route = true;
-        } else if (arg == "--fast-path") {
-            const std::string name = value();
-            const auto path        = parse_fast_path(name);
-            if (!path) { throw std::invalid_argument("--fast-path " + name + ": no such fast path"); }
-            o.fast_path_candidates.push_back(*path);
-        } else if (arg == "--no-fast-path") {
-            const std::string name = value();
-            const auto path        = parse_fast_path(name);
-            if (!path) { throw std::invalid_argument("--no-fast-path " + name + ": no such fast path"); }
-            o.fast_path_exclusions.push_back(*path);
         } else if (arg == "--check") {
             o.check = value();
         } else if (arg == "--record") {
@@ -392,7 +373,7 @@ struct ExpertFrames {
 struct Harness {
     Harness(const q4::execution::Parameters& parameters, DeviceContext& device, const ExpertFrames& frames,
             std::span<const std::int32_t> row_tokens, std::int32_t columns, std::int32_t max_width, KvCacheStorage storage,
-            q4::execution::ForwardFastPaths fast, bool no_fork, bool no_shared_stream, bool miss_route, std::int32_t staging_slots)
+            bool no_fork, bool no_shared_stream, bool miss_route, std::int32_t staging_slots)
         : config(parameters.model.config().text), rows(static_cast<std::int32_t>(row_tokens.size())) {
         const auto& c = config;
         const std::int32_t context = *std::max_element(row_tokens.begin(), row_tokens.end());
@@ -554,10 +535,9 @@ struct Harness {
             experts.shared_events = shared_events;
         }
 
-        const auto wide = fast.expert_a4_residual ? ops::offloaded_moe::WideA16::kA4Residual : ops::offloaded_moe::WideA16::kExact;
-        work = std::make_unique<WorkspaceArena>(q4::execution::Forward::workspace_bytes(c, columns, context, storage, wide));
+        work = std::make_unique<WorkspaceArena>(q4::execution::Forward::workspace_bytes(c, columns, context, storage));
         forward = std::make_unique<q4::execution::Forward>(parameters, device, *work, std::move(state), std::move(kv),
-                                                           std::move(experts), context, fast);
+                                                           std::move(experts), context);
         snapshot[0] = DeviceBuffer(state_backing.bytes);
         snapshot[1] = DeviceBuffer(ple_backing.bytes);
         snapshot[2] = DeviceBuffer(tails_backing.bytes);
@@ -801,8 +781,8 @@ std::string report_head(const Options& o, const Shape& shape) {
     line << "\",\"rows\":" << shape.rows << ",\"width\":" << shape.width << ",\"prefill\":" << shape.prefill
          << ",\"contexts\":[";
     for (std::int32_t b = 0; b < shape.rows; ++b) { line << (b > 0 ? "," : "") << o.contexts[static_cast<std::size_t>(b)]; }
-    line << "],\"kv\":\"" << o.kv_name << "\",\"route\":\"" << (o.exact ? "exact" : "fast")
-         << "\",\"accept\":" << (o.accept < 0 ? shape.width : std::clamp(o.accept, 0, shape.width));
+    line << "],\"kv\":\"" << o.kv_name << "\",\"route\":\"default\""
+         << ",\"accept\":" << (o.accept < 0 ? shape.width : std::clamp(o.accept, 0, shape.width));
     return line.str();
 }
 
@@ -1093,9 +1073,8 @@ std::string run_shape(const Options& o, const Shape& shape, Harness& h, DeviceCo
     return result;
 }
 
-// A mixed shape: the decode round's graph and the prefill chunk's call (as the engine runs them
-// today), against one mixed call over both. Returns the mixed call's hashes, or "" when they differ
-// from the separate calls' on the exact route.
+// A mixed shape: the decode round's graph and the prefill chunk's call against one mixed call over
+// both. Returns the mixed call's hashes.
 std::string run_mixed(const Options& o, const Shape& shape, Harness& h, DeviceContext& device,
                       const q4::NgramVolume& volume, const std::vector<std::vector<std::int32_t>>& histories,
                       Reporting& reporting) {
@@ -1267,7 +1246,7 @@ std::string run_mixed(const Options& o, const Shape& shape, Harness& h, DeviceCo
     char value[40];
     std::snprintf(value, sizeof(value), "%016llx %016llx", static_cast<unsigned long long>(joint[0][0]),
                   static_cast<unsigned long long>(joint[0][1]));
-    return !equal && o.exact ? std::string() : std::string(value);
+    return std::string(value);
 }
 
 // The golden-hash file: one line per configuration, "key = logits-hash state-hash".
@@ -1278,9 +1257,7 @@ std::string hash_key(const Options& o, const Shape& shape) {
     key << " context=" << context_label(o.contexts);
     if (o.prefill_chunk != kPrefillChunk) { key << " chunk=" << o.prefill_chunk; }
     key << " kv=" << o.kv_name << " experts=" << (o.sample_experts == 0 ? std::string("all") : std::to_string(o.sample_experts))
-        << ' ' << (o.exact ? "exact" : "fast") << " accept=" << (o.accept < 0 ? shape.width : std::clamp(o.accept, 0, shape.width));
-    for (const FastPath path : o.fast_path_candidates) { key << " +" << fast_path_name(path); }
-    for (const FastPath path : o.fast_path_exclusions) { key << " -" << fast_path_name(path); }
+        << " accept=" << (o.accept < 0 ? shape.width : std::clamp(o.accept, 0, shape.width));
     return key.str();
 }
 
@@ -1349,23 +1326,13 @@ int main(int argc, char** argv) {
         std::printf("dense weights loaded in %.1f s (%.2f GiB device, %.3f GB read per round)\n", seconds_since(t0),
                     model->storage_stats().device_capacity_bytes / 1073741824.0, reporting.dense_bytes * 1e-9);
 
-        EngineOptions engine;
-        engine.fast_paths = !o.exact;
-        engine.kv_cache   = storage;
-        engine.fast_path_candidates = o.fast_path_candidates;
-        engine.fast_path_exclusions = o.fast_path_exclusions;
-        const q4::FastPathSelection selection = q4::select_fast_paths(parameters, engine);
-        std::printf("fast paths:");
-        for (const FastPath path : selection.paths) { std::printf(" %s", fast_path_name(path)); }
-        std::printf("%s\n", selection.paths.empty() ? " none (exact route)" : "");
-
         const auto t1 = std::chrono::steady_clock::now();
         const ExpertFrames frames(parameters, *model->expert_store(), o.sample_experts, device);
         std::printf("expert frames filled in %.1f s\n", seconds_since(t1));
 
         const q4::NgramVolume volume(o.ngram, q4::resolve_ngram_volume(o.ngram, c.ple));
         Harness h(parameters, device, frames, row_tokens, std::max(max_columns, o.prefill_chunk), max_width, storage,
-                  selection.forward(), o.no_fork, o.no_shared_stream, o.miss_route, o.staging_slots);
+                  o.no_fork, o.no_shared_stream, o.miss_route, o.staging_slots);
 
         // Each row: its own slice of the corpus, prefilled in chunks.
         const auto corpus = read_corpus(INFERNIX_BENCH_CORPUS);

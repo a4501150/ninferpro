@@ -194,16 +194,11 @@ int main(int argc, char** argv) {
         }
         engine_options.kv_capacity =
             infernix::KvCapacityPolicy::explicit_capacity(static_cast<std::uint32_t>(kv_capacity));
-        engine_options.prefill_chunk                     = options.prefill_chunk;
-        engine_options.original_int8_prefill_kernel      = options.original_int8_prefill_kernel;
-        engine_options.kv_cache                          = options.kv_cache;
-        engine_options.logits_dtype                      = options.logits_dtype;
-        engine_options.rope_yarn_factor                  = options.rope_yarn_factor;
-        engine_options.original_nvfp4_prefill_kernel     = options.original_nvfp4_prefill_kernel;
-        engine_options.fast_paths                        = options.fast_paths;
-        engine_options.fast_path_candidates              = options.fast_path_candidates;
-        engine_options.fast_path_exclusions              = options.fast_path_exclusions;
-        engine_options.prefill_split_workspace_mib       = options.prefill_split_workspace_mib;
+        engine_options.prefill_chunk               = options.prefill_chunk;
+        engine_options.kv_cache                    = options.kv_cache;
+        engine_options.logits_dtype                = options.logits_dtype;
+        engine_options.rope_yarn_factor            = options.rope_yarn_factor;
+        engine_options.prefill_split_workspace_mib = options.prefill_split_workspace_mib;
         engine_options.ngram_volume_path = options.ngram_volume_path;
         engine_options.ngram_residency   = options.ngram_residency;
         engine_options.expert_stripe_path = options.expert_stripe_path;
@@ -223,12 +218,9 @@ int main(int argc, char** argv) {
         env.artifact_file_size_bytes = infernix::bench::file_size_or_zero(options.artifact_path);
         env.max_context              = max_context;
         env.rope_yarn_factor         = options.rope_yarn_factor;
-        env.prefill_chunk            = options.prefill_chunk;
-        env.original_int8_prefill_kernel = options.original_int8_prefill_kernel;
-        env.prefill_split_workspace_mib  = options.prefill_split_workspace_mib;
-        env.original_nvfp4_prefill_kernel = options.original_nvfp4_prefill_kernel;
-        env.fast_paths                   = options.fast_paths;
-        env.expert_tail_skip             = options.expert_tail_skip;
+        env.prefill_chunk               = options.prefill_chunk;
+        env.prefill_split_workspace_mib = options.prefill_split_workspace_mib;
+        env.expert_tail_skip            = options.expert_tail_skip;
         env.ngram_volume_path            = options.ngram_volume_path;
         env.ngram_residency              = options.ngram_residency;
         env.expert_stripe_path           = options.expert_stripe_path;

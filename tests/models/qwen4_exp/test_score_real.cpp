@@ -79,9 +79,6 @@ int main(int argc, char** argv) {
         options.max_context   = static_cast<std::uint32_t>(ids.size());
         options.prefill_chunk = chunk;
         options.kv_cache      = infernix::KvCacheStorage::Int8Group64;
-        // The dump is the exact route's; qualified fast paths (recipe C's A4-residual experts and FP8
-        // pairs) would add their own, budgeted error to the comparison.
-        options.fast_paths    = false;
         infernix::Engine engine(options);
         infernix::ScoreOptions score;
         score.top_k = top_k;

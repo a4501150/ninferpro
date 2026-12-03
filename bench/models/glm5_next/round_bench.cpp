@@ -270,9 +270,6 @@ int main(int argc, char** argv) {
                 settings.profile = true;
                 continue;
             }
-            if (arg == "--exact") {
-                throw std::invalid_argument("GLM-5.3-Flash has no exact route");
-            }
             if (i + 1 >= argc) { throw std::invalid_argument(arg + " needs a value"); }
             const std::string value = argv[++i];
             if (arg == "--artifact") {

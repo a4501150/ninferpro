@@ -44,36 +44,29 @@ ops::offloaded_moe::ExpertActivation expert_activation(const TextConfig& c) {
     return c.moe.a16_experts ? ops::offloaded_moe::ExpertActivation::kA16 : ops::offloaded_moe::ExpertActivation::kA4;
 }
 
-// `routes` carries the selected fast paths' linear route flags (ForwardFastPaths::dense_routes) to the
-// projections they serve; a problem without a route for a flag runs its exact route. A GGUF import's
-// projection runs the ggml route (ggml-bf16-prefill's BF16 tiles at prefill widths, else exact).
-// `invariant` (the exact route, ForwardFastPaths::column_invariant) runs a problem that registers one
-// on its A16ColumnInvariant route, so a column's bits do not depend on its call.
 void project(const Tensor& x, const LinearParameters& p, Tensor& out, WorkspaceArena& work, cudaStream_t s,
-             ops::LinearRoutes routes, bool invariant) {
+             ops::LinearRoutes routes) {
     if (p.is_ggml()) {
         ops::ggml_linear(x, p.ggml, out, p.input_perm, p.perm_block, work, s, routes);
         return;
     }
-    const bool column = invariant && ops::linear_column_invariant_supported(p.weight.qtype, p.weight.n, p.weight.k);
-    ops::linear(x, p.weight, out, column ? ops::LinearPolicy::A16ColumnInvariant : p.policy, work, s, routes);
+    ops::linear(x, p.weight, out, p.policy, work, s, routes);
 }
 
 // project() with the output's consecutive row ranges written to `parts` (split_rows's bits). A route
 // that stores the ranges itself skips the complete output and its copy.
 void project_rows(const Tensor& x, const LinearParameters& p, std::span<Tensor* const> parts, WorkspaceArena& work,
-                  cudaStream_t s, ops::LinearRoutes routes, bool invariant) {
+                  cudaStream_t s, ops::LinearRoutes routes) {
     if (p.is_ggml()) {
         std::int32_t rows = 0;
         for (const Tensor* part : parts) { rows += part->ne[0]; }
         auto scope       = work.scope();
         Tensor projected = work.alloc(DType::BF16, {rows, x.ne[1]});
-        project(x, p, projected, work, s, routes, invariant);
+        project(x, p, projected, work, s, routes);
         ops::split_rows(projected, parts, s);
         return;
     }
-    const bool column = invariant && ops::linear_column_invariant_supported(p.weight.qtype, p.weight.n, p.weight.k);
-    ops::linear_rows(x, p.weight, parts, column ? ops::LinearPolicy::A16ColumnInvariant : p.policy, work, s, routes);
+    ops::linear_rows(x, p.weight, parts, p.policy, work, s, routes);
 }
 
 // project_rows(x, first, first_parts) and project_rows(x, second, second_parts), two projections of one
@@ -82,18 +75,14 @@ void project_rows(const Tensor& x, const LinearParameters& p, std::span<Tensor* 
 void project_group(const Tensor& x, const LinearParameters& first, std::span<Tensor* const> first_parts,
                    ops::LinearRoutes first_routes, const LinearParameters& second,
                    std::span<Tensor* const> second_parts, ops::LinearRoutes second_routes, WorkspaceArena& work,
-                   cudaStream_t s, bool invariant) {
-    const auto policy = [&](const LinearParameters& p) {
-        const bool column = invariant && ops::linear_column_invariant_supported(p.weight.qtype, p.weight.n, p.weight.k);
-        return column ? ops::LinearPolicy::A16ColumnInvariant : p.policy;
-    };
-    if (!first.is_ggml() && !second.is_ggml() && policy(first) == policy(second)) {
+                   cudaStream_t s) {
+    if (!first.is_ggml() && !second.is_ggml() && first.policy == second.policy) {
         ops::linear_group(x, first.weight, first_parts, first_routes, second.weight, second_parts, second_routes,
-                          policy(first), work, s);
+                          first.policy, work, s);
         return;
     }
-    project_rows(x, first, first_parts, work, s, first_routes, invariant);
-    project_rows(x, second, second_parts, work, s, second_routes, invariant);
+    project_rows(x, first, first_parts, work, s, first_routes);
+    project_rows(x, second, second_parts, work, s, second_routes);
 }
 
 // Token rows: BF16, or a GGUF import's IQ4_XS rows decoded exactly (an id outside the vocabulary
@@ -109,12 +98,11 @@ void embed_tokens(const Tensor& ids, const Weight& table, Tensor& out, cudaStrea
 
 // FP32 logits of the text head (BF16, Q8 or a GGUF import's ggml rows) for the columns of x.
 void text_head_logits(const Parameters& parameters, const Tensor& x, Tensor& logits, WorkspaceArena& work,
-                      cudaStream_t s, bool invariant) {
+                      cudaStream_t s) {
     if (parameters.output_head_q8 && parameters.output_head_q8->is_ggml()) {
         ops::ggml_linear(x, parameters.output_head_q8->ggml, logits, nullptr, 0, work, s, ops::LinearRoutes::Exact);
     } else if (parameters.output_head_q8) {
-        ops::projection_fp32(x, parameters.output_head_q8->weight, logits, s,
-                             invariant ? ops::ProjectionFp32Route::Exact : ops::ProjectionFp32Route::Fast);
+        ops::projection_fp32(x, parameters.output_head_q8->weight, logits, s, ops::ProjectionFp32Route::Fast);
     } else {
         const Tensor* head[] = {&parameters.output_head};
         ops::projection_fp32(x, head, logits, s);
@@ -124,7 +112,7 @@ void text_head_logits(const Parameters& parameters, const Tensor& x, Tensor& log
 // The shared expert's SiLU(gate) * up: one fused call for Q8 weights (gate and up stay FP32); BF16
 // weights (recipe A) project, split and multiply.
 void shared_swiglu(const Tensor& x, const LinearParameters& gate_up, Tensor& out, WorkspaceArena& work,
-                   cudaStream_t s, ops::LinearRoutes routes, bool invariant) {
+                   cudaStream_t s, ops::LinearRoutes routes) {
     // Q8 (Dense8) at every width; BF16 (the bit-exact artifact) on its register-streamed route at decode
     // and verification widths, the tuned GEMM then SwiGLU beyond.
     if (gate_up.weight.qtype == QType::Q8_G32_FP16 ||
@@ -148,9 +136,25 @@ void shared_swiglu(const Tensor& x, const LinearParameters& gate_up, Tensor& out
     Tensor up   = work.alloc(DType::BF16, {I, T});
     {
         Tensor* parts[] = {&gate, &up};
-        project_rows(x, gate_up, parts, work, s, routes, invariant);
+        project_rows(x, gate_up, parts, work, s, routes);
     }
     ops::silu_mul(gate, up, out, s);
+}
+
+ops::GdnChunkArithmetic gdn_arithmetic_for(const Parameters& parameters) noexcept {
+    for (const auto& layer : parameters.layers) {
+        if (const auto* gdn = std::get_if<GdnParameters>(&layer.mixer)) {
+            const LinearParameters& proj = gdn->projection;
+            if (proj.is_ggml() || proj.weight.qtype == QType::BF16) {
+                return ops::GdnChunkArithmetic::Fp16Accumulate;
+            }
+            if (proj.weight.qtype == QType::FP8_E4M3FN_ROW_BF16) {
+                return ops::GdnChunkArithmetic::Compensated;
+            }
+            return ops::GdnChunkArithmetic::Exact;
+        }
+    }
+    return ops::GdnChunkArithmetic::Exact;
 }
 
 } // namespace
@@ -171,11 +175,10 @@ ops::QsaGeometry qsa_geometry(const TextConfig& c) {
 }
 
 Forward::Forward(const Parameters& parameters, DeviceContext& device, WorkspaceArena& work,
-                 ForwardState state, ForwardKV kv, ForwardExperts experts, std::int32_t max_context,
-                 ForwardFastPaths fast_paths)
+                 ForwardState state, ForwardKV kv, ForwardExperts experts, std::int32_t max_context)
     : parameters_(parameters), config_(parameters.model.config().text), device_(device), work_(work),
       state_(std::move(state)), kv_(std::move(kv)), experts_(std::move(experts)), max_context_(max_context),
-      fast_(fast_paths),
+      gdn_arithmetic_(gdn_arithmetic_for(parameters)),
       rope_(ops::prepare_rope(dim(config_.rope.rotary_dim), config_.rope.theta,
                               {config_.rope.yarn_factor, config_.max_position_embeddings})) {
     if (state_.gdn == nullptr || state_.gdn->layer_count() != config_.gdn_layers ||
@@ -197,14 +200,27 @@ Forward::~Forward() {
     if (split_ready_ != nullptr) { (void)cudaEventDestroy(split_ready_); }
 }
 
+ops::LinearRoutes Forward::production_dense_routes() noexcept {
+    return ops::LinearRoutes::Q8SlicedK | ops::LinearRoutes::Fp8A8Pair | ops::LinearRoutes::GgmlBf16Wide |
+           ops::LinearRoutes::Q8HcSlicedK | ops::LinearRoutes::Bf16IndexMma;
+}
+
+ops::offloaded_moe::WideA16 Forward::wide_a16(const TextConfig& c) noexcept {
+    if (c.ggml_weights) { return ops::offloaded_moe::WideA16::kGgmlBf16; }
+    if (!c.exact_experts && c.moe.a16_experts) { return ops::offloaded_moe::WideA16::kA4Residual; }
+    return ops::offloaded_moe::WideA16::kExact;
+}
+
 ops::LinearRoutes Forward::dense_routes() const noexcept {
-    if (eager_chunk_) { return fast_.dense_routes; }
-    return static_cast<ops::LinearRoutes>(static_cast<std::uint8_t>(fast_.dense_routes) &
+    const ops::LinearRoutes routes = production_dense_routes();
+    if (eager_chunk_) { return routes; }
+    return static_cast<ops::LinearRoutes>(static_cast<std::uint8_t>(routes) &
                                           ~static_cast<std::uint8_t>(ops::LinearRoutes::GgmlBf16Wide));
 }
 
 std::size_t Forward::workspace_bytes(const TextConfig& c, std::int32_t columns, std::int32_t max_context,
-                                     KvCacheStorage storage, ops::offloaded_moe::WideA16 wide_a16) {
+                                     KvCacheStorage storage) {
+    const auto wide = wide_a16(c);
     // The workspace a call of `columns` columns needs at its peak: the residual that lives across
     // the whole call plus the largest of the phases the call runs. Every phase below opens its own
     // scope on the arena and rolls back before a later phase allocates (embed, the PLE's scope
@@ -246,7 +262,7 @@ std::size_t Forward::workspace_bytes(const TextConfig& c, std::int32_t columns, 
                             align((2 * k + 1) * n * 4) +              // the routing ids, weights, shared gate
                             ops::moe_dispatch_bytes(dim(c.moe.experts), dim(e)) + plane(h, e, bf) + // outputs
                             ops::moe_experts_workspace_bytes(dim(jobs), dim(e), dim(n), expert_activation(c),
-                                                             wide_a16) +
+                                                             wide) +
                             plane(c.moe.shared_intermediate, n, bf) + // the shared expert's product
                             plane(h, n, bf) +                          // and output
                             2 * plane(c.moe.shared_intermediate, n, bf) + // its gate/up scope
@@ -518,14 +534,13 @@ void Forward::layer_moe(std::uint32_t layer, const ForwardBatch& batch, const Te
     }
 }
 
-std::size_t Forward::moe_workspace_bytes(const TextConfig& c, std::int32_t columns,
-                                         ops::offloaded_moe::WideA16 wide_a16) {
+std::size_t Forward::moe_workspace_bytes(const TextConfig& c, std::int32_t columns) {
     const std::size_t t = static_cast<std::size_t>(columns);
     const std::size_t h = c.hidden_size, k = c.moe.top_k;
     std::size_t bytes = (c.moe.experts + 1) * t * 4 + k * t * 8 + t * 4; // router logits, routing
     bytes += ops::moe_dispatch_bytes(dim(c.moe.experts), dim(k * t));
     bytes += h * k * t * 2 + ops::moe_experts_workspace_bytes(dim(c.moe.experts), dim(k * t), std::max(columns, 1),
-                                                             expert_activation(c), wide_a16);
+                                                             expert_activation(c), wide_a16(c));
     bytes += 2 * std::size_t(c.moe.shared_intermediate) * t * 2 * 3 + h * t * 2 * 2; // shared expert, y
     if (c.ggml_weights) { // the shared expert's projections encode their inputs
         bytes += ops::ggml_linear_workspace_bytes(dim(h), std::max(columns, 1)) +
@@ -617,7 +632,7 @@ void Forward::finish(const ForwardBatch& batch, Tensor& residual, Tensor* logits
         head           = work_.alloc(DType::BF16, {H, batch.logit_columns.ne[0]});
         ops::gather_columns(final_x, batch.logit_columns, head, s);
     }
-    text_head_logits(parameters_, head, *logits, work_, s, fast_.column_invariant);
+    text_head_logits(parameters_, head, *logits, work_, s);
 }
 
 void Forward::head_logits(const Tensor& residuals, Tensor& logits) {
@@ -630,7 +645,7 @@ void Forward::head_logits(const Tensor& residuals, Tensor& logits) {
     work_.reset();
     auto scope           = work_.scope();
     const Tensor final_x = mix(parameters_.final_mixer, residuals, nullptr);
-    text_head_logits(parameters_, final_x, logits, work_, device_.stream, fast_.column_invariant);
+    text_head_logits(parameters_, final_x, logits, work_, device_.stream);
 }
 
 Tensor Forward::mix(const HyperConnectionParameters& p, const Tensor& residual, Tensor* inject, Tensor* into,
@@ -639,12 +654,7 @@ Tensor Forward::mix(const HyperConnectionParameters& p, const Tensor& residual, 
     const std::int32_t T = residual.ne[1], H = dim(config_.hidden_size);
     const std::int32_t S = dim(config_.hc.streams), rank = dim(config_.hc.rank);
     Tensor x = into != nullptr ? *into : work_.alloc(DType::BF16, {H, T});
-    // The exact route mixes with one arithmetic at every width (A16ColumnInvariant: the composed route
-    // on the projections' invariant routes), so a column's mix does not depend on its call.
-    const bool column = fast_.column_invariant &&
-                        ops::linear_column_invariant_supported(p.down.weight.qtype, p.down.weight.n, p.down.weight.k) &&
-                        ops::linear_column_invariant_supported(p.up.weight.qtype, p.up.weight.n, p.up.weight.k);
-    const auto policy = column ? ops::LinearPolicy::A16ColumnInvariant : p.down.policy;
+    const auto policy = p.down.policy;
     if (pending != nullptr) {
         // `pending` (a mixer's output) joins the residual with the injects in `inject` first.
         Tensor updated = residual; // updated in place
@@ -691,7 +701,7 @@ void Forward::ple(const PleParameters& p, Tensor& residual, const ForwardBatch& 
         }
     }
     Tensor kv = work_.alloc(DType::BF16, {W + H, T});
-    project(e, p.projection, kv, work_, s, ops::LinearRoutes::Exact, fast_.column_invariant);
+    project(e, p.projection, kv, work_, s, ops::LinearRoutes::Exact);
     Tensor key = work_.alloc(DType::BF16, {W, T});
     Tensor value = work_.alloc(DType::BF16, {H, T});
     Tensor* parts[] = {&key, &value};
@@ -740,7 +750,7 @@ Tensor Forward::gdn(const GdnParameters& p, const Tensor& x, std::uint32_t index
     // the FP32 projection rather than its BF16 rounding. Verification, prefill and mixed calls stay
     // composed.
     const bool decode     = batch.verify == nullptr && batch.width <= 1 && part == nullptr;
-    const bool fused_conv = fast_.gdn_conv_fused && decode && p.projection.weight.qtype == QType::Q8_G32_FP16;
+    const bool fused_conv = decode && p.projection.weight.qtype == QType::Q8_G32_FP16;
     Tensor qkv;
     if (!fused_conv) {
         qkv = batch.verify != nullptr && part == nullptr ? records.conv.view({C, T}) : work_.alloc(DType::BF16, {C, T});
@@ -759,7 +769,7 @@ Tensor Forward::gdn(const GdnParameters& p, const Tensor& x, std::uint32_t index
                z_rows = z.view({VW, 1, T});
         ops::gdn_input_proj_conv_snapshot(x_rows, p.projection.weight, p.convolution, layer.conv, batch.slots,
                                           batch.slots, q_rows, k_rows, v_rows, z_rows, dense_routes(), s);
-        project(x, p.control, ab, work_, s, ops::LinearRoutes::Exact, fast_.column_invariant);
+        project(x, p.control, ab, work_, s, ops::LinearRoutes::Exact);
     } else if (ggml && p.control.is_ggml() && p.control.input_perm == nullptr) {
         // A GGUF import's two projections of x in one call (one encoding of x), each part written to
         // its own tensor.
@@ -786,10 +796,10 @@ Tensor Forward::gdn(const GdnParameters& p, const Tensor& x, std::uint32_t index
             Tensor* parts[]    = {&qkv, &z};
             Tensor* ab_parts[] = {&ab};
             project_group(x, p.projection, parts, dense_routes(), p.control, ab_parts, ops::LinearRoutes::Exact, work_,
-                          s, fast_.column_invariant);
+                          s);
         }
         if (ggml || p.projection.weight.qtype == QType::Q8_G32_FP16) {
-            project(x, p.control, ab, work_, s, ops::LinearRoutes::Exact, fast_.column_invariant);
+            project(x, p.control, ab, work_, s, ops::LinearRoutes::Exact);
         }
     }
     // A one-row pure verification call of at most kGdnReplayConvMaxWidth columns evaluates its
@@ -864,7 +874,7 @@ Tensor Forward::gdn(const GdnParameters& p, const Tensor& x, std::uint32_t index
             Tensor state = state_.gdn->recurrent_slot(index, slot);
             ops::gated_delta_net(pq.view({DK, NK, n}), pk.view({DK, NK, n}), pv.view({DV, NV, n}), pgate, pbeta, scale,
                                  /*normalize_qk=*/true, work_, state, state, po, device_.execution_view(),
-                                 fast_.gdn_arithmetic);
+                                 gdn_arithmetic_);
         } else {
             // One position per sequence (decode): the recurrent update with device-chosen slots.
             auto layer = state_.gdn->layer_view(index);
@@ -908,7 +918,7 @@ Tensor Forward::gdn(const GdnParameters& p, const Tensor& x, std::uint32_t index
                        g.output_gate == GateActivation::Sigmoid ? ops::RmsGate::Sigmoid : ops::RmsGate::Silu,
                        config_.rms_norm_eps, normed, device_.execution_view().on_stream(s));
     Tensor y = work_.alloc(DType::BF16, {H, T});
-    project(normed.view({VW, T}), p.output, y, work_, s, dense_routes(), fast_.column_invariant);
+    project(normed.view({VW, T}), p.output, y, work_, s, dense_routes());
     return y;
 }
 
@@ -951,10 +961,10 @@ Tensor Forward::attention(const AttentionParameters& p, const Tensor& x, const A
             Tensor* parts[]       = {&qf, &gate, &kf, &vf};
             Tensor* index_parts[] = {&iqf, &ik};
             project_group(x, p.projection, parts, dense_routes(), *p.index_projection, index_parts, dense_routes(),
-                          work_, s, fast_.column_invariant);
+                          work_, s);
         } else {
             Tensor* parts[] = {&qf, &gate, &kf, &vf, &iqf, &ik};
-            project_rows(x, p.projection, parts, work_, s, dense_routes(), fast_.column_invariant);
+            project_rows(x, p.projection, parts, work_, s, dense_routes());
         }
     }
     if (prefill != nullptr && call.key_records.data != nullptr) {
@@ -992,7 +1002,7 @@ Tensor Forward::attention(const AttentionParameters& p, const Tensor& x, const A
         // the cache codec. Q and the index query are prepared in place.
         Tensor qn = pq;
         ops::QsaAppend append{};
-        if (fast_.qsa_prepare_fused && ops::qsa_prepare_supports(layer.kv.storage)) {
+        if (ops::qsa_prepare_supports(layer.kv.storage)) {
             const ops::QsaPrepareInputs inputs{.q = pq, .k = pk, .v = pv, .index_q = piq, .index_k = pik};
             const ops::QsaPrepareNorms norms{.query       = p.query_norm,
                                              .key         = p.key_norm,
@@ -1039,9 +1049,7 @@ Tensor Forward::attention(const AttentionParameters& p, const Tensor& x, const A
         const DeviceSpan span     = work_.alloc_bytes(scratch);
         ops::qsa_attention(qn, piq, layer, qsa_batch, geometry,
                            static_cast<float>(1.0 / std::sqrt(static_cast<double>(D))), max_context_, span.data,
-                           span.bytes, pout, s, vq ? &append : nullptr,
-                           fast_.column_invariant ? ops::QsaAttentionRoute::ColumnInvariant
-                                                  : ops::QsaAttentionRoute::ByWidth);
+                           span.bytes, pout, s, vq ? &append : nullptr);
         return true;
     };
     if (!attend(call, 0)) { return Tensor{}; }
@@ -1050,7 +1058,7 @@ Tensor Forward::attention(const AttentionParameters& p, const Tensor& x, const A
     Tensor gated = out.view({QW, T});
     ops::sigmoid_mul(gate, gated, s);
     Tensor y = work_.alloc(DType::BF16, {H, T});
-    project(gated, p.output, y, work_, s, dense_routes(), fast_.column_invariant);
+    project(gated, p.output, y, work_, s, dense_routes());
     return y;
 }
 
@@ -1071,7 +1079,8 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
     // ggml-bf16-prefill takes a GGUF bank's wide jobs in prefill calls onto the BF16 planes.
     const QType gate_up_format = p.bank->planes.gate_up_format;
     const bool ggml_bank       = gate_up_format != QType::NVFP4_MUL && gate_up_format != QType::FP8_E4M3FN_B128;
-    const auto wide_a16 = fast_.expert_a4_residual && gate_up_format == QType::NVFP4_MUL
+    const auto wide_a16 = gate_up_format == QType::NVFP4_MUL &&
+                                  p.bank->activation == ops::offloaded_moe::ExpertActivation::kA16
                               ? ops::offloaded_moe::WideA16::kA4Residual
                           : ggml_bank && ops::has_route(dense_routes(), ops::LinearRoutes::GgmlBf16Wide)
                               ? ops::offloaded_moe::WideA16::kGgmlBf16
@@ -1248,8 +1257,8 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
     if (side) {
         CUDA_CHECK(cudaEventRecord(experts_.shared_events[0], s));
         CUDA_CHECK(cudaStreamWaitEvent(experts_.shared_stream, experts_.shared_events[0], 0));
-        shared_swiglu(x, p.shared_gate_up, product, work_, experts_.shared_stream, dense_routes(), fast_.column_invariant);
-        project(product, p.shared_down, shared, work_, experts_.shared_stream, dense_routes(), fast_.column_invariant);
+        shared_swiglu(x, p.shared_gate_up, product, work_, experts_.shared_stream, dense_routes());
+        project(product, p.shared_down, shared, work_, experts_.shared_stream, dense_routes());
         CUDA_CHECK(cudaEventRecord(experts_.shared_events[1], experts_.shared_stream));
     }
     const Tensor* rows[] = {&p.router, &p.shared_score};
@@ -1316,8 +1325,8 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
                      /*x_prepared=*/early);
     if (streaming != nullptr && batch->release_stream) { streaming->after_experts(layer, s); }
     if (!side) {
-        shared_swiglu(x, p.shared_gate_up, product, work_, s, dense_routes(), fast_.column_invariant);
-        project(product, p.shared_down, shared, work_, s, dense_routes(), fast_.column_invariant);
+        shared_swiglu(x, p.shared_gate_up, product, work_, s, dense_routes());
+        project(product, p.shared_down, shared, work_, s, dense_routes());
     }
     ops::moe_experts_cpu_wait(x, dispatch, source, max_jobs, expert_ws.data, outputs, s);
     if (side) { CUDA_CHECK(cudaStreamWaitEvent(s, experts_.shared_events[1], 0)); }
@@ -1365,14 +1374,13 @@ void Forward::mtp_block(const MtpCall& call, Tensor& rows) {
         Tensor e = work_.alloc(DType::BF16, {H, T});
         ops::rmsnorm(x0, p.embedding_norm, config_.rms_norm_eps, true, e, s);
         Tensor ep = work_.alloc(DType::BF16, {H, T});
-        project(e, p.embedding_projection, ep, work_, s, ops::LinearRoutes::Exact, fast_.column_invariant);
+        project(e, p.embedding_projection, ep, work_, s, ops::LinearRoutes::Exact);
         Tensor hn = work_.alloc(DType::BF16, {W, T});
         ops::rmsnorm(rows, p.hidden_norm, config_.rms_norm_eps, true, hn, s);
         Tensor residual = work_.alloc(DType::BF16, {W, T});
         {
             Tensor per_stream = residual.view({H, S * T});
-            project(hn.view({H, S * T}), p.hidden_projection, per_stream, work_, s, ops::LinearRoutes::Exact,
-                    fast_.column_invariant);
+            project(hn.view({H, S * T}), p.hidden_projection, per_stream, work_, s, ops::LinearRoutes::Exact);
         }
         ops::hyper_connection_inject(ep, state_.mtp_ones.slice(1, 0, T), residual, s);
 
@@ -1409,9 +1417,9 @@ void Forward::mtp_block(const MtpCall& call, Tensor& rows) {
                                   expert_ws.bytes, outputs, s);
         const std::int32_t SI = dim(m.shared_intermediate);
         Tensor product = work_.alloc(DType::BF16, {SI, T});
-        shared_swiglu(xm, p.shared_gate_up, product, work_, s, ops::LinearRoutes::Exact, fast_.column_invariant);
+        shared_swiglu(xm, p.shared_gate_up, product, work_, s, ops::LinearRoutes::Exact);
         Tensor shared = work_.alloc(DType::BF16, {H, T});
-        project(product, p.shared_down, shared, work_, s, ops::LinearRoutes::Exact, fast_.column_invariant);
+        project(product, p.shared_down, shared, work_, s, ops::LinearRoutes::Exact);
         ops::moe_combine_inject(outputs, routing, shared, inject, residual, s);
         CUDA_CHECK(cudaMemcpyAsync(call.residual_out.data, residual.data, residual.bytes(), cudaMemcpyDeviceToDevice, s));
 
@@ -1424,7 +1432,7 @@ void Forward::mtp_block(const MtpCall& call, Tensor& rows) {
         if (head.rows) {
             ops::projection_fp32(final_x, head.rows->weight, head_logits, s);
         } else {
-            text_head_logits(parameters_, final_x, head_logits, work_, s, fast_.column_invariant);
+            text_head_logits(parameters_, final_x, head_logits, work_, s);
         }
         Tensor drafts = call.drafts;
         Tensor narrow = work_.alloc(DType::BF16, {rows_out, T});

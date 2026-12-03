@@ -16,7 +16,6 @@ in the test suites; Op qualification rules live in
 | **Agentic A/B** | [`agentic_ab/`](agentic_ab/README.md) | Closed-loop two-server A/B replay of interleaved agent sessions |
 | **Serve TTFT / concurrency** | [`tools/bench/ttft/`](../tools/bench/ttft/README.md), [`tools/bench/`](../tools/bench/README.md) | Public-HTTP latency, streaming gaps, prefix reuse, preemption, concurrency sweeps |
 | **CLI product bench** | `build/bench/infernix_bench` | Public `Engine::prepare_tokens()` + `Engine::generate()` (`pp{P}`, `tg{G}`, `pp{P}+tg{G}`) without prefix reuse |
-| **Decode quality** | `infernix_decode_quality_{forced,gen,judge}` | Teacher-forced logprob/KL/top-1 and free-running decode quality against the 16-bit-activation BF16-KV reference ([model quality](../docs/maintainer/model-quality.md)) |
 | **Context-cost calibration** | `infernix_context_cost_bench` | Offline D2H/H2D/D2D transfer and prefill coefficient fits (`--suite transfer\|prefill\|all`) |
 | **Op microbenchmarks** | `build/bench/infernix_<op>_bench` | Public Op contracts in isolation (table below; run `--help` for exact flags) |
 
@@ -45,27 +44,9 @@ constraint flag is passed. Run `build/bench/infernix_bench --help` for the full 
 
 Key flags: `--concurrency 1..8`, `--spec mtp|dflash|dflash2 --draft-tokens N|auto --draft-model FILE`,
 `--lm-head-draft`, `--spec-min-p P`, `--ngram-draft-tokens N`, `--kv-dtype`, `--prefill-chunk`,
-`--rope-yarn-factor`, `--disable-fast-paths`, `--fast-path NAME`, `--profile-measured` (requires
+`--rope-yarn-factor`, `--profile-measured` (requires
 one test and `-r 1` for Nsight Systems capture), `-o table|json|csv --output-file PATH` (JSON schema
 v23; raw reports stay local under `profiles/bench`, `profiles/ncu`, `profiles/nsys`).
-
-## Decode quality
-
-- **`infernix_decode_quality_forced`**: teacher-forces consecutive corpus segments through the
-  production decode path (`--mode plain|dflash2|ngram|mtp|mtp-ngram`, `--kv-dtype`,
-  `--concurrency`, `--prefix-reuse`, `--kv-tokens`, `--disable-fast-paths`, `--fast-path NAME`).
-  With `--reference` it writes the 16-bit-activation BF16-KV reference; with `--observe REF.json`
-  it records per-step top-64 logprobs for `tools/quality/fast_path_gate.py`.
-- **`infernix_decode_quality_gen` / `infernix_decode_quality_judge`**: free-running greedy decode
-  across evenly spaced corpus segments, scored by the 16-bit-activation BF16-KV reference (or
-  `--stored-activations`) on each build's own prefix.
-
-```bash
-./build/bench/infernix_decode_quality_forced model.infernix corpus.txt ref.json \
-  --segments 256 --prompts 512,2048,8192 --kv-dtype bf16 --reference
-./build/bench/infernix_decode_quality_forced model.infernix corpus.txt run.json \
-  --segments 256 --prompts 512,2048,8192 --mode plain --kv-dtype int8 --observe ref.json
-```
 
 ## Context-cost calibration
 

@@ -5,11 +5,6 @@ infernix_add_test(infernix_ngram_archive_test SOURCES
   "${CMAKE_CURRENT_LIST_DIR}/test_ngram_archive.cpp"
   "${PROJECT_SOURCE_DIR}/src/models/qwen_common/ngram.cpp")
 
-# Fast-path selection rules: where each path applies and which configurations qualify it.
-infernix_add_test(infernix_qwen3_5_fast_paths_test
-  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_fast_paths.cpp"
-  LIBRARIES infernix_engine infernix_model_runtime infernix::json)
-
 # idle-wide-prefill planning rules: the idle width ladder and the flexible-tap step limit.
 infernix_add_test(infernix_qwen3_5_idle_prefill_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_idle_prefill.cpp")

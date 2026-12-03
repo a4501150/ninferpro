@@ -4,17 +4,18 @@
 // unless INFERNIX_QWEN4_ARTIFACT and INFERNIX_QWEN4_DFLASH2 are set (INFERNIX_QWEN4_NGRAM: the n-gram
 // volume, default <artifact>.ngram).
 //
-//   production  The fast paths production selects: the engine starts; six concurrent greedy requests
-//               complete with DFlash2 drafting and accepting; a repeated prompt resumes from the
-//               prefix cache; a media request encodes in the boot's placement (every expert in VRAM
-//               allocates its window) and in a switched placement (the window is lent); an
-//               expert-placement switch to half the experts in VRAM applies and the engine keeps
-//               generating; the switch back applies. A long prompt arriving while five requests
-//               decode rides in their rounds (mixed rounds) and every request completes.
-//   exact       The exact route (--disable-fast-paths): each prompt's greedy tokens alone equal the
-//               golden tokens (--check FILE; --record FILE writes them), and equal them again with all
-//               six in flight, resumed from the prefix cache, beside a long prompt's mixed rounds
-//               (and the long prompt's tokens equal it alone), and after the placement switch.
+//   production  With DFlash2 (automatic draft length and proposal head): the engine starts; six
+//               concurrent greedy requests complete with DFlash2 drafting and accepting; a repeated
+//               prompt resumes from the prefix cache; a media request encodes in the boot's placement
+//               (every expert in VRAM allocates its window) and in a switched placement (the window
+//               is lent); an expert-placement switch to half the experts in VRAM applies and the
+//               engine keeps generating; the switch back applies. A long prompt arriving while five
+//               requests decode rides in their rounds (mixed rounds) and every request completes.
+//   golden      On the production route without the drafter (a drafting round's width depends on its
+//               acceptance): each prompt's greedy tokens alone equal the golden tokens (--check FILE;
+//               --record FILE writes them), a repeated long prompt resumes from the prefix cache and
+//               equals its cold run, and an expert-placement switch preserves greedy tokens bit for
+//               bit.
 //
 // --prefix-cache-disk DIR adds the prefix cache's Disk tier (DIR emptied first, removed after) and
 // --host-context-mib N sizes its RAM tier (0: off), as the server flags do.
@@ -122,7 +123,7 @@ struct Setup {
     std::optional<std::uint64_t> host_bytes; // the RAM tier (unset: the default)
 };
 
-infernix::EngineOptions production_options(const Setup& setup, bool fast_paths) {
+infernix::EngineOptions production_options(const Setup& setup, bool with_drafter) {
     infernix::EngineOptions options;
     options.artifact_path = setup.artifact;
     if (setup.ngram != nullptr && *setup.ngram != '\0') { options.ngram_volume_path = setup.ngram; }
@@ -130,11 +131,12 @@ infernix::EngineOptions production_options(const Setup& setup, bool fast_paths) 
     options.max_context                    = 262144;
     options.max_concurrency                = kLanes;
     options.max_pending_requests           = 2 * kLanes;
-    options.fast_paths                     = fast_paths;
-    options.speculative.backend            = infernix::SpeculativeBackend::DFlash2;
-    options.speculative.draft_model        = setup.drafter;
-    options.speculative.draft_tokens_auto  = true;
-    options.speculative.proposal_head      = infernix::ProposalHead::Optimized;
+    if (with_drafter) {
+        options.speculative.backend           = infernix::SpeculativeBackend::DFlash2;
+        options.speculative.draft_model       = setup.drafter;
+        options.speculative.draft_tokens_auto = true;
+        options.speculative.proposal_head     = infernix::ProposalHead::Optimized;
+    }
     options.enable_vision                  = true; // production's --vision (configs/Qwen3.8-Flash-Next.toml)
     if (!setup.disk.empty()) {
         options.context_cache.hybrid.disk_directory      = setup.disk;
@@ -228,7 +230,7 @@ std::map<std::string, Tokens> read_golden(const std::filesystem::path& path) {
 
 void write_golden(const std::filesystem::path& path, const std::map<std::string, Tokens>& golden) {
     std::ofstream file(path);
-    file << "# T2 golden greedy tokens (infernix_qwen4_exp_smoke_real_test --record), exact route.\n";
+    file << "# T2 golden greedy tokens (infernix_qwen4_exp_smoke_real_test --record), production route without the drafter.\n";
     for (const auto& [key, tokens] : golden) {
         file << key << " = ";
         for (std::size_t i = 0; i < tokens.size(); ++i) { file << (i == 0 ? "" : ",") << tokens[i]; }
@@ -238,7 +240,7 @@ void write_golden(const std::filesystem::path& path, const std::map<std::string,
 }
 
 int production(const Setup& setup, std::uint32_t tokens) {
-    std::printf("== production options (fast paths)\n");
+    std::printf("== production options (DFlash2)\n");
     const auto t0 = std::chrono::steady_clock::now();
     infernix::Engine engine(production_options(setup, true));
     std::printf("  started in %.1f s\n", seconds_since(t0));
@@ -307,9 +309,9 @@ int production(const Setup& setup, std::uint32_t tokens) {
     return failures;
 }
 
-int exact(const Setup& setup, std::uint32_t tokens, const std::filesystem::path& check_path,
-          const std::filesystem::path& record_path) {
-    std::printf("== exact route\n");
+int golden(const Setup& setup, std::uint32_t tokens, const std::filesystem::path& check_path,
+           const std::filesystem::path& record_path) {
+    std::printf("== golden tokens (no drafter)\n");
     const auto t0 = std::chrono::steady_clock::now();
     infernix::Engine engine(production_options(setup, false));
     std::printf("  started in %.1f s\n", seconds_since(t0));
@@ -321,47 +323,22 @@ int exact(const Setup& setup, std::uint32_t tokens, const std::filesystem::path&
     const std::string artifact = std::filesystem::path(setup.artifact).filename().string();
     const auto key = [&](std::size_t i) { return artifact + " prompt=" + std::to_string(i) + " tokens=" + std::to_string(tokens); };
     if (!check_path.empty()) {
-        const auto golden = read_golden(check_path);
+        const auto recorded = read_golden(check_path);
         for (std::size_t i = 0; i < kLanes; ++i) {
-            const auto it = golden.find(key(i));
-            failures += check(it != golden.end() && it->second == solo[i],
+            const auto it = recorded.find(key(i));
+            failures += check(it != recorded.end() && it->second == solo[i],
                               "prompt " + std::to_string(i) + " equals its golden tokens (" +
-                                  (it == golden.end() ? std::string("none recorded") : first_difference(solo[i], it->second)) + ")");
+                                  (it == recorded.end() ? std::string("none recorded") : first_difference(solo[i], it->second)) + ")");
         }
     }
     if (!record_path.empty()) {
-        auto golden = read_golden(record_path);
-        for (std::size_t i = 0; i < kLanes; ++i) { golden[key(i)] = solo[i]; }
-        write_golden(record_path, golden);
+        auto recorded = read_golden(record_path);
+        for (std::size_t i = 0; i < kLanes; ++i) { recorded[key(i)] = solo[i]; }
+        write_golden(record_path, recorded);
         std::printf("  recorded %zu prompts into %s\n", kLanes, record_path.c_str());
     }
-    const auto together = run_all(engine, prompts, tokens, false);
-    for (std::size_t i = 0; i < kLanes; ++i) {
-        failures += check(together[i].generated_token_ids == solo[i],
-                          "prompt " + std::to_string(i) + " with six in flight equals it alone (" +
-                              first_difference(together[i].generated_token_ids, solo[i]) + ")");
-    }
-    // A long prompt arriving while five requests decode: its calls ride in their rounds, split where
-    // the prompt alone does not split them; the exact route's bits depend on neither.
-    {
-        const Tokens mixed_text = mixed_prompt(engine);
-        const Tokens alone      = run_all(engine, {mixed_text}, tokens, false).front().generated_token_ids;
-        const auto before       = engine.runtime_stats().mixed_rounds;
-        const auto mixed        = run_all(engine, beside_mixed(prompts, mixed_text), tokens, false);
-        const auto rounds       = engine.runtime_stats().mixed_rounds - before;
-        failures += check(rounds > 0, "a " + std::to_string(mixed_text.size()) + "-token prompt beside five decoding requests rides in " +
-                                          std::to_string(rounds) + " mixed rounds");
-        for (std::size_t i = 0; i + 1 < kLanes; ++i) {
-            failures += check(mixed[i].generated_token_ids == solo[i],
-                              "prompt " + std::to_string(i) + " beside the mixed rounds equals it alone (" +
-                                  first_difference(mixed[i].generated_token_ids, solo[i]) + ")");
-        }
-        failures += check(mixed.back().generated_token_ids == alone,
-                          "the prompt prefilled in mixed rounds equals it alone (" +
-                              first_difference(mixed.back().generated_token_ids, alone) + ")");
-    }
-    // The cold run that publishes the prompt's tail tap splits its last call there, as the resumed
-    // run's call does (the exact route is bit-exact for the same call boundaries).
+    // The cold run publishes the prompt-end tap; the repeated run resumes from it and continues
+    // from the exact same cached state and logits.
     const Tokens long_text = long_prompt(engine);
     const auto cold        = run_all(engine, {long_text}, tokens, true).front();
     const auto resumed     = run_all(engine, {long_text}, tokens, true).front();
@@ -415,7 +392,7 @@ int main(int argc, char** argv) {
     try {
         const auto t0 = std::chrono::steady_clock::now();
         int failures  = production(setup, tokens);
-        failures += exact(setup, tokens, check_path, record_path);
+        failures += golden(setup, tokens, check_path, record_path);
         std::printf("%s in %.1f s\n", failures == 0 ? "PASS" : "FAIL", seconds_since(t0));
         if (!setup.disk.empty()) { std::filesystem::remove_all(setup.disk, ignored); }
         return failures == 0 ? 0 : 1;

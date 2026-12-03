@@ -38,9 +38,7 @@ void ProgramImpl::create_dflash2_drafter() {
     const ProposalHead head = parameters_.draft_head.rows ? ProposalHead::Optimized : ProposalHead::Full;
     drafter_ = std::make_unique<execution::DFlash2>(
         parameters_, *parameters_.model.config().dflash2, head, device_, *work_, std::move(ring),
-        options_.max_context, static_cast<std::uint32_t*>(device_error_.data()), options_.fast_paths.dense_routes,
-        options_.fast_paths.dflash2_prepare_fused ? ops::DynamicConvRoutes::FusedPrepare
-                                                   : ops::DynamicConvRoutes::Exact);
+        options_.max_context, static_cast<std::uint32_t*>(device_error_.data()));
 }
 
 void ProgramImpl::dflash2_propose(std::span<const std::uint32_t> lanes, const std::function<void()>& while_drafting) {

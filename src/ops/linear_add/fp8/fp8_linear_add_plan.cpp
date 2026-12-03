@@ -13,7 +13,6 @@ namespace infernix::ops::detail {
 namespace {
 
 enum class Fp8LinearAddRoute : std::uint8_t {
-    ColumnInvariantA16,
     A16,
     A8,
 };
@@ -24,7 +23,6 @@ Fp8LinearAddRoute resolve_route(std::int32_t output_rows, std::int32_t input_row
         (input_rows != Fp8N5120K6144::kInputRows && input_rows != Fp8N5120K17408::kInputRows)) {
         throw std::invalid_argument("fp8 linear_add: unsupported shape");
     }
-    if (column_invariant(policy)) { return Fp8LinearAddRoute::ColumnInvariantA16; }
     // Two E4M3 terms (AllowA8Residual) never beat A16 on these 5,120 outputs: 34 against 29 us at
     // 17-32 columns of K=6144 and 75-116 against 68-121 us at 24-128 of K=17408 (RTX 5090), the
     // doubled MMA work on too few CTAs.
@@ -55,7 +53,6 @@ std::size_t fp8_linear_add_workspace_capacity_bytes(std::int32_t output_rows,
     case Fp8LinearAddRoute::A8:
         return fp8_a8_workspace_capacity_bytes(
             max_tokens, input_rows, fp8_linear_add_partial_capacity_bytes(input_rows, max_tokens));
-    case Fp8LinearAddRoute::ColumnInvariantA16:
     case Fp8LinearAddRoute::A16:
         break;
     }
@@ -65,10 +62,6 @@ std::size_t fp8_linear_add_workspace_capacity_bytes(std::int32_t output_rows,
 void fp8_linear_add_dispatch(const Tensor& x, const Weight& weight, Tensor& residual,
                              LinearPolicy policy, WorkspaceArena& workspace, cudaStream_t stream) {
     const Fp8LinearAddRoute route = resolve_route(weight.n, weight.k, policy, x.ne[1]);
-    if (route == Fp8LinearAddRoute::ColumnInvariantA16) {
-        fp8_linear_add_invariant_launch(x, weight, residual, stream);
-        return;
-    }
     if (route == Fp8LinearAddRoute::A16) {
         launch_a16(x, weight, residual, stream);
         return;

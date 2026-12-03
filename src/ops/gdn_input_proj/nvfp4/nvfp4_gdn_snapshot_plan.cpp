@@ -36,10 +36,7 @@ Nvfp4GdnConvPlan nvfp4_gdn_conv_resolve_plan(LinearPolicy policy, std::int32_t t
     if (!valid_linear_policy(policy)) {
         throw std::invalid_argument("nvfp4 gdn conv: invalid compute policy");
     }
-    // A16ColumnInvariant: the column-invariant projection, then the generic per-column
-    // convolution (the batched composition, at every B), so a row's result does not depend on
-    // the other rows.
-    if (batch_size > 1 || column_invariant(policy)) { return {Nvfp4GdnConvScheduleId::Materialized}; }
+    if (batch_size > 1) { return {Nvfp4GdnConvScheduleId::Materialized}; }
     // The residual profiles are registered for the NVFP4 MLP and FP8 projections only.
     if (policy == LinearPolicy::A16Only || policy == LinearPolicy::AllowA8 ||
         allows_residual(policy)) {

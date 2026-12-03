@@ -1082,7 +1082,7 @@ std::size_t qsa_attention_workspace_bytes(const QsaGeometry& geometry, std::int3
 void qsa_attention(const Tensor& q, const Tensor& index_q, const QsaKVLayer& layer,
                    const QsaBatch& batch, const QsaGeometry& geometry, float scale,
                    std::int32_t max_context, void* workspace, std::size_t workspace_bytes,
-                   Tensor& out, cudaStream_t stream, const QsaAppend* append, QsaAttentionRoute route) {
+                   Tensor& out, cudaStream_t stream, const QsaAppend* append) {
     require_geometry(geometry);
     const int columns = q.ne[2];
     require_batch(batch, columns);
@@ -1152,12 +1152,9 @@ void qsa_attention(const Tensor& q, const Tensor& index_q, const QsaKVLayer& lay
     const auto* pos      = static_cast<const std::int32_t*>(batch.positions.data);
     detail::qsa_select(index_q, layer.pooled_pages, batch, geometry, max_context, ws.select, ws.select_bytes,
                        {ws.selected, ws.counts}, stream, layer.spaces);
-    // Calls this kernel would run unsplit take the Tensor Core prompt route (qsa_prompt.h): the same
-    // width-invariance class, so a column's bits still do not depend on its call's width there. The
-    // column-invariant route takes it at every width.
     const bool prompt = detail::qsa_prompt_supported(layer, geometry);
     if (prompt) {
-        if (route == QsaAttentionRoute::ColumnInvariant || detail::qsa_decode_mma_splits(columns, geometry) == 1) {
+        if (detail::qsa_decode_mma_splits(columns, geometry) == 1) {
             detail::qsa_prompt_attention(q, layer, batch, geometry, scale, ws.selected, ws.counts, out, stream,
                                          vq_args, ws.partial);
         } else {

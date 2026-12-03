@@ -87,22 +87,6 @@ void validate(const EngineOptions& options) {
         throw std::invalid_argument(
             "GLM-5.3-Flash keeps its KV cache in BF16 or INT8 (--kv-dtype bf16|int8)");
     }
-    for (const auto* paths : {&options.fast_path_candidates, &options.fast_path_exclusions}) {
-        for (const FastPath path : *paths) {
-            if (path != FastPath::GgmlBf16Prefill && path != FastPath::ExpertA4Residual) {
-                throw std::invalid_argument(
-                    std::string("fast path ") + fast_path_name(path) +
-                    " does not apply to GLM-5.3-Flash (its fast paths are ggml-bf16-prefill and expert-a4-residual)");
-            }
-        }
-    }
-    for (const FastPath path : options.fast_path_candidates) {
-        if (std::find(options.fast_path_exclusions.begin(), options.fast_path_exclusions.end(), path) !=
-            options.fast_path_exclusions.end()) {
-            throw std::invalid_argument(std::string("fast path ") + fast_path_name(path) +
-                                        " is both a candidate and an exclusion");
-        }
-    }
     if (options.expert_tail_skip != 0) {
         throw std::invalid_argument("GLM-5.3-Flash computes every routed expert: --expert-tail-skip does not apply");
     }
@@ -377,37 +361,11 @@ ConstructedGlm5Next construct_glm5_next(EngineOptions& options, DeviceContext& d
     }
     const std::uint64_t after_weights = vram->query().device_free;
 
-    // Family fast paths (glm5_3-flash-design.md §14, model-quality.md §6.7): ggml-bf16-prefill
-    // applies to GGUF expert banks and expert-a4-residual applies to NVFP4 expert banks; both are
-    // qualified with INT8 KV.
     const bool ggml_experts = model->expert_banks().front().planes.gate_up_format != QType::NVFP4_MUL;
-    const auto has_path     = [](const std::vector<FastPath>& paths, FastPath target) {
-        return std::find(paths.begin(), paths.end(), target) != paths.end();
-    };
-    if (ggml_experts && (has_path(options.fast_path_candidates, FastPath::ExpertA4Residual) ||
-                         has_path(options.fast_path_exclusions, FastPath::ExpertA4Residual))) {
-        throw std::invalid_argument("fast path expert-a4-residual does not apply to GGUF expert banks");
-    }
-    if (!ggml_experts && (has_path(options.fast_path_candidates, FastPath::GgmlBf16Prefill) ||
-                          has_path(options.fast_path_exclusions, FastPath::GgmlBf16Prefill))) {
-        throw std::invalid_argument("fast path ggml-bf16-prefill does not apply to NVFP4 expert banks");
-    }
-    const bool qualified = options.kv_cache == KvCacheStorage::Int8Group64;
-    const bool ggml_bf16_prefill =
-        ggml_experts && !has_path(options.fast_path_exclusions, FastPath::GgmlBf16Prefill) &&
-        (has_path(options.fast_path_candidates, FastPath::GgmlBf16Prefill) || (options.fast_paths && qualified));
-    const bool expert_a4_residual =
-        !ggml_experts && !has_path(options.fast_path_exclusions, FastPath::ExpertA4Residual) &&
-        (has_path(options.fast_path_candidates, FastPath::ExpertA4Residual) || (options.fast_paths && qualified));
-    program_options.ggml_bf16_prefill  = ggml_bf16_prefill;
-    program_options.expert_a4_residual = expert_a4_residual;
     if (program_options.prefix_cache) {
         // Measured compute-bound walk prefill slopes (glm5_3-flash-design.md §1, §11.1):
-        //   NVFP4: 5.75k tok/s fast (expert-a4-residual), 3.45k exact
-        //   GSQ-Q4: 4.46k tok/s fast (ggml-bf16-prefill), 1.57k exact
-        program_options.prefix_cost.token_seconds =
-            ggml_experts ? (ggml_bf16_prefill ? 2.24e-4 : 6.35e-4)
-                         : (expert_a4_residual ? 1.74e-4 : 2.90e-4);
+        //   NVFP4: 5.75k tok/s (residual A4), GSQ-Q4: 4.46k tok/s (BF16 wide tiles)
+        program_options.prefix_cost.token_seconds = ggml_experts ? 2.24e-4 : 1.74e-4;
     }
 
     StartupPhaseScope frontend_phase(options.startup_observer, StartupPhase::FrontendInitialize);
@@ -452,9 +410,7 @@ ConstructedGlm5Next construct_glm5_next(EngineOptions& options, DeviceContext& d
     if (const std::filesystem::path& directory = options.context_cache.hybrid.disk_directory;
         options.context_cache.enabled && !directory.empty()) {
         std::string signature =
-            std::string("glm5_next;experts=") + (ggml_experts ? "ggml" : "nvfp4") +
-            ";ggml_bf16=" + (ggml_bf16_prefill ? "1" : "0") +
-            ";a4_res=" + (expert_a4_residual ? "1" : "0");
+            std::string("glm5_next;experts=") + (ggml_experts ? "ggml" : "nvfp4");
         if (const auto& draft = instance->model->info().draft_artifact_id) {
             signature += ";draft=";
             for (const std::byte byte : *draft) {
@@ -496,11 +452,6 @@ ConstructedGlm5Next construct_glm5_next(EngineOptions& options, DeviceContext& d
     summary.host_object_count    = stats.host_object_count;
     summary.weight_formats       = {"bf16", "fp32", "nvfp4_mul"};
     summary.prefix_disk          = std::move(disk);
-    summary.fast_paths_disabled  = !options.fast_paths;
-    summary.fast_path_configuration = std::string(ggml_experts ? "GGUF" : "NVFP4") + " expert banks, " +
-                                      (options.kv_cache == KvCacheStorage::Int8Group64 ? "int8" : "bf16") + " KV";
-    if (ggml_bf16_prefill) { summary.fast_paths.push_back(fast_path_name(FastPath::GgmlBf16Prefill)); }
-    if (expert_a4_residual) { summary.fast_paths.push_back(fast_path_name(FastPath::ExpertA4Residual)); }
 
     ModelMetadata metadata;
     metadata.model_id       = instance->model->info().name;

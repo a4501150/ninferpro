@@ -23,11 +23,6 @@ enum class LinearPolicy : std::uint8_t {
     A16Only, ///< Admit only A16 compute profiles.
     AllowA8, ///< Admit either A16 or A8 compute profiles.
     AllowA4, ///< Admit A16, A8 or A4 compute profiles.
-    /// Admit only an A16 profile whose arithmetic for one column does not depend on how many
-    /// columns the call holds or on their values: column t's output bits are a function of column
-    /// t's input and the weight alone, for every T. A projection that does not register such a
-    /// route rejects this policy.
-    A16ColumnInvariant,
     /// Admit A16 or an A4 residual profile: NVFP4 activations as a sum of NVFP4 terms, each
     /// encoding what the earlier ones left, so the activation error is roughly A4's raised to the
     /// term count. Never one-term A4 or A8. A projection that does not register a residual route
@@ -41,30 +36,21 @@ enum class LinearPolicy : std::uint8_t {
 };
 
 /**
- * @brief The fast-path routes a projection may select (a set of flags).
- *
- * Exact (no flag) keeps each registered problem's output bits fixed from release to release. Each
- * flag admits one fast path's routes for the problems that register them, whose arithmetic differs;
- * a Model sets a flag only where its fast path is qualified (docs/maintainer/model-quality.md
- * section 6.7). A problem with no route for a set flag runs its exact route.
+ * @brief Optional specialized routes a projection may select (a set of flags).
  */
 enum class LinearRoutes : std::uint8_t {
     Exact     = 0,
-    Q8SlicedK = 1, ///< q8-sliced-k: NInfer's Q8 GEMV/sliced-K routes (Flash-Next [16384,2560],
-                   ///< [2560,6144]) and the DFlash2 feature projection's sliced-K tiles [2560,12800].
-    Fp8A8Pair = 2, ///< fp8-a8-pair: FP8 weights with the activation as two E4M3 terms.
-    Q4W4A8    = 4, ///< q4-w4a8: groupwise Q4 weights with int8 activations.
-    /// batched-decode: NVFP4 linear_add [5120,17408] A16 tiles of 8 K-warps at 5-16 columns (the
-    /// exact route keeps the release's 4 K-warp tiles; the K-warp count sets the reduction order).
+    Q8SlicedK = 1, ///< Q8 GEMV/sliced-K routes (Flash-Next [16384,2560], [2560,6144]) and the
+                   ///< DFlash2 feature projection's sliced-K tiles [2560,12800].
+    Fp8A8Pair = 2, ///< FP8 weights with the activation as two E4M3 terms.
+    /// NVFP4 linear_add [5120,17408] A16 tiles of 8 K-warps at 5-16 columns.
     WideDownTile = 8,
-    /// ggml-bf16-prefill: GGUF projections of 32 or more columns on BF16 tensor cores with FP32 sums
-    /// (ops::ggml_linear) instead of the exact A16 integer tiles.
+    /// GGUF projections of 32 or more columns on BF16 tensor cores with FP32 sums (ops::ggml_linear).
     GgmlBf16Wide = 16,
-    /// hc-sliced-k: Q8 [324,10240] and [320,10240] (Qwen3.8-Flash-Next's hyper-connection mix) on
-    /// sliced-K routes at 6-2048 columns instead of the exact MMA tiles.
+    /// Q8 [324,10240] and [320,10240] (Qwen3.8-Flash-Next hyper-connection mix) sliced-K routes
+    /// at 6-2048 columns.
     Q8HcSlicedK = 32,
-    /// bf16-index-mma: BF16 [640,2560] (Qwen3.8-Flash-Next's QSA index projection) on the BF16
-    /// tensor-core tiles from 9 columns instead of the runtime-shape GEMM.
+    /// BF16 [640,2560] (Qwen3.8-Flash-Next QSA index projection) BF16 tensor-core tiles from 9 columns.
     Bf16IndexMma = 64,
 };
 
@@ -77,13 +63,14 @@ enum class LinearRoutes : std::uint8_t {
 }
 
 [[nodiscard]] constexpr bool valid_linear_routes(LinearRoutes routes) noexcept {
-    return (static_cast<std::uint8_t>(routes) & ~std::uint8_t{127}) == 0;
+    constexpr std::uint8_t kValid = 1 | 2 | 8 | 16 | 32 | 64;
+    return (static_cast<std::uint8_t>(routes) & ~kValid) == 0;
 }
 
 [[nodiscard]] constexpr bool valid_linear_policy(LinearPolicy policy) noexcept {
     return policy == LinearPolicy::A16Only || policy == LinearPolicy::AllowA8 ||
-           policy == LinearPolicy::AllowA4 || policy == LinearPolicy::A16ColumnInvariant ||
-           policy == LinearPolicy::AllowA4Residual || policy == LinearPolicy::AllowA8Residual;
+           policy == LinearPolicy::AllowA4 || policy == LinearPolicy::AllowA4Residual ||
+           policy == LinearPolicy::AllowA8Residual;
 }
 
 [[nodiscard]] constexpr bool allows_a4_residual(LinearPolicy policy) noexcept {
@@ -97,10 +84,6 @@ enum class LinearRoutes : std::uint8_t {
 // Either residual profile: a projection without that profile's route runs A16.
 [[nodiscard]] constexpr bool allows_residual(LinearPolicy policy) noexcept {
     return allows_a4_residual(policy) || allows_a8_residual(policy);
-}
-
-[[nodiscard]] constexpr bool column_invariant(LinearPolicy policy) noexcept {
-    return policy == LinearPolicy::A16ColumnInvariant;
 }
 
 [[nodiscard]] constexpr bool allows_a8(LinearPolicy policy) noexcept {
@@ -177,27 +160,17 @@ enum class LinearRoutes : std::uint8_t {
  * compute under every policy at every positive T. NVFP4 uses A16 for A16Only and
  * AllowA8; AllowA4 permits the private resolver to select either a qualified A16 route or
  * activation quantization to NVFP4 at every positive T. The selected route depends only on the
- * registered problem, T and `routes`. A16ColumnInvariant selects one A16 route per registered problem for
- * every T, so each column's result is independent of the call's other columns. NVFP4 and FP8
- * register it for their text problems (FP8's Qwen3.8-Flash-Next problems through the tensor-core
- * tiles at every T), Q8 for the [248320, 5120] vocabulary head and Qwen3.8-Flash-Next's
- * hyper-connection, PLE and MTP drafter problems (the MMA tiles, or one sliced-K family, at every T),
- * and BF16 for Qwen3.8-Flash-Next's GDN a/b and QSA index projections (one sliced-K family); the
- * other formats and problems reject it.
+ * registered problem, T and `routes`.
  *
  * @par Routes
  * Under LinearRoutes::Q8SlicedK, Q8 `[16384,2560]` and `[2560,6144]` (Qwen3.8-Flash-Next's GDN q/k/v/z
- * and GDN/QSA output projections) select from NInfer's GEMV, sliced-K and grouped sliced-K routes,
- * which accumulate in a different order from the exact routes; a column's bits then depend on the
- * call's T. Under LinearRoutes::Fp8A8Pair, FP8 [16384,2560], [13312,2560], [2560,6144], [1280,2560]
- * and [2560,640] at T >= 17, unless a single-term A8 route is selected, carry each activation column
- * as two E4M3 terms with their own scales on the 8-bit Tensor Core path. Under
- * LinearRoutes::Q8HcSlicedK, Q8 [324,10240] and [320,10240] at 6 <= T <= 2048 run sliced-K routes
- * whose K split depends on T. Under LinearRoutes::Bf16IndexMma, BF16 [640,2560] at T >= 9 runs the
- * BF16 tensor-core tiles, whose tile and K order depend on T. Every other problem runs its
- * exact route under a flag it does not register. Under A16ColumnInvariant every flag is ignored:
- * the column-invariant route is the exact route's. Every route meets the A16 criterion; the
- * workspace query covers the two-term route's scratch.
+ * and GDN/QSA output projections) select from GEMV, sliced-K and grouped sliced-K routes. Under
+ * LinearRoutes::Fp8A8Pair, FP8 [16384,2560], [13312,2560], [2560,6144], [1280,2560] and [2560,640]
+ * at T >= 17, unless a single-term A8 route is selected, carry each activation column as two E4M3
+ * terms with their own scales on the 8-bit Tensor Core path. Under LinearRoutes::Q8HcSlicedK, Q8
+ * [324,10240] and [320,10240] at 6 <= T <= 2048 run sliced-K routes. Under
+ * LinearRoutes::Bf16IndexMma, BF16 [640,2560] at T >= 9 runs the BF16 tensor-core tiles. Every
+ * route meets the A16 criterion; the workspace query covers the two-term route's scratch.
  *
  * @par Workspace
  * `workspace` is caller-owned call-scoped transient storage sized by
@@ -241,13 +214,6 @@ void linear_group(const Tensor& x, const Weight& first, std::span<Tensor* const>
                   LinearRoutes first_routes, const Weight& second, std::span<Tensor* const> second_parts,
                   LinearRoutes second_routes, LinearPolicy policy, WorkspaceArena& workspace,
                   cudaStream_t stream);
-
-/**
- * Whether the registered problem `[output_rows, input_rows]` of `qtype` has an A16ColumnInvariant
- * route (one route at every T whose column bits do not depend on the call's other columns).
- */
-[[nodiscard]] bool linear_column_invariant_supported(QType qtype, std::int32_t output_rows,
-                                                     std::int32_t input_rows) noexcept;
 
 /**
  * @brief Applies the A16-only form of the bias-free matrix projection.

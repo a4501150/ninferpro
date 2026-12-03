@@ -87,11 +87,6 @@ public:
     static std::vector<std::uint8_t> kv_chunks(const DeviceLayout& d, std::uint32_t pages);
     static std::size_t kv_mapped_bytes(const DeviceLayout& d, std::uint32_t pages);
 
-    // 16-bit-activation experts' wide route under these options, which sizes the workspace: the
-    // expert-a4-residual fast path's (NVFP4 W4A16 banks) or ggml-bf16-prefill's (GGUF banks' BF16
-    // planes, a superset of the exact layout).
-    static ops::offloaded_moe::WideA16 wide_a16(const ProgramOptions& o) noexcept;
-
     // The workspace arena of a Program with `lanes` lanes and the plan's widths: the forward at its
     // widest call (a prefill chunk or every lane's widest round), sampling, acceptance and the
     // drafter. The plan sizes the arena with the Program's lane count; the per-lane report compares
@@ -1563,8 +1558,8 @@ private:
     // prompt routed to it. Mixed-topic Dense8 decode, credit only: 64 -0.9 %, 256 -1.8 % time, and
     // replayed decode hits +0.34 / +0.59 / +0.54 points at 64 / 256 / 1,024 (design §9.2).
     static constexpr double kPromptSeedCredit = 256.0;
-    // sampled-mtp-drafts (ProgramOptions::sampled_mtp_drafts) on a token domain the sparse
-    // acceptance serves: sampled rows draw their drafts and skip the confidence cut.
+    // Sampled MTP drafts on a token domain the sparse acceptance serves: sampled rows draw their
+    // drafts and skip the confidence cut.
     bool sampled_drafts_ = false;
     std::uint64_t pair_policy_rounds_            = 0;
     std::uint64_t batch_policy_rounds_           = 0;

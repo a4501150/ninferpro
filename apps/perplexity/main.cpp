@@ -62,14 +62,7 @@ struct Options {
     infernix::KvCacheStorage kv           = infernix::KvCacheStorage::Int8Group64;
     infernix::LogitsDtype logits_dtype    = infernix::LogitsDtype::FP32;
     bool quick                          = false;
-    bool original_int8_prefill_kernel   = false;
-    bool original_nvfp4_prefill_kernel  = false;
-    bool a16_activations                = false;
-    bool width_routed_kernels           = false;
     std::uint32_t max_windows           = 0; // 0: every window
-    bool fast_paths                     = true;
-    std::vector<infernix::FastPath> fast_path_candidates;
-    std::vector<infernix::FastPath> fast_path_exclusions;
     std::optional<std::filesystem::path> ngram_volume;
     infernix::product::LogLevel log_level = infernix::product::LogLevel::Info;
 };
@@ -85,19 +78,8 @@ std::string usage_text() {
            "       [--logits-dtype fp32|bf16] (the head's logits scoring reads; default fp32, "
            "bf16\n"
            "        rounds each once, as Transformers returns them, for comparisons)\n"
-           "       [--use-original-int8-prefill-kernel (int8 only; default fast kernel)]\n"
-           "       [--use-original-nvfp4-prefill-kernel (nvfp4 only; default fast kernel)]\n"
-           "       [--a16-activations] (16-bit activations in every linear: the reference for\n"
-           "        measuring activation quantization, on the exact route; at least 3x slower\n"
-           "        on NVFP4 artifacts)\n"
-           "       [--width-routed-kernels] (the width-routed kernels where the exact route runs\n"
-           "        column-invariant ones: the quality gate's baseline and control)\n"
            "       [--max-windows N] (score only each stream's first N windows: a spot check of a\n"
            "        saved run; excludes --save-top-tokens and --kl-reference)\n"
-           "       [--disable-fast-paths] (score the exact route; by default the qualified fast\n"
-           "        paths run, as in infernix-serve)\n"
-           "       [--fast-path NAME]... (qualification: also run this fast path, qualified or\n"
-           "        not: prompt-pv8, decode-split64)\n"
            "       [--ngram-volume <file>] (Qwen3.8-Flash-Next n-gram volume; default\n"
            "        <artifact>.ngram)\n"
            "       [--output <directory>]\n"
@@ -156,31 +138,11 @@ Options parse_options(int argc, char** argv) {
             out.prefill_chunk = parse_integer<std::uint32_t>(value("--prefill-chunk"), "prefill-chunk");
         } else if (option == "--device") {
             out.device = parse_integer<int>(value("--device"), "device");
-        } else if (option == "--use-original-int8-prefill-kernel") {
-            out.original_int8_prefill_kernel = true;
-        } else if (option == "--use-original-nvfp4-prefill-kernel") {
-            out.original_nvfp4_prefill_kernel = true;
-        } else if (option == "--a16-activations") {
-            out.a16_activations = true;
-        } else if (option == "--width-routed-kernels") {
-            out.width_routed_kernels = true;
         } else if (option == "--max-windows") {
             out.max_windows = parse_integer<std::uint32_t>(value("--max-windows"), "max-windows");
             if (out.max_windows == 0) { usage_error("--max-windows must be positive"); }
         } else if (option == "--ngram-volume") {
             out.ngram_volume = std::filesystem::path(value("--ngram-volume"));
-        } else if (option == "--disable-fast-paths") {
-            out.fast_paths = false;
-        } else if (option == "--fast-path") {
-            const std::string_view name = value("--fast-path");
-            const std::optional<infernix::FastPath> path = infernix::parse_fast_path(name);
-            if (!path) { usage_error("unknown fast path: " + std::string(name)); }
-            out.fast_path_candidates.push_back(*path);
-        } else if (option == "--no-fast-path") {
-            const std::string_view name = value("--no-fast-path");
-            const std::optional<infernix::FastPath> path = infernix::parse_fast_path(name);
-            if (!path) { usage_error("unknown fast path: " + std::string(name)); }
-            out.fast_path_exclusions.push_back(*path);
         } else if (option == "--kv-dtype") {
             const std::string_view dtype = value("--kv-dtype");
             if (dtype == "bf16") {
@@ -326,14 +288,6 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
     if (options.prefill_chunk) { engine_options.prefill_chunk = *options.prefill_chunk; }
     engine_options.kv_cache         = options.kv;
     engine_options.logits_dtype     = options.logits_dtype;
-    engine_options.original_int8_prefill_kernel = options.original_int8_prefill_kernel;
-    engine_options.original_nvfp4_prefill_kernel = options.original_nvfp4_prefill_kernel;
-    engine_options.a16_activations               = options.a16_activations;
-    engine_options.width_routed_kernels          = options.width_routed_kernels;
-    // The 16-bit-activation reference runs the exact route.
-    engine_options.fast_paths           = options.fast_paths && !options.a16_activations;
-    engine_options.fast_path_candidates = options.fast_path_candidates;
-    engine_options.fast_path_exclusions = options.fast_path_exclusions;
     if (options.ngram_volume) { engine_options.ngram_volume_path = *options.ngram_volume; }
     engine_options.expert_stripe_path   = options.expert_stripe;
     engine_options.experts_spec         = options.experts;
@@ -509,7 +463,7 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
             window_report["target_end"]   = window.target_end;
             window_report["first_target"] = window.first_target;
             window_report["seconds"]      = seconds_since(window_started);
-            // Windows are independent samples: tools/quality/fast_path_gate.py pairs them.
+            // Each window records its own KL summary when a reference top-token file is given.
             if (reference) { window_report["kl_divergence"] = window_divergence.summary_json(); }
             window_reports.push_back(std::move(window_report));
 
@@ -600,16 +554,9 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
          {{"purpose", "causal_scoring"},
           {"device", options.device},
           {"context_tokens", options.context},
-          {"rope_yarn_factor", options.rope_yarn_factor},
-          {"original_int8_prefill_kernel", options.original_int8_prefill_kernel},
-          {"original_nvfp4_prefill_kernel", options.original_nvfp4_prefill_kernel},
-          {"a16_activations", options.a16_activations},
-          {"width_routed_kernels", options.width_routed_kernels},
-          {"column_invariant_kernels", load.column_invariant_kernels},
-          {"max_windows", options.max_windows},
-          {"fast_paths", load.fast_paths},
-          {"fast_path_configuration", load.fast_path_configuration},
-          {"stride_tokens", options.stride},
+         {"rope_yarn_factor", options.rope_yarn_factor},
+         {"max_windows", options.max_windows},
+         {"stride_tokens", options.stride},
           {"prefill_chunk_tokens", engine.options().prefill_chunk},
           {"score_tile_tokens", 1024},
           {"kv_dtype", kv_name(options.kv)},

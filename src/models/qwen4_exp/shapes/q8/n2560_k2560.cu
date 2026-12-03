@@ -1,5 +1,4 @@
 #include "ops/linear/q8/q8_shapes.h"
-#include "ops/linear/q8/q8_sliced_k_invariant.cuh"
 #include "ops/linear/q8/q8_stream_launch.cuh"
 
 namespace infernix::ops::detail {
@@ -18,13 +17,6 @@ Q8Launch select_q8_n2560_k2560(std::int32_t tokens) {
     if (tokens <= 64) return launch_q8_a16_mma_r32_t64;
     if (tokens <= 96) return launch_q8_a16_mma_r32_t96;
     return launch_q8_a16_mma_r32_t128;
-}
-
-// A16ColumnInvariant (the MTP embedding and hidden projections): the 8-K-warp sliced-K contraction at
-// every T, which measured faster than the MMA tiles' single K chain at every width it runs (the
-// per-width numbers are in RESEARCH_NOTES.md, "Q8 MMA tile choices").
-Q8Launch select_q8_n2560_k2560_invariant(std::int32_t tokens) {
-    return select_q8_sliced_k_invariant<2560, 8>(tokens);
 }
 
 } // namespace infernix::ops::detail

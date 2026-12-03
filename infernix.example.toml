@@ -4,7 +4,7 @@
 # Keys are the programs' long option names without the dashes (see --help); each value is checked
 # exactly as on the command line, and options on the command line override the file.
 # - A flag takes true or false; every other option takes a string, an integer or a float.
-# - A repeatable option (fast-path; for infernix also stop, reasoning-stop, stop-token-id, choice)
+# - A repeatable option (served-model-name; for infernix stop, reasoning-stop, stop-token-id, choice)
 #   takes an array.
 # - Top-level keys apply to both programs, so they must be options of both. Keys in [serve] apply
 #   only to infernix-serve and keys in [cli] only to infernix, overriding the top level.

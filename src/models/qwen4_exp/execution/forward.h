@@ -12,7 +12,8 @@
 #include "core/tensor.h"
 #include "models/offload/expert_stream.h"
 #include "models/qwen4_exp/execution/parameters.h"
-#include "models/qwen4_exp/execution/fast_path_flags.h"
+#include "infernix/ops/gated_delta_net.h"
+#include "infernix/ops/linear.h"
 #include "infernix/ops/offloaded_sparse_moe.h"
 #include "infernix/ops/qsa.h"
 #include "infernix/ops/rope.h"
@@ -290,11 +291,13 @@ struct ForwardTap {
 class Forward {
 public:
     Forward(const Parameters& parameters, DeviceContext& device, WorkspaceArena& work,
-            ForwardState state, ForwardKV kv, ForwardExperts experts, std::int32_t max_context,
-            ForwardFastPaths fast_paths);
+            ForwardState state, ForwardKV kv, ForwardExperts experts, std::int32_t max_context);
     ~Forward();
     Forward(const Forward&)            = delete;
     Forward& operator=(const Forward&) = delete;
+
+    [[nodiscard]] static ops::LinearRoutes production_dense_routes() noexcept;
+    [[nodiscard]] static ops::offloaded_moe::WideA16 wide_a16(const TextConfig& config) noexcept;
 
     // FP32 logits [V, n] of batch.logit_columns.
     void run(const ForwardBatch& batch, Tensor& logits, const ForwardTap* tap = nullptr);
@@ -323,10 +326,8 @@ public:
     // residual columns (BF16 [S*H, n]) into that tap's rows of `features` (BF16 [taps * H, n], any
     // column pitch); layer() applies it to ForwardBatch::draft_features, a layer walk to its spans.
     void capture_draft_features(std::uint32_t layer, const Tensor& residual, const Tensor& features);
-    // Workspace of one layer_moe call over `columns` columns, with the W4A16 experts' wide route
-    // `wide_a16` (the expert-a4-residual layout is larger: Forward::moe carves it when selected).
-    [[nodiscard]] static std::size_t moe_workspace_bytes(const TextConfig& config, std::int32_t columns,
-                                                         ops::offloaded_moe::WideA16 wide_a16);
+    // Workspace of one layer_moe call over `columns` columns.
+    [[nodiscard]] static std::size_t moe_workspace_bytes(const TextConfig& config, std::int32_t columns);
 
     // Runs the MTP drafter (requires MTP parameters and state).
     void run_mtp(const MtpCall& call);
@@ -336,9 +337,8 @@ public:
     // scoring runs it in tiles over a prompt's saved residuals. Uses the workspace (no call open).
     void head_logits(const Tensor& residuals, Tensor& logits);
 
-    [[nodiscard]] static std::size_t workspace_bytes(
-        const TextConfig& config, std::int32_t columns, std::int32_t max_context, KvCacheStorage storage,
-        ops::offloaded_moe::WideA16 wide_a16 = ops::offloaded_moe::WideA16::kExact);
+    [[nodiscard]] static std::size_t workspace_bytes(const TextConfig& config, std::int32_t columns,
+                                                     std::int32_t max_context, KvCacheStorage storage);
     // Extra workspace of the MTP drafter: K/V-only calls over up to `kv_columns` columns (chunks
     // run them inside run()) and full steps over `draft_columns` sequences.
     [[nodiscard]] static std::size_t mtp_workspace_bytes(const TextConfig& config, std::int32_t kv_columns,
@@ -396,8 +396,7 @@ private:
     ForwardKV kv_;
     ForwardExperts experts_;
     std::int32_t max_context_;
-    // The selected fast paths (program/fast_paths.h); all off on the exact route.
-    ForwardFastPaths fast_;
+    ops::GdnChunkArithmetic gdn_arithmetic_;
     ops::PreparedRope rope_; // the text rotation (YaRN-scaled when the factor is above 1)
     std::vector<std::uint32_t> draft_taps_; // the DFlash2 drafter's target layers (empty without it)
     bool eager_chunk_ = false;

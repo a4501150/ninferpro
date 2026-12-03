@@ -33,18 +33,7 @@ Bf16Launch select_bf16_a16_launch(std::int32_t n, std::int32_t k, std::int32_t t
 Bf16Launch select_bf16_launch(std::int32_t n, std::int32_t k, std::int32_t t, LinearPolicy policy,
                               LinearRoutes routes) {
     if (!valid_linear_policy(policy)) throw std::invalid_argument("bf16 linear: unsupported policy");
-    if (column_invariant(policy)) {
-        if (t <= 0) throw std::invalid_argument("bf16 linear: T must be positive");
-        const Bf16ShapeEntry* entry = find_shape(n, k);
-        if (entry != nullptr && entry->invariant != nullptr) return entry->invariant(t);
-        throw std::invalid_argument("bf16 linear: no column-invariant route for this problem");
-    }
     return select_bf16_a16_launch(n, k, t, routes);
-}
-
-bool bf16_column_invariant_supported(std::int32_t n, std::int32_t k) noexcept {
-    const Bf16ShapeEntry* entry = find_shape(n, k);
-    return entry != nullptr && entry->invariant != nullptr;
 }
 
 void bf16_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearPolicy policy,
@@ -54,7 +43,7 @@ void bf16_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearPol
 
 bool bf16_dispatch_rows(const Tensor& x, const Weight& weight, const LinearBf16RowParts& parts,
                         LinearPolicy policy, LinearRoutes routes, cudaStream_t stream) {
-    if (!column_invariant(policy) && has_route(routes, LinearRoutes::Bf16IndexMma)) {
+    if (has_route(routes, LinearRoutes::Bf16IndexMma)) {
         const Bf16ShapeEntry* entry = find_shape(weight.n, weight.k);
         if (entry != nullptr && entry->index_mma_rows != nullptr &&
             entry->index_mma_rows(x, weight, parts, stream)) {

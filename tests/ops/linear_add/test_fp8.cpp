@@ -115,9 +115,6 @@ int run_shape(std::int32_t n, std::int32_t k, std::int32_t first_a8, std::uint32
     for (int columns = 2; columns <= 24; ++columns) {
         invocations.push_back({columns, ops::LinearPolicy::A16Only});
     }
-    // The column-invariant route: one schedule at every T, sliced beyond its widest tile.
-    for (int columns : {1, 2, 5, 8, 9, 16, 17, 33, 40, 65, 129})
-        invocations.push_back({columns, ops::LinearPolicy::A16ColumnInvariant});
     // The A8 residual profile registers no route here: A16 at every width.
     for (int columns : {first_a8 - 1, first_a8, 32, 33, 64, 65, 129})
         invocations.push_back({columns, ops::LinearPolicy::AllowA8Residual});

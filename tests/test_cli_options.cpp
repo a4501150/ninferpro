@@ -301,28 +301,6 @@ int run_tests() {
         check(help.find("nvfp4") != std::string::npos && help.find("k8v4") != std::string::npos &&
                   help.find("vq2") != std::string::npos && help.find("k4v2") != std::string::npos,
               "CLI help omits a production KV storage mode");
-    failures += check(!k8v4.original_int8_prefill_kernel,
-                      "the CLI original INT8 prefill kernel must default off");
-    failures += check(parse({"infernix-cli", "model.ninfer", "--prompt", "hello", "--kv-dtype",
-                             "int8", "--use-original-int8-prefill-kernel"})
-                          .original_int8_prefill_kernel,
-                      "--use-original-int8-prefill-kernel was not parsed");
-    failures += check(help.find("--use-original-int8-prefill-kernel") != std::string::npos,
-                      "CLI help omits --use-original-int8-prefill-kernel");
-    failures += check(!k8v4.original_nvfp4_prefill_kernel,
-                      "the CLI original NVFP4 prefill kernel must default off");
-    failures += check(parse({"infernix-cli", "model.ninfer", "--prompt", "hello", "--kv-dtype",
-                             "nvfp4", "--use-original-nvfp4-prefill-kernel"})
-                          .original_nvfp4_prefill_kernel,
-                      "--use-original-nvfp4-prefill-kernel was not parsed");
-    failures += check(help.find("--use-original-nvfp4-prefill-kernel") != std::string::npos,
-                      "CLI help omits --use-original-nvfp4-prefill-kernel");
-    failures += check(k8v4.fast_paths, "the CLI fast paths must default on");
-    failures += check(!parse({"infernix-cli", "model.ninfer", "--prompt", "hello", "--disable-fast-paths"})
-                           .fast_paths,
-                      "--disable-fast-paths was not parsed");
-    failures += check(help.find("--disable-fast-paths") != std::string::npos,
-                      "CLI help omits --disable-fast-paths");
     failures += check(help.find("prefill-8bit-pv") == std::string::npos,
                       "CLI help still lists the removed 8-bit prefill P*V flags");
     failures +=
@@ -392,17 +370,6 @@ int run_tests() {
     failures += check(parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--expert-stripe", "D:/m.stripe"})
                               .expert_stripe_path == "D:/m.stripe",
                       "CLI --expert-stripe FILE must name the file");
-    // --fast-path NAME: a qualification candidate, repeatable; unknown names are refused.
-    const auto candidate = parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--fast-path", "sampled-mtp-drafts",
-                                  "--fast-path", "preemption"});
-    failures += check(candidate.fast_path_candidates ==
-                          std::vector<infernix::FastPath>{infernix::FastPath::SampledMtpDrafts,
-                                                          infernix::FastPath::Preemption},
-                      "CLI --fast-path must collect each named candidate");
-    failures += check(rejects([] {
-                          (void)parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--fast-path", "no-such-path"});
-                      }),
-                      "CLI accepted an unknown fast path");
 
     // --config FILE: the model and options from a TOML file; [cli] overrides the top level, [serve]
     // is infernix-serve's and is not read here, repeatable options take arrays, and the command

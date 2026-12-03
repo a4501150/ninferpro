@@ -125,12 +125,7 @@ constexpr std::array kCliOptions{
     CliOption{"--vision-offload"},
     CliOption{"--vision-max-merged"},
     CliOption{"--no-cuda-graph", false},
-    CliOption{"--use-original-int8-prefill-kernel", false},
     CliOption{"--prefill-split-workspace-mib"},
-    CliOption{"--use-original-nvfp4-prefill-kernel", false},
-    CliOption{"--disable-fast-paths", false},
-    CliOption{"--fast-path", true, true},
-    CliOption{"--no-fast-path", true, true},
     CliOption{"--stop-token-id", true, true},
     CliOption{"--stop", true, true},
     CliOption{"--reasoning-stop", true, true},
@@ -247,9 +242,8 @@ std::string usage_text(const char* argv0) {
            "  --expert-tail-skip R     Qwen3.8-Flash-Next: trade quality for decode speed by\n"
            "                           skipping a routed expert missing from VRAM that every\n"
            "                           token of a decode round routes at top-10 rank R or\n"
-           "                           lower (1-9; 9 skips least). Changes the output; not\n"
-           "                           with --disable-fast-paths. Default off; Strata's\n"
-           "                           default is 7\n"
+           "                           lower (1-9; 9 skips least). Changes the output.\n"
+           "                           Default off; Strata's default is 7\n"
            "  --vram-headroom-mib N|auto\n"
            "                           VRAM in MiB startup sizing leaves free: Qwen3.5,\n"
            "                           after --kv-capacity auto (auto " +
@@ -263,12 +257,6 @@ std::string usage_text(const char* argv0) {
            "                           greedy choice, draft acceptance and scoring read;\n"
            "                           bf16 rounds each once, as Transformers returns them\n"
            "                           (near-equal logits then tie), for comparisons\n"
-           "  --use-original-int8-prefill-kernel\n"
-           "                           prefill INT8 KV with the original prompt kernel\n"
-           "                           (default: the fast kernel)\n"
-           "  --use-original-nvfp4-prefill-kernel\n"
-           "                           prefill NVFP4 KV with the original prompt kernel\n"
-           "                           (default: the fast kernel)\n"
            "  --prefill-split-workspace-mib N\n"
            "                           memory for splitting prompt attention across SMs\n"
            "                           (default " +
@@ -276,16 +264,6 @@ std::string usage_text(const char* argv0) {
            "; 128-384 recommended). Less frees KV cache but\n"
            "                           slows 1-2K-token chunks over long context (64: up\n"
            "                           to 27% slower attention; 0: no splitting)\n"
-           "  --disable-fast-paths     run the exact route: bit-exact across releases and,\n"
-           "                           for NVFP4/FP8 dense models, independent of other\n"
-           "                           requests. Without it, every path qualified and\n"
-           "                           measured faster for this artifact's kernels and KV\n"
-           "                           type runs (within Infernix's numerical quality\n"
-           "                           policy; startup lists them; docs/cli.md)\n"
-           "  --fast-path NAME         also run this fast path, qualified or not\n"
-           "                           (qualification runs; repeatable)\n"
-           "  --no-fast-path NAME      run without this fast path even where qualified\n"
-           "                           (attribution runs; repeatable)\n"
            "\n"
            "SPECULATIVE DECODING (off by default)\n"
            "  --spec mtp|dflash|dflash2 speculative backend\n"
@@ -541,25 +519,9 @@ Options parse_options(int argc, char** argv) {
             options.vision_max_merged_tokens = merged;
         } else if (arg == "--no-cuda-graph") {
             options.use_cuda_graph = false;
-        } else if (arg == "--use-original-int8-prefill-kernel") {
-            options.original_int8_prefill_kernel = true;
         } else if (arg == "--prefill-split-workspace-mib") {
             options.prefill_split_workspace_mib =
                 parse_u32(value(arg), "prefill-split-workspace-mib", true);
-        } else if (arg == "--use-original-nvfp4-prefill-kernel") {
-            options.original_nvfp4_prefill_kernel = true;
-        } else if (arg == "--disable-fast-paths") {
-            options.fast_paths = false;
-        } else if (arg == "--fast-path") {
-            const std::string name(value(arg));
-            const std::optional<FastPath> path = parse_fast_path(name);
-            if (!path) { throw std::invalid_argument("unknown fast path: " + name); }
-            options.fast_path_candidates.push_back(*path);
-        } else if (arg == "--no-fast-path") {
-            const std::string name(value(arg));
-            const std::optional<FastPath> path = parse_fast_path(name);
-            if (!path) { throw std::invalid_argument("unknown fast path: " + name); }
-            options.fast_path_exclusions.push_back(*path);
         } else if (arg == "--stop-token-id") {
             const std::uint32_t token = parse_u32(value(arg), "stop-token-id", true);
             if (token > static_cast<std::uint32_t>(std::numeric_limits<TokenId>::max())) {

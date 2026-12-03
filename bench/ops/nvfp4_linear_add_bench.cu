@@ -82,12 +82,10 @@ Options parse_options(int argc, char** argv) {
                 options.policy = ops::LinearPolicy::A16Only;
             } else if (value == "a4") {
                 options.policy = ops::LinearPolicy::AllowA4;
-            } else if (value == "invariant") {
-                options.policy = ops::LinearPolicy::A16ColumnInvariant;
             } else if (value == "a4r") {
                 options.policy = ops::LinearPolicy::AllowA4Residual;
             } else {
-                throw std::invalid_argument("--policy must be a16, a4, a4r or invariant");
+                throw std::invalid_argument("--policy must be a16, a4 or a4r");
             }
         } else if (argument == "--t-sweep") {
             options.t_sweep = parse_t_sweep(next("--t-sweep"));

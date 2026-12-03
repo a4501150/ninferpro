@@ -5,7 +5,6 @@
 #include "infernix/ops/silu_mul.h"
 #include "core/layout.h"
 #include "ops/linear_swiglu/q4/q4_linear_swiglu_kernels.h"
-#include "ops/linear_swiglu/q4/q4_linear_swiglu_w4a8.h"
 
 #include <algorithm>
 #include <array>
@@ -16,12 +15,6 @@ namespace infernix::ops::detail {
 namespace {
 
 constexpr std::int32_t kAnyCols = std::numeric_limits<std::int32_t>::max();
-
-// Under LinearRoutes::Q4W4A8, calls of at least this many columns take the W4A8 route; narrower
-// calls keep the exact route's schedule and bits. 256 is the crossover upstream NInfer measured on
-// an RTX 5090 (giveen/ninfer-ext e99059abb); the route sweep of infernix_q4_linear_swiglu_bench
-// (--routes exact and w4a8 over --t-sweep) sets it for this kernel.
-constexpr std::int32_t kW4A8MinCols = 256;
 
 struct ColsSet {
     std::int32_t first;
@@ -81,16 +74,6 @@ std::size_t materialized_workspace_bytes(std::int32_t rows, std::int32_t cols) {
     return layout.peak_bytes(1);
 }
 
-std::size_t w4a8_workspace_bytes(std::int32_t cols, std::int32_t k) {
-    WorkspaceLayoutBuilder layout;
-    (void)allocate_q4_w4a8_workspace(layout, cols, k);
-    return layout.peak_bytes(1);
-}
-
-bool selects_w4a8(LinearRoutes routes, std::int32_t cols) noexcept {
-    return has_route(routes, LinearRoutes::Q4W4A8) && cols >= kW4A8MinCols;
-}
-
 } // namespace
 
 const char* q4_linear_swiglu_schedule_name(Q4LinearSwiGluScheduleId schedule) noexcept {
@@ -105,8 +88,6 @@ const char* q4_linear_swiglu_schedule_name(Q4LinearSwiGluScheduleId schedule) no
         return "linear_swiglu.q4.mma.split_half_pair.r32.c128";
     case Q4LinearSwiGluScheduleId::MmaSplitHalfPairR32C128Tail:
         return "linear_swiglu.q4.mma.split_half_pair.r32.c128.narrow_tail";
-    case Q4LinearSwiGluScheduleId::W4A8:
-        return "linear_swiglu.q4.w4a8.mma_s8";
     }
     return "linear_swiglu.q4.unknown";
 }
@@ -115,23 +96,15 @@ bool q4_linear_swiglu_admits(const Q4LinearSwiGluProblem& problem) noexcept {
     return supported_shape(problem) && problem.cols >= 1;
 }
 
-Q4LinearSwiGluPlan q4_linear_swiglu_resolve_plan(const Q4LinearSwiGluProblem& problem,
-                                                 LinearRoutes routes) {
+Q4LinearSwiGluPlan q4_linear_swiglu_resolve_plan(const Q4LinearSwiGluProblem& problem) {
     if (!q4_linear_swiglu_admits(problem)) {
         throw std::invalid_argument(
             "q4 linear_swiglu: exact problem or column count is not admitted");
     }
-    if (!valid_linear_routes(routes)) {
-        throw std::invalid_argument("q4 linear_swiglu: invalid route flags");
-    }
-    if (selects_w4a8(routes, problem.cols)) {
-        return {Q4LinearSwiGluScheduleId::W4A8, w4a8_workspace_bytes(problem.cols, problem.k),
-                routes};
-    }
 
     for (const RouteSpec& route : kRoutes) {
         if (!route.cols.contains(problem.cols)) { continue; }
-        Q4LinearSwiGluPlan plan{route.schedule, 0, routes};
+        Q4LinearSwiGluPlan plan{route.schedule, 0};
         switch (route.schedule) {
         case Q4LinearSwiGluScheduleId::GemvPair:
         case Q4LinearSwiGluScheduleId::SmallTTiled:
@@ -141,8 +114,6 @@ Q4LinearSwiGluPlan q4_linear_swiglu_resolve_plan(const Q4LinearSwiGluProblem& pr
         case Q4LinearSwiGluScheduleId::Materialized:
             plan.workspace_bytes = materialized_workspace_bytes(problem.gate_up_rows, problem.cols);
             return plan;
-        case Q4LinearSwiGluScheduleId::W4A8:
-            break; // not an exact-route catalog entry
         }
     }
     throw std::logic_error("q4 linear_swiglu: admitted problem has no covering route");
@@ -151,31 +122,20 @@ Q4LinearSwiGluPlan q4_linear_swiglu_resolve_plan(const Q4LinearSwiGluProblem& pr
 std::size_t q4_linear_swiglu_capacity_workspace_bytes(std::int32_t gate_up_rows,
                                                       std::int32_t output_rows, std::int32_t k,
                                                       std::int32_t padded_k, std::int32_t min_cols,
-                                                      std::int32_t max_cols, LinearRoutes routes) {
+                                                      std::int32_t max_cols) {
     if (min_cols <= 0 || max_cols < min_cols) {
         throw std::invalid_argument("q4 linear_swiglu: invalid column interval");
     }
-    (void)q4_linear_swiglu_resolve_plan({gate_up_rows, output_rows, k, padded_k, min_cols}, routes);
-    (void)q4_linear_swiglu_resolve_plan({gate_up_rows, output_rows, k, padded_k, max_cols}, routes);
+    (void)q4_linear_swiglu_resolve_plan({gate_up_rows, output_rows, k, padded_k, min_cols});
+    (void)q4_linear_swiglu_resolve_plan({gate_up_rows, output_rows, k, padded_k, max_cols});
 
-    // Columns below the W4A8 threshold (all of them without the flag) run the exact catalog; the
-    // W4A8 workspace grows with the column count, so its largest call is the interval's last.
-    const bool w4a8               = selects_w4a8(routes, max_cols);
-    const std::int32_t exact_last = w4a8 ? std::min(max_cols, kW4A8MinCols - 1) : max_cols;
-    std::size_t maximum           = 0;
+    std::size_t maximum = 0;
     for (const RouteSpec& route : kRoutes) {
-        if (min_cols > exact_last) { break; }
-        if (route.cols.last < min_cols || route.cols.first > exact_last) { continue; }
-        const std::int32_t endpoint = std::min(route.cols.last, exact_last);
+        if (route.cols.last < min_cols || route.cols.first > max_cols) { continue; }
+        const std::int32_t endpoint = std::min(route.cols.last, max_cols);
         maximum                     = std::max(maximum, q4_linear_swiglu_resolve_plan(
                                         {gate_up_rows, output_rows, k, padded_k, endpoint})
                                                             .workspace_bytes);
-    }
-    if (w4a8) {
-        maximum = std::max(
-            maximum,
-            q4_linear_swiglu_resolve_plan({gate_up_rows, output_rows, k, padded_k, max_cols}, routes)
-                .workspace_bytes);
     }
     return maximum;
 }
@@ -183,7 +143,7 @@ std::size_t q4_linear_swiglu_capacity_workspace_bytes(std::int32_t gate_up_rows,
 void q4_linear_swiglu_execute_plan(const Q4LinearSwiGluPlan& plan, const Tensor& x, const Weight& w,
                                    Tensor& out, WorkspaceArena& ws, cudaStream_t stream) {
     const Q4LinearSwiGluProblem problem{w.n, out.ne[0], x.ne[0], w.padded_shape[1], x.ne[1]};
-    const Q4LinearSwiGluPlan resolved = q4_linear_swiglu_resolve_plan(problem, plan.routes);
+    const Q4LinearSwiGluPlan resolved = q4_linear_swiglu_resolve_plan(problem);
     if (resolved.schedule != plan.schedule || resolved.workspace_bytes != plan.workspace_bytes) {
         throw std::invalid_argument("q4 linear_swiglu: plan does not match the exact problem");
     }
@@ -209,17 +169,14 @@ void q4_linear_swiglu_execute_plan(const Q4LinearSwiGluPlan& plan, const Tensor&
     case Q4LinearSwiGluScheduleId::MmaSplitHalfPairR32C128Tail:
         q4_linear_swiglu_mma_split_half_pair_r32_c128_tail_launch(x, w, out, stream);
         return;
-    case Q4LinearSwiGluScheduleId::W4A8:
-        q4_linear_swiglu_w4a8_launch(x, w, out, ws, stream);
-        return;
     }
     throw std::logic_error("q4 linear_swiglu: unknown schedule");
 }
 
 void q4_linear_swiglu_dispatch(const Tensor& x, const Weight& w, Tensor& out, WorkspaceArena& ws,
-                               cudaStream_t stream, LinearRoutes routes) {
+                               cudaStream_t stream) {
     const Q4LinearSwiGluProblem problem{w.n, out.ne[0], x.ne[0], w.padded_shape[1], x.ne[1]};
-    const Q4LinearSwiGluPlan plan = q4_linear_swiglu_resolve_plan(problem, routes);
+    const Q4LinearSwiGluPlan plan = q4_linear_swiglu_resolve_plan(problem);
     q4_linear_swiglu_execute_plan(plan, x, w, out, ws, stream);
 }
 

@@ -31,11 +31,7 @@ a KL divergence of 0.025-0.033 from the one-pass run (about 4 % of positions cha
 token), as large as switching the KV cache between BF16 and INT8. The Q6 artifact, with 16-bit
 activations, moved 15 times less (KL 0.0021). So treat a perplexity difference under about 1 %
 between two NVFP4 builds or settings as noise unless it holds at several chunk sizes.
-`--a16-activations` runs every linear with 16-bit activations (at least 3x slower on NVFP4
-artifacts): saved with `--save-top-tokens`, it is the reference that `--kl-reference` measures
-other runs against. `--width-routed-kernels` runs the width-routed kernels where the exact route
-runs column-invariant ones (Qwen3.8-Flash-Next recipe C with BF16, INT8 or FP8 KV): the quality
-gate's default role against a width-routed fast route, and its second reference. `--max-windows N`
+`--max-windows N`
 scores only each stream's first N windows, a spot check of a saved run (it excludes
 `--save-top-tokens` and `--kl-reference`). [Model-level numerical quality](maintainer/model-quality.md)
 has the method and the recorded results. Qwen3.8-Flash-Next reads its n-gram volume from `<model>.ngram` unless
@@ -43,17 +39,10 @@ has the method and the recorded results. Qwen3.8-Flash-Next reads its n-gram vol
 prefill through the generation path, the SSD expert tier included, keeping each position's final
 residual; the LM head then runs over them in tiles of 64 positions with FP32 logits. The available Main
 KV representations are `bf16`, `int8`, `fp8`, `nvfp4`, `k8v4`, `vq2`, and `k4v2`; unlike `infernix` and
-`infernix-serve`, which default to `bf16`, `infernix-perplexity` defaults to `int8`. `int8` scores with the fast
-prompt-attention kernel, and `nvfp4` with its fast kernel over more than 768 visible keys, as
-`infernix-serve` prefills them by default; `--use-original-int8-prefill-kernel` and
-`--use-original-nvfp4-prefill-kernel` score them with the original kernels and require the matching
-`--kv-dtype`. `--logits-dtype fp32|bf16` selects the head's logits scoring reads (`fp32` by default,
-Qwen3.8-Flash-Next's head sums without a final rounding; `bf16` rounds each once, as Transformers
+`infernix-serve`, which default to `bf16`, `infernix-perplexity` defaults to `int8`.
+`--logits-dtype fp32|bf16` selects the head's logits scoring reads (`fp32` by default,
+Qwen3.8-Flash-Next and GLM-5.3-Flash head sums without a final rounding; `bf16` rounds each once, as Transformers
 returns them, for comparisons; the Qwen3.5 family's head writes BF16 only and refuses `fp32`).
-As in `infernix-serve`, the fast paths qualified for the artifact's configuration (its kernels and KV format) run
-unless `--disable-fast-paths` selects the exact route; `--a16-activations` always runs the exact
-route. `report.json` records the kernels as `original_int8_prefill_kernel` and
-`original_nvfp4_prefill_kernel`, and the fast paths that ran as `fast_paths`.
 
 ```bash
 ./build/apps/infernix-perplexity models/qwen3_8_27b.ninfer \
@@ -108,12 +97,8 @@ without quantiles or buckets), so stream- and window-level paired comparisons ar
 evaluator refuses a reference recorded for a different corpus, mode, context or stride, or whose
 windows hold different tokens.
 
-`--fast-path NAME` (repeatable) also runs that fast path whether or not it is qualified for the
-configuration; it exists to measure a candidate. Qwen3.8-Flash-Next artifacts score through the
-same route as generation; `--ngram-volume FILE` names their n-gram volume when it is not
-`<artifact>.ngram`, and `--a16-activations` runs every expert bank W4A16. `tools/quality/fast_path_gate.py` pairs a
-default-role run (the exact route on the fast run's kernel set) and a fast-path run window by window to decide the
-[numerical acceptance policy](maintainer/model-quality.md#6-numerical-acceptance-policy-and-fast-paths).
+Qwen3.8-Flash-Next artifacts score through the same production route as generation;
+`--ngram-volume FILE` names their n-gram volume when it is not `<artifact>.ngram`.
 
 ## Runtime YaRN override
 

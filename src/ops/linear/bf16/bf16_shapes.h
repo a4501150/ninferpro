@@ -9,7 +9,6 @@ namespace infernix::ops::detail {
 struct Bf16ShapeEntry {
     std::int32_t n, k;
     Bf16Launch (*select)(std::int32_t);
-    Bf16Launch (*invariant)(std::int32_t) = nullptr; // A16ColumnInvariant, or null where none is registered
     Bf16Launch (*index_mma)(std::int32_t) = nullptr; // LinearRoutes::Bf16IndexMma, or null
     bool (*index_mma_rows)(const Tensor&, const Weight&, const LinearBf16RowParts&, cudaStream_t) = nullptr;
 };
@@ -42,9 +41,6 @@ struct Bf16ShapeEntry {
 [[nodiscard]] Bf16Launch select_bf16_n1280_k2560(std::int32_t tokens);
 [[nodiscard]] Bf16Launch select_bf16_n2560_k640(std::int32_t tokens);
 [[nodiscard]] Bf16Launch select_bf16_n640_k2560(std::int32_t tokens);
-// A16ColumnInvariant routes (one reduction for every T).
-[[nodiscard]] Bf16Launch select_bf16_n96_k2560_invariant(std::int32_t tokens);
-[[nodiscard]] Bf16Launch select_bf16_n640_k2560_invariant(std::int32_t tokens);
 [[nodiscard]] Bf16Launch select_bf16_n640_k2560_index_mma(std::int32_t tokens);
 [[nodiscard]] bool launch_bf16_n640_k2560_index_mma_rows(const Tensor& x, const Weight& weight,
                                                          const LinearBf16RowParts& parts, cudaStream_t stream);

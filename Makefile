@@ -11,10 +11,9 @@
 #                                contexts included (no hash check)
 #   make t1 PROFILE=1 [SHAPE=6x2] [METRICS=1]  per-kernel device time of one round (Nsight
 #                                Systems); METRICS=1 adds the DRAM bandwidth left unused, per kernel
-#   make t1-exact                the golden shapes on the exact route (--disable-fast-paths)
 #   make t1-record               record the golden hashes after an intended numerical change
 #   make t2                      start-up and correctness smoke test: the Engine with production's
-#                                options on the real artifacts, golden tokens on the exact route
+#                                options on the real artifacts, plus golden tokens on the production route
 #   make t2-record               record the golden tokens after an intended numerical change
 #   make t2-bench                aggregate speed of concurrent requests through the Engine in process
 #                                (bench_infernix.py's C6 phase without the server)
@@ -66,7 +65,7 @@ PLACEMENTS ?= vram=100%
 T3_OUT    ?= results/infernix_t3_$(shell git rev-parse --short HEAD)
 T3_FRONTIER_OUT ?= results/infernix_frontier_$(shell git rev-parse --short HEAD)
 
-.PHONY: t0 t1 t1-exact t1-record t2 t2-record t2-bench t3 t3-frontier
+.PHONY: t0 t1 t1-record t2 t2-record t2-bench t3 t3-frontier
 
 t0:
 	$(BUILD_CMD)
@@ -84,16 +83,9 @@ else
 	$(GPU) $(ROUND) $(ROUND_ARGS) --shape $(T1_SHAPE) --check $(HASHES) $(ARGS)
 endif
 
-# A family without an exact route leaves T1_EXACT empty.
-t1-exact:
-	$(if $(T1_EXACT),,$(error FAMILY=$(FAMILY) has no exact route))
-	$(BUILD_CMD) --target $(ROUND_TARGET)
-	$(GPU) $(ROUND) $(ROUND_ARGS) --shape $(T1_EXACT) --exact --check $(HASHES) $(ARGS)
-
 t1-record:
 	$(BUILD_CMD) --target $(ROUND_TARGET)
 	$(GPU) $(ROUND) $(ROUND_ARGS) --shape $(T1_FAST) --replays 5 --record $(HASHES)
-	$(if $(T1_EXACT),$(GPU) $(ROUND) $(ROUND_ARGS) --shape $(T1_EXACT) --replays 5 --exact --record $(HASHES))
 
 t2:
 	$(BUILD_CMD) --target $(SMOKE_TARGET)

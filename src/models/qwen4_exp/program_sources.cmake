@@ -26,7 +26,6 @@ target_sources(infernix_model_runtime PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/program/placement.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/reports.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/kv_pool.cpp"
-  "${CMAKE_CURRENT_LIST_DIR}/program/fast_paths.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/rope_positions.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/vision_program.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/prefill_walk.cpp"

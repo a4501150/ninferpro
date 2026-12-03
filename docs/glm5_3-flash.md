@@ -94,8 +94,8 @@ Key options specific to GLM-5.3-Flash:
   supported.
 - **Prefill (`--prefill-chunk`, `--prefill-expert-stream`).** Defaults to 4,096-token chunks with
   the streamed expert ring on; layer-major walks activate automatically on long prompts to avoid
-  re-reading cold experts per chunk. Qualified fast paths (`expert-a4-residual` on NVFP4,
-  `ggml-bf16-prefill` on GSQ-Q4) run by default and disable with `--disable-fast-paths`.
+  re-reading cold experts per chunk. Wide prefill expert calls run `WideA16::kA4Residual` (NVFP4)
+  and `WideA16::kGgmlBf16` (GSQ-Q4) unconditionally across KV formats.
 - **Vision (`--vision`, `--vision-offload auto|on|off`).** `auto` streams the 1.13 GB vision tower
   from pinned RAM through lent expert frames (~2.5 ms upload overhead over resident).
 - **Reasoning (`--reasoning-effort low|high|max`).** Defaults to `max`; individual requests may

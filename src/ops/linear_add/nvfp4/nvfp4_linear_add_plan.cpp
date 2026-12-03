@@ -11,7 +11,6 @@ namespace infernix::ops::detail {
 namespace {
 
 enum class Nvfp4LinearAddRoute : std::uint8_t {
-    ColumnInvariantA16,
     A16,
     A4,
     A4Residual,
@@ -22,7 +21,6 @@ Nvfp4LinearAddRoute resolve_route(std::int32_t output_rows, std::int32_t input_r
     if (tokens <= 0 || output_rows != 5120 || (input_rows != 6144 && input_rows != 17408)) {
         throw std::invalid_argument("nvfp4 linear_add: unsupported shape");
     }
-    if (column_invariant(policy)) { return Nvfp4LinearAddRoute::ColumnInvariantA16; }
     if (policy == LinearPolicy::A16Only || policy == LinearPolicy::AllowA8 ||
         allows_a8_residual(policy)) {
         return Nvfp4LinearAddRoute::A16;
@@ -55,7 +53,6 @@ std::size_t nvfp4_linear_add_workspace_capacity_bytes(std::int32_t output_rows,
         return nvfp4_a4_workspace_capacity_bytes(max_tokens, input_rows);
     case Nvfp4LinearAddRoute::A4Residual:
         return nvfp4_a4_workspace_capacity_bytes(max_tokens, input_rows, kNvfp4A4ResidualTerms);
-    case Nvfp4LinearAddRoute::ColumnInvariantA16:
     case Nvfp4LinearAddRoute::A16:
         break;
     }
@@ -66,10 +63,6 @@ void nvfp4_linear_add_dispatch(const Tensor& x, const Weight& weight, Tensor& re
                                LinearPolicy policy, WorkspaceArena& workspace,
                                cudaStream_t stream, bool wide_down_tile) {
     const Nvfp4LinearAddRoute route = resolve_route(weight.n, weight.k, policy, x.ne[1]);
-    if (route == Nvfp4LinearAddRoute::ColumnInvariantA16) {
-        nvfp4_linear_add_invariant_launch(x, weight, residual, stream);
-        return;
-    }
     if (route == Nvfp4LinearAddRoute::A16) {
         // The faster 8 K-warp tiles change the reduction order: their fast path's route flag only.
         nvfp4_linear_add_a16_launch(x, weight, residual, wide_down_tile, stream);
