@@ -91,58 +91,68 @@ INT8 KV, 252,823 positions):
 | Decode, 1 request, DFlash2 `auto` (T = 1.0) | 57.9 (51.8-58.5) tok/s | 97.7 (90.8-106.6) tok/s |
 | Decode, 4 requests, plain (aggregate) | 76.8 (75.5-78.6) tok/s | 150.0 (145.5-152.6) tok/s |
 | T1 `round_bench` at equal `vram=40%` (`1x1` / `4x1` / `1x4`) | 43.2 / 134.5 / 105.0 tok/s | 52.4 / 151.2 / 105.7 tok/s |
-| Prefill (`infernix_bench` `pp4096` / `pp16384` / `pp32768`) | 2.37k / 5.75k / 5.68k tok/s (exact: 2.38k / 3.47k / 3.40k) | 4.48k / 4.46k / 4.32k tok/s (exact: 1.56k-1.59k) |
+| Prefill (`infernix_bench` `pp4096` / `pp16384` / `pp32768`) | 2.37k / 5.75k / 5.68k tok/s | 4.48k / 4.46k / 4.32k tok/s |
 | Live serving prefill, 17.6K prompt beside 3 decodes | 5.68k tok/s | 4.40k tok/s |
 | Live serving peak VRAM (3 × 1K decodes + 17.6K prompt + repeat, `--vision`) | 92,666 MiB (headroom 327 MiB) | 91,986 MiB (headroom 1,007 MiB) |
 | Quick-corpus perplexity (different abliterations; not a quant comparison) | 3.1496 (`mean_nll` 1.1473) | 3.2526 (`mean_nll` 1.1794) |
 
 Full T3 HTTP serving matrices (`make t3 FAMILY=glm5_next`, `bench/t3/bench_infernix.py`, commit
-`a894e68a7`, 2026-12-02, one boot per artifact, placements switched live via
-`POST /admin/expert-placement`, online per-batch DFlash2 `auto`, INT8 KV, 6 lanes × 524,288
-sharing a 1,048,576-token unified KV pool, `--vision`, zero disturbed rows):
+`0b11c7275`, 2026-12-03, Ryzen 9 9950X3D2 UCLK = MEMCLK 1:1, one boot per artifact, placements
+switched live via `POST /admin/expert-placement`, online per-batch DFlash2 `auto`, INT8 KV, 6 lanes
+× 524,288 sharing a 1,048,576-token unified KV pool, `--vision`, CPU offload `auto`, zero disturbed
+rows):
 
 | Artifact / placement | VRAM / RAM / SSD experts | Switch | Proc VRAM (experts / KV / other GiB) | `short_C1` | `ctx30k_C1` | `prefill30k` | `C6_agg` | Accept |
 |---|---|---|---|---|---|---|---|---|
-| **NVFP4** `vram=39%,ram=61%` | 4,675 / 7,140 / 281 | 0.0 s | 89.4 (62.2 / 6.4 / 20.9) | 51 tok/s | 45 tok/s | 5,820 tok/s | 64 tok/s | 72.9 % |
-| **NVFP4** `vram=30%,ram=70%` | 3,587 / 8,226 / 283 | 20.7 s | 75.1 (47.9 / 6.4 / 20.9) | 39 tok/s | 36 tok/s | 5,830 tok/s | 46 tok/s | 75.1 % |
-| **NVFP4** `vram=25%,ram=55%,ssd=20%` | 3,024 / 6,653 / 2,419 | 15.9 s | 67.1 (39.9 / 6.4 / 20.9) | 30 tok/s | 28 tok/s | 5,800 tok/s | 38 tok/s | 76.8 % |
-| **NVFP4** `vram=39%,ram=61%` (return) | 4,675 / 7,111 / 310 | 25.8 s | 89.4 (62.2 / 6.4 / 20.9) | 49 tok/s | 45 tok/s | 5,830 tok/s | 65 tok/s | 71.8 % |
-| **GSQ-Q4** `vram=59%,ram=41%` | 7,056 / 4,892 / 148 | 0.0 s | 90.4 (69.4 / 6.4 / 14.6) | 98 tok/s | 91 tok/s | 4,560 tok/s | 151 tok/s | 65.0 % |
-| **GSQ-Q4** `vram=45%,ram=55%` | 5,376 / 6,519 / 201 | 11.9 s | 74.0 (53.1 / 6.4 / 14.6) | 67 tok/s | 67 tok/s | 4,490 tok/s | 99 tok/s | 71.3 % |
-| **GSQ-Q4** `vram=40%,ram=40%,ssd=20%` | 4,792 / 4,837 / 2,467 | 9.2 s | 68.3 (47.3 / 6.4 / 14.6) | 50 tok/s | 49 tok/s | 4,470 tok/s | 76 tok/s | 67.5 % |
-| **GSQ-Q4** `vram=59%,ram=41%` (return) | 7,056 / 4,939 / 101 | 17.1 s | 90.4 (69.4 / 6.4 / 14.6) | 96 tok/s | 93 tok/s | 4,450 tok/s | 151 tok/s | 64.0 % |
+| **NVFP4** `vram=39%,ram=61%` | 4,675 / 7,131 / 290 | 0.0 s | 89.4 (62.2 / 6.4 / 20.9) | 50 tok/s | 48 tok/s | 6,010 tok/s | 66 tok/s | 72.3 % |
+| **NVFP4** `vram=30%,ram=70%` | 3,587 / 8,182 / 327 | 17.4 s | 75.1 (47.9 / 6.4 / 20.9) | 39 tok/s | 39 tok/s | 5,930 tok/s | 48 tok/s | 75.8 % |
+| **NVFP4** `vram=25%,ram=55%,ssd=20%` | 3,024 / 6,653 / 2,419 | 16.2 s | 67.1 (39.9 / 6.4 / 20.9) | 29 tok/s | 29 tok/s | 5,830 tok/s | 37 tok/s | 73.4 % |
+| **NVFP4** `vram=39%,ram=61%` (return) | 4,675 / 7,128 / 293 | 25.3 s | 89.4 (62.2 / 6.4 / 20.9) | 50 tok/s | 48 tok/s | 5,960 tok/s | 66 tok/s | 74.9 % |
+| **GSQ-Q4** `vram=59%,ram=41%` | 7,056 / 4,899 / 141 | 8.8 s | 90.3 (69.4 / 6.4 / 14.6) | 102 tok/s | 96 tok/s | 4,560 tok/s | 152 tok/s | 66.5 % |
+| **GSQ-Q4** `vram=45%,ram=55%` | 5,376 / 6,521 / 199 | 11.3 s | 74.0 (53.1 / 6.4 / 14.6) | 68 tok/s | 72 tok/s | 4,540 tok/s | 103 tok/s | 70.1 % |
+| **GSQ-Q4** `vram=40%,ram=40%,ssd=20%` | 4,792 / 4,836 / 2,468 | 9.3 s | 68.3 (47.3 / 6.4 / 14.6) | 53 tok/s | 49 tok/s | 4,570 tok/s | 80 tok/s | 70.8 % |
+| **GSQ-Q4** `vram=59%,ram=41%` (return) | 7,056 / 4,900 / 140 | 16.3 s | 90.4 (69.4 / 6.4 / 14.6) | 103 tok/s | 96 tok/s | 4,570 tok/s | 155 tok/s | 65.6 % |
 
-Compared to the earlier 4-lane × 262K baseline (`b57026de9`, single-row DFlash2, `vram=40%` on
-NVFP4), moving to 6 lanes + online multi-row DFlash2 raised `C6_agg` from 120 to 151 tok/s
-(+25.8 %) on GSQ-Q4 and from 61 to 64–65 tok/s on NVFP4; lowering NVFP4's VRAM share from 40 %
-(4,838 experts) to 39 % (4,717 experts) to hold 6 × 524K lanes under the 95 % cap reduced
-`ctx30k_C1` expert hit rate from 75.6 % to 70.8 % (51 → 45 tok/s). Each `vram + ram = 100 %` row
-starts the workload at 0 SSD experts (`4,717 / 7,379 / 0` NVFP4; `7,098 / 4,998 / 0` GSQ-Q4); the
-small post-workload SSD counts (`101-310`) are experts evicted by `prefill30k`'s frame lease
-immediately before `C6`, which idle `settle_placement()` releases shadows for and pulls back into
-RAM (`0` shadows remaining after settle).
+Over the prior `a894e68a7` baseline (2026-12-02, UCLK 1:2, before CPU MoE/KDA commit optimizations
+in `892ebb7ce` and centralized CPU offload policy in `0b11c7275`), GSQ-Q4 improved across every
+placement (`vram=59%` `short_C1` 98 → 102–103, `ctx30k_C1` 91–93 → 96, `C6_agg` 151 → 152–155;
+`vram=45%` `ctx30k_C1` 67 → 72, `C6_agg` 99 → 103; `vram=40%,ram=40%,ssd=20%` `short_C1` 50 → 53,
+`C6_agg` 76 → 80) and NVFP4 improved on `ctx30k_C1` (45 → 48 at `vram=39%`, 36 → 39 at `vram=30%`),
+`prefill30k` (5,820 → 6,010), and `C6_agg` (64–65 → 66 at `vram=39%`, 46 → 48 at `vram=30%`;
+`vram=25%,ram=55%,ssd=20%` stayed within 1 tok/s at 29 vs 30 `short_C1`, 29 vs 28 `ctx30k_C1`, and
+37 vs 38 `C6_agg`). Each
+`vram + ram = 100 %` row starts the workload at 0 SSD experts (`4,717 / 7,379 / 0` NVFP4;
+`7,098 / 4,998 / 0` GSQ-Q4); the small post-workload SSD counts (`140–327`) are experts evicted by
+`prefill30k`'s frame lease immediately before `C6`, which idle `settle_placement()` releases shadows
+for and pulls back into RAM (`0` shadows remaining after settle).
 
 Agentic concurrency frontier (`make t3-frontier`, `bench/t3/bench_infernix_frontier.py`, commit
-`a894e68a7`, 2026-12-02, production-shaped `agentic` traffic, seed 1000, scale 1.0, 150 s/level,
+`0b11c7275`, 2026-12-03, production-shaped `agentic` traffic, seed 1000, scale 1.0, 150 s/level,
 SLA 30 tok/s per user, 0 request errors across all levels):
 
 | Artifact / placement | `C` | Reqs | Total out tok/s | Per-user tok/s (med / p10) | TTFT p50 / p90 s | Accept | Cache hit | Proc VRAM | Frontier |
 |---|---:|---:|---:|---|---|---|---|---:|---|
-| **GSQ-Q4** `vram=59%,ram=41%` | 1 | 22 | 77.4 | 61.4 / 46.8 | 1.39 / 11.06 | 76.9 % | 78.9 % | 90.3 GiB | yes |
-| **GSQ-Q4** `vram=59%,ram=41%` | 2 | 17 | 83.4 | 49.1 / 46.0 | 1.72 / 5.50 | 76.7 % | 82.7 % | 90.3 GiB | yes |
-| **GSQ-Q4** `vram=59%,ram=41%` | 4 | 38 | 59.0 | 39.2 / 31.7 | 2.26 / 11.96 | 76.7 % | 81.6 % | 90.3 GiB | |
-| **GSQ-Q4** `vram=59%,ram=41%` | 6 | 26 | 85.2 | 45.4 / 30.5 | 1.99 / 6.28 | 77.0 % | 84.1 % | 90.3 GiB | yes (SLA) |
-| **NVFP4** `vram=39%,ram=61%` | 1 | 19 | 36.4 | 37.8 / 28.9 | 2.16 / 5.20 | 82.7 % | 81.3 % | 89.4 GiB | yes (SLA) |
-| **NVFP4** `vram=39%,ram=61%` | 2 | 19 | 39.6 | 24.6 / 20.4 | 2.69 / 5.54 | 82.6 % | 84.5 % | 89.4 GiB | yes |
-| **NVFP4** `vram=39%,ram=61%` | 4 | 22 | 41.8 | 19.0 / 16.9 | 2.73 / 7.20 | 84.3 % | 81.5 % | 89.4 GiB | yes |
-| **NVFP4** `vram=39%,ram=61%` | 6 | 21 | 38.3 | 18.5 / 15.4 | 2.94 / 10.43 | 83.6 % | 79.5 % | 89.4 GiB | |
+| **GSQ-Q4** `vram=59%,ram=41%` | 1 | 18 | 91.9 | 77.9 / 59.2 | 1.46 / 5.26 | 76.9 % | 80.4 % | 90.3 GiB | yes (SLA) |
+| **GSQ-Q4** `vram=59%,ram=41%` | 2 | 24 | 75.6 | 46.0 / 38.2 | 1.78 / 7.42 | 80.2 % | 82.6 % | 90.3 GiB | |
+| **GSQ-Q4** `vram=59%,ram=41%` | 4 | 26 | 70.7 | 39.5 / 31.8 | 1.91 / 10.78 | 76.3 % | 83.6 % | 90.3 GiB | |
+| **GSQ-Q4** `vram=59%,ram=41%` | 6 | 22 | 79.0 | 45.1 / 38.5 | 1.82 / 9.56 | 80.1 % | 81.4 % | 90.3 GiB | |
+| **NVFP4** `vram=39%,ram=61%` | 1 | 20 | 37.2 | 40.9 / 36.2 | 2.14 / 4.17 | 81.7 % | 82.0 % | 89.4 GiB | yes (SLA) |
+| **NVFP4** `vram=39%,ram=61%` | 2 | 21 | 38.6 | 24.2 / 22.7 | 2.64 / 6.74 | 82.6 % | 81.3 % | 89.4 GiB | yes |
+| **NVFP4** `vram=39%,ram=61%` | 4 | 16 | 37.2 | 21.6 / 18.9 | 2.81 / 5.53 | 79.2 % | 80.0 % | 89.4 GiB | |
+| **NVFP4** `vram=39%,ram=61%` | 6 | 23 | 27.8 | 18.5 / 17.6 | 3.06 / 7.91 | 80.6 % | 82.3 % | 89.4 GiB | |
+
+Because `agentic` traffic feeds live model outputs back into subsequent turns over a 150 s issue
+window, aggregate `Total out tok/s` reflects each level's realized output-to-prefill ratio (for
+example, GSQ-Q4 `C=1` completed 80.4K output tokens across an 875 s drain span, whereas NVFP4 `C=6`
+generated 4.2K output tokens across 207K computed prefill tokens in 153 s while keeping 18.5 med /
+17.6 p10 tok/s/user).
 
 Long-context and vision checks (NVFP4, 2026-11-24): a 255,771-token prompt prefills and decodes
 without error; one-lane decode after a 130,164-token prompt retains 97 % of its 3,964-token speed
 (36.8 vs 38.1 tok/s on the 2026-11-24 build); adding image (551 tokens) and video (1,544 tokens)
 requests under `--vision` stays within the text-serving VRAM peak.
 
-Speeds sit below Flash-Next's (384 tok/s at `vram=100%`, FN §1.3) because routed experts exceed
+Speeds sit below Flash-Next's (440 tok/s at `vram=100%`, README `#measured`) because routed experts exceed
 VRAM (159.5 / 118.1 GiB), each miss moves 8.26-14.16 MB (3-5× Flash-Next's 2.76 MB), dense reads
 per token are large (≈ 16.7 GB BF16 on NVFP4; ≈ 9.3 GB Q8 on GSQ-Q4), and routing locality is
 flatter (§18). Current 6-lane / 524K serving VRAM ledgers are in §13.1.

@@ -9,7 +9,8 @@ expert placements at runtime inside one server boot and reading speeds from the 
 
 Both serving profiles (`configs/GLM-5.3-Flash.toml` NVFP4 and `configs/GLM-5.3-Flash-GSQ.toml`
 GSQ-Q4 GGUF, 6 lanes × 524K over a 1M unified INT8 KV pool, DFlash2 `auto`, `--vision`) have full
-four-placement live-switch T3 matrices and agentic frontier sweeps (`a894e68a7`) in
+four-placement live-switch T3 matrices and agentic frontier sweeps (`0b11c7275`, 2026-12-03, Ryzen
+9 9950X3D2 UCLK 1:1) in
 [GLM-5.3-Flash design §1](maintainer/glm5_3-flash-design.md#1-status-and-measured-performance)
 (summarized in [GLM-5.3-Flash guide](glm5_3-flash.md#performance)). Reproduce with production
 stopped:

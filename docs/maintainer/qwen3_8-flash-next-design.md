@@ -6,7 +6,7 @@ built. Shared mechanisms live in their own authorities and are not repeated here
 - **Offload tier & vision streaming:** [MoE offload design](moe-offload-design.md) (**MoE §N**).
 - **DFlash2 math & calibrated auto length:** [DFlash and DFlash2](dflash.md).
 - **Prefix cache index & multi-tier residency:** [Hybrid prefix cache](hybrid-prefix-cache-spec.md) (**HPC §N**).
-- **Fast-path acceptance & registry:** [Model quality](model-quality.md) §6.
+- **Verification & correctness:** [Model quality](model-quality.md) §6.
 - **User guide & serving flags:** [Qwen3.8-Flash-Next](../qwen3_8-flash-next.md) and [Expert placement](../expert-placement.md).
 
 ---

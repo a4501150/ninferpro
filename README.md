@@ -46,26 +46,26 @@ RTX PRO 6000 Blackwell, Linux, `make t3` (`bench/t3/bench_infernix.py`) and `mak
 (`bench/t3/bench_infernix_frontier.py`), live runtime switches in one boot, speeds from server logs
 ([Performance](docs/performance.md)):
 
-- **GLM-5.3-Flash** (commit `a894e68a7`, 2026-12-02; DFlash2 `auto`, INT8 KV, 6 lanes × 524K over 1M unified KV pool, `--vision`;
+- **GLM-5.3-Flash** (commit `0b11c7275`, 2026-12-03; Ryzen 9 9950X3D2 UCLK 1:1, DFlash2 `auto`, INT8 KV, 6 lanes × 524K over 1M unified KV pool, `--vision`;
   full four-split tables and agentic frontier in
   [GLM-5.3-Flash design §1](docs/maintainer/glm5_3-flash-design.md#1-status-and-measured-performance)):
-  - NVFP4 `vram=39%,ram=61%` (89.4 GiB VRAM): 51 tok/s short C1, 45 tok/s at 30K, 5,820 tok/s 30K prefill, 64–65 tok/s C6 agg; agentic frontier (C1–C6): 79.5–84.5% cache hit, SLA pick C1 (37.8 med / 28.9 p10 tok/s/user, 36.4 total; peak 41.8 total at C4).
-  - GSQ-Q4 `vram=59%,ram=41%` (90.4 GiB VRAM): 98 tok/s short C1, 91–93 tok/s at 30K, 4,560 tok/s 30K prefill, 151 tok/s C6 agg; agentic frontier (C1–C6): 78.9–84.1% cache hit, SLA pick C6 (45.4 med / 30.5 p10 tok/s/user, 85.2 total, 1.99 s p50 TTFT).
-- **Qwen3.8-Flash-Next** (2026-12-03; orcarouter recipe C NVFP4, BF16 n-gram volume, DFlash2 `auto`, INT8 KV,
+  - NVFP4 `vram=39%,ram=61%` (89.4 GiB VRAM): 50 tok/s short C1, 48 tok/s at 30K, 6,010 tok/s 30K prefill, 66 tok/s C6 agg; agentic frontier (C1–C6, 150 s/level, 0 errors): 80.0–82.3% cache hit, SLA pick C1 (40.9 med / 36.2 p10 tok/s/user, 37.2 total; peak 38.6 total at C2).
+  - GSQ-Q4 `vram=59%,ram=41%` (90.3 GiB VRAM): 102–103 tok/s short C1, 96 tok/s at 30K, 4,560–4,570 tok/s 30K prefill, 152–155 tok/s C6 agg; agentic frontier (C1–C6, 150 s/level, 0 errors): 80.4–83.6% cache hit, SLA pick C1 (77.9 med / 59.2 p10 tok/s/user, 91.9 total; C6 45.1 med / 38.5 p10 tok/s/user, 79.0 total, 1.82 s p50 TTFT).
+- **Qwen3.8-Flash-Next** (commit `0b11c7275`, 2026-12-03; orcarouter recipe C NVFP4, BF16 n-gram volume, DFlash2 `auto`, INT8 KV,
   6 lanes × 262K, `--vision`, zero disturbed rows):
 
 | Placement | VRAM / RAM / SSD experts | Process VRAM, GiB (experts / KV / other) | Process RAM | Decode, 1 req | Decode at 30K | Prefill, 30K | 6 reqs, total |
 |---|---|---|---|---:|---:|---:|---:|
-| `vram=100%` | 24,576 / 0 / 0 | 90.7 (63.3 / 19.7 / 7.6) | 11.4 GiB | 441 | 348 | 13,100 | 565 |
-| `vram=65%,ram=15%,ssd=20%` | 15,974 / 3,678 / 4,924 | 68.6 (41.2 / 19.7 / 7.7) | 22.5 GiB | 251 | 222 | 9,920 | 416 |
-| `vram=50%,ram=50%` | 12,288 / 12,239 / 49 | 59.1 (31.7 / 19.7 / 7.7) | 44.8 GiB | 284 | 257 | 8,130 | 474 |
-| `vram=50%,ram=0%,ssd=50%` | 12,288 / 0 / 12,288 | 59.1 (31.7 / 19.7 / 7.7) | 27.1 GiB | 63 | 57 | 4,190 | 171 |
+| `vram=100%` | 24,576 / 0 / 0 | 90.6 (63.3 / 19.7 / 7.6) | 11.3 GiB | 440 | 346 | 12,900 | 605 |
+| `vram=65%,ram=15%,ssd=20%` | 15,974 / 3,658 / 4,944 | 68.6 (41.2 / 19.7 / 7.7) | 22.5 GiB | 248 | 204 | 8,190 | 388 |
+| `vram=50%,ram=50%` | 12,288 / 12,217 / 71 | 59.1 (31.7 / 19.7 / 7.7) | 44.8 GiB | 284 | 288 | 8,250 | 436 |
+| `vram=50%,ram=0%,ssd=50%` | 12,288 / 1 / 12,287 | 59.1 (31.7 / 19.7 / 7.7) | 26.2 GiB | 63 | 68 | 4,280 | 157 |
 
-Switching back to `vram=100%` measured 440 / 365 / 13,000 / 606 (switches take 0.5–4.6 s).
-Agentic frontier (prior FP8-KV sweep on `vram=100%`, C1–C6, 120 s/level, 0 errors): 88.9–91.9% cache hit,
-0.17–0.22 s p50 TTFT, SLA pick C4 (369.6 total tok/s at 182.5 med / 137.8 p10 tok/s/user; C1 352.9
-med / 315.2 p10 tok/s/user; C2 327.7 total at 236.6 tok/s/user; C6 282.6 total at 193.4 med / 77.4
-p10 tok/s/user).
+Switching back to `vram=100%` measured 443 / 370 / 12,900 / 593 (switches take 0.5–4.1 s).
+Agentic frontier (`vram=100%`, INT8 KV, C1–C6, 150 s/level, 0 errors): 89.1–90.5% cache hit,
+0.15–0.20 s p50 TTFT, SLA pick C2 (317.3 total tok/s at 247.4 med / 204.0 p10 tok/s/user; C1 260.5
+total at 359.7 med / 312.9 p10 tok/s/user; C4 316.4 total at 202.5 med / 137.2 p10 tok/s/user; C6
+301.4 total at 213.0 med / 132.8 p10 tok/s/user).
 
 ## Build
 
