@@ -146,7 +146,7 @@ struct Options {
     std::int32_t replays = 50, warmup = 5, accept = -1;
     std::int32_t determinism = 2; // replays from the same state whose hashes must agree
     std::int32_t sample_experts = 64; // 0: every record
-    std::string kv_name = "fp8";
+    std::string kv_name = "int8";
     bool sections = false, layers = false, exact = false, profile = false;
     std::filesystem::path check, record; // golden hashes: compare with, or write into
     std::filesystem::path report;        // JSON lines, one per shape

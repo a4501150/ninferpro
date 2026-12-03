@@ -13,7 +13,7 @@ See [CUDA synchronization](cli.md#cuda-synchronization) for the shared `INFERNIX
   --port 8080 \
   --max-context 240000 \
   --max-concurrency 2 \
-  --kv-dtype fp8 \
+  --kv-dtype int8 \
   --host-context-mib 8192 \
   --spec mtp --draft-tokens 3 \
   --lm-head-draft \

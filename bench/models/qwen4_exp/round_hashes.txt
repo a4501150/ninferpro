@@ -1,10 +1,10 @@
 # T1 golden hashes (infernix_qwen4_exp_round_bench --record): logits and lane state after one round.
-Qwen3.8-Flash-Next-Uncensored-NVFP4-Infernix.infernix 1x1 context=1024 kv=fp8 experts=64 fast accept=1 = 93a78fe7f23ae7ab 723ec27eb4b50e93
-Qwen3.8-Flash-Next-Uncensored-NVFP4-Infernix.infernix 1x4 context=1024 kv=fp8 experts=64 fast accept=4 = 5e8876dd67d4f4d1 d3075527e65752cd
-Qwen3.8-Flash-Next-Uncensored-NVFP4-Infernix.infernix 6x1 context=1024 kv=fp8 experts=64 exact accept=1 = 76c82abc088f3952 e722e366a1f27f37
-Qwen3.8-Flash-Next-Uncensored-NVFP4-Infernix.infernix 6x1 context=1024 kv=fp8 experts=64 fast accept=1 = 77feb9bf8c955869 71ae2d862d4c5122
-Qwen3.8-Flash-Next-Uncensored-NVFP4-Infernix.infernix 6x2 context=1024 kv=fp8 experts=64 exact accept=2 = 9995cc291206e4ea 88a6e9704d9aec8c
-Qwen3.8-Flash-Next-Uncensored-NVFP4-Infernix.infernix 6x2 context=1024 kv=fp8 experts=64 fast accept=2 = e91c4a98f201f0e0 7bc8d322e58bcd7e
-Qwen3.8-Flash-Next-Uncensored-NVFP4-Infernix.infernix 6x2+1024 context=1024 kv=fp8 experts=64 exact accept=2 = 9995cc291206e4ea 6846f8c5cf8ab284
-Qwen3.8-Flash-Next-Uncensored-NVFP4-Infernix.infernix 6x2+1024 context=1024 kv=fp8 experts=64 fast accept=2 = 17510ba5f71726e6 0f7b36db6b85960f
-Qwen3.8-Flash-Next-Uncensored-NVFP4-Infernix.infernix 6x3 context=1024 kv=fp8 experts=64 fast accept=3 = 47fd5a33e4728135 0dd706b9bb1ee803
+Qwen3.8-Flash-Next-Uncensored-NVFP4-Infernix.infernix 1x1 context=1024 kv=int8 experts=64 fast accept=1 = 9240ebaf13fd767a f1d972fa7f29d358
+Qwen3.8-Flash-Next-Uncensored-NVFP4-Infernix.infernix 1x4 context=1024 kv=int8 experts=64 fast accept=4 = e02f439641f9c93f ff10d8e60cf6ea87
+Qwen3.8-Flash-Next-Uncensored-NVFP4-Infernix.infernix 6x1 context=1024 kv=int8 experts=64 exact accept=1 = c51bc057f40408f6 0dd539ed82816f1a
+Qwen3.8-Flash-Next-Uncensored-NVFP4-Infernix.infernix 6x1 context=1024 kv=int8 experts=64 fast accept=1 = dc39f8e28e2d84ee d9bf8eac3e85031b
+Qwen3.8-Flash-Next-Uncensored-NVFP4-Infernix.infernix 6x2 context=1024 kv=int8 experts=64 exact accept=2 = 1450044a1c9d4ed1 c8964caec842de13
+Qwen3.8-Flash-Next-Uncensored-NVFP4-Infernix.infernix 6x2 context=1024 kv=int8 experts=64 fast accept=2 = 829e92125b593a90 d7859637a7d11ad9
+Qwen3.8-Flash-Next-Uncensored-NVFP4-Infernix.infernix 6x2+1024 context=1024 kv=int8 experts=64 exact accept=2 = 1450044a1c9d4ed1 8bbc71478e4a8d37
+Qwen3.8-Flash-Next-Uncensored-NVFP4-Infernix.infernix 6x2+1024 context=1024 kv=int8 experts=64 fast accept=2 = f671251e8686b63d cd474f5aa2583866
+Qwen3.8-Flash-Next-Uncensored-NVFP4-Infernix.infernix 6x3 context=1024 kv=int8 experts=64 fast accept=3 = adff848b1eb09f19 ecf8fe08fa16752f

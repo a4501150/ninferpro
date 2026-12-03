@@ -41,7 +41,7 @@ infernix::EngineOptions production_options(const char* artifact, const char* ngr
     options.fast_path_candidates = candidates;
     options.artifact_path = artifact;
     if (ngram != nullptr && *ngram != '\0') { options.ngram_volume_path = ngram; }
-    options.kv_cache                      = infernix::KvCacheStorage::Fp8E4M3Row256;
+    options.kv_cache                      = infernix::KvCacheStorage::Int8Group64;
     options.max_context                   = 262144;
     options.max_concurrency               = lanes;
     options.max_pending_requests          = 2 * lanes;

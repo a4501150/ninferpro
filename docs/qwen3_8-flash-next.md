@@ -12,7 +12,7 @@ in [Qwen3.8-Flash-Next design](maintainer/qwen3_8-flash-next-design.md).
 ## Requirements
 
 - **GPU.** One `sm_120a` card. A 96 GB card holds all 24,576 NVFP4 experts in VRAM (`vram=100%`:
-  90.2 GiB process VRAM with FP8 KV, 6 lanes, 262,144-token context). A 32 GB card holds ~9,000
+  90.6 GiB process VRAM with INT8 KV, 6 lanes, 262,144-token context). A 32 GB card holds ~9,000
   expert frames and serves the rest from RAM/SSD over PCIe (x16 strongly preferred over x8).
 - **RAM.** `vram=100%` uses ~12.8 GiB process RAM (8 GiB Host prefix cache plus engine heap).
   Holding every routed expert in RAM needs ~64.5 GiB pinned for NVFP4, 46.9 GiB for IQ3_S GGUF, or
@@ -100,7 +100,7 @@ build/apps/infernix-serve --config configs/Qwen3.8-Flash-Next.toml
 Or directly on the command line (smaller cards omit `vram=100%` or pass `--experts vram=...,ram=...`):
 
 ```bash
-infernix-serve <artifact>.infernix --ngram-volume Qwen3.8-Flash-Next-BF16.ngram --kv-dtype fp8 \
+infernix-serve <artifact>.infernix --ngram-volume Qwen3.8-Flash-Next-BF16.ngram --kv-dtype int8 \
   --max-context 262144 --max-concurrency 6 \
   --spec dflash2 --draft-model Qwen3.8-Flash-Next-DFlash2-Infernix.infernix \
   --draft-tokens auto --lm-head-draft --vision
@@ -108,8 +108,10 @@ infernix-serve <artifact>.infernix --ngram-volume Qwen3.8-Flash-Next-BF16.ngram 
 
 Model-specific options:
 
-- **KV cache (`--kv-dtype`, `--rope-yarn-factor`).** Production uses `fp8` (3.7 GB per 262K
-  context; enables recipe C's `fp8-a8-pair` fast path). Also supports `int8`, `bf16`, `nvfp4`,
+- **KV cache (`--kv-dtype`, `--rope-yarn-factor`).** Production uses `int8` (`INT8-G64`, 3.82 GB
+  per 262K context across 13 KV layers; preferred across all models for higher accuracy than `fp8`
+  at minimal extra VRAM). Also supports `fp8` (3.74 GB per 262K; currently still gates four
+  recipe-C fast paths), `bf16`, `nvfp4`,
   `k8v4`, `vq2`, and `k4v2`. Native context is 262,144; `--rope-yarn-factor F` (`1..4`) extends the
   ceiling to `262144 * F` (up to 1,048,576; set `--max-context` alongside it).
 - **Elastic KV under partial VRAM placements.** When not all experts sit in VRAM, startup maps

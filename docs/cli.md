@@ -3,7 +3,7 @@
 `build/apps/infernix` runs one request against one v3 `.infernix` (or `.ninfer`) artifact. Build ninferpro and
 download an artifact using the [project README](../README.md) before following this guide.
 
-The examples use Qwen3.8-27B NVFP4 with FP8 KV storage.
+The examples use Qwen3.8-27B NVFP4 with INT8 KV storage.
 
 ## Text input
 
@@ -12,7 +12,7 @@ The examples use Qwen3.8-27B NVFP4 with FP8 KV storage.
   --prompt "Summarize the difference between prefill and decode." \
   --max-context 32768 \
   --max-new 8192 \
-  --kv-dtype fp8 \
+  --kv-dtype int8 \
   --spec mtp --draft-tokens 3 \
   --lm-head-draft
 ```
@@ -35,7 +35,7 @@ local prompt/message input failures remain direct command diagnostics:
   --prompt "Return one sentence." \
   --max-context 4096 \
   --max-new 64 \
-  --kv-dtype fp8 \
+  --kv-dtype int8 \
   > answer.txt 2> run.log
 ```
 
@@ -126,7 +126,7 @@ output capacity for the inserted suffix and the answer:
   --max-context 4096 \
   --max-new 1024 \
   --thinking-budget 512 \
-  --kv-dtype fp8 \
+  --kv-dtype int8 \
   --spec mtp --draft-tokens 3 \
   --lm-head-draft
 ```
@@ -185,7 +185,7 @@ Run message files from the repository root when they contain repository-relative
   --messages examples/cli/messages/image_chart.json \
   --max-context 8192 \
   --max-new 128 \
-  --kv-dtype fp8 \
+  --kv-dtype int8 \
   --vision \
   --spec mtp --draft-tokens 3 \
   --lm-head-draft
@@ -223,7 +223,7 @@ may be combined with `--vision`.
   --prompt "Write a short explanation of speculative decoding." \
   --max-context 16384 \
   --max-new 512 \
-  --kv-dtype fp8 \
+  --kv-dtype int8 \
   --spec mtp --draft-tokens 3 \
   --lm-head-draft
 ```
@@ -234,7 +234,7 @@ For DFlash:
 ./build/apps/infernix models/qwen3_6_35b_a3b.ninfer \
   --prompt "Write a short explanation of speculative decoding." \
   --max-context 16384 --max-new 512 \
-  --kv-dtype fp8 \
+  --kv-dtype int8 \
   --spec dflash --draft-tokens 7 --lm-head-draft
 ```
 
@@ -257,7 +257,7 @@ block length eight, while fifteen uses the maximum supported block length sixtee
 
 ## Common options
 
-The table lists executable defaults. The examples above select FP8 KV and MTP3.
+The table lists executable defaults. The examples above select INT8 KV and MTP3.
 
 | Option | Meaning | Default |
 |---|---|---:|

@@ -33,7 +33,7 @@ machine.
 ### 1.3 Status and measured speeds
 
 Production (`configs/Qwen3.8-Flash-Next.toml`) serves recipe C (`orcarouter` NVFP4) with DFlash2
-`auto`, BF16 n-gram volume, FP8 KV, 6 lanes × 262,144, 8 GiB Host prefix cache, and `--vision`.
+`auto`, BF16 n-gram volume, INT8 KV, 6 lanes × 262,144, 8 GiB Host prefix cache, and `--vision`.
 Four-placement live-switch T3 results live in [README.md](../../README.md#measured) and
 [performance.md](../performance.md).
 
@@ -326,8 +326,8 @@ through 1M+).
 | `--kv-dtype` | Per tok/head | Per context tok (13 L) | 256K context |
 |---|---:|---:|---:|
 | `bf16` | 1,024 B | 27.5 KB | 7.20 GB |
-| `int8` (INT8-G64) | 528 B | 14.6 KB | 3.82 GB |
-| `fp8` (prod, E4M3-row256) | 516 B | 14.2 KB | 3.74 GB |
+| `int8` (prod, INT8-G64) | 528 B | 14.6 KB | 3.82 GB |
+| `fp8` (E4M3-row256) | 516 B | 14.2 KB | 3.74 GB |
 | `k8v4` | 402 B | 11.3 KB | 2.96 GB |
 | `nvfp4` | 288 B | 8.3 KB | 2.18 GB |
 | `k4v2` / `vq2` | 196 / 132 B | 5.9 / 4.3 KB | 1.55 / 1.12 GB (+15 MB exact window/lane) |

@@ -59,7 +59,7 @@ struct Options {
     std::uint32_t stride                = 2048;
     std::optional<std::uint32_t> prefill_chunk;
     int device                          = 0;
-    infernix::KvCacheStorage kv           = infernix::KvCacheStorage::Fp8E4M3Row256;
+    infernix::KvCacheStorage kv           = infernix::KvCacheStorage::Int8Group64;
     infernix::LogitsDtype logits_dtype    = infernix::LogitsDtype::FP32;
     bool quick                          = false;
     bool original_int8_prefill_kernel   = false;
@@ -81,7 +81,7 @@ std::string usage_text() {
            "       [--prefill-chunk N] (tokens per scoring prefill pass, a multiple of 128;\n"
            "        default the Engine's 1024)\n"
            "       [--rope-yarn-factor F] (startup-fixed, finite [1,4], default 1; ceiling only)\n"
-           "       [--kv-dtype bf16|int8|fp8|nvfp4|k8v4|vq2|k4v2] (default fp8)\n"
+           "       [--kv-dtype bf16|int8|fp8|nvfp4|k8v4|vq2|k4v2] (default int8)\n"
            "       [--logits-dtype fp32|bf16] (the head's logits scoring reads; default fp32, "
            "bf16\n"
            "        rounds each once, as Transformers returns them, for comparisons)\n"

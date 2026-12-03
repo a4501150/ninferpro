@@ -15,7 +15,7 @@ English reference text, English long-form text, Chinese reference text, and Infe
 ./build/apps/infernix-perplexity models/qwen3_8_27b_nvfp4.ninfer \
   --corpus eval/corpora/perplexity-1m/manifest.json \
   --quick \
-  --kv-dtype fp8
+  --kv-dtype int8
 ```
 
 The default evaluation uses a 4,096-token context and a 2,048-token stride. Use `--context` and
@@ -43,7 +43,7 @@ has the method and the recorded results. Qwen3.8-Flash-Next reads its n-gram vol
 prefill through the generation path, the SSD expert tier included, keeping each position's final
 residual; the LM head then runs over them in tiles of 64 positions with FP32 logits. The available Main
 KV representations are `bf16`, `int8`, `fp8`, `nvfp4`, `k8v4`, `vq2`, and `k4v2`; unlike `infernix` and
-`infernix-serve`, which default to `bf16`, `infernix-perplexity` defaults to `fp8`. `int8` scores with the fast
+`infernix-serve`, which default to `bf16`, `infernix-perplexity` defaults to `int8`. `int8` scores with the fast
 prompt-attention kernel, and `nvfp4` with its fast kernel over more than 768 visible keys, as
 `infernix-serve` prefills them by default; `--use-original-int8-prefill-kernel` and
 `--use-original-nvfp4-prefill-kernel` score them with the original kernels and require the matching
