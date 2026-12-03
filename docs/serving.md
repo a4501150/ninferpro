@@ -1485,6 +1485,9 @@ defaults and options live in [GLM-5.3-Flash](glm5_3-flash.md) and
 | `--expert-ram-mib N\|auto` | offloaded MoE Host RAM budget in MiB for routed experts; cannot combine with `--experts` / `--expert-placement` ([Expert placement](expert-placement.md#startup-placement-forms)) | `auto` |
 | `--ngram-residency auto\|ram\|volume` | Qwen3.8-Flash-Next PLE n-gram table residency ([guide](qwen3_8-flash-next.md#ple-n-gram-table)) | `auto` |
 | `--expert-pin-mib N\|auto` | offloaded MoE cap in MiB on GPU page-locked expert RAM (Windows excess stays unpinned for CPU; [Expert placement](expert-placement.md#windows-page-locking-limit)) | `auto` |
+| `--cpu-expert-workers N\|auto` | offloaded MoE CPU expert worker threads (`0..256`; `0` disables CPU-served misses; `auto` uses the family default clamped to host hardware threads; [Expert placement](expert-placement.md#cpu-expert-offload-tuning)) | `auto` |
+| `--cpu-expert-jobs N\|auto` | offloaded MoE maximum CPU-served misses per layer call (`0..512`; `0` disables CPU-served misses; `auto` uses the family default) | `auto` |
+| `--cpu-pcie-share SPEC\|auto` | offloaded MoE host-memory misses kept on PCIe staging (the rest go to CPU up to `--cpu-expert-jobs`): `auto` (centralized link-tier and format-aware default), `N` (`0..256` 256ths), `P%` (`0%..100%`), or `narrow,wide[@cols]` (e.g. `128,104@4` or `50%,40.6%@4`) | `auto` |
 | `--context-cost-presets FILE` | optional runtime context-cost preset registry | generic + compiled defaults |
 | `--max-request-mib N` | body-size limit before JSON parsing | `384` |
 | `--media-cache-mib N` | LRU-retained prepared BF16 media payloads; `0` disables retention | `1024` |

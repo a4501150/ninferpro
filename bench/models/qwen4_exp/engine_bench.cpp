@@ -24,6 +24,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -34,7 +35,10 @@ namespace {
 constexpr std::size_t kMaxConcurrency = 8;
 
 infernix::EngineOptions production_options(const char* artifact, const char* ngram, const char* drafter,
-                                           std::uint32_t lanes, const std::string& experts) {
+                                           std::uint32_t lanes, const std::string& experts,
+                                           std::optional<std::uint32_t> cpu_workers,
+                                           std::optional<std::uint32_t> cpu_jobs,
+                                           const std::string& cpu_pcie_share) {
     infernix::EngineOptions options;
     options.artifact_path = artifact;
     if (ngram != nullptr && *ngram != '\0') { options.ngram_volume_path = ngram; }
@@ -43,6 +47,9 @@ infernix::EngineOptions production_options(const char* artifact, const char* ngr
     options.max_concurrency               = lanes;
     options.max_pending_requests          = 2 * lanes;
     if (!experts.empty()) { options.experts_spec = experts; }
+    options.cpu_expert_workers            = cpu_workers;
+    options.cpu_expert_jobs               = cpu_jobs;
+    options.cpu_pcie_share_spec           = cpu_pcie_share;
     options.speculative.backend           = infernix::SpeculativeBackend::DFlash2;
     options.speculative.draft_model       = drafter;
     options.speculative.draft_tokens_auto = true;
@@ -121,6 +128,8 @@ int main(int argc, char** argv) {
     std::uint32_t concurrency = 6, tokens = 256, repeat = 3;
     bool profile = false;
     std::string experts;
+    std::optional<std::uint32_t> cpu_workers, cpu_jobs;
+    std::string cpu_pcie_share;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--profile") {
@@ -133,6 +142,23 @@ int main(int argc, char** argv) {
         }
         if (arg == "--experts") {
             experts = argv[++i];
+            continue;
+        }
+        if (arg == "--cpu-pcie-share") {
+            cpu_pcie_share = argv[++i];
+            if (cpu_pcie_share == "auto") { cpu_pcie_share.clear(); }
+            continue;
+        }
+        if (arg == "--cpu-expert-workers") {
+            const std::string v = argv[++i];
+            if (v == "auto") { cpu_workers.reset(); }
+            else { cpu_workers = static_cast<std::uint32_t>(std::stoul(v)); }
+            continue;
+        }
+        if (arg == "--cpu-expert-jobs") {
+            const std::string v = argv[++i];
+            if (v == "auto") { cpu_jobs.reset(); }
+            else { cpu_jobs = static_cast<std::uint32_t>(std::stoul(v)); }
             continue;
         }
         const auto value = static_cast<std::uint32_t>(std::stoul(argv[++i]));
@@ -153,7 +179,8 @@ int main(int argc, char** argv) {
     }
     try {
         const auto t0 = std::chrono::steady_clock::now();
-        infernix::Engine engine(production_options(artifact, ngram, drafter, concurrency, experts));
+        infernix::Engine engine(
+            production_options(artifact, ngram, drafter, concurrency, experts, cpu_workers, cpu_jobs, cpu_pcie_share));
         std::printf("engine started in %.1f s; %u concurrent requests of %u tokens\n",
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), concurrency, tokens);
         std::mt19937_64 rng(std::random_device{}());

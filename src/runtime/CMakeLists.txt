@@ -1,6 +1,7 @@
 add_library(infernix_runtime_support ${INFERNIX_LIB_TYPE}
   engine/context_cache/context_cost.cpp
   engine/context_cache/context_cost_defaults.cpp
+  engine/cpu_offload_spec.cpp
   engine/engine_options.cpp
   engine/experts_spec.cpp
   engine/kv_capacity.cpp

@@ -167,8 +167,11 @@ ConstructedGlm5Next construct_glm5_next(EngineOptions& options, DeviceContext& d
                                        : 0;
     program_options.auto_draft_length = options.speculative.draft_tokens_auto;
     program_options.draft_min_p       = options.speculative.draft_min_p.value_or(0.0F);
-    program_options.route_trace       = options.route_trace_path;
-    program_options.diagnostics       = options.diagnostic_observer;
+    program_options.route_trace                 = options.route_trace_path;
+    program_options.cpu_offload.workers         = options.cpu_expert_workers;
+    program_options.cpu_offload.jobs            = options.cpu_expert_jobs;
+    program_options.cpu_offload.pcie_share_spec = options.cpu_pcie_share_spec;
+    program_options.diagnostics                 = options.diagnostic_observer;
     // The hybrid prefix cache (design §12). Snapshots are born in the pinned Host slab pool; the
     // cost constants are filled below once the artifact's expert format and fast paths are known,
     // and Program::measure_link() replaces h2d_bytes_per_second and rescales the DMA terms at startup.

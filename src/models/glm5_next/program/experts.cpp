@@ -21,6 +21,25 @@ namespace {
 // floor is in hundreds of slots, not the thousands of a smaller expert.
 constexpr std::uint32_t kMinTierSlots = 64;
 
+// Automatic CPU offload policy defaults for GLM-5.3-Flash (docs/maintainer/glm5_3-flash-design.md §6.3):
+// narrow calls keep 128/256 on PCIe (M / 2 floor so M = 2 misses still land into VRAM frames);
+// wide calls (T >= 4) step to 120/256 NVFP4 or 104/256 GGUF on >= 40 GB/s PCIe x16 links, and
+// 64/256 on narrower links.
+constexpr offload::CpuOffloadProfile kCpuOffloadProfile{
+    .default_workers      = 14,
+    .default_ggml_workers = 14,
+    .default_jobs         = 16,
+    .default_wide_from    = 4,
+    .fast_nvfp4_narrow    = 128,
+    .fast_nvfp4_wide      = 120,
+    .fast_ggml_narrow     = 128,
+    .fast_ggml_wide       = 104,
+    .slow_nvfp4_narrow    = 128,
+    .slow_nvfp4_wide      = 64,
+    .slow_ggml_narrow     = 128,
+    .slow_ggml_wide       = 64,
+};
+
 } // namespace
 
 void ProgramImpl::create_experts(execution::ForwardExperts& experts, std::uint64_t& allocated) {
@@ -39,11 +58,20 @@ void ProgramImpl::create_experts(execution::ForwardExperts& experts, std::uint64
         throw std::logic_error("Glm5Next: the expert banks' largest record stride differs from the device plan's");
     }
 
+    const offload::CpuExpertFormat expert_format =
+        c_.ggml_experts ? offload::CpuExpertFormat::Ggml : offload::CpuExpertFormat::Nvfp4W4A16;
+    // Pre-resolve worker/job caps for the RAM tier's demand ring before tier construction; shares
+    // are resolved below once measure_link() measures the live PCIe H2D bandwidth.
+    const offload::ResolvedCpuOffload cpu_sizing =
+        offload::resolve_cpu_offload(options_.cpu_offload, kCpuOffloadProfile, expert_format, link_bytes_per_second_);
+
     offload::ExpertPlacementRuntime::Options placement = options_.placement;
     placement.label                 = "GLM-5.3-Flash";
     placement.geometry              = bank_geometry(c_);
     placement.stripe_artifact_id    = parameters_.model.info().artifact_id;
     placement.staging_slots         = static_cast<std::uint32_t>(plan_.staging_slots);
+    placement.cpu_workers           = cpu_sizing.workers;
+    placement.cpu_jobs              = cpu_sizing.jobs;
     placement.chunk_columns         = static_cast<std::uint32_t>(chunk_);
     placement.min_tier_slots        = kMinTierSlots;
     placement.prefill_stream        = options_.prefill_stream;
@@ -135,14 +163,15 @@ void ProgramImpl::create_experts(execution::ForwardExperts& experts, std::uint64
                std::to_string((static_cast<std::uint64_t>(sizing_.frames) * residency_->frame_bytes()) >> 20) + " MiB)");
     diagnostic("device address map: " + residency_->address_map(), DiagnosticLevel::Debug);
 
+    // Measure the live PCIe H2D link before resolving automatic CPU/PCIe miss shares.
+    measure_link();
+
     // Decode and verification calls hand part of their host-memory misses to the CPU team, which
     // computes them from the records in place while the link stages the rest.
-    const std::int32_t cpu_share  = c_.ggml_experts ? options_.cpu_ggml_link_share256 : options_.cpu_link_share256;
-    const std::int32_t wide_share =
-        c_.ggml_experts ? options_.cpu_ggml_wide_link_share256 : options_.cpu_wide_link_share256;
-    const std::int32_t wide_from =
-        c_.ggml_experts ? options_.cpu_ggml_wide_link_share_from : options_.cpu_wide_link_share_from;
-    if (options_.cpu_expert_workers > 0 && options_.cpu_expert_jobs > 0) {
+    const offload::ResolvedCpuOffload cpu =
+        offload::resolve_cpu_offload(options_.cpu_offload, kCpuOffloadProfile, expert_format, link_bytes_per_second_);
+    diagnostic(cpu.describe());
+    if (cpu.enabled()) {
         std::vector<ops::offloaded_moe::CpuMissService::Layer> layers;
         for (const auto& bank : banks) {
             layers.push_back({.records = reinterpret_cast<const std::uint8_t*>(bank.planes.records),
@@ -155,13 +184,14 @@ void ProgramImpl::create_experts(execution::ForwardExperts& experts, std::uint64
         cpu_service_ = std::make_unique<ops::offloaded_moe::CpuMissService>(
             std::move(layers),
             ops::offloaded_moe::CpuMissService::Options{
-                .workers         = static_cast<int>(options_.cpu_expert_workers),
+                .workers         = static_cast<int>(cpu.workers),
                 .max_jobs        = static_cast<int>(std::min<std::uint32_t>(
-                    options_.cpu_expert_jobs, ops::offloaded_moe::kMaxCpuJobs)),
+                    cpu.jobs, ops::offloaded_moe::kMaxCpuJobs)),
                 .max_columns     = decode_columns,
-                .pcie_share      = cpu_share,
-                .wide_share      = wide_share,
-                .wide_share_from = wide_from,
+                .pcie_divisor    = 0,
+                .pcie_share      = cpu.pcie_share,
+                .wide_share      = cpu.wide_share,
+                .wide_share_from = cpu.wide_share_from,
                 .activation  = ops::offloaded_moe::ExpertActivation::kA16,
                 .geometry    = {.hidden       = static_cast<int>(c_.hidden_size),
                                 .intermediate = static_cast<int>(c_.moe.intermediate),

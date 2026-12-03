@@ -572,6 +572,15 @@ std::string format_server_start_json(
              {"speculative_draft_window", engine_options.speculative.draft_tokens},
              {"speculative_draft_auto", engine_options.speculative.draft_tokens_auto},
              {"expert_tail_skip", engine_options.expert_tail_skip},
+             {"cpu_expert_workers", engine_options.cpu_expert_workers
+                                        ? Json(*engine_options.cpu_expert_workers)
+                                        : Json("auto")},
+             {"cpu_expert_jobs", engine_options.cpu_expert_jobs
+                                     ? Json(*engine_options.cpu_expert_jobs)
+                                     : Json("auto")},
+             {"cpu_pcie_share", engine_options.cpu_pcie_share_spec.empty()
+                                    ? Json("auto")
+                                    : Json(engine_options.cpu_pcie_share_spec)},
              {"spec_min_p", engine_options.speculative.draft_min_p
                                 ? Json(static_cast<double>(*engine_options.speculative.draft_min_p))
                                 : Json(nullptr)},

@@ -10,7 +10,8 @@
 // INFERNIX_GLM_DRAFT (`make t2-bench FAMILY=glm5_next`).
 //
 //   infernix_glm5_next_engine_bench [--concurrency C] [--tokens N] [--repeat R] [--experts SPEC]
-//       [--draft-tokens K|auto] [--temperature T] [--profile]
+//       [--draft-tokens K|auto] [--temperature T] [--cpu-expert-workers N] [--cpu-expert-jobs N]
+//       [--cpu-pcie-share SPEC] [--profile]
 //
 // --draft-tokens sets the DFlash2 draft length (default production's auto; 0 decodes without the
 // drafter; K verifies K drafts on one-row rounds). --temperature samples
@@ -29,6 +30,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -41,7 +43,10 @@ constexpr std::size_t kMaxConcurrency = 8;
 infernix::EngineOptions production_options(const char* artifact, const char* drafter,
                                            std::uint32_t lanes, const std::string& experts,
                                            std::uint32_t draft_tokens, bool draft_auto,
-                                           const std::string& route_trace) {
+                                           const std::string& route_trace,
+                                           std::optional<std::uint32_t> cpu_workers,
+                                           std::optional<std::uint32_t> cpu_jobs,
+                                           const std::string& cpu_pcie_share) {
     infernix::EngineOptions options;
     options.artifact_path            = artifact;
     options.kv_cache                 = infernix::KvCacheStorage::Int8Group64;
@@ -51,6 +56,9 @@ infernix::EngineOptions production_options(const char* artifact, const char* dra
     options.max_pending_requests     = 2 * lanes;
     options.experts_spec             = experts;
     options.route_trace_path         = route_trace;
+    options.cpu_expert_workers       = cpu_workers;
+    options.cpu_expert_jobs          = cpu_jobs;
+    options.cpu_pcie_share_spec      = cpu_pcie_share;
     if (draft_tokens != 0 || draft_auto) {
         options.speculative.backend           = infernix::SpeculativeBackend::DFlash2;
         options.speculative.draft_model       = drafter;
@@ -150,6 +158,8 @@ int main(int argc, char** argv) {
     float temperature   = 0.0F;
     std::string experts = "vram=39%,ram=61%";
     std::string route_trace;
+    std::optional<std::uint32_t> cpu_workers, cpu_jobs;
+    std::string cpu_pcie_share;
     bool profile        = false;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -167,6 +177,23 @@ int main(int argc, char** argv) {
         }
         if (arg == "--route-trace") {
             route_trace = argv[++i];
+            continue;
+        }
+        if (arg == "--cpu-pcie-share") {
+            cpu_pcie_share = argv[++i];
+            if (cpu_pcie_share == "auto") { cpu_pcie_share.clear(); }
+            continue;
+        }
+        if (arg == "--cpu-expert-workers") {
+            const std::string v = argv[++i];
+            if (v == "auto") { cpu_workers.reset(); }
+            else { cpu_workers = static_cast<std::uint32_t>(std::stoul(v)); }
+            continue;
+        }
+        if (arg == "--cpu-expert-jobs") {
+            const std::string v = argv[++i];
+            if (v == "auto") { cpu_jobs.reset(); }
+            else { cpu_jobs = static_cast<std::uint32_t>(std::stoul(v)); }
             continue;
         }
         if (arg == "--temperature") {
@@ -199,8 +226,8 @@ int main(int argc, char** argv) {
     }
     try {
         const auto t0 = std::chrono::steady_clock::now();
-        infernix::Engine engine(
-            production_options(artifact, drafter, concurrency, experts, draft_tokens, draft_auto, route_trace));
+        infernix::Engine engine(production_options(artifact, drafter, concurrency, experts, draft_tokens, draft_auto,
+                                                   route_trace, cpu_workers, cpu_jobs, cpu_pcie_share));
         std::printf("engine started in %.1f s; %u concurrent requests of %u tokens; experts %s; "
                     "draft tokens %s; temperature %g\n",
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),

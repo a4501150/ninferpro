@@ -534,21 +534,28 @@ layer walks promote nothing (MoE §7.3).
 
 ### 6.3 Miss service
 
-CPU-served misses default to 14 workers (`cpu_expert_workers`), up to 16 jobs per layer call
-(`cpu_expert_jobs`), and per-format PCIe link shares: both formats take 128/256 (50 % on PCIe /
-50 % on CPU, exact `M / 2` at `T = 1..3` without truncating `M = 2` misses to zero PCIe copies and
-landing hot misses into VRAM faster) on narrow calls (`cpu_link_share256` / `cpu_ggml_link_share256`),
-stepping from `T >= 4` (`cpu_wide_link_share_from` / `cpu_ggml_wide_link_share_from` = 4) to
-`cpu_wide_link_share256` = 120/256 (~46.9 % on PCIe) for NVFP4 and `cpu_ggml_wide_link_share256` =
-104/256 (~40.6 % on PCIe, ~59.4 % on CPU) for GGUF K-quant banks (alongside 4-block batched
-AVX-512 VNNI K-quant decoding with SIMD sub-scales, fused min terms, vectorized SwiGLU, and batch
-prefetching in `cpu/ggml_expert.cpp`, deduplicated CPU `x` encoding in `cpu/expert_team.cpp`, a
-32-CTA × 32 KiB staging window in `moe_layer.cu`, and fused route/dispatch/plan with inline
-`encode_x_acts` / `ggml_encode_x` and fast-skip `fetch_plan`, MoE §5.2-§5.6). The CPU
-computes any column count without changing a bit, since every W4A16 and exact ggml route is
-bit-exact. While the host computes a call's misses the device runs the shared expert and warms the
-next layer's attention mix and projection chain into L2 (budget scaled to `7/8` of device L2 at one
-column and `3/4` wider — 112 / 96 MiB on Blackwell's 128 MiB L2; fallback 40 / 16 MiB).
+CPU-served misses resolve through the shared offload policy (`models/offload/cpu_offload_policy.h`,
+MoE §5.6) after the startup PCIe link probe (`measure_link()`), with manual CLI/TOML overrides
+(`--cpu-expert-workers`, `--cpu-expert-jobs`, `--cpu-pcie-share`). Automatic defaults are 14
+workers (clamped to host hardware threads), up to 16 CPU jobs per layer call, `128/256` (50 % PCIe,
+preserving `M / 2` landing copies so `M = 2` misses never starve VRAM cache warm-up) on narrow
+calls (`T = 1..3`), stepping at `T >= 4` to `120/256` (~46.9 % PCIe) for NVFP4 and `104/256`
+(~40.6 % PCIe) for GGUF K-quant banks on fast links (`>= 40 GB/s`), and `64/256` on narrower links.
+Re-swept under BIOS UCLK = MEMCLK (1:1) on Ryzen 9 9950X3D2 (2026-12-03, cold-DRAM CPU rate rose
++32.6 % from 54.3 → 72.0 GB/s on GGUF Q3_K and 75.0 GB/s on NVFP4): because CPU workers and PCIe
+DMA share the DDR5 bus, `wide = 104/256` remained optimal on GSQ-Q4 (`vram=59%`, `1x1` 64.8, `4x1`
+178.5, `6x1` 245.9, `1x4` 158.4 tok/s; `14` workers beat `16` by ~0.8 %) and `104–120/256` formed a
+flat ±1 % plateau on NVFP4 (`vram=39%`, `120/256`: `1x1` 42.5, `4x1` 110.5, `6x1` 151.3, `1x4`
+107.0 tok/s; dropping narrow share to `64/256` lost 28 % on `1x1` from landing starvation). The CPU
+runs alongside 4-block batched AVX-512 VNNI K-quant decoding with SIMD sub-scales, fused min terms,
+vectorized SwiGLU, and batch prefetching (`kDefaultPrefetchBytes = 2,048`) in `cpu/ggml_expert.cpp`,
+deduplicated CPU `x` encoding in `cpu/expert_team.cpp`, a 32-CTA × 32 KiB staging window in
+`moe_layer.cu`, and fused route/dispatch/plan with inline `encode_x_acts` / `ggml_encode_x` and
+fast-skip `fetch_plan` (MoE §5.2-§5.6). The CPU computes any column count without changing a bit,
+since every W4A16 and exact ggml route is bit-exact. While the host computes a call's misses the
+device runs the shared expert and warms the next layer's attention mix and projection chain into L2
+(budget scaled to `7/8` of device L2 at one column and `3/4` wider — 112 / 96 MiB on Blackwell's
+128 MiB L2; fallback 40 / 16 MiB).
 
 ### 6.4 Staging slots
 

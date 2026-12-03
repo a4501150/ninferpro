@@ -1,5 +1,6 @@
 #include "runtime/engine/engine_options.h"
 
+#include "runtime/engine/cpu_offload_spec.h"
 #include "runtime/engine/experts_spec.h"
 
 #include <algorithm>
@@ -61,9 +62,18 @@ void validate_engine_options(const EngineOptions& options, const FamilyOptionRul
         throw std::invalid_argument("Engine prefill_split_workspace_mib must be in [0,16384]");
     }
     if (family.validate_logits_dtype != nullptr) { family.validate_logits_dtype(options); }
-    // Every model refuses a malformed --experts, whether or not it has an expert cache.
+    // Every model refuses malformed offload specs, whether or not it has an expert cache.
     if (!options.experts_spec.empty()) {
         static_cast<void>(parse_experts_spec(options.experts_spec));
+    }
+    if (options.cpu_expert_workers && *options.cpu_expert_workers > kMaxCpuExpertWorkers) {
+        throw std::invalid_argument("Engine cpu_expert_workers must be in [0,256]");
+    }
+    if (options.cpu_expert_jobs && *options.cpu_expert_jobs > kMaxCpuExpertJobs) {
+        throw std::invalid_argument("Engine cpu_expert_jobs must be in [0,512]");
+    }
+    if (!options.cpu_pcie_share_spec.empty()) {
+        static_cast<void>(parse_cpu_pcie_share_spec(options.cpu_pcie_share_spec));
     }
 }
 

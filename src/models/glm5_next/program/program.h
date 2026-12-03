@@ -16,6 +16,7 @@
 #include "models/glm5_next/config.h"
 #include "models/glm5_next/frontend/frontend.h"
 #include "models/glm5_next/frontend/prepared_prompt.h"
+#include "models/offload/cpu_offload_policy.h"
 #include "models/offload/expert_placement.h"
 #include "models/offload/expert_placement_runtime.h"
 #include "infernix/types.h"
@@ -369,20 +370,10 @@ struct ProgramOptions {
     // Consecutive streamed calls of a prompt run layer-major (prefill_walk.cpp): each expert
     // crosses the link once per span instead of once per call, with the same bits.
     bool prefill_walk = true;
-    // CPU-served misses of decode and verification calls: host expert-engine workers (0 disables),
-    // the most of a layer call's misses they take, and the link's share of a call's host-memory
-    // misses in 256ths (narrow T = 1..3 vs wide from T >= 4; the rest go to the CPU). Both NVFP4
-    // and GGUF K-quant banks take 128/256 on narrow calls (M / 2, avoiding floor starvation at
-    // M = 2, 4 misses while landing hot misses into VRAM); wider calls (T >= 4) step to 120/256
-    // for NVFP4 and 104/256 for GGUF.
-    std::uint32_t cpu_expert_workers           = 14;
-    std::uint32_t cpu_expert_jobs              = 16;
-    std::int32_t cpu_link_share256             = 128;
-    std::int32_t cpu_wide_link_share256        = 120;
-    std::int32_t cpu_wide_link_share_from      = 4;
-    std::int32_t cpu_ggml_link_share256        = 128;
-    std::int32_t cpu_ggml_wide_link_share256   = 104;
-    std::int32_t cpu_ggml_wide_link_share_from = 4;
+    // CPU-served misses of decode and verification calls (models/offload/cpu_offload_policy.h):
+    // unset fields use the family's automatic defaults (14 workers, 16 jobs/layer, 128/256 narrow
+    // PCIe landing floor, wide from T >= 4 at 120/256 NVFP4 or 104/256 GGUF on >= 40 GB/s links).
+    offload::CpuOffloadConfig cpu_offload;
     // Main KV capacity in tokens, shared by every lane.
     std::uint32_t kv_capacity_tokens = 0;
     // The MLA latent's storage: BF16 (1024 B a token and layer) or Int8Group64 (528 B; the

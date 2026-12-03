@@ -13,3 +13,8 @@ infernix_add_test(infernix_offload_memory_plan_test
 infernix_add_test(infernix_offload_expert_placement_startup_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_expert_placement_startup.cpp"
   LIBRARIES infernix_offload)
+
+# Centralized CPU expert offload spec parsing and policy resolution, host only.
+infernix_add_test(infernix_offload_cpu_policy_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_cpu_offload_policy.cpp"
+  LIBRARIES infernix_offload)

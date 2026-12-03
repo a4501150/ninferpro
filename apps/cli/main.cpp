@@ -357,6 +357,9 @@ int main(int argc, char** argv) {
         engine_options.ram_headroom_bytes       = cli.ram_headroom_bytes;
         engine_options.expert_ram_bytes         = cli.expert_ram_bytes;
         engine_options.expert_pin_bytes         = cli.expert_pin_bytes;
+        engine_options.cpu_expert_workers       = cli.cpu_expert_workers;
+        engine_options.cpu_expert_jobs          = cli.cpu_expert_jobs;
+        engine_options.cpu_pcie_share_spec      = cli.cpu_pcie_share;
         engine_options.device                   = cli.device;
         engine_options.max_context              = cli.max_context;
         engine_options.rope_yarn_factor         = cli.rope_yarn_factor;

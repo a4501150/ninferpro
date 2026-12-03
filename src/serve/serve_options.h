@@ -100,6 +100,9 @@ struct ServeOptions {
     std::optional<std::uint64_t> expert_pin_bytes; // --expert-pin-mib; empty: what the OS lets it pin
     std::string experts;                // --experts vram=..,ram=..[,ssd=..]; empty: the automatic placement
     std::filesystem::path expert_placement;         // --expert-placement; empty: none
+    std::optional<std::uint32_t> cpu_expert_workers; // --cpu-expert-workers N|auto (0 disables CPU offload)
+    std::optional<std::uint32_t> cpu_expert_jobs;    // --cpu-expert-jobs N|auto (0 disables CPU offload)
+    std::string cpu_pcie_share;                      // --cpu-pcie-share auto|N|P%|narrow,wide[@cols]
     std::uint32_t media_preprocess_threads = 0;
     std::size_t response_store_max_records = kDefaultResponseStoreRecords;
     std::size_t response_store_max_bytes   = kDefaultResponseStoreBytes;

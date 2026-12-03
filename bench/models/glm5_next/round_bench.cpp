@@ -72,6 +72,8 @@ struct Settings {
     std::uint32_t context = 1024, chunk = 4096, rounds = 64, warm = 16, determinism = 2;
     KvCacheStorage kv   = KvCacheStorage::Int8Group64;
     std::string experts = "vram=39%,ram=61%";
+    std::optional<std::uint32_t> cpu_workers, cpu_jobs;
+    std::string cpu_pcie_share;
     std::filesystem::path check, record, report;
     bool profile = false;
 };
@@ -240,6 +242,9 @@ EngineOptions engine_options(const Settings& settings, std::uint32_t lanes, std:
     options.kv_capacity           = KvCapacityPolicy::automatic();
     options.prefill_chunk         = settings.chunk;
     options.experts_spec          = settings.experts;
+    options.cpu_expert_workers    = settings.cpu_workers;
+    options.cpu_expert_jobs       = settings.cpu_jobs;
+    options.cpu_pcie_share_spec   = settings.cpu_pcie_share;
     options.context_cache.enabled = false;
     if (drafts > 0) {
         options.speculative.backend      = SpeculativeBackend::DFlash2;
@@ -296,6 +301,14 @@ int main(int argc, char** argv) {
                     value == "int8" ? KvCacheStorage::Int8Group64 : KvCacheStorage::BFloat16;
             } else if (arg == "--experts") {
                 settings.experts = value;
+            } else if (arg == "--cpu-expert-workers") {
+                if (value == "auto") { settings.cpu_workers.reset(); }
+                else { settings.cpu_workers = static_cast<std::uint32_t>(std::stoul(value)); }
+            } else if (arg == "--cpu-expert-jobs") {
+                if (value == "auto") { settings.cpu_jobs.reset(); }
+                else { settings.cpu_jobs = static_cast<std::uint32_t>(std::stoul(value)); }
+            } else if (arg == "--cpu-pcie-share") {
+                settings.cpu_pcie_share = value == "auto" ? std::string{} : value;
             } else if (arg == "--check") {
                 settings.check = value;
             } else if (arg == "--record") {

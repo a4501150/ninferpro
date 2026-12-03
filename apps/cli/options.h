@@ -25,6 +25,9 @@ struct Options {
     std::uint64_t ram_headroom_bytes = kDefaultRamHeadroomBytes;
     std::optional<std::uint64_t> expert_ram_bytes; // --expert-ram-mib; empty: the RAM ledger's share
     std::optional<std::uint64_t> expert_pin_bytes; // --expert-pin-mib; empty: what the OS lets it pin
+    std::optional<std::uint32_t> cpu_expert_workers; // --cpu-expert-workers N|auto
+    std::optional<std::uint32_t> cpu_expert_jobs;    // --cpu-expert-jobs N|auto
+    std::string cpu_pcie_share;                      // --cpu-pcie-share SPEC|auto
     std::filesystem::path grammar_path;
     std::filesystem::path json_schema_path;
     std::optional<std::string> regex;

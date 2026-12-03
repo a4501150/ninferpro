@@ -33,6 +33,8 @@ One tier, owned by no family. What it is:
 | VRAM frame pools, device tables, route log, landing, frame leases (`ExpertResidency`; `expert_cache::LfruPolicy`, `FramePool`, `CacheController`) | `src/models/offload/expert_residency.*`, `expert_cache.*` |
 | Placement spec, placement file, runtime switch request (`ExpertPlacementSpec`) | `src/models/offload/expert_placement.*` |
 | The `--experts` grammar and its tier counts (`ExpertsSpec`), checked for every model | `src/runtime/engine/experts_spec.*` |
+| The `--cpu-pcie-share` grammar and CPU offload bounds (`CpuPcieShareSpec`), checked for every model | `src/runtime/engine/cpu_offload_spec.*` |
+| Centralized CPU offload policy (`CpuOffloadConfig`, `CpuOffloadProfile`, `resolve_cpu_offload`) | `src/models/offload/cpu_offload_policy.*` |
 | In-place expert records and the expert stripe (`ExpertStore`, `ExpertStripe`) | `src/models/offload/expert_store.*` |
 | RAM level: decayed-LFU ranking, pinned slots, pins, landings (`HostTier`); the read agent, tickets, stream slots (`HostExpertTier`) | `src/models/offload/host_tier.*`, `host_expert_tier.*` |
 | Saved cache state (a family may ship a calibrated order that seeds it, e.g. `src/models/qwen4_exp/calibrated_order.*`) | `src/models/offload/expert_state.*` |
@@ -586,73 +588,74 @@ hand it requests is enqueued. On Windows a wait's timeout and `sleep_for` both r
 (2026-10-09, Windows 11, i9-13900K), which is why the idle wait uses it. A stopped service fails every later call. The fetch channel
 (§4.7) carries the same discipline for SSD-only experts, with one elected poller CTA per call.
 
-### 5.5 Startup rate probes
+### 5.5 Startup link probe
 
-Two startup measurements make every bandwidth-dependent choice follow the machine. The link
-probe times best-of-3 copies of expert records into the staging slots **while the SMs are
-busy**: quiet copies measured a fraction of the Gen5 rate in about one startup in seven on a
-Gen5 x8 link (3.0 against 12.0 GB/s, and the Gen2/Gen4 rates, 0 of 60 with the SMs busy), so
-the warm-up keeps the device busy while the link copies. The CPU probe times the configured
-workers on one-column and eight-column jobs while the link copies records (the staging's
-DRAM reads compete), best batch per width; an attempt during which other processes used a
-quarter or more of the CPU repeats — a busy host halves the rate, which moves the decode
-divisor and costs a fifth of decode speed for a session. The CPU readings repeat until they
-settle (`cpu_rates.h settle_cpu_rates`): a second reading 4 s after the first, a third 4 s
-later only if the second beat the first's experts/s by more than 10 %, at most three, the
-best of each rate standing — memory is slow for some seconds after the banks' load or the
-tier's fill, or after another process frees tens of GiB, and upstream measured a tier reading
-9,377 experts/s right after its fill and 18,942 5 s later (decode −26 % for the session on
-the low reading; Flash-Next Dense8, 2026-10-27), and its Qwen3.5-122B read 4,923 against
-9,515-12,805 settled (decode −24 to −40 %, 2026-10-30). The quiet-share bound under which an
-attempt stands: an idle desktop measured 2-7 %, and on an i9-13900K (32 logical CPUs) the
-6-worker team read 2 / 6 / 11 / 13 / 35 / 46 % low with 4 / 8 / 12 / 16 / 24 / 32 busy processes
-(12.5-100 %); the decode divisor (C·t switching at 1.35) holds to about 18 % low, and below 25 %
-an attempt is at most ~6 % low, clear of both. Both layouts measure after the experts' warm
-start: the service starts on the reference rates and its channels take the measured divisor or
-share afterwards. The measured link rescales the family's bandwidth-dependent constants (the
-promotion interval, the split's width limit, restore rates); until records exist in RAM the
-family's reference rates stand. A fixed rate is injectable in tests.
+One fast (<50 ms) startup measurement makes every link-dependent choice follow the machine. The
+link probe (`core/link_probe.h`) times best-of-3 copies of expert records into the staging slots
+**while the SMs are busy**: quiet copies measured a fraction of the Gen5 rate in about one startup
+in seven on a Gen5 x8 link (3.0 against 12.0 GB/s, and the Gen2/Gen4 rates, 0 of 60 with the SMs
+busy), so the warm-up keeps the device busy while the link copies. The measured rate (`57.9 GB/s`
+deterministically on PCIe 5.0 x16) feeds the centralized CPU offload policy (§5.6, selecting the
+fast `>= 40 GB/s` vs narrow `< 40 GB/s` tier), rescales prefix-cache restore and walk-span costs,
+and rescales Qwen3.8-Flash-Next's prefill CPU split width limit (`split_columns()`). A fixed rate
+is injectable in tests (`ProgramOptions::link_bytes_per_second`).
 
-### 5.6 The decode miss divisor
+The multi-reading startup CPU rate settle probe (`settle_cpu_rates`, 4–8 s of startup sleeps to
+derive a dynamic decode `pcie_divisor`) has been removed (§10.2): both served families use
+centralized coarse share profiles with optional manual TOML/CLI overrides.
 
-A call's host-memory misses are shared between the CPU and the PCIe stage: `misses / d` stay
-on the stage, the CPU serves the rest up to its cap. `d = floor(1.65 + C·t)`, with `C` the
-measured one-column expert rate and `t` a record's link time; the step from 2 to 3 lands at
-`C·t = 1.35`, midway between the measured fastest divisors (Qwen3.8-Flash-Next, i9-13900K
-host, Gen5 x8, 2026-10-09: at 6 workers `C·t = 1.5-1.7`, d = 3 best (d = 2 lost 9 % MTP); at 3
-and 2 workers `C·t ≈ 1.0` and 0.7-0.8, d = 2 best (d = 3 lost 4-12 %), so the ±7 % startup noise
-stays clear of the switch. A
-positive fixed divisor overrides the derivation, and one-column calls can take their own
-divisor — a device word the captured graphs read, which a Program rewrites between rounds.
+### 5.6 Centralized CPU/PCIe decode miss policy
 
-NVFP4 banks take a fixed **share form** instead of the divisor rule: W4A16 banks keep
-67/256 of a decode call's misses on the stage, and every NVFP4 bank keeps 51/256 in calls of
-at least eight columns — a CPU expert's cost past its first column is its compute, which the
-one-column rate the rules take hides, so wide verification rounds give the CPU more. The
-shares are fixed family constants, not measured rates; they are upstream's, derived on its
-host (i9-13900K, RTX 5090 over Gen5 x8, DFlash2 auto): 51/256 from eight columns added struct
-+2.5 %, conv +0.7 % on W4A16 and +4.3 %, and after 16K +1.7 % against the divisor rule on W4A4
-(2026-11-02), and a measured fractional share flipped calls' splits at floor(M·share) between
-startups (3 workers: 100.8 against 107.5 tok/s). A family may set its own share instead:
-Qwen3.8-Flash-Next's re-derivation on this machine (9950X3D2, Gen5 x16) and its caveat are its
-design §10.5; GLM-5.3-Flash keeps 120/256 of every decode call's host-memory misses on the link for
-NVFP4 banks and 104/256 for GGUF K-quant banks (14 CPU workers, up to 16 CPU jobs; its design §6.3).
+Every offloaded MoE family resolves its decode/verify CPU offload parameters once at startup
+through one model-independent policy (`src/models/offload/cpu_offload_policy.*`), with zero
+hot-path overhead:
+
+- **Shared DDR5 speed-of-light model.** Both the CPU workers and PCIe staging read host-memory
+  misses from the same DDR5 bus (`§8.1`). Total host DRAM read volume per layer is `M × record_bytes`
+  regardless of the PCIe fraction `p`, setting the floor `M × record_bytes / BW_dram`. On Ryzen 9
+  9950X3D2 under UCLK = MEMCLK (1:1), isolated cold-DRAM read peaks at 72–76 GB/s (up +32.6 % from
+  51.8–54.3 GB/s under 1:2) while PCIe 5.0 x16 caps at 57.9 GB/s. Live concurrent probing on
+  Qwen3.8-Flash-Next measured 42.7 GB/s CPU + ~33 GB/s PCIe DMA = ~75.7 GB/s (100 % of DDR5),
+  giving a natural PCIe share around `38–47 %` (`96–120/256`). Inside that band, end-to-end speed
+  sits on a flat ±1 % plateau because DDR5 bandwidth is already saturated; on narrower PCIe x8
+  links (`< 40 GB/s`, ~27.5 GB/s), `p` must stay below `BW_pcie / BW_dram` (~37 %) so the link does
+  not choke while DDR5 has headroom.
+- **The narrow-call landing floor.** Only PCIe-copied misses land for free into reserved VRAM
+  landing frames (§4.4). Because the device kernel computes `kept = (misses * share) >> 8`, any
+  narrow share below `128/256` floors `M = 2` misses to zero PCIe copies and starves VRAM cache
+  warm-up (measured on GLM-5.3-Flash NVFP4 `vram=39%,ram=61%`, 2026-12-03: dropping narrow share
+  from `128/256` to `64/256` dropped `1x1` hit rate 65.5 → 54.3 % and throughput 42.8 → 30.8 tok/s,
+  −28 %). Families with small per-layer miss counts therefore keep `128/256` on narrow calls and
+  step down on wider calls (`wide_share_from`).
+- **Auto defaults and manual TOML/CLI overrides.** Every family passes its `CpuOffloadProfile`
+  (workers, per-layer job cap, fast/narrow-link shares in 256ths, wide column threshold):
+  - **GLM-5.3-Flash** (its design §6.3): 14 workers, 16 jobs, `128/256` narrow, stepping at `T >= 4`
+    to `120/256` (NVFP4) or `104/256` (GGUF) on fast links (`>= 40 GB/s`), and `64/256` on narrower
+    links.
+  - **Qwen3.8-Flash-Next** (its design §10): 14 workers (NVFP4/FP8) / 16 (GGUF), 16 jobs, `104/256`
+    (NVFP4) or `104/256` narrow / `85/256` from `T >= 8` (GGUF) on fast links, and `85/256` narrow /
+    `51/256` (NVFP4) or `64/256` (GGUF) from `T >= 8` on narrower links.
+  - Users can override any of the three via CLI or `configs/*.toml` (`--cpu-expert-workers auto|N`,
+    `--cpu-expert-jobs auto|N`, `--cpu-pcie-share auto|N|P%|narrow,wide[@cols]`; validated up front
+    by `src/runtime/engine/cpu_offload_spec.*`). Setting workers or jobs to `0` disables CPU-served
+    misses (all host misses stage over PCIe). SSD-only misses bypass `pcie_share` and always go to
+    CPU first up to `cpu_expert_jobs` (§6.1).
 
 ### 5.7 The prefill CPU split
 
-A streamed narrow prefill call gates its copies on each layer's routing: after the dispatch
-the host reads the per-expert column counts, marks the narrow non-resident experts — fewest
-columns first, as many as keep the CPU's predicted time under the link's time for the rest —
-and the stream copies only the others, served with divisor 0 and the chosen count as their
-cap. The marks change no output bit. The policy plans at a **share** of the measured rates,
-not the full rates: the stream copies most experts ahead, so the GPU finishes its side far
-sooner and full rates overload the CPU (traced: a 256-token chunk's layer 0 ran the CPU
-13.1 ms against an 11.8 ms GPU wait). The split takes calls up to a width cap scaled
-inversely to the measured link (the bytes the gating saves cost less on a faster link, while
-the idle link between a layer's routing and its copies does not shrink); wider calls take the
-assist cap instead (calls from `wide_from` columns take `wide_jobs` as their cap, still
-narrow-route jobs), and wider chunks stream or stage on the GPU (§7). The share, the width
-cap and the assist caps are family constants.
+A streamed narrow prefill call (Qwen3.8-Flash-Next) gates its copies on each layer's routing: after
+the dispatch the host reads the per-expert column counts, marks the narrow non-resident experts —
+fewest columns first, as many as keep the CPU's predicted time under the link's time for the rest —
+and the stream copies only the others, served with `pcie_share = 0`, `wide_share = 0`, and
+`pcie_divisor = 0` and the chosen count as their cap. The marks change no output bit. The policy
+plans at a **share** (`kSplitRateShare = 0.3`) of the concurrent-with-PCIe reference rates, not the
+full isolated rates: the stream copies most experts ahead, so the GPU finishes its side far sooner
+and full rates overload the CPU (traced: a 256-token chunk's layer 0 ran the CPU 13.1 ms against an
+11.8 ms GPU wait). The split takes calls up to a width cap scaled inversely to the measured link
+(the bytes the gating saves cost less on a faster link, while the idle link between a layer's
+routing and its copies does not shrink); wider calls take the assist cap instead (calls from
+`wide_from` columns take `wide_jobs` as their cap, still narrow-route jobs), and wider chunks
+stream or stage on the GPU (§7). The share, the width cap and the assist caps are family constants.
 
 ## 6. Decode on an offloaded MoE
 
@@ -876,9 +879,20 @@ Each entry names the option and the reason or measurement that decided it.
 - **`round(1 + C·t)` divisor** — rejected. The switch lands inside the startup noise.
 - **Divisor that follows the expert hit rate over eight-token windows** — rejected. It measured
   below the best fixed divisor at every length.
-- **Cost-based dynamic CPU/link split chosen per call** — not adopted in favor of fixed
-  per-format link shares (§5.6), because startup rate noise flipped split boundaries between
-  sessions on `qwen4_exp`. Per-width tuning stays family-configurable via `wide_share`.
+- **Cost-based or online-adaptive CPU/link split chosen per call or at runtime** — rejected in
+  favor of centralized coarse link-tier/format share profiles with manual TOML/CLI overrides (§5.6).
+  Once both sides saturate the shared DDR5 bus (`38–47 %` PCIe on x16), throughput sits on a flat
+  ±1 % plateau, while dynamic share changes interact with VRAM landing-frame warm-up and add
+  graph/runtime complexity for negligible gain.
+- **Startup multi-reading CPU rate settle probe (`settle_cpu_rates`, `core/host_load`)** — removed
+  (2026-12-03). Sleeping 4–8 s at every offloaded `qwen4_exp` boot added ~8 s to startup even
+  though NVFP4 decode already used fixed shares; the fast (<50 ms) PCIe link probe plus centralized
+  link-tier/format defaults and manual `--cpu-pcie-share` / `--cpu-expert-workers` /
+  `--cpu-expert-jobs` overrides replace it cleanly.
+- **Lowering `kDefaultPrefetchBytes` from 2,048 to 1,024** — rejected (2026-12-03, Ryzen 9 9950X3D2
+  UCLK 1:1). Although 1,024 B gained 2.5–3.9 % in isolated cold-DRAM microbenchmarks, under real
+  concurrent PCIe DMA contention on GLM-5.3-Flash GSQ-Q4 (`vram=59%,ram=41%`) it regressed `4x1`
+  (178.5 → 173.8 tok/s, −2.6 %), `6x1` (245.9 → 240.7, −2.1 %), and `1x4` (158.4 → 155.3, −2.0 %).
 - **Static worker ownership** — rejected. E-cores held P-cores back; dynamic counters measured
   41 against 52 µs per cold expert at 12+ workers, bits unchanged (i9-13900K).
 - **AVX-VNNI-INT8 kernel variant** — not built.

@@ -577,16 +577,13 @@ PendingBatch ProgramImpl::decode(std::span<const SequenceHandle> sequences,
         publish_pinned_word(gate_ready(), word);
     }
     if (mixed_.active) {
-        if (one_column_divisor() != 0) {
-            *reinterpret_cast<std::int32_t*>(host_io() + io_layout_.divisor) = plain_divisor(round_positions[0]);
-        }
         upload_pinned(io_device_.p, io_host_.data(), io_prefix(batch + mixed_.width), device_.stream);
         if (cpu_service_) { cpu_service_->wake(); }
         settle_round(); // a deferred update precedes the next forward
         residency_->before_round(device_.stream, /*landing=*/true, /*walking=*/false);
         run_mixed(batch, 1, nullptr);
     } else {
-        run_decode(batch, round_positions[0]);
+        run_decode(batch);
         // Nothing that can wait for the device sits between the gated launch and its publish
         // (the gate would deadlock): the rows are read and released before anything else queues.
         if (gated) {

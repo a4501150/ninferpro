@@ -829,6 +829,59 @@ int main() {
         } catch (const std::exception&) { rejected = true; }
         failures += check(rejected, "--expert-pin-mib must reject a zero or malformed size");
     }
+    { // --cpu-expert-workers, --cpu-expert-jobs, --cpu-pcie-share: CLI + TOML auto and manual forms.
+        const ServeOptions defaults = parse({"infernix-serve", "model.ninfer"});
+        failures += check(!defaults.cpu_expert_workers && !defaults.cpu_expert_jobs &&
+                              defaults.cpu_pcie_share.empty(),
+                          "CPU offload options must default to auto");
+        const ServeOptions manual =
+            parse({"infernix-serve", "model.ninfer", "--cpu-expert-workers", "14", "--cpu-expert-jobs", "24",
+                   "--cpu-pcie-share", "50%,40.6%@4"});
+        failures += check(manual.cpu_expert_workers == 14U && manual.cpu_expert_jobs == 24U &&
+                              manual.cpu_pcie_share == "50%,40.6%@4",
+                          "CPU offload CLI options did not parse manual values");
+        const ServeOptions disabled =
+            parse({"infernix-serve", "model.ninfer", "--cpu-expert-workers", "0", "--cpu-expert-jobs", "0",
+                   "--cpu-pcie-share", "0"});
+        failures += check(disabled.cpu_expert_workers == 0U && disabled.cpu_expert_jobs == 0U &&
+                              disabled.cpu_pcie_share == "0",
+                          "CPU offload CLI options must accept 0");
+        const ServeOptions reset_auto =
+            parse({"infernix-serve", "model.ninfer", "--cpu-expert-workers", "14", "--cpu-expert-workers", "auto",
+                   "--cpu-expert-jobs", "16", "--cpu-expert-jobs", "auto", "--cpu-pcie-share", "104",
+                   "--cpu-pcie-share", "auto"});
+        failures += check(!reset_auto.cpu_expert_workers && !reset_auto.cpu_expert_jobs &&
+                              reset_auto.cpu_pcie_share.empty(),
+                          "CPU offload CLI options must reset back to auto");
+        const std::string cfg_path = write_config(
+            "model = \"model.ninfer\"\n"
+            "cpu-expert-workers = 12\n"
+            "cpu-expert-jobs = 20\n"
+            "cpu-pcie-share = \"128,104@4\"\n");
+        const ServeOptions from_toml = parse({"infernix-serve", "--config", cfg_path});
+        failures += check(from_toml.cpu_expert_workers == 12U && from_toml.cpu_expert_jobs == 20U &&
+                              from_toml.cpu_pcie_share == "128,104@4",
+                          "CPU offload options did not parse from TOML config");
+        const ServeOptions overridden =
+            parse({"infernix-serve", "--config", cfg_path, "--cpu-pcie-share", "auto"});
+        failures += check(overridden.cpu_pcie_share.empty() && overridden.cpu_expert_workers == 12U,
+                          "CLI --cpu-pcie-share auto must override TOML");
+        for (const auto& bad : std::vector<std::vector<std::string>>{
+                 {"--cpu-expert-workers", "257"},
+                 {"--cpu-expert-workers", "-1"},
+                 {"--cpu-expert-jobs", "513"},
+                 {"--cpu-pcie-share", "257"},
+                 {"--cpu-pcie-share", "128@4"},
+                 {"--cpu-pcie-share", "bad"}}) {
+            bool rejected = false;
+            try {
+                std::vector<std::string> args{"infernix-serve", "model.ninfer"};
+                args.insert(args.end(), bad.begin(), bad.end());
+                (void)parse(args);
+            } catch (const std::exception&) { rejected = true; }
+            failures += check(rejected, "malformed CPU offload serve option must be rejected");
+        }
+    }
     const ServeOptions hybrid_explicit_kv =
         parse({"infernix-serve", "model.ninfer", "--max-context", "8192", "--kv-capacity", "16384",
                "--host-context-mib", "0"});

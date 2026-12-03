@@ -373,7 +373,6 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
             parameters_, device_, *work_, std::move(ring), options_.max_context,
             static_cast<std::uint32_t*>(device_error_.data()));
     }
-    measure_link();
     if (allocated != plan_.bytes.fixed_bytes()) {
         throw std::logic_error("Glm5Next: the Program's device allocations (" +
                                std::to_string(allocated) + " bytes) differ from its device plan (" +

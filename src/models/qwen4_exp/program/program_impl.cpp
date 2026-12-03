@@ -101,8 +101,7 @@ DeviceLayout ProgramImpl::plan_device(const ProgramOptions& o, const Config& con
     d.io.rows           = align(d.io.slots + 4ULL * lanes);
     d.io.columns        = align(d.io.rows + 4ULL * lanes);
     d.io.gate           = align(d.io.columns + 4ULL * columns);
-    d.io.divisor        = d.io.gate + 4; // I32: plain decode's one-column CPU divisor this round
-    d.io.ngram          = align(d.io.divisor + 4);
+    d.io.ngram          = align(d.io.gate + 4);
     d.io.mtp_ids        = align(d.io.ngram + row_bytes * heads * columns);
     d.io.mtp_cells      = align(d.io.mtp_ids + 4ULL * (columns + 1));
     d.io.mtp_rope       = align(d.io.mtp_cells + 4ULL * (columns + 1));
@@ -543,9 +542,10 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
     placement.expert_stripe           = options_.expert_stripe;
     placement.stripe_artifact_id      = parameters_.model.info().artifact_id;
     placement.prefill_stream          = options_.prefill_stream;
+    const offload::ResolvedCpuOffload cpu_sizing = resolve_cpu_offload();
     placement.staging_slots           = static_cast<std::uint32_t>(plan_.staging_slots);
-    placement.cpu_workers             = cpu_workers();
-    placement.cpu_jobs                = options_.cpu_expert_jobs;
+    placement.cpu_workers             = cpu_sizing.workers;
+    placement.cpu_jobs                = cpu_sizing.jobs;
     placement.cpu_assist_jobs         = options_.cpu_assist_jobs;
     placement.layer_walk_tokens       = kWalkMaxTokens;
     placement.chunk_columns           = static_cast<std::uint32_t>(chunk_);
@@ -663,12 +663,10 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
     // all thin and so give the same bits on either device (design 17.2); wider prefill chunks
     // stay on the GPU.
     // A GGUF import's records are computed by the ggml CPU route (ops/offloaded_sparse_moe/cpu/ggml_expert.h).
-    const std::uint32_t cpu_workers = this->cpu_workers();
-    const std::uint32_t cpu_jobs    = options_.cpu_expert_jobs;
+    const offload::ResolvedCpuOffload cpu = resolve_cpu_offload();
+    diagnostic(cpu.describe());
     const std::uint32_t assist_jobs = options_.cpu_assist_jobs;
-    if (cpu_workers > 0 && cpu_jobs > 0) {
-        // The team's rate sets the decode miss split (design §10.5): the service starts on the
-        // reference rates, and its channels take the measured split after the warm start (below).
+    if (cpu.enabled()) {
         // Decode and verification calls are CPU-served up to decode_columns; prefill calls up to
         // kAssistMaxColumns take the assist cap (wider chunks stream or stage on the GPU).
         const int decode_columns = std::max(ops::offloaded_moe::kMaxCpuColumns, lanes * max_width_);
@@ -683,27 +681,21 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
         cpu_service_ = std::make_unique<ops::offloaded_moe::CpuMissService>(
             std::move(service_layers),
             ops::offloaded_moe::CpuMissService::Options{
-                .workers     = static_cast<int>(cpu_workers),
-                .max_jobs    = static_cast<int>(std::min<std::uint32_t>(cpu_jobs, ops::offloaded_moe::kMaxCpuJobs)),
-                .max_columns = assist ? kAssistMaxColumns : decode_columns,
-                .pcie_divisor = pcie_divisor(),
-                .pcie_share   = pcie_share(),
-                .wide_share      = wide_link_share().first,
-                .wide_share_from = wide_link_share().second,
-                .one_column_divisor = one_column_divisor(),
-                .wide_from   = assist ? decode_columns + 1 : 0,
-                .wide_jobs   = assist ? static_cast<int>(std::min<std::uint32_t>(assist_jobs, ops::offloaded_moe::kMaxCpuJobs)) : 0,
-                .cpus        = {},
-                .activation  = parameters_.layers.front().moe.bank->activation,
-                .records     = tier_}); // tier mode: SSD-only jobs read through the tier
+                .workers            = static_cast<int>(cpu.workers),
+                .max_jobs           = static_cast<int>(std::min<std::uint32_t>(cpu.jobs, ops::offloaded_moe::kMaxCpuJobs)),
+                .max_columns        = assist ? kAssistMaxColumns : decode_columns,
+                .pcie_divisor       = 0,
+                .pcie_share         = cpu.pcie_share,
+                .wide_share         = cpu.wide_share,
+                .wide_share_from    = cpu.wide_share_from,
+                .one_column_divisor = 0,
+                .wide_from          = assist ? decode_columns + 1 : 0,
+                .wide_jobs          = assist ? static_cast<int>(std::min<std::uint32_t>(assist_jobs, ops::offloaded_moe::kMaxCpuJobs)) : 0,
+                .cpus               = {},
+                .activation         = parameters_.layers.front().moe.bank->activation,
+                .records            = tier_}); // tier mode: SSD-only jobs read through the tier
         for (std::uint32_t l = 0; l < c_.num_hidden_layers; ++l) {
             experts.cpu.push_back(cpu_service_->channel(static_cast<int>(l)));
-            // Plain decode's divisor follows the context (plain_divisor): the calls read it from
-            // the io word each round uploads.
-            if (one_column_divisor() != 0) {
-                experts.cpu.back().one_column_divisor_device =
-                    reinterpret_cast<const std::int32_t*>(static_cast<std::byte*>(io_device_.p) + io_layout_.divisor);
-            }
         }
         if (assist && expert_stream_ && options_.prefill_cpu_split) {
             split_policy_ = std::make_unique<SplitPolicy>(*this);
@@ -750,14 +742,6 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
         }
     }
     placement_runtime_->warm_start_experts();
-    // The CPU team's rates, read until they settle (cpu_rates.cpp) on the pinned banks or the SSD
-    // tier's RAM copies (it has none before its fill), so the decode miss split follows this record
-    // size and CPU, not the reference. Both layouts measure here, after the warm start; the service
-    // starts on the reference rates and its channels take the measured divisor.
-    if (cpu_service_) {
-        measure_cpu_rate_settled(record_stride);
-        for (auto& channel : experts.cpu) { channel.pcie_divisor = pcie_divisor(); }
-    }
     if (!options_.route_trace.empty()) {
         trace_ = std::make_unique<offload::RouteTrace>(
             options_.route_trace,

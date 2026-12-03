@@ -16,6 +16,11 @@ max-context = 524288
 kv-capacity = 1048576
 max-concurrency = 6
 experts = "vram=39%,ram=61%"
+# CPU/PCIe decode miss offload defaults to auto (link-tier + format-aware policy).
+# Uncomment to override manually:
+# cpu-expert-workers = 14
+# cpu-expert-jobs = 16
+# cpu-pcie-share = "128,120@4"
 # Host prefix cache is auto-sized from spare RAM at startup (3 x 512K lines here).
 # Set host-context-mib explicitly to override the automatic cap (0 disables the Host tier).
 # host-context-mib = 12288

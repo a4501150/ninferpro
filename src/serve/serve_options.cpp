@@ -3,6 +3,7 @@
 #include "product/config/config_file.h"
 #include "product/logits_options.h"
 #include "product/speculative_options.h"
+#include "runtime/engine/cpu_offload_spec.h"
 #include "runtime/engine/experts_spec.h"
 
 #include <algorithm>
@@ -89,6 +90,9 @@ constexpr std::array kServeOptionArities{
     ServeOptionArity{"--prefill-expert-stream"},
     ServeOptionArity{"--expert-placement"},
     ServeOptionArity{"--expert-pin-mib"},
+    ServeOptionArity{"--cpu-expert-workers"},
+    ServeOptionArity{"--cpu-expert-jobs"},
+    ServeOptionArity{"--cpu-pcie-share"},
     ServeOptionArity{"--kv-dtype"},
     ServeOptionArity{"--logits-dtype"},
     ServeOptionArity{"--spec"},
@@ -404,6 +408,19 @@ std::string serve_usage_text(const char* argv0) {
           "                             RAM page-locked for the GPU; the rest stays in RAM\n"
           "                             and the CPU serves it (auto: what Windows allows,\n"
           "                             the GPU's shared memory)\n"
+          "  --cpu-expert-workers N|auto\n"
+          "                             offloaded MoE models: CPU expert worker threads\n"
+          "                             (0 disables CPU-served misses; auto: family default\n"
+          "                             clamped to host hardware threads)\n"
+          "  --cpu-expert-jobs N|auto   offloaded MoE models: maximum CPU-served misses per\n"
+          "                             layer call, 0-512 (0 disables; auto: family default)\n"
+          "  --cpu-pcie-share SPEC|auto offloaded MoE models: host-memory misses kept on PCIe\n"
+          "                             staging (the rest go to CPU up to --cpu-expert-jobs):\n"
+          "                               auto           link-tier and format-aware default\n"
+          "                               N | P%         0..256 (256ths) or 0%..100% all widths\n"
+          "                               narrow,wide[@T] distinct narrow and wide shares\n"
+          "                                              from T columns (e.g. 128,104@4 or\n"
+          "                                              50%,40.6%@4)\n"
            "\n"
            "KV CACHE\n"
            "  --kv-capacity N|auto       KV-cache capacity in tokens (default auto, or\n"
@@ -1011,6 +1028,32 @@ ServeOptions parse_serve_options(int argc, char** argv) {
                 }
                 options.expert_pin_bytes = mib << 20;
             }
+        } else if (arg == "--cpu-expert-workers") {
+            const std::string text = require_value("--cpu-expert-workers");
+            if (text == "auto") {
+                options.cpu_expert_workers.reset();
+            } else {
+                const std::uint64_t n = parse_u64(text.c_str(), "cpu-expert-workers");
+                if (n > runtime::kMaxCpuExpertWorkers) {
+                    throw std::invalid_argument("--cpu-expert-workers must be in [0,256]");
+                }
+                options.cpu_expert_workers = static_cast<std::uint32_t>(n);
+            }
+        } else if (arg == "--cpu-expert-jobs") {
+            const std::string text = require_value("--cpu-expert-jobs");
+            if (text == "auto") {
+                options.cpu_expert_jobs.reset();
+            } else {
+                const std::uint64_t n = parse_u64(text.c_str(), "cpu-expert-jobs");
+                if (n > runtime::kMaxCpuExpertJobs) {
+                    throw std::invalid_argument("--cpu-expert-jobs must be in [0,512]");
+                }
+                options.cpu_expert_jobs = static_cast<std::uint32_t>(n);
+            }
+        } else if (arg == "--cpu-pcie-share") {
+            const std::string text = require_value("--cpu-pcie-share");
+            const runtime::CpuPcieShareSpec spec = runtime::parse_cpu_pcie_share_spec(text);
+            options.cpu_pcie_share               = spec.is_auto ? std::string{} : text;
         } else if (arg == "--kv-dtype") {
             options.kv_cache = parse_kv_dtype(require_value("--kv-dtype"));
         } else if (arg == "--logits-dtype") {

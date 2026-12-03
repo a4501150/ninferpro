@@ -19,7 +19,6 @@ add_library(infernix_core ${INFERNIX_LIB_TYPE}
   direct_read_queue.cpp
   dram_probe.cu
   dtype.cpp
-  host_load.cpp
   host_memory.cpp
   host_worker_pool.cpp
   link_probe.cu

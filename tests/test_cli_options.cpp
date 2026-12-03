@@ -66,6 +66,15 @@ int run_tests() {
     failures += check(parse({"infernix", "model.ninfer", "--prompt", "hello", "--expert-tail-skip", "8"})
                               .expert_tail_skip == 8,
                       "--expert-tail-skip did not parse");
+    const auto cpu_offload = parse({"infernix", "model.ninfer", "--prompt", "hello", "--cpu-expert-workers", "14",
+                                    "--cpu-expert-jobs", "16", "--cpu-pcie-share", "128,104@4"});
+    failures += check(cpu_offload.cpu_expert_workers == 14U && cpu_offload.cpu_expert_jobs == 16U &&
+                          cpu_offload.cpu_pcie_share == "128,104@4",
+                      "CPU offload CLI options did not parse");
+    failures += check(rejects([] {
+                          (void)parse({"infernix", "model.ninfer", "--prompt", "hello", "--cpu-pcie-share", "300"});
+                      }),
+                      "--cpu-pcie-share accepted an out-of-range value");
     const auto gated = parse({"infernix", "model.ninfer", "--prompt", "hello", "--spec", "mtp",
                               "--draft-tokens", "3", "--spec-min-p", "0.7"});
     failures += check(gated.speculative.draft_min_p && *gated.speculative.draft_min_p == 0.7F,

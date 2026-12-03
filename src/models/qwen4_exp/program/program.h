@@ -14,6 +14,7 @@
 #include "models/qwen_common/frontend/prepared_prompt.h"
 #include "models/qwen_common/ngram.h"
 #include "models/qwen4_exp/config.h"
+#include "models/offload/cpu_offload_policy.h"
 #include "models/offload/expert_placement.h"
 #include "models/offload/expert_placement_runtime.h"
 #include "models/qwen4_exp/memory_plan.h"
@@ -458,36 +459,23 @@ struct ProgramOptions {
     // candidate-selector probability (temperature 1); 0 verifies every draft. 0.5 is the measured MTP
     // value the Engine passes with the automatic draft length, 0 with a fixed one.
     double draft_min_p = 0.5;
-    // CPU-served misses (design section 10): host expert-engine workers (0 disables), the most
-    // experts one layer call hands to them, and the share kept on the PCIe stage (misses / divisor;
-    // 0 derives it from the measured link and CPU rates, design §10.5).
-    // Defaults measured fastest on the Ryzen 9 9950X3D2 (16C/32T, AVX-512; clamped to hardware
-    // concurrency on smaller CPUs): 14 workers match glm5_next and cut W4A16 miss latency by
-    // 11-40% at 1 col, 25-32% at 4 cols, and >2x at 8 cols vs the i9-13900K's 6 workers.
-    std::uint32_t cpu_expert_workers = 14;
-    // The workers for a GGUF import's banks (the ggml CPU route, compute-bound where the NVFP4
-    // route is DRAM-bound): the per-count tg512 measurements are design §10.5.
-    std::uint32_t cpu_ggml_expert_workers = 16;
-    std::uint32_t cpu_expert_jobs    = 16;
-    std::int32_t cpu_pcie_divisor    = 0;
+    // CPU-served misses (models/offload/cpu_offload_policy.h): unset fields use the family's
+    // automatic defaults (14 workers NVFP4 / 16 GGUF, 16 jobs/layer, 104/256 PCIe share on
+    // >= 40 GB/s links; 85/256 narrow and 51/256 wide from 8 cols on narrower links).
+    offload::CpuOffloadConfig cpu_offload;
     // Prefill CPU assist (design §10.6): prefill calls wider than a decode round and narrower
-    // than kAssistMaxColumns hand up to this many of each layer's thinnest misses to the CPU (same
-    // divisor). 0 disables.
+    // than kAssistMaxColumns hand up to this many of each layer's thinnest misses to the CPU.
+    // 0 disables.
     std::uint32_t cpu_assist_jobs    = 256;
     // Prefill CPU split (design §10.6): a narrow streamed call outside a layer walk copies each
     // layer's experts only once its routing is known, leaving the thinnest non-resident ones (at
     // most 8 columns, the placement-invariant narrow route) to the CPU while the link carries the
-    // rest. The split balances the measured link against the CPU team's rates, measured at startup
-    // with the link busy (cpu_rates.cpp): experts per second on one-column jobs and expert columns
-    // per second on 8-column jobs, planned at a share of them (ProgramImpl::kSplitRateShare, design
-    // §10.6). cpu_split_*_rate are the reference rates used only when the team
-    // cannot be timed (the SSD tier: no records in host memory). Gating waits for each layer's
-    // routing, an idle link the blind stream does not have: it pays up to cpu_split_columns columns
-    // on the reference link (PCIe 5.0 x8, 27.5 GB/s), a limit that scales inversely with the
-    // measured link (the bytes it saves cost less on a faster one).
+    // rest. cpu_split_*_rate are the concurrent-with-PCIe reference rates (Ryzen 9 9950X3D2, 14
+    // workers, UCLK 1:1), planned at ProgramImpl::kSplitRateShare. Gating pays up to
+    // cpu_split_columns on the reference link (27.5 GB/s), scaled inversely with the measured link.
     bool prefill_cpu_split           = true;
-    double cpu_split_expert_rate     = 25000.0;
-    double cpu_split_column_rate     = 140000.0;
+    double cpu_split_expert_rate     = 15400.0;
+    double cpu_split_column_rate     = 120000.0;
     std::uint32_t cpu_split_columns  = 1536;
     // Prefill expert streaming (design §13.3): chunks of at least 256 columns copy each
     // layer's non-resident experts ahead by DMA into frames lent for the prompt.

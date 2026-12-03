@@ -242,8 +242,11 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     program_options.vram_headroom = options.vram_headroom_bytes;
     program_options.ram_headroom_bytes = options.ram_headroom_bytes;
     program_options.vram_past_budget = options.vram_past_budget;
-    program_options.expert_tail_skip = options.expert_tail_skip;
-    program_options.expert_swap      = options.expert_swap;
+    program_options.expert_tail_skip            = options.expert_tail_skip;
+    program_options.expert_swap                 = options.expert_swap;
+    program_options.cpu_offload.workers         = options.cpu_expert_workers;
+    program_options.cpu_offload.jobs            = options.cpu_expert_jobs;
+    program_options.cpu_offload.pcie_share_spec = options.cpu_pcie_share_spec;
     if (!options.expert_swap) {
         report(options, DiagnosticLevel::Info,
                "--expert-swap off: the expert pools' content stays what the seeds and switches "

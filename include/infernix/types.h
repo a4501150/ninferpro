@@ -472,10 +472,19 @@ struct EngineOptions {
     // code. Empty: every expert resident in VRAM when the card holds them beside the fully-mapped
     // KV pool, else the RAM tier the ledger leaves.
     std::string experts_spec;
-    // Qwen3.8-Flash-Next (--expert-placement): a placement file assigning (layer, expert) pairs
-    // to vram, ram or ssd (docs/qwen3_8-flash-next.md). Empty: the counts or the automatic
+    // Offloaded MoE models (--expert-placement): a placement file assigning (layer, expert) pairs
+    // to vram, ram or ssd (docs/expert-placement.md). Empty: the counts or the automatic
     // placement.
     std::filesystem::path expert_placement_path;
+    // Offloaded MoE CPU miss service (--cpu-expert-workers, --cpu-expert-jobs, --cpu-pcie-share):
+    // Unset/empty uses the centralized offload policy's automatic defaults (link-tier and
+    // format-aware PCIe shares, clamped worker count). Explicit values override directly:
+    //   cpu_expert_workers:  0 disables CPU-served misses; positive sets worker threads.
+    //   cpu_expert_jobs:     0 disables CPU-served misses; positive sets max CPU misses/layer.
+    //   cpu_pcie_share_spec: "auto", "N" (0..256), "P%", or "narrow,wide[@cols]" (e.g. "128,104@4").
+    std::optional<std::uint32_t> cpu_expert_workers;
+    std::optional<std::uint32_t> cpu_expert_jobs;
+    std::string cpu_pcie_share_spec;
     // Zero selects a bounded worker count from the detected host concurrency.
     std::uint32_t media_preprocess_threads = 0;
     bool enable_vision                     = false;

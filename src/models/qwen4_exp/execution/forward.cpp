@@ -1290,6 +1290,9 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
         if (cpu > 0) {
             source.cpu.max_columns        = ops::offloaded_moe::kMaxCpuCallColumns;
             source.cpu.pcie_divisor       = 0;
+            source.cpu.pcie_share         = 0;
+            source.cpu.wide_share         = 0;
+            source.cpu.wide_share_from    = 0;
             source.cpu.one_column_divisor = 0;
             source.cpu.one_column_divisor_device = nullptr;
             source.cpu.wide_from          = 1;

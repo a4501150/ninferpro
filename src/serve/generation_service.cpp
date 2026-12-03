@@ -355,6 +355,9 @@ GenerationService::GenerationService(ServeOptions options, StartupObserver start
     engine_options.expert_pin_bytes         = options_.expert_pin_bytes;
     engine_options.experts_spec             = options_.experts;
     engine_options.expert_placement_path    = options_.expert_placement;
+    engine_options.cpu_expert_workers       = options_.cpu_expert_workers;
+    engine_options.cpu_expert_jobs          = options_.cpu_expert_jobs;
+    engine_options.cpu_pcie_share_spec      = options_.cpu_pcie_share;
     engine_options.media_preprocess_threads = options_.media_preprocess_threads;
     engine_options.startup_observer         = std::move(startup_observer);
     engine_options.diagnostic_observer      = std::move(diagnostic_observer);

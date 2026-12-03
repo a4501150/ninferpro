@@ -322,13 +322,46 @@ int main() {
         }
         EngineOptions options;
         options.artifact_path = "model.ninfer";
-        options.experts_spec  = "vram=60%,ram=25%,ssd=15%";
-        options.logits_dtype  = infernix::LogitsDtype::BF16; // the logits dtype both families take
-        bool accepted         = true;
+        options.experts_spec        = "vram=60%,ram=25%,ssd=15%";
+        options.cpu_expert_workers  = 14;
+        options.cpu_expert_jobs     = 16;
+        options.cpu_pcie_share_spec = "128,104@4";
+        options.logits_dtype        = infernix::LogitsDtype::BF16; // the logits dtype both families take
+        bool accepted               = true;
         try {
             infernix::runtime::validate_engine_options(options, rules);
         } catch (const std::invalid_argument&) { accepted = false; }
-        failures += check(accepted, "--experts refused a valid spec");
+        failures += check(accepted, "--experts and CPU offload options refused a valid spec");
+        for (const auto* bad_share : {"257", "101%", "128@4", "128,104@1", "bad"}) {
+            EngineOptions bad_opts;
+            bad_opts.artifact_path       = "model.ninfer";
+            bad_opts.cpu_pcie_share_spec = bad_share;
+            bool rejected                = false;
+            try {
+                infernix::runtime::validate_engine_options(bad_opts, rules);
+            } catch (const std::invalid_argument&) { rejected = true; }
+            failures += check(rejected, (std::string("--cpu-pcie-share must reject ") + bad_share).c_str());
+        }
+        {
+            EngineOptions bad_w;
+            bad_w.artifact_path      = "model.ninfer";
+            bad_w.cpu_expert_workers = 257;
+            bool rejected            = false;
+            try {
+                infernix::runtime::validate_engine_options(bad_w, rules);
+            } catch (const std::invalid_argument&) { rejected = true; }
+            failures += check(rejected, "cpu_expert_workers > 256 must be rejected");
+        }
+        {
+            EngineOptions bad_j;
+            bad_j.artifact_path   = "model.ninfer";
+            bad_j.cpu_expert_jobs = 513;
+            bool rejected         = false;
+            try {
+                infernix::runtime::validate_engine_options(bad_j, rules);
+            } catch (const std::invalid_argument&) { rejected = true; }
+            failures += check(rejected, "cpu_expert_jobs > 512 must be rejected");
+        }
     }
 
     // GLM-5.3-Flash auto Host prefix tier sizing: >= 1 full max_context line when all lanes fit

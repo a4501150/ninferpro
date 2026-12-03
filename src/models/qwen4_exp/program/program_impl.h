@@ -767,8 +767,7 @@ private:
     // every row is chosen on the device, so one CUDA graph per batch size serves every round. The
     // first round of a size runs eagerly (it also performs the Ops' one-time setup); the next is
     // captured and later rounds replay it.
-    // `position`: the first sequence's (a one-column round's context, for the plain divisor).
-    void run_decode(std::int32_t batch, std::int32_t position);
+    void run_decode(std::int32_t batch);
 
     struct DecodeGraph {
         DecodeGraphDefinition definition;
@@ -1097,94 +1096,23 @@ private:
     DeviceBuffer window_backing_;
     prefix::KvWindowGeometry window_geometry_;
 
-    // ---- the host-to-device link (design §10.4: bandwidth-dependent choices follow the machine; cpu_rates.cpp) ----
+    // ---- the host-to-device link & centralized CPU offload policy (cpu_rates.cpp) ----
     // The rate at which the prefill and prefix cost constants were fitted (RTX 5090 at PCIe 5.0 x8).
     static constexpr double kReferenceLinkBytesPerSecond = 27.5e9;
     double link_bytes_per_second_ = kReferenceLinkBytesPerSecond;
-    // Measures the link once, by copying expert records from the pinned banks (the SSD tier's pinned
-    // slots when the banks stay in the artifact) into the staging slots before any call uses them
-    // (or takes ProgramOptions::link_bytes_per_second), and
-    // rescales the link-bound costs: the prefix cost's restore rate and the walk-span cost (one pass
-    // of the experts over the link).
+    // Measures the PCIe H2D link once (< 50 ms) before resolving automatic CPU/PCIe miss shares
+    // and rescaling link-bound costs (prefix restore rate, walk-span cost, prefill CPU split cap).
     void measure_link();
     void update_prefix_cost();
 
-    // ---- the CPU expert team's rates (design §10.4) ----
-    // For cpu_expert_workers workers, measured at startup while the link copies records (the staging's
-    // DRAM reads compete with the CPU's): experts per second on one-column jobs (memory-bound, as
-    // decode's misses are) and expert columns per second on 8-column jobs (the narrow route's widest).
-    // The decode miss divisor and the prefill CPU split both use them. They are measured once the
-    // experts' warm start is done, on the pinned banks or the SSD tier's filled RAM copies, and
-    // repeat until they settle (cpu_rates.h); until then (and without any host record) the reference
-    // rates stand (ProgramOptions::cpu_split_*_rate, the i9-13900K at 6 workers on NVFP4 records).
-    double cpu_expert_rate_ = 0.0; // 0 until measured
-    double cpu_column_rate_ = 0.0;
-    // One reading (nullopt without expert records in RAM), and the readings until they settle
-    // (cpu_rates.h settle_cpu_rates) with their report.
-    [[nodiscard]] std::optional<CpuRateReading> measure_cpu_rate(std::uint64_t record_stride);
-    void measure_cpu_rate_settled(std::uint64_t record_stride);
-    [[nodiscard]] double cpu_expert_rate() const noexcept {
-        return cpu_expert_rate_ > 0.0 ? cpu_expert_rate_ : options_.cpu_split_expert_rate;
-    }
-    [[nodiscard]] double cpu_column_rate() const noexcept {
-        return cpu_column_rate_ > 0.0 ? cpu_column_rate_ : options_.cpu_split_column_rate;
-    }
+    // Centralized CPU offload policy resolution (models/offload/cpu_offload_policy.h): selects
+    // workers, per-layer job cap and narrow/wide PCIe link shares from link_bytes_per_second_,
+    // bank format and any manual overrides in ProgramOptions::cpu_offload.
+    [[nodiscard]] offload::CpuExpertFormat cpu_expert_format() const noexcept;
+    [[nodiscard]] offload::ResolvedCpuOffload resolve_cpu_offload() const;
 
-    // The share of a decode call's misses the PCIe stage keeps, misses / d, from C t (C experts per
-    // second on the CPU, t seconds per record on the link): d = floor(1.65 + C t). The balance point
-    // of the two parts is d = 1 + C t; the measured fastest divisors put the switches between
-    // them, so d steps from 2 to 3 at C t = 1.35, midway, where the startup measurement's noise
-    // stays clear of it (the step evidence is MoE offload design §5.6). A whole divisor, as a
-    // fractional share flips calls' splits at floor(M share) between startups. A positive
-    // cpu_pcie_divisor fixes d (one_column_divisor below overrides d in a GGUF import's one-column
-    // calls).
-    // The CPU expert team's workers: a GGUF import's banks take their own count (ProgramOptions),
-    // clamped to hardware concurrency so smaller CPUs do not oversubscribe.
-    [[nodiscard]] std::uint32_t cpu_workers() const noexcept {
-        const std::uint32_t requested =
-            c_.exact_experts ? options_.cpu_ggml_expert_workers : options_.cpu_expert_workers;
-        if (requested == 0) { return 0; }
-        const std::uint32_t hw = std::max(1U, std::thread::hardware_concurrency());
-        return std::min(requested, hw);
-    }
-
-    [[nodiscard]] int pcie_divisor() const noexcept;
-
-    // The link's share in 256ths of a decode call's host-memory misses (MoeCpuChannel::pcie_share),
-    // and the wide calls' (wide_link_share). Fixed coarse constants avoid startup-to-startup split
-    // flips at floor(M * share). Swept on RTX PRO 6000 Blackwell (PCIe 5.0 x16, 57.9 GB/s) + Ryzen
-    // 9 9950X3D2 (14 workers, offloaded vram=25%,ram=75%): 85/256 peaks on both C=1 (170.6 vs
-    // 165.9 at 64 and 162.4 at 128) and C=6 (304.0 vs 299.4 at 64 and 289.3 at 128) because PCIe
-    // DMA and CPU workers share the host DDR5 bus; narrower PCIe x8 links keep 51/256 for wide
-    // calls (design §10.5). A positive cpu_pcie_divisor leaves every width on the divisor rule;
-    // banks other than NVFP4 keep the rule everywhere.
-    [[nodiscard]] int pcie_share() const noexcept;
-
-    // {share, from}: calls of at least `from` columns keep share/256 of the call's misses on the
-    // link (MoeCpuChannel::wide_share, wide_share_from); {0, 0}: every width takes pcie_share /
-    // pcie_divisor. Every NVFP4 bank (either activation): the wide rule replaces the bank's
-    // one-column rule in wide calls.
-    [[nodiscard]] std::pair<std::int32_t, std::int32_t> wide_link_share() const;
-    static constexpr double kFastLinkThresholdBytesPerSecond = 40.0e9;
-    static constexpr std::int32_t kDecodeLinkShare256        = 85;
-    static constexpr std::int32_t kDecodeLinkShareX8256      = 85;
-    static constexpr std::int32_t kWideLinkShare256          = 85;
-    static constexpr std::int32_t kWideLinkShareX8256        = 51;
-
-    // Without speculation, a GGUF import's one-column calls (plain decode) take the round's divisor
-    // by context (plain_divisor; 1 until the first round sets it). 0 (pcie_divisor) for other banks,
-    // with speculation and when cpu_pcie_divisor fixes d: MTP keeps d everywhere, as d = 1 in its
-    // rounds' one-column calls measured slower (design §10.5).
-    [[nodiscard]] int one_column_divisor() const noexcept;
-
-    // Plain decode's one-column divisor: every host-memory miss on the link (d = 1) below
-    // kPlainDivisorContext context tokens, half of them on the CPU (d = 2) from there; each round
-    // writes it into the device io word its graph reads. The d = 1 / d = 2 measurements behind the
-    // boundary, and the hit-rate-following divisor they rejected, are design §10.5.
-    static constexpr std::int32_t kPlainDivisorContext = 1536;
-    [[nodiscard]] static std::int32_t plain_divisor(std::int32_t position) noexcept {
-        return position >= kPlainDivisorContext ? 2 : 1;
-    }
+    [[nodiscard]] double cpu_expert_rate() const noexcept { return options_.cpu_split_expert_rate; }
+    [[nodiscard]] double cpu_column_rate() const noexcept { return options_.cpu_split_column_rate; }
 
     // The widest call the prefill CPU split takes (ProgramOptions::cpu_split_columns on the reference
     // link, inversely to the measured one; at most the CPU channel's call width).

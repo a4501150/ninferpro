@@ -524,9 +524,8 @@ bool ProgramImpl::prefilling_besides(std::uint32_t index) const noexcept {
     return false;
 }
 
-void ProgramImpl::run_decode(std::int32_t batch, std::int32_t position) {
+void ProgramImpl::run_decode(std::int32_t batch) {
     const cudaStream_t s = device_.stream;
-    if (one_column_divisor() != 0) { *reinterpret_cast<std::int32_t*>(host_io() + io_layout_.divisor) = plain_divisor(position); }
     upload_pinned(io_device_.p, io_host_.data(), io_layout_.ngram, s);
     if (cpu_service_) { cpu_service_->wake(); } // its first request comes within this round
     settle_round(); // a deferred update precedes the next forward

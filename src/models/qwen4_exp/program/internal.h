@@ -4,7 +4,6 @@
 // per-lane prefix and vision state, request plans, and small helpers.
 
 
-#include "models/qwen4_exp/program/cpu_rates.h"
 #include "models/qwen4_exp/program/program.h"
 
 #if defined(__GLIBC__)
@@ -251,7 +250,7 @@ inline std::size_t align(std::size_t v) { return (v + 255) / 256 * 256; }
 // verification round's rows wait for (design §12.4): it precedes `ngram`, so the round uploads it
 // with the prefix and its rows go through the gate instead.
 struct IoLayout {
-    std::size_t ids = 0, positions = 0, rope = 0, block_rope = 0, slots = 0, rows = 0, columns = 0, gate = 0, divisor = 0,
+    std::size_t ids = 0, positions = 0, rope = 0, block_rope = 0, slots = 0, rows = 0, columns = 0, gate = 0,
                 ngram = 0,
                 mtp_ids = 0, mtp_cells = 0, mtp_rope = 0, mtp_block_rope = 0, vision_columns = 0,
                 mtp_vision_columns = 0, bytes = 0;

@@ -2,6 +2,7 @@
 #include "product/config/config_file.h"
 #include "product/logits_options.h"
 #include "product/speculative_options.h"
+#include "runtime/engine/cpu_offload_spec.h"
 
 #include <algorithm>
 #include <array>
@@ -103,6 +104,9 @@ constexpr std::array kCliOptions{
     CliOption{"--ram-headroom-mib"},
     CliOption{"--expert-ram-mib"},
     CliOption{"--expert-pin-mib"},
+    CliOption{"--cpu-expert-workers"},
+    CliOption{"--cpu-expert-jobs"},
+    CliOption{"--cpu-pcie-share"},
     CliOption{"--kv-dtype"},
     CliOption{"--logits-dtype"},
     CliOption{"--spec"},
@@ -225,10 +229,18 @@ std::string usage_text(const char* argv0) {
            "                           experts (auto: what --ram-headroom-mib and the other\n"
            "                           pins leave); less than all of them need reads the\n"
            "                           rest from the artifact (the SSD tier)\n"
-           "  --expert-pin-mib N|auto  Qwen3.8-Flash-Next: at most this much of the experts'\n"
+           "  --expert-pin-mib N|auto  offloaded MoE models: at most this much of the experts'\n"
            "                           RAM page-locked for the GPU; the rest stays in RAM\n"
            "                           and the CPU serves it (auto: what Windows allows,\n"
            "                           the GPU's shared memory)\n"
+           "  --cpu-expert-workers N|auto\n"
+           "                           offloaded MoE models: CPU expert worker threads\n"
+           "                           (0 disables CPU-served misses; auto: family default)\n"
+           "  --cpu-expert-jobs N|auto offloaded MoE models: maximum CPU-served misses per\n"
+           "                           layer call, 0-512 (0 disables; auto: family default)\n"
+           "  --cpu-pcie-share SPEC|auto\n"
+           "                           offloaded MoE models: host-memory misses kept on PCIe\n"
+           "                           staging (auto, N in 0..256, P%, or narrow,wide[@cols])\n"
            "\n"
            "KV CACHE\n"
            "  --kv-capacity N|auto     KV-cache capacity in tokens\n"
@@ -444,6 +456,32 @@ Options parse_options(int argc, char** argv) {
                 }
                 options.expert_pin_bytes = mib << 20;
             }
+        } else if (arg == "--cpu-expert-workers") {
+            const std::string text = value(arg);
+            if (text == "auto") {
+                options.cpu_expert_workers.reset();
+            } else {
+                const std::uint64_t n = parse_u64(text.c_str(), "cpu-expert-workers");
+                if (n > runtime::kMaxCpuExpertWorkers) {
+                    throw std::invalid_argument("--cpu-expert-workers must be in [0,256]");
+                }
+                options.cpu_expert_workers = static_cast<std::uint32_t>(n);
+            }
+        } else if (arg == "--cpu-expert-jobs") {
+            const std::string text = value(arg);
+            if (text == "auto") {
+                options.cpu_expert_jobs.reset();
+            } else {
+                const std::uint64_t n = parse_u64(text.c_str(), "cpu-expert-jobs");
+                if (n > runtime::kMaxCpuExpertJobs) {
+                    throw std::invalid_argument("--cpu-expert-jobs must be in [0,512]");
+                }
+                options.cpu_expert_jobs = static_cast<std::uint32_t>(n);
+            }
+        } else if (arg == "--cpu-pcie-share") {
+            const std::string text = value(arg);
+            const runtime::CpuPcieShareSpec spec = runtime::parse_cpu_pcie_share_spec(text);
+            options.cpu_pcie_share               = spec.is_auto ? std::string{} : text;
         } else if (arg == "--kv-dtype") {
             options.kv_cache = parse_kv_cache(value(arg));
         } else if (arg == "--logits-dtype") {

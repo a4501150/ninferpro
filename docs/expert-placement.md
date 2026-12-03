@@ -140,3 +140,25 @@ At startup, before reading the full expert weights, the engine plans both budget
   pageable tables (such as Flash-Next's n-gram cache), load staging, and a 1 GiB pageable working
   set. An explicit `--expert-ram-mib` above what the ledger leaves fails startup rather than
   silently clamping.
+
+## CPU expert offload tuning
+
+During decode and verification, host-memory expert misses are split between GPU PCIe staging and
+the CPU worker team (`src/models/offload/cpu_offload_policy.*`). Outputs are bit-exact regardless
+of the split; SSD-only misses always go to CPU first up to `--cpu-expert-jobs`.
+
+All three knobs default to `auto` and accept manual overrides on the command line or in
+`configs/*.toml`:
+
+| Option / TOML key | Accepted values | Default (`auto`) |
+|---|---|---|
+| `--cpu-expert-workers` (`cpu-expert-workers`) | `auto` or `0..256` (`0` disables CPU-served misses) | 14 (16 for Qwen3.8 GGUF), clamped to host hardware threads |
+| `--cpu-expert-jobs` (`cpu-expert-jobs`) | `auto` or `0..512` (`0` disables CPU-served misses) | 16 per layer call |
+| `--cpu-pcie-share` (`cpu-pcie-share`) | `auto`, `N` (`0..256`), `P%` (`0%..100%`), or `narrow,wide[@cols]` (e.g. `128,104@4` or `50%,40.6%@4`) | Link-tier (`>= 40 GB/s` vs `< 40 GB/s`) and format-aware defaults |
+
+Because CPU workers and PCIe DMA read from the same host DDR5 bus, `auto` selects coarse link-tier
+defaults (no runtime dynamic splitting or multi-second startup CPU probes). Keep the narrow share
+at `128/256` (`50%`) or higher on partially resident placements where layers frequently see two
+misses: only PCIe-copied misses land into VRAM landing frames for free, and shares below `128/256`
+floor two-miss layers to zero PCIe copies. Startup logs the resolved worker count, job cap, and
+PCIe share on one `CPU expert offload:` line.

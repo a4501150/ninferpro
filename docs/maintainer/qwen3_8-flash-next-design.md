@@ -214,15 +214,17 @@ Shared machinery is **MoE §5** (`src/ops/offloaded_sparse_moe/cpu/`). Family co
 - **Record kinds:** NVFP4 W4A4 (`w4a4_expert.h`, AVX-512 VNNI `vpdpbusd` over biased LUT
   `2*e2m1 + 12`), NVFP4 W4A16 (`w4a16_expert.h`, 3-byte limbs), GGUF (`ggml_expert.h`, int16 limbs
   + int128 sums), block-FP8 (`fp8_exact.h`). Prefetch default `kDefaultPrefetchBytes = 2,048`.
-- **Workers & jobs:** 14 workers for NVFP4/FP8 (clamped to host hardware threads; 14 + 85/85
-  measured optimal on Ryzen 9 9950X3D2 shared DDR5, improving offloaded C=1 166.5→170.6 and C=6
-  294.5→304.0 tok/s over 6 workers), 16 workers for compute-bound GGUF; `cpu_expert_jobs = 16` per
-  layer call.
-- **Startup probes & split:** fallback reference rates 25,000 experts/s, 140,000 cols/s, live link
-  probe clamped to the RAM tier's first chunk; decode/wide link shares select x16 vs x8 by measured
-  link rate (`>= 40 GB/s`: `kDecodeLinkShare256 = 85/256` and `kWideLinkShare256 = 85/256`; x8
-  fallback `85/256` narrow and `51/256` wide from 8 cols; GGUF plain 1-col divisor `d = 1` below
-  1,536 context, `d = 2` from there). Prefill CPU split uses `kSplitRateShare = 0.3`,
+- **Workers & jobs:** resolved through the shared offload policy (`models/offload/cpu_offload_policy.h`,
+  MoE §5.6) with CLI/TOML overrides (`--cpu-expert-workers`, `--cpu-expert-jobs`, `--cpu-pcie-share`).
+  Defaults: 14 workers for NVFP4/FP8 (clamped to host hardware threads), 16 for GGUF, 16 CPU jobs
+  per layer call.
+- **Link probe & split:** live `<50 ms` PCIe H2D link probe clamped to the RAM tier's first chunk
+  selects fast (`>= 40 GB/s`) vs narrow (`< 40 GB/s`) link shares (`104/256` NVFP4 and `104/256`
+  narrow / `85/256` from 8 cols GGUF on x16; `85/256` narrow and `51/256` NVFP4 / `64/256` GGUF
+  from 8 cols on x8). Under UCLK = MEMCLK (1:1) on Ryzen 9 9950X3D2 (`vram=25%,ram=75%`,
+  2026-12-03), `104/256` peaked at C=1 196.3 tok/s (+4.1 % over 85/256, +15.1 % over UCLK 1:2) and
+  C=6 326.6 tok/s (+7.4 % over UCLK 1:2). Prefill CPU split uses concurrent-with-PCIe reference
+  rates (15,400 experts/s, 120,000 cols/s; no 4–8 s startup settle sleep), `kSplitRateShare = 0.3`,
   `cpu_split_columns = 1,536` (link-scaled), `kAssistMaxColumns = 255`, `cpu_assist_jobs = 256`.
 
 ## 11. Speculative decoding
@@ -476,12 +478,14 @@ single-rounding GDN gated norm; dense BF16/Q8/FP8 weights beat GGUF baselines on
 
 ## 18. Calibration and configuration
 
-No standalone calibration CLI exists. Family defaults live in `ProgramOptions` (`program.h`),
-adjusted at startup by `measure_link()` (rescales prefix restore rate, walk span cost, decode
-promotion interval 1–8) and `measure_cpu_rate()` (60 ms, feeds decode divisor and prefill CPU split,
-retried if host busy). Configuration flags live in `src/serve/serve_options.cpp`,
-[serving.md](../serving.md#server-options), [qwen3_8-flash-next.md](../qwen3_8-flash-next.md#run),
-and [expert-placement.md](../expert-placement.md).
+No standalone calibration CLI exists. Family defaults live in `ProgramOptions` (`program.h`) and
+the centralized CPU offload policy (`models/offload/cpu_offload_policy.h`), adjusted at startup by
+`measure_link()` (<50 ms: selects fast vs narrow PCIe shares, rescales prefix restore rate, walk
+span cost, and prefill CPU split width cap) and overridable via `--cpu-expert-workers`,
+`--cpu-expert-jobs`, and `--cpu-pcie-share` (CLI or TOML). Configuration flags live in
+`src/serve/serve_options.cpp`, [serving.md](../serving.md#server-options),
+[qwen3_8-flash-next.md](../qwen3_8-flash-next.md#run), and
+[expert-placement.md](../expert-placement.md).
 
 ## 19. Rejected and not built
 
