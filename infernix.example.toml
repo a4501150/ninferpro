@@ -3,6 +3,8 @@
 #
 # Keys are the programs' long option names without the dashes (see --help); each value is checked
 # exactly as on the command line, and options on the command line override the file.
+# - Core execution, memory, offload, and networking parameters are required and must be given
+#   explicitly (or as "auto" where supported).
 # - A flag takes true or false; every other option takes a string, an integer or a float.
 # - A repeatable option (served-model-name; for infernix stop, reasoning-stop, stop-token-id, choice)
 #   takes an array.
@@ -14,14 +16,24 @@
 # Qwen3.8-Flash-Next, NVIDIA's NVFP4 checkpoint in the Dense8 conversion (README "Models").
 model = "Qwen3.8-Flash-Next-NVIDIA-NVFP4-Dense8-Infernix-00001-of-00003.infernix"
 ngram-volume = "Qwen3.8-Flash-Next-NVIDIA-NVFP4-Infernix.ngram"
+ngram-residency = "auto"
 kv-dtype = "int8"
+kv-capacity = "auto"
+experts = "auto"
+prefill-chunk = "auto"
+cpu-expert-workers = "auto"
+cpu-expert-jobs = "auto"
+cpu-pcie-share = "auto"
 spec = "mtp"
 draft-tokens = "auto"
 lm-head-draft = true
+vision = false
 
 [serve]
 max-context = 262144
 max-concurrency = 2
+prefill-chunk-beside-decode = "auto"
+host-context-mib = "auto"
 host = "127.0.0.1"
 port = 8080
 # prefix-cache-file = "flash-next.cache"   # keep the prefix cache across restarts

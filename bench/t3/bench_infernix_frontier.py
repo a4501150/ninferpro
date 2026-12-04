@@ -556,11 +556,8 @@ def main():
         runner = load_agentic_ab(args)
         args.corpus_commit = sys.modules["workload"].Corpus().commit
 
-    # Boot flags: bench_infernix's production set, plus the machine log and
-    # the profile's host tier (so the prefix-cache metric reflects production).
+    # Boot flags: bench_infernix's --config profile plus the machine log.
     extra = ["--request-log-jsonl", requests_path]
-    if cfg.get("host-context-mib") is not None:
-        extra += ["--host-context-mib", str(cfg["host-context-mib"])]
     if args.server_args:
         extra += shlex.split(args.server_args)
     boot_args = argparse.Namespace(**vars(args))

@@ -130,14 +130,16 @@ void verify_real_plan(const char* artifact) {
                     options.max_context     = capacity;
                     options.kv_capacity     = infernix::KvCapacityPolicy::explicit_capacity(capacity);
                     options.max_concurrency = 1;
-                    options.prefill_chunk   = 1024;
-                    options.enable_vision   = false;
-                    options.kv_cache        = infernix::KvCacheStorage::Nvfp4Group16;
-                    options.speculative.backend              = infernix::SpeculativeBackend::Mtp;
-                    options.speculative.draft_tokens         = neural;
-                    options.speculative.ngram_draft_tokens   = ngram;
-                    options.speculative.proposal_head        = infernix::ProposalHead::Optimized;
-                    options.context_cache.hybrid.device_snapshot_slots = 1;
+                    options.prefill_chunk =
+                        infernix::PolicyValue<std::uint32_t>::explicit_value(1024);
+                    options.enable_vision                  = false;
+                    options.kv_cache                       = infernix::KvCacheStorage::Nvfp4Group16;
+                    options.speculative.backend            = infernix::SpeculativeBackend::Mtp;
+                    options.speculative.draft_tokens       = neural;
+                    options.speculative.ngram_draft_tokens = ngram;
+                    options.speculative.proposal_head      = infernix::ProposalHead::Optimized;
+                    options.context_cache.hybrid.device_snapshot_slots =
+                        infernix::PolicyValue<std::uint32_t>::explicit_value(1);
                     options.use_cuda_graph                   = graphs != 0;
                     auto planner     = qwen::make_sequence_planner(parameters, device, options);
                     const auto pages = planner.capacity_curve().minimum_main_page_groups;

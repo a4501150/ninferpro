@@ -13,12 +13,16 @@ add_library(infernix_product_prompt_input ${INFERNIX_LIB_TYPE}
 infernix_internal_includes(infernix_product_prompt_input)
 target_link_libraries(infernix_product_prompt_input PRIVATE infernix_media_acquire infernix::json)
 
-# --config FILE for infernix and infernix-serve: a TOML file's options as command-line arguments.
+# --config FILE and shared engine config core for infernix and infernix-serve.
 add_library(infernix_product_config ${INFERNIX_LIB_TYPE}
   config/config_file.cpp
+  config/engine_config.cpp
 )
 infernix_internal_includes(infernix_product_config)
-target_link_libraries(infernix_product_config PRIVATE infernix::toml)
+target_link_libraries(infernix_product_config
+  PUBLIC infernix_runtime_support infernix_product_logging
+  PRIVATE infernix::toml
+)
 
 add_library(infernix_product_logging ${INFERNIX_LIB_TYPE}
   logging/logging.cpp

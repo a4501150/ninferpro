@@ -142,7 +142,10 @@ Keep these ownership boundaries visible when selecting a design:
 GLM-5.3-Flash (default) and Qwen3.8-Flash-Next are the models served today, and the structure must stay easy to extend to other
 models at zero runtime cost. Prefer `int8` (`INT8-G64`) KV cache quantization for all serving
 profiles, benchmarks, and new model families: it is more accurate than `fp8` (`FP8-row256`) at
-minimal extra VRAM, while CLI/Engine `--kv-dtype` defaults remain `bf16`. A new model family gets its own directory under `src/models/<family>/`,
+minimal extra VRAM, while `infernix` and `infernix-serve` share one strict fail-fast configuration
+core (`src/product/config/engine_config.{h,cpp}`) requiring explicit values (or explicit `"auto"`
+where supported) via `--config` TOML or CLI flags (C++ `EngineOptions::kv_cache` keeps `bf16` for
+in-process callers). A new model family gets its own directory under `src/models/<family>/`,
 started by copying the closest existing family and then specialized: its own mathematics, binding,
 Program, kernels and tuning. Duplicated code between families is acceptable and preferred over
 shared abstractions that add indirection, branching or virtual dispatch on the hot path. Share code

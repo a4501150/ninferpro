@@ -135,7 +135,7 @@ infernix::EngineOptions options_for(const char* artifact, const std::string& bac
     options.max_context         = max_context;
     options.kv_capacity         = infernix::KvCapacityPolicy::explicit_capacity(max_context);
     options.max_concurrency     = concurrency;
-    options.prefill_chunk       = 1024;
+    options.prefill_chunk = infernix::PolicyValue<std::uint32_t>::explicit_value(1024);
     options.enable_vision       = false;
     options.use_cuda_graph      = true;
     if (std::getenv("INFERNIX_NGRAM_TEST_NO_GRAPH")) { options.use_cuda_graph = false; }
@@ -153,7 +153,8 @@ infernix::EngineOptions options_for(const char* artifact, const std::string& bac
     options.speculative.ngram_draft_tokens = width;
     options.speculative.proposal_head      = infernix::ProposalHead::Optimized;
     options.kv_capacity = infernix::KvCapacityPolicy::explicit_capacity(max_context * concurrency);
-    options.context_cache.host_capacity_bytes = 1ULL << 30;
+    options.context_cache.host_capacity =
+        infernix::PolicyValue<std::size_t>::explicit_value(1ULL << 30);
     return options;
 }
 

@@ -80,7 +80,7 @@ infernix::EngineOptions production_options(const char* artifact, const char* dra
     options.kv_capacity          = infernix::KvCapacityPolicy::automatic();
     options.max_concurrency      = kLanes;
     options.max_pending_requests = 2 * kLanes;
-    options.experts_spec         = "vram=40%,ram=60%";
+    options.experts              = infernix::PolicyValue<std::string>::explicit_value("vram=40%,ram=60%");
     if (drafter != nullptr) {
         options.speculative.backend      = infernix::SpeculativeBackend::DFlash2;
         options.speculative.draft_model  = drafter;

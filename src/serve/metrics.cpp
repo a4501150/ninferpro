@@ -303,7 +303,7 @@ std::string Metrics::render(const RuntimeStats& stats, const infernix::ExpertPla
     GAUGE(device_state_occupied_slots, "device_state_used_slots",
           "Occupied device StateImage slots.");
     gauge("device_state_capacity_slots",
-          options_.max_concurrency + options_.context_cache.hybrid.device_snapshot_slots.value(),
+          options_.max_concurrency + options_.context_cache.hybrid.device_snapshot_slots.resolved(),
           "Total device StateImage slots, including resident lanes.");
     GAUGE(device_main_kv_occupied_pages, "device_kv_used_pages",
           "Occupied physical Main KV pages, including retained history.");

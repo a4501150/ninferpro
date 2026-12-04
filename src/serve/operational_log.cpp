@@ -567,9 +567,9 @@ void OperationalLog::engine_capacity(const GenerationService& service) const {
 
     if (cache.enabled) {
         const infernix::LoadSummary::PrefixCacheDisk& disk = service.load_summary().prefix_disk;
-        std::string tiers = *cache.host_capacity_bytes != 0
-                                ? product::format_pretty_bytes(*cache.host_capacity_bytes) + " in RAM"
-                                : std::string("RAM off");
+        const std::size_t host_bytes                       = cache.host_capacity_bytes();
+        std::string tiers = host_bytes != 0 ? product::format_pretty_bytes(host_bytes) + " in RAM"
+                                            : std::string("RAM off");
         if (disk.attached) {
             tiers += ", " + product::format_pretty_bytes(disk.capacity_bytes) + " on disk (" + disk.mode + ")";
         }
@@ -579,8 +579,8 @@ void OperationalLog::engine_capacity(const GenerationService& service) const {
     }
     logger_->debug("context | history {} | {} active + {} snapshot device states | host {}",
                    cache.enabled ? "on" : "off", engine.max_concurrency,
-                   *cache.hybrid.device_snapshot_slots,
-                   product::format_pretty_bytes(*cache.host_capacity_bytes));
+                   cache.hybrid.device_snapshot_slots.resolved(),
+                   product::format_pretty_bytes(cache.host_capacity_bytes()));
 
     if (product::draft_tree_enabled(engine.speculative)) {
         logger_->info("draft trees | {} | up to {} paths",

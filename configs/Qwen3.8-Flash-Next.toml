@@ -1,21 +1,30 @@
 # Qwen3.8-Flash-Next (orcarouter NVFP4 recipe C, BF16 n-gram, DFlash2 auto, vision).
 # INT8-G64 KV is preferred across models for higher accuracy at minimal extra VRAM on one
-# RTX PRO 6000 Blackwell (96 GB) with every routed expert resident in VRAM by default.
+# RTX PRO 6000 Blackwell (96 GB) with every routed expert resident in VRAM.
 
 model = "~/models/infernix/Qwen3.8-Flash-Next-Uncensored-NVFP4-Infernix.infernix"
 ngram-volume = "~/models/infernix/Qwen3.8-Flash-Next-BF16.ngram"
+ngram-residency = "auto"
 kv-dtype = "int8"
+max-context = 262144
+kv-capacity = "auto"
+experts = "vram=100%"
+prefill-chunk = "auto"
+cpu-expert-workers = "auto"
+cpu-expert-jobs = "auto"
+cpu-pcie-share = "auto"
 spec = "dflash2"
 draft-model = "~/models/infernix/Qwen3.8-Flash-Next-DFlash2-Infernix.infernix"
 draft-tokens = "auto"
 lm-head-draft = true
 vision = true
+vision-offload = "on"
 chat-template = "tools/chat_templates/qwen3_8.jinja"
 
 [serve]
 served-model-name = ["qwen3.8-flash-next"]
-max-context = 262144
 max-concurrency = 6
+prefill-chunk-beside-decode = "auto"
 host-context-mib = 8192
 tolerant-tool-calls = true
 host = "0.0.0.0"

@@ -153,14 +153,15 @@ int main() {
             infernix::EngineOptions options;
             options.max_context         = max_context;
             options.kv_capacity         = infernix::KvCapacityPolicy::explicit_capacity(max_context);
-            options.prefill_chunk       = 1024;
+            options.prefill_chunk = infernix::PolicyValue<std::uint32_t>::explicit_value(1024);
             options.kv_cache            = infernix::KvCacheStorage::Fp8E4M3Row256;
             options.speculative.backend = infernix::SpeculativeBackend::Mtp;
-            options.speculative.draft_tokens         = 3;
-            options.speculative.proposal_head        = infernix::ProposalHead::Optimized;
-            options.enable_vision                    = true;
-            options.use_cuda_graph                   = false;
-            options.context_cache.hybrid.device_snapshot_slots = 1;
+            options.speculative.draft_tokens  = 3;
+            options.speculative.proposal_head = infernix::ProposalHead::Optimized;
+            options.enable_vision             = true;
+            options.use_cuda_graph            = false;
+            options.context_cache.hybrid.device_snapshot_slots =
+                infernix::PolicyValue<std::uint32_t>::explicit_value(1);
             auto planner     = qwen::make_sequence_planner(parameters, device, options);
             const auto pages = planner.capacity_curve().minimum_main_page_groups;
             return std::move(planner).finalize(pages).workspace_capacity_bytes();

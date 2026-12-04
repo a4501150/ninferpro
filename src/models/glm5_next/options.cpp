@@ -44,9 +44,10 @@ void resolve_cache(ContextCacheOptions& cache, const EngineOptions& options,
     // The Disk tier's default capacity, only when a directory names one (shared normalize refused
     // the family-less path and zeroed the field otherwise).
     if (!cache.hybrid.disk_directory.empty()) {
-        cache.hybrid.disk_capacity_bytes =
-            cache.hybrid.disk_capacity_bytes.value_or(kDefaultPrefixDiskCacheBytes);
-        if (*cache.hybrid.disk_capacity_bytes == 0U) {
+        if (cache.hybrid.disk_capacity_bytes.is_auto()) {
+            cache.hybrid.disk_capacity_bytes.resolve(kDefaultPrefixDiskCacheBytes);
+        }
+        if (cache.hybrid.disk_capacity_bytes.resolved() == 0U) {
             throw std::invalid_argument("--prefix-cache-disk-gib must be positive");
         }
     }
@@ -64,20 +65,22 @@ void resolve_cache(ContextCacheOptions& cache, const EngineOptions& options,
             "--prefix-cache-disk DIR and --prefix-cache-disk-gib N instead of --prefix-cache-file "
             "and --prefix-cache-save-mins");
     }
-    if (cache.hybrid.device_snapshot_slots.value_or(0U) != 0U) {
+    if (cache.hybrid.device_snapshot_slots.is_explicit() &&
+        cache.hybrid.device_snapshot_slots.resolved() != 0U) {
         throw std::invalid_argument("GLM-5.3-Flash's prefix cache has no Device snapshot slots");
     }
-    cache.hybrid.device_snapshot_slots = 0U;
+    cache.hybrid.device_snapshot_slots.resolve(0U);
     if (cache.hybrid.host_state_precision != HybridHostStatePrecision::Fp32) {
         throw std::invalid_argument(
             "GLM-5.3-Flash's prefix cache keeps snapshot state exact on the Host tier");
     }
     // Its captures publish asynchronously, after the lane that took them may be reused; holding
     // them needs a capture-to-snapshot handover it does not have.
-    if (cache.hybrid.tool_call_hold.value_or(std::chrono::milliseconds{0}).count() != 0) {
+    if (cache.hybrid.tool_call_hold.is_explicit() &&
+        cache.hybrid.tool_call_hold.resolved().count() != 0) {
         throw std::invalid_argument("GLM-5.3-Flash's prefix cache has no tool-call holds");
     }
-    cache.hybrid.tool_call_hold = std::chrono::milliseconds{0};
+    cache.hybrid.tool_call_hold.resolve(std::chrono::milliseconds{0});
 }
 
 const runtime::FamilyOptionRules& option_rules() {

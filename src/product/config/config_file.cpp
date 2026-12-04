@@ -121,7 +121,11 @@ private:
         if (!option->takes_value) {
             const auto* flag = value.as_boolean();
             if (flag == nullptr) { fail(setting.at, "'" + key + "' is a flag and takes true or false"); }
-            if (flag->get()) { file.arguments.push_back(name); }
+            if (flag->get()) {
+                file.arguments.push_back(name);
+            } else if (!option->false_name.empty()) {
+                file.arguments.emplace_back(option->false_name);
+            }
             return;
         }
         if (const auto* values = value.as_array()) {

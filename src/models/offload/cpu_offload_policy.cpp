@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <stdexcept>
 #include <thread>
 
 namespace infernix::models::offload {
@@ -42,32 +43,44 @@ ResolvedCpuOffload resolve_cpu_offload(const CpuOffloadConfig& config,
     out.link_bytes_per_second = link_bytes_per_second;
     out.fast_link             = link_bytes_per_second >= kFastLinkBytesPerSecond;
 
+    if (config.workers.is_unset()) {
+        throw std::invalid_argument("CPU offload workers policy must not be Unset");
+    }
+    if (config.jobs.is_unset()) {
+        throw std::invalid_argument("CPU offload jobs policy must not be Unset");
+    }
+    if (config.pcie_share.is_unset()) {
+        throw std::invalid_argument("CPU offload pcie_share policy must not be Unset");
+    }
+
     const std::uint32_t hw =
         hardware_threads > 0 ? hardware_threads : std::max(1U, std::thread::hardware_concurrency());
     const bool ggml_like = format == CpuExpertFormat::Ggml || format == CpuExpertFormat::Fp8Block;
 
-    out.manual_workers = config.workers.has_value();
+    out.manual_workers = config.workers.is_explicit();
     const std::uint32_t requested_workers =
         config.workers.value_or(ggml_like ? profile.default_ggml_workers : profile.default_workers);
     out.workers = requested_workers == 0 ? 0U : std::min(requested_workers, hw);
 
-    out.manual_jobs = config.jobs.has_value();
+    out.manual_jobs = config.jobs.is_explicit();
     const std::uint32_t requested_jobs = config.jobs.value_or(profile.default_jobs);
     out.jobs = requested_jobs == 0 ? 0U : std::min(requested_jobs, runtime::kMaxCpuExpertJobs);
 
-    const runtime::CpuPcieShareSpec spec = runtime::parse_cpu_pcie_share_spec(config.pcie_share_spec);
-    if (!spec.is_auto) {
-        out.manual_share = true;
-        out.pcie_share   = spec.narrow_share;
-        if (spec.wide_share.has_value()) {
-            out.wide_share      = *spec.wide_share;
-            out.wide_share_from = spec.wide_share_from.value_or(profile.default_wide_from);
-            if (out.wide_share == out.pcie_share) {
-                out.wide_share      = 0;
-                out.wide_share_from = 0;
+    if (config.pcie_share.is_explicit()) {
+        const runtime::CpuPcieShareSpec spec = runtime::parse_cpu_pcie_share_spec(config.pcie_share.resolved());
+        if (!spec.is_auto) {
+            out.manual_share = true;
+            out.pcie_share   = spec.narrow_share;
+            if (spec.wide_share.has_value()) {
+                out.wide_share      = *spec.wide_share;
+                out.wide_share_from = spec.wide_share_from.value_or(profile.default_wide_from);
+                if (out.wide_share == out.pcie_share) {
+                    out.wide_share      = 0;
+                    out.wide_share_from = 0;
+                }
             }
+            return out;
         }
-        return out;
     }
 
     out.manual_share = false;

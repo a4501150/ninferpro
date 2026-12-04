@@ -69,7 +69,7 @@ int main(int argc, char** argv) {
         options.max_context         = 4096;
         options.kv_capacity         = infernix::KvCapacityPolicy::explicit_capacity(4096);
         options.max_concurrency     = 1;
-        options.prefill_chunk       = 1024;
+        options.prefill_chunk = infernix::PolicyValue<std::uint32_t>::explicit_value(1024);
         options.enable_vision       = false;
         options.kv_cache            = infernix::KvCacheStorage::Nvfp4Group16;
         options.speculative.backend = infernix::SpeculativeBackend::DFlash2;
@@ -97,8 +97,10 @@ int main(int argc, char** argv) {
                   << " graph=" << options.use_cuda_graph << " full_head="
                   << (options.speculative.proposal_head == infernix::ProposalHead::Full)
                   << " codec=" << codec << std::endl;
-        options.context_cache.hybrid.device_snapshot_slots = 1;
-        options.context_cache.host_capacity_bytes = 1ULL << 30;
+        options.context_cache.hybrid.device_snapshot_slots =
+            infernix::PolicyValue<std::uint32_t>::explicit_value(1);
+        options.context_cache.host_capacity =
+            infernix::PolicyValue<std::size_t>::explicit_value(1ULL << 30);
         std::string text;
         for (int i = 0; i < 240; ++i) {
             text += "Reference record " + std::to_string(i) + ": the status remains unchanged.\n";
@@ -228,8 +230,10 @@ int main(int argc, char** argv) {
         std::vector<infernix::TokenId> device_retained, device_restored;
         {
             auto control_options                                 = options;
-            control_options.context_cache.hybrid.device_snapshot_slots     = 2;
-            control_options.context_cache.host_capacity_bytes = 0;
+            control_options.context_cache.hybrid.device_snapshot_slots =
+                infernix::PolicyValue<std::uint32_t>::explicit_value(2);
+            control_options.context_cache.host_capacity =
+                infernix::PolicyValue<std::size_t>::explicit_value(0);
             infernix::Engine control(control_options);
             auto control_prompt = control.tokenize_text(text);
             device_retained =
@@ -412,7 +416,7 @@ int main(int argc, char** argv) {
                     "soak did not drain its request queue");
             require(stats.device_state_occupied_slots <=
                             options.max_concurrency +
-                                options.context_cache.hybrid.device_snapshot_slots.value_or(0) &&
+                                options.context_cache.hybrid.device_snapshot_slots.resolved() &&
                         stats.hybrid_host_used_bytes <= stats.hybrid_host_capacity_bytes &&
                         stats.device_main_kv_occupied_pages <= 64,
                     "soak exceeded its bounded context pools");

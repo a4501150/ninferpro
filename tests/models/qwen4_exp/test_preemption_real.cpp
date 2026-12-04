@@ -73,13 +73,14 @@ int run_mode(const char* artifact, const char* ngram, bool mtp) {
     // 40 pages of 64 tokens: both prompts bind (2 x 17 pages) but both extents (2 x 26: 1,024 +
     // 600 tokens) do not, so the pool runs out about 190 tokens into the paired runs.
     options.kv_capacity          = infernix::KvCapacityPolicy::explicit_capacity(2560);
-    options.prefill_chunk        = 512;
+    options.prefill_chunk        = infernix::PolicyValue<std::uint32_t>::explicit_value(512);
     const char* kv               = std::getenv("INFERNIX_QWEN4_KV");
     options.kv_cache             = kv != nullptr ? infernix::test::parse_kv_cache_storage(kv)
                                                  : infernix::KvCacheStorage::Int8Group64;
     options.max_concurrency      = 2;
     options.max_pending_requests = 4;
-    options.context_cache.host_capacity_bytes = 2ULL << 30;
+    options.context_cache.host_capacity =
+        infernix::PolicyValue<std::size_t>::explicit_value(2ULL << 30);
     if (mtp) {
         options.speculative.backend      = infernix::SpeculativeBackend::Mtp;
         options.speculative.draft_tokens = 3;

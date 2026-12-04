@@ -406,13 +406,15 @@ int main(int argc, char** argv) {
         options.max_concurrency = argc > 3 ? std::stoul(argv[3]) : 2;
         options.kv_capacity     = infernix::KvCapacityPolicy::explicit_capacity(
             pressure_mode ? 1024 : options.max_concurrency * 1024);
-        options.prefill_chunk                     = 128;
-        options.kv_cache                          = infernix::KvCacheStorage::Fp8E4M3Row256;
-        options.use_cuda_graph                    = mode != "eager";
-        options.context_cache.enabled             = !pressure_mode;
+        options.prefill_chunk         = infernix::PolicyValue<std::uint32_t>::explicit_value(128);
+        options.kv_cache              = infernix::KvCacheStorage::Fp8E4M3Row256;
+        options.use_cuda_graph        = mode != "eager";
+        options.context_cache.enabled = !pressure_mode;
         if (!pressure_mode) {
-            options.context_cache.hybrid.device_snapshot_slots = 8;
-            options.context_cache.host_capacity_bytes          = 512ULL << 20;
+            options.context_cache.hybrid.device_snapshot_slots =
+                infernix::PolicyValue<std::uint32_t>::explicit_value(8);
+            options.context_cache.host_capacity =
+                infernix::PolicyValue<std::size_t>::explicit_value(512ULL << 20);
         }
         if (backend == "mtp")
             options.speculative.backend = infernix::SpeculativeBackend::Mtp;

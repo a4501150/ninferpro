@@ -54,10 +54,10 @@ int main(int argc, char** argv) {
         options.max_context     = 8192;
         options.kv_capacity     = infernix::KvCapacityPolicy::explicit_capacity(8192);
         options.max_concurrency = 1;
-        options.prefill_chunk   = 1024;
-        options.enable_vision   = false;
-        options.kv_cache        = infernix::KvCacheStorage::Nvfp4Group16;
-        options.use_cuda_graph  = true;
+        options.prefill_chunk = infernix::PolicyValue<std::uint32_t>::explicit_value(1024);
+        options.enable_vision = false;
+        options.kv_cache      = infernix::KvCacheStorage::Nvfp4Group16;
+        options.use_cuda_graph = true;
         if (backend == "mtp") {
             options.speculative.backend = infernix::SpeculativeBackend::Mtp;
         } else if (backend == "dflash") {
@@ -67,11 +67,13 @@ int main(int argc, char** argv) {
         } else {
             throw std::invalid_argument("unsupported fixture backend");
         }
-        options.speculative.draft_tokens                        = neural;
-        options.speculative.ngram_draft_tokens                  = ngram;
-        options.speculative.proposal_head                       = infernix::ProposalHead::Optimized;
-        options.context_cache.hybrid.device_snapshot_slots                = 1;
-        options.context_cache.host_capacity_bytes = 1ULL << 30;
+        options.speculative.draft_tokens       = neural;
+        options.speculative.ngram_draft_tokens = ngram;
+        options.speculative.proposal_head      = infernix::ProposalHead::Optimized;
+        options.context_cache.hybrid.device_snapshot_slots =
+            infernix::PolicyValue<std::uint32_t>::explicit_value(1);
+        options.context_cache.host_capacity =
+            infernix::PolicyValue<std::size_t>::explicit_value(1ULL << 30);
         infernix::Engine engine(options);
         std::string source;
         for (unsigned i = 0; i < 20; ++i) {

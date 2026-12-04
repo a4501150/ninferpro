@@ -95,7 +95,7 @@ infernix::EngineOptions engine_options(const std::filesystem::path& artifact,
     options.artifact_path        = artifact;
     options.max_context          = kCapacity;
     options.kv_capacity          = infernix::KvCapacityPolicy::explicit_capacity(kCapacity);
-    options.prefill_chunk        = 128;
+    options.prefill_chunk        = infernix::PolicyValue<std::uint32_t>::explicit_value(128);
     options.max_concurrency      = 2;
     options.max_pending_requests = 2;
     options.speculative.backend  = selected;
@@ -109,9 +109,12 @@ infernix::EngineOptions engine_options(const std::filesystem::path& artifact,
     // the paused lane's blocks while the other request evicts their Device copies.
     options.context_cache.enabled = prefix_cache;
     if (prefix_cache) {
-        options.context_cache.host_capacity_bytes       = std::size_t{1} << 30U;
-        options.context_cache.hybrid.tap_ladder_tokens  = 64;
-        options.context_cache.hybrid.tap_min_gap_tokens = 64;
+        options.context_cache.host_capacity =
+            infernix::PolicyValue<std::size_t>::explicit_value(std::size_t{1} << 30U);
+        options.context_cache.hybrid.tap_ladder_tokens =
+            infernix::PolicyValue<std::uint32_t>::explicit_value(64);
+        options.context_cache.hybrid.tap_min_gap_tokens =
+            infernix::PolicyValue<std::uint32_t>::explicit_value(64);
     }
     return options;
 }

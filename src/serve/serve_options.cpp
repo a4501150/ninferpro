@@ -1,16 +1,12 @@
 #include "serve/serve_options.h"
 
 #include "product/config/config_file.h"
-#include "product/logits_options.h"
-#include "product/speculative_options.h"
-#include "runtime/engine/cpu_offload_spec.h"
-#include "runtime/engine/experts_spec.h"
+#include "product/config/engine_config.h"
 
 #include <algorithm>
 #include <array>
-#include <cerrno>
+#include <chrono>
 #include <cstdint>
-#include <cstdlib>
 #include <filesystem>
 #include <limits>
 #include <optional>
@@ -24,37 +20,22 @@
 namespace infernix::serve {
 namespace {
 
-// Every option parse_serve_options accepts after the artifact path, whether it takes a value and
-// whether it repeats. The argument loop accepts nothing outside this table, and --config maps its
-// keys through it, so a config file accepts exactly the command line's options with the same arity.
 using ServeOptionArity = product::ConfigOption;
 
-constexpr std::array kServeOptionArities{
+// Serve-only options; shared engine options live in product::find_engine_config_option().
+constexpr std::array kServeOnlyOptions{
     ServeOptionArity{"--host"},
     ServeOptionArity{"--port"},
     ServeOptionArity{"--api-key"},
     ServeOptionArity{"--model-id"},
     ServeOptionArity{"--served-model-name", true, true},
-    ServeOptionArity{"--ngram-volume"},
-    ServeOptionArity{"--ngram-residency"},
-    ServeOptionArity{"--expert-stripe"},
-    ServeOptionArity{"--expert-state"},
-    ServeOptionArity{"--chat-template"},
     ServeOptionArity{"--claude-code-prompt"},
-    ServeOptionArity{"--rope-yarn-factor"},
-    ServeOptionArity{"--max-context"},
-    ServeOptionArity{"--kv-capacity"},
-    ServeOptionArity{"--vram-headroom-mib"},
-    ServeOptionArity{"--vram-past-budget", false},
-    ServeOptionArity{"--expert-tail-skip"},
     ServeOptionArity{"--max-concurrency"},
     ServeOptionArity{"--max-pending-requests"},
     ServeOptionArity{"--pending-timeout-ms"},
     ServeOptionArity{"--keep-alive-timeout-sec"},
     ServeOptionArity{"--max-http-clients"},
-    ServeOptionArity{"--prefill-chunk"},
     ServeOptionArity{"--prefill-chunk-beside-decode"},
-    ServeOptionArity{"--prefill-split-workspace-mib"},
     ServeOptionArity{"--context-cost-presets"},
     ServeOptionArity{"--log-stats-interval-ms"},
     ServeOptionArity{"--log-colours"},
@@ -82,85 +63,37 @@ constexpr std::array kServeOptionArities{
     ServeOptionArity{"--route-trace"},
     ServeOptionArity{"--response-store-max-records"},
     ServeOptionArity{"--response-store-max-mib"},
-    ServeOptionArity{"--device"},
-    ServeOptionArity{"--ram-headroom-mib"},
-    ServeOptionArity{"--expert-ram-mib"},
-    ServeOptionArity{"--experts"},
-    ServeOptionArity{"--expert-swap"},
-    ServeOptionArity{"--prefill-expert-stream"},
-    ServeOptionArity{"--expert-placement"},
-    ServeOptionArity{"--expert-pin-mib"},
-    ServeOptionArity{"--cpu-expert-workers"},
-    ServeOptionArity{"--cpu-expert-jobs"},
-    ServeOptionArity{"--cpu-pcie-share"},
-    ServeOptionArity{"--kv-dtype"},
-    ServeOptionArity{"--logits-dtype"},
-    ServeOptionArity{"--spec"},
-    ServeOptionArity{"--draft-tokens"},
-    ServeOptionArity{"--draft-model"},
-    ServeOptionArity{"--spec-min-p"},
-    ServeOptionArity{"--draft-tree-nodes"},
-    ServeOptionArity{"--draft-tree-paths"},
-    ServeOptionArity{"--ngram-draft-tokens"},
-    ServeOptionArity{"--ngram-min-match"},
     ServeOptionArity{"--ngram-archive-mib"},
     ServeOptionArity{"--ngram-session-mib"},
     ServeOptionArity{"--ngram-native-sessions", false},
     ServeOptionArity{"--default-max-tokens"},
     ServeOptionArity{"--default-thinking-budget"},
     ServeOptionArity{"--thinking-budget-message"},
-    ServeOptionArity{"--reasoning-loop"},
     ServeOptionArity{"--end-in-thinking"},
-    ServeOptionArity{"--vision", false},
-    ServeOptionArity{"--vision-offload"},
-    ServeOptionArity{"--vision-max-merged"},
-    ServeOptionArity{"--no-cuda-graph", false},
     ServeOptionArity{"--no-prefix-reuse", false},
-    ServeOptionArity{"--lm-head-draft", false},
-    ServeOptionArity{"--no-thinking", false},
     ServeOptionArity{"--preserve-thinking", false},
     ServeOptionArity{"--tolerant-tool-calls", false},
     ServeOptionArity{"--cors", false},
     ServeOptionArity{"--usage-chunk-choice", false},
-    ServeOptionArity{"--temperature"},
-    ServeOptionArity{"--top-p"},
-    ServeOptionArity{"--top-k"},
-    ServeOptionArity{"--min-p"},
-    ServeOptionArity{"--presence-penalty"},
-    ServeOptionArity{"--frequency-penalty"},
-    ServeOptionArity{"--seed"},
-    ServeOptionArity{"--greedy", false},
-    ServeOptionArity{"--log-level"},
     ServeOptionArity{"--debug"},
 };
 
 const ServeOptionArity* find_option(std::string_view name) noexcept {
+    if (const ServeOptionArity* shared = product::find_engine_config_option(name)) { return shared; }
     const auto found =
-        std::find_if(kServeOptionArities.begin(), kServeOptionArities.end(),
+        std::find_if(kServeOnlyOptions.begin(), kServeOnlyOptions.end(),
                      [&](const ServeOptionArity& option) { return option.name == name; });
-    return found == kServeOptionArities.end() ? nullptr : &*found;
+    return found == kServeOnlyOptions.end() ? nullptr : &*found;
 }
 
 // infernix-serve's --config: top-level keys and the [serve] table; [cli] is infernix's.
 const product::ConfigProgram& serve_config_program() {
-    static const product::ConfigProgram program{.table       = "serve",
-                                                .other_table = "cli",
-                                                .find_option = [](std::string_view name) {
-                                                    return find_option(name);
-                                                }};
+    static const product::ConfigProgram program{
+        .table       = "serve",
+        .other_table = "cli",
+        .find_option = [](std::string_view name) { return find_option(name); },
+    };
     return program;
-}
-
-int parse_nonnegative_int(const char* text, const char* label) {
-    // ERANGE: where long is int's size (Windows), an overflow saturates at the bound checked below.
-    errno            = 0;
-    char* end        = nullptr;
-    const long value = std::strtol(text, &end, 10);
-    if (errno == ERANGE || end == text || *end != '\0' || value < 0 ||
-        value > static_cast<long>(std::numeric_limits<int>::max())) {
-        throw std::invalid_argument(std::string("invalid ") + label + ": " + text);
-    }
-    return static_cast<int>(value);
 }
 
 // --debug: comma-separated DebugCategory names, or "all".
@@ -170,10 +103,13 @@ std::uint32_t parse_debug_categories(const char* text) {
     for (;;) {
         const std::size_t comma     = rest.find(',');
         const std::string_view name = rest.substr(0, comma);
-        const auto* found           = std::find_if(std::begin(kDebugCategories), std::end(kDebugCategories),
-                                                   [&](DebugCategory category) { return name == debug_category_name(category); });
+        const auto* found           = std::find_if(
+            std::begin(kDebugCategories), std::end(kDebugCategories),
+            [&](DebugCategory category) { return name == debug_category_name(category); });
         if (name == "all") {
-            for (const DebugCategory category : kDebugCategories) { mask |= static_cast<std::uint32_t>(category); }
+            for (const DebugCategory category : kDebugCategories) {
+                mask |= static_cast<std::uint32_t>(category);
+            }
         } else if (found != std::end(kDebugCategories)) {
             mask |= static_cast<std::uint32_t>(*found);
         } else {
@@ -185,106 +121,6 @@ std::uint32_t parse_debug_categories(const char* text) {
     }
 }
 
-float parse_float_in(const char* text, const char* label, float lo, float hi) {
-    char* end          = nullptr;
-    const double value = std::strtod(text, &end);
-    if (end == text || *end != '\0' || !(value >= lo) || !(value <= hi)) {
-        throw std::invalid_argument(std::string("invalid ") + label + ": " + text);
-    }
-    return static_cast<float>(value);
-}
-
-std::uint64_t parse_u64(const char* text, const char* label) {
-    if (text == nullptr || *text == '\0' || *text == '-') {
-        throw std::invalid_argument(std::string("invalid ") + label + ": " +
-                                    (text == nullptr ? "" : text));
-    }
-    errno                          = 0;
-    char* end                      = nullptr;
-    const unsigned long long value = std::strtoull(text, &end, 10);
-    if (errno == ERANGE || end == text || *end != '\0') {
-        throw std::invalid_argument(std::string("invalid ") + label + ": " + text);
-    }
-    return static_cast<std::uint64_t>(value);
-}
-
-std::size_t parse_host_context_mib(const char* text) {
-    constexpr std::size_t bytes_per_mib = 1ULL << 20;
-    constexpr std::size_t maximum       = std::numeric_limits<std::size_t>::max();
-    const std::string_view value(text);
-    const std::size_t point      = value.find('.');
-    const std::string_view whole = value.substr(0, point);
-    std::string_view fraction =
-        point == std::string_view::npos ? std::string_view{} : value.substr(point + 1);
-    if (whole.empty() || whole.find_first_not_of("0123456789") != std::string_view::npos ||
-        (point != std::string_view::npos &&
-         (fraction.empty() ||
-          fraction.find_first_not_of("0123456789") != std::string_view::npos))) {
-        throw std::invalid_argument("--host-context-mib requires a nonnegative decimal MiB value");
-    }
-
-    std::size_t whole_mib = 0;
-    for (const char character : whole) {
-        const std::size_t digit = static_cast<std::size_t>(character - '0');
-        if (whole_mib > (maximum / bytes_per_mib - digit) / 10) {
-            throw std::invalid_argument("--host-context-mib is out of range");
-        }
-        whole_mib = whole_mib * 10 + digit;
-    }
-
-    // A whole-byte MiB value has at most 20 fractional decimal digits (1 MiB = 2^20 bytes).
-    // Use exact integer arithmetic so decimal parsing cannot round the requested budget upward.
-    while (!fraction.empty() && fraction.back() == '0') { fraction.remove_suffix(1); }
-    if (fraction.size() > 20) {
-        throw std::invalid_argument("--host-context-mib must resolve to a whole number of bytes");
-    }
-    // Horner from the last digit: every partial value is below 10 MiB and, when the whole
-    // fraction resolves to whole bytes, every division is exact (5^k divides each suffix).
-    std::size_t fractional_bytes = 0;
-    for (auto it = fraction.rbegin(); it != fraction.rend(); ++it) {
-        const std::size_t scaled =
-            fractional_bytes + static_cast<std::size_t>(*it - '0') * bytes_per_mib;
-        if (scaled % 10 != 0) {
-            throw std::invalid_argument("--host-context-mib must resolve to a whole number of bytes");
-        }
-        fractional_bytes = scaled / 10;
-    }
-    const std::size_t whole_bytes      = whole_mib * bytes_per_mib;
-    if (fractional_bytes > maximum - whole_bytes) {
-        throw std::invalid_argument("--host-context-mib is out of range");
-    }
-    return whole_bytes + fractional_bytes;
-}
-
-KvCacheStorage parse_kv_dtype(const char* text) {
-    const std::string value(text);
-    if (value == "bf16") { return KvCacheStorage::BFloat16; }
-    if (value == "int8") { return KvCacheStorage::Int8Group64; }
-    if (value == "fp8") { return KvCacheStorage::Fp8E4M3Row256; }
-    if (value == "nvfp4") { return KvCacheStorage::Nvfp4Group16; }
-    if (value == "k8v4") { return KvCacheStorage::Fp8KeyNvfp4Value; }
-    if (value == "vq2") { return KvCacheStorage::Vq2; }
-    if (value == "k4v2") { return KvCacheStorage::Q4KeyVq2Value; }
-    throw std::invalid_argument("invalid kv-dtype: " + value);
-}
-
-KvCapacityPolicy parse_kv_capacity(const char* text) {
-    if (std::string_view(text) == "auto") { return KvCapacityPolicy::automatic(); }
-    const int value = parse_nonnegative_int(text, "kv-capacity");
-    if (value == 0) { throw std::invalid_argument("--kv-capacity must be positive"); }
-    return KvCapacityPolicy::explicit_capacity(static_cast<std::uint32_t>(value));
-}
-
-// N MiB, or auto (empty: the model's automatic headroom).
-std::optional<std::size_t> parse_vram_headroom(const char* text) {
-    if (std::string_view(text) == "auto") { return std::nullopt; }
-    const std::uint64_t mib = parse_u64(text, "vram-headroom-mib");
-    if (mib > std::numeric_limits<std::size_t>::max() / (1ULL << 20)) {
-        throw std::invalid_argument("--vram-headroom-mib is out of range");
-    }
-    return static_cast<std::size_t>(mib) << 20;
-}
-
 } // namespace
 
 std::string serve_usage_text(const char* argv0) {
@@ -292,286 +128,138 @@ std::string serve_usage_text(const char* argv0) {
            " <model.infernix> [options]\n"
            "       " +
            argv0 +
-           " --config FILE [options]   (FILE gives the model)\n"
+           " --config FILE [options]   (FILE gives the model and core parameters)\n"
            "\n"
            "Serves the OpenAI Responses/Chat Completions and Anthropic Messages APIs.\n"
+           "Core engine, memory, offload, and networking parameters are required and must be\n"
+           "passed explicitly (or as \"auto\" where supported) via --config TOML or CLI flags.\n"
            "  --help, -h                 show this help and exit\n"
            "  --config FILE              read options from a TOML file keyed by the long option\n"
-           "                             names without the dashes, e.g. port = 8080,\n"
-           "                             kv-dtype = \"int8\", greedy = true (a flag takes true or\n"
+           "                             names without the dashes, e.g. port = 8000,\n"
+           "                             kv-dtype = \"int8\", vision = true (a flag takes true or\n"
            "                             false; a repeatable option an array); model = \"PATH\"\n"
            "                             names the artifact; keys in a [serve] table apply only\n"
            "                             here, [cli] only to infernix. Options on the command\n"
            "                             line override the file\n"
            "\n"
            "MODEL & CONTEXT\n"
-           "  --max-context N            max context tokens per request (default 8192)\n"
-           "  --max-concurrency N        max concurrent sequences, 1-8 (default 1)\n"
-           "  --prefill-chunk N          prefill chunk size in tokens, multiple of 128\n"
-           "                             (default 16384 for Qwen3.8-Flash-Next, 1024 otherwise)\n"
-           "  --prefill-chunk-beside-decode N\n"
-           "                             Qwen3.8-Flash-Next prefill call size while another\n"
-           "                             request decodes, multiple of 128 (default 1024)\n"
+           "  --max-context N            max context tokens per request (REQUIRED)\n"
+           "  --max-concurrency N        max concurrent sequences, 1-8 (REQUIRED)\n"
+           "  --prefill-chunk N|auto     prefill chunk size in tokens, multiple of 128 or auto\n"
+           "                             (REQUIRED; auto: family tuned default)\n"
+           "  --prefill-chunk-beside-decode N|auto\n"
+           "                             prefill call size while another request decodes,\n"
+           "                             multiple of 128 or auto (REQUIRED)\n"
            "  --prefill-split-workspace-mib N\n"
            "                             memory for splitting prompt attention across SMs\n"
            "                             (default " +
            std::to_string(kDefaultPrefillSplitWorkspaceMiB) +
-           "; 128-384 recommended). Less frees KV cache but\n"
-           "                             slows 1-2K-token chunks over long context (64: up\n"
-           "                             to 27% slower attention; 0: no splitting)\n"
+           "; 128-384 recommended; 0: no splitting)\n"
            "  --no-cuda-graph            disable CUDA-graph decode rounds (on by default)\n"
            "  --default-max-tokens N     default max_tokens when a request omits it\n"
            "                             (default " +
            std::to_string(kDefaultMaxTokens) +
            ")\n"
-           "  --default-thinking-budget N  cap model-origin thinking for enabled\n"
-           "                             requests; control tokens count toward the\n"
-           "                             request output limit\n"
+           "  --default-thinking-budget N  cap model-origin thinking for enabled requests\n"
            "  --thinking-budget-message S  message fed to the model when it hits its thinking\n"
            "                             budget, replacing the built-in end-of-thinking notice\n"
-           "                             (wrap the message in double quotes, e.g.\n"
-           "                             --thinking-budget-message \"Time to stop thinking. I must "
-           "act\n"
-           "                             now:\")\n"
-           "  --reasoning-loop MODE      off (default), stop or conclude: every 512 thinking\n"
-           "                             tokens, check whether 25% of the last 2,000 words\n"
-           "                             repeat 12-word passages seen 3 times; stop ends the\n"
-           "                             reply as length, conclude closes the thinking with\n"
-           "                             the thinking-budget message and lets the model answer\n"
-           "  --end-in-thinking MODE     refuse (default) or allow: whether a reply may end\n"
-           "                             while its thinking is open (refuse: the end-of-turn\n"
-           "                             tokens get no probability until the thinking closes)\n"
+           "  --reasoning-loop MODE      off (default), stop or conclude\n"
+           "  --end-in-thinking MODE     refuse (default) or allow\n"
            "  --model-id ID              override the artifact metadata.name reported by\n"
            "                             /v1/models and required in request model fields\n"
            "  --served-model-name NAME   accept NAME beside the public model id in request model\n"
-           "                             fields and list it in /v1/models; repeatable, and each\n"
-           "                             value may be a comma-separated list\n"
-           "  --chat-template FILE       replace the artifact frontend chat template at\n"
-           "                             startup; must match a template the target accepts\n"
+           "                             fields and list it in /v1/models; repeatable, comma-sep\n"
+           "  --chat-template FILE       replace the artifact frontend chat template at startup\n"
            "  --claude-code-prompt as-sent|local\n"
-           "                             Anthropic Messages from Claude Code: keep its system\n"
-           "                             prompt (as-sent, default) or replace its Claude-\n"
-           "                             specific parts with a short local-agent preamble\n"
-           "  --ngram-volume FILE        Qwen3.8-Flash-Next n-gram embedding volume: the\n"
-           "                             artifact's, or any FP8, IQ4_NL or BF16 volume of the\n"
-           "                             table in place of its own\n"
-           "                             (default: the artifact path + .ngram)\n"
+           "                             Anthropic Messages from Claude Code system prompt mode\n"
+           "  --ngram-volume FILE        Qwen3.8-Flash-Next n-gram embedding volume\n"
            "  --ngram-residency auto|ram|volume\n"
-           "                             where the n-gram table lives: ram reads it all into\n"
-           "                             pinned RAM at startup, volume reads rows on demand;\n"
-           "                             auto (default) takes RAM while every expert still\n"
-           "                             fits in RAM beside it\n"
-           "  --expert-state FILE|off    Qwen3.8-Flash-Next expert-cache state: read at\n"
-           "                             startup to fill the VRAM expert cache, written at\n"
-           "                             stop and every 10 minutes between requests\n"
-           "                             (default: the artifact path + .expert-state)\n"
-           "  --expert-stripe FILE       Qwen3.8-Flash-Next expert stripe on a second drive:\n"
-           "                             the SSD expert tier reads each record's tail from it\n"
-           "                             beside its head in the artifact\n"
-           "  --context-cost-presets F   runtime context-cost preset file (overrides\n"
-           "                             matching compiled-in values)\n"
+           "                             where the n-gram table lives (REQUIRED when\n"
+           "                             --ngram-volume is set)\n"
+           "  --expert-state FILE|off    expert-cache state file (default <artifact>.expert-state)\n"
+           "  --expert-stripe FILE       expert stripe on a second drive for SSD reads\n"
+           "  --context-cost-presets F   runtime context-cost preset file\n"
            "  --rope-yarn-factor F       runtime YaRN context extension factor, finite [1,4]\n"
-           "                             (default 1); startup-fixed, extends the allowed\n"
-           "                             ceiling only, not --max-context\n"
+           "                             (default 1)\n"
            "  --device N                 CUDA device ordinal (default 0)\n"
-           "  --ram-headroom-mib N       physical Host RAM in MiB that pinned weights and\n"
-           "                             caches leave free for the system (default " +
+           "  --ram-headroom-mib N       physical Host RAM in MiB left free for the system\n"
+           "                             (default " +
            std::to_string(kDefaultRamHeadroomBytes >> 20) +
            ")\n"
-          "  --experts SPEC             offloaded MoE models (GLM-5.3-Flash, Qwen3.8-Flash-Next):\n"
-          "                             the exclusive three-tier expert placement by usage rank:\n"
-          "                             shares that add up to 100% or counts; the tiers any spec\n"
-          "                             leaves out take the remainder (ssd) or 0 (ram):\n"
-          "                               --experts vram=60%,ram=25%,ssd=15%\n"
-          "                               --experts vram=14745,ram=6144\n"
-          "                               --experts vram=all   (every expert in VRAM)\n"
-          "                             The mechanism only; the numbers are yours. Default:\n"
-          "                             vram=all when the card holds every expert beside the\n"
-          "                             KV pool, else the tier the RAM ledger leaves\n"
-          "  --expert-placement FILE    offloaded MoE models: a placement file assigning (layer,\n"
-          "                             expert) pairs to vram, ram or ssd; unlisted experts\n"
-          "                             are ssd. Overrides --experts; export the current\n"
-          "                             placement with GET /admin/expert-placement?format=csv\n"
-          "  --expert-swap on|off       offloaded MoE models: the per-round policy that swaps\n"
-          "                             hot experts into VRAM (and into RAM) and cold ones\n"
-          "                             out, within the counts --experts or a switch named\n"
-          "                             (off freezes the content; misses still read)\n"
-          "  --prefill-expert-stream on|off\n"
-          "                             stream a prefill chunk's non-resident experts to\n"
-          "                             the device by copy-engine DMA ahead of compute (on,\n"
-          "                             the default) or stage them with the MoE's SM kernel\n"
-          "                             as decode does; the outputs are the same either way\n"
-          "  --expert-ram-mib N|auto    offloaded MoE models: Host RAM in MiB for the routed\n"
-          "                             experts (the SSD tier's slots), overriding the\n"
-          "                             expert-count sizing. auto: the placement's share\n"
-          "  --expert-pin-mib N|auto    offloaded MoE models: at most this much of the experts'\n"
-          "                             RAM page-locked for the GPU; the rest stays in RAM\n"
-          "                             and the CPU serves it (auto: what Windows allows,\n"
-          "                             the GPU's shared memory)\n"
-          "  --cpu-expert-workers N|auto\n"
-          "                             offloaded MoE models: CPU expert worker threads\n"
-          "                             (0 disables CPU-served misses; auto: family default\n"
-          "                             clamped to host hardware threads)\n"
-          "  --cpu-expert-jobs N|auto   offloaded MoE models: maximum CPU-served misses per\n"
-          "                             layer call, 0-512 (0 disables; auto: family default)\n"
-          "  --cpu-pcie-share SPEC|auto offloaded MoE models: host-memory misses kept on PCIe\n"
-          "                             staging (the rest go to CPU up to --cpu-expert-jobs):\n"
-          "                               auto           link-tier and format-aware default\n"
-          "                               N | P%         0..256 (256ths) or 0%..100% all widths\n"
-          "                               narrow,wide[@T] distinct narrow and wide shares\n"
-          "                                              from T columns (e.g. 128,104@4 or\n"
-          "                                              50%,40.6%@4)\n"
+           "  --experts SPEC|auto        offloaded MoE three-tier expert placement (REQUIRED\n"
+           "                             unless --expert-placement or --expert-ram-mib is set):\n"
+           "                               auto | vram=60%,ram=25%,ssd=15% | vram=all\n"
+           "  --expert-placement FILE    explicit (layer, expert) -> vram|ram|ssd placement file\n"
+           "  --expert-swap on|off       adaptive LFRU-Blend expert swapping (default on)\n"
+           "  --prefill-expert-stream on|off\n"
+           "                             stream prefill non-resident experts by CE DMA (default on)\n"
+           "  --expert-ram-mib N|auto    Host RAM cap in MiB for routed experts (default auto)\n"
+           "  --expert-pin-mib N|auto    page-locked expert RAM cap in MiB (default auto)\n"
+           "  --cpu-expert-workers N|auto\n"
+           "                             CPU expert worker threads, 0 disables (REQUIRED)\n"
+           "  --cpu-expert-jobs N|auto   max CPU-served misses per layer call, 0-512 (REQUIRED)\n"
+           "  --cpu-pcie-share SPEC|auto host-memory misses kept on PCIe staging (REQUIRED:\n"
+           "                             auto, N in 0..256, P%, or narrow,wide[@cols])\n"
            "\n"
            "KV CACHE\n"
-           "  --kv-capacity N|auto       KV-cache capacity in tokens (default auto, or\n"
-           "                             --max-context with --no-prefix-reuse; auto sizes\n"
-           "                             to free VRAM less --vram-headroom-mib;\n"
-           "                             Qwen3.8-Flash-Next:\n"
-           "                             auto = --max-context x --max-concurrency)\n"
-           "  --vram-headroom-mib N|auto VRAM in MiB startup sizing leaves free: Qwen3.5,\n"
-           "                             after --kv-capacity auto (auto " +
-           std::to_string(kDefaultKvCapacityHeadroomBytes / (1024ULL * 1024ULL)) +
-           "); Qwen3.8-Flash-\n"
-           "                             Next, after the expert cache, for the display and\n"
-           "                             other programs (auto: 1024 with a display on the\n"
-           "                             GPU, else 256)\n"
-           "  --vram-past-budget         Qwen3.8-Flash-Next on Windows: also use the VRAM\n"
-           "                             the OS budget withholds (~0.6 GiB more expert\n"
-           "                             cache on an RTX 5090; may move to system memory\n"
-           "                             if another program needs VRAM)\n"
-           "  --expert-tail-skip R       Qwen3.8-Flash-Next: trade quality for decode speed by\n"
-           "                             skipping a routed expert missing from VRAM that every\n"
-           "                             token of a decode round routes at top-10 rank R or\n"
-           "                             lower (1-9; 9 skips least). Changes the output.\n"
-           "                             Default off; Strata's default is 7\n"
-           "  --kv-dtype T               KV storage: bf16 (default) | int8 | fp8 | nvfp4 | k8v4 |\n"
+           "  --kv-capacity N|auto       KV-cache capacity in tokens or auto (REQUIRED)\n"
+           "  --vram-headroom-mib N|auto VRAM in MiB startup sizing leaves free (default auto)\n"
+           "  --vram-past-budget         Windows: allow expert cache into OS budget reserve\n"
+           "  --expert-tail-skip R       Qwen3.8-Flash-Next approximate tail skip rank 1-9 (0 off)\n"
+           "  --kv-dtype T               KV storage (REQUIRED): bf16 | int8 | fp8 | nvfp4 | k8v4 |\n"
            "                             vq2 | k4v2\n"
-           "  --logits-dtype T           fp32 (default) | bf16: the head's logits the sampler,\n"
-           "                             greedy choice, draft acceptance and constraints read;\n"
-           "                             bf16 rounds each once, as Transformers returns them\n"
-           "                             (near-equal logits then tie), for comparisons\n"
-           "  --no-prefix-reuse          disable the prefix cache: every request starts from\n"
-           "                             the root and a preempted request recovers by\n"
-           "                             replay; cannot be combined with any option below\n"
+           "  --logits-dtype T           fp32 (default) | bf16\n"
+           "  --no-prefix-reuse          disable the prefix cache (cannot combine with options below)\n"
            "\n"
            "PREFIX CACHE\n"
-           "  Content-addressed 64-token KV blocks shared across requests plus sparse model\n"
-           "  state snapshots. It configures itself: free VRAM becomes Device block cache\n"
-           "  (--kv-capacity defaults to auto) and every option below is optional.\n"
-           "  --host-context-mib N       pinned Host pool in decimal MiB (whole bytes) that\n"
-           "                             KV blocks and state snapshots share (default 8192;\n"
-           "                             0 = GPU only; Qwen3.8-Flash-Next: 0 only with\n"
-           "                             --prefix-cache-disk)\n"
-           "  --prefix-cache-disk DIR    Qwen3.8-Flash-Next: an SSD tier in DIR (created when\n"
-           "                             missing; one server per directory) that keeps\n"
-           "                             blocks and snapshots across restarts, read and\n"
-           "                             written through cuFile (GPUDirect Storage when the\n"
-           "                             nvidia_fs module is loaded, its compatibility mode\n"
-           "                             otherwise). With a Host tier, the snapshots it would\n"
-           "                             evict next are written once, and the rest at\n"
-           "                             shutdown; with --host-context-mib 0, every snapshot\n"
-           "                             is written when captured (about 110 MiB each: more\n"
-           "                             SSD wear). A rebuilt binary, another artifact or\n"
-           "                             another size empties it. Linux only\n"
-           "  --prefix-cache-disk-gib N  size of the SSD tier in GiB, preallocated (default\n"
-           "                             64)\n"
-           "  --prefix-cache-file PATH   Qwen3.5: restore the host tier from PATH at\n"
-           "                             startup when present (written by this binary for\n"
-           "                             the same artifact and KV format) and save it there\n"
-           "                             on clean shutdown (Ctrl+C twice); relative paths\n"
-           "                             resolve against the launch directory (default\n"
-           "                             off: nothing is saved)\n"
-           "  --prefix-cache-save-mins N also save the host tier to --prefix-cache-file\n"
-           "                             every N minutes while serving, when it changed;\n"
-           "                             requests wait while it is written (default off:\n"
-           "                             only at shutdown). The file is replaced only once\n"
-           "                             the new one is complete. WARNING: each save\n"
-           "                             rewrites the whole file (up to --host-context-mib,\n"
-           "                             several GB), so a short interval writes a lot to\n"
-           "                             the drive and wears an SSD faster; prefer 15-60\n"
-           "                             minutes\n"
-           "  --device-snapshot-slots N  device state snapshot slots (default concurrency\n"
-           "                             + 1; + 2 without a host tier). Qwen3.8-Flash-\n"
-           "                             Next has none\n"
-           "  --cache-taps-per-request N new prefill snapshots per request (default 8;\n"
-           "                             2 without a host tier)\n"
-           "  --cache-tap-ladder N       ladder base in tokens for history snapshots\n"
-           "                             (default max(4096, 2x prefill chunk))\n"
-           "  --cache-tap-min-gap N      minimum tokens between ladder snapshots\n"
-           "                             (default max(1024, prefill chunk))\n"
-           "  --no-queue-holds           do not keep waiting requests' cached prefixes\n"
-           "                             ahead of other cache entries (default on: what a\n"
-           "                             queued request resumes from is evicted last, the\n"
-           "                             request furthest back first)\n"
-           "  --cache-tool-hold-secs N   after a reply that ends in a tool call, keep that\n"
-           "                             conversation's cached prefix ahead of other cache\n"
-           "                             entries for N seconds (default 30, 0 turns it off;\n"
-           "                             Qwen3.8-Flash-Next has none)\n"
+           "  --host-context-mib N|auto  pinned Host pool in decimal MiB or auto (REQUIRED unless\n"
+           "                             --no-prefix-reuse; auto scales with max-context & KV pool\n"
+           "                             clamped to spare Host RAM; 0 = GPU/Disk only)\n"
+           "  --prefix-cache-disk DIR    SSD tier directory (cuFile, Linux only)\n"
+           "  --prefix-cache-disk-gib N|auto\n"
+           "                             size of the SSD tier in GiB (auto: 64)\n"
+           "  --prefix-cache-file PATH   Qwen3.5 Host tier persistence file\n"
+           "  --prefix-cache-save-mins N periodic Host tier save interval in minutes\n"
+           "  --device-snapshot-slots N|auto\n"
+           "                             device state snapshot slots\n"
+           "  --cache-taps-per-request N|auto\n"
+           "                             new prefill snapshots per request\n"
+           "  --cache-tap-ladder N|auto  ladder base in tokens for history snapshots\n"
+           "  --cache-tap-min-gap N|auto minimum tokens between ladder snapshots\n"
+           "  --no-queue-holds           disable queued-request prefix eviction holds\n"
+           "  --cache-tool-hold-secs N|auto\n"
+           "                             tool-call prefix hold duration in seconds (0-3600)\n"
            "  --cache-host-state fp32|fp24|bf16\n"
-           "                             host tier form of snapshot recurrent state: fp24\n"
-           "                             and bf16 shrink each 27B snapshot by 36 and 72 MiB\n"
-           "                             but resume host-restored snapshots from a rounded\n"
-           "                             state (default fp32: exact)\n"
+           "                             host tier recurrent state precision (default fp32)\n"
            "\n"
-           "SPECULATIVE DECODING (off by default)\n"
-           "  --spec mtp|dflash|dflash2    speculative decoding backend\n"
-           "  --draft-tokens N|auto      drafts per round: mtp 1-7 (Qwen3.5/3.6 1-5),\n"
-           "                             dflash/dflash2 1-15 (Qwen3.8-Flash-Next and\n"
-           "                             GLM-5.3-Flash dflash2 1-7)\n"
-           "                               N     every round drafts and verifies N\n"
-           "                               auto  mtp: each round picks 0-7 from recent\n"
-           "                                     acceptance (Qwen3.5/3.6: 1-5 where\n"
-           "                                     qualified, else the model's fastest\n"
-           "                                     fixed length); Qwen3.8-Flash-Next and\n"
-           "                                     GLM-5.3-Flash dflash2 likewise\n"
-           "  --draft-model FILE         Qwen3.8-Flash-Next and GLM-5.3-Flash dflash2: the\n"
-           "                             DFlash2 drafter's companion artifact (Qwen3.5/3.6\n"
-           "                             artifacts bundle theirs)\n"
+           "SPECULATIVE DECODING\n"
+           "  --spec none|mtp|dflash|dflash2\n"
+           "                             speculative decoding backend (REQUIRED)\n"
+           "  --draft-tokens N|auto      drafts per round (REQUIRED when --spec != none)\n"
+           "  --draft-model FILE         DFlash2 companion artifact\n"
            "  --lm-head-draft            use the optimized proposal head\n"
-           "  --spec-min-p P             Qwen3.8-Flash-Next (mtp/dflash2) and GLM-5.3-Flash\n"
-           "                             (dflash2): verify drafts only up to the first\n"
-           "                             below probability P, 0-1 (default 0.5 with mtp\n"
-           "                             --draft-tokens auto, else 0 = all)\n"
+           "  --spec-min-p P|auto        minimum draft probability 0-1 or auto\n"
            "  --draft-tree-nodes auto|LIST\n"
-           "                             dflash2: verify a small tree of alternative drafts\n"
-           "                             each round instead of a single draft, so more drafted\n"
-           "                             tokens are accepted (same output distribution).\n"
-           "                             auto (recommended): measures speed while serving and\n"
-           "                             uses a tree only where it is faster, typically with\n"
-           "                             one to three active requests below ~64K context; its\n"
-           "                             choices follow timing, so seeded output can vary\n"
-           "                             between runs. Artifacts without tree support keep\n"
-           "                             single drafts (startup warning).\n"
-           "                             LIST: fixed tree sizes in tokens by number of active\n"
-           "                             requests, e.g. 16,12,12,0 = 16 for one request, 12\n"
-           "                             for two or three, single drafts from four; sizes are\n"
-           "                             draft tokens + 2 to 32, 0 = single draft (draft\n"
-           "                             tokens + 1)\n"
+           "                             dflash2 tree verification widths\n"
            "  --draft-tree-paths N       most branches per tree, 2-8 (default 8)\n"
            "  --ngram-draft-tokens N     propose N verified ngram copies per round, 1-63 (0 off)\n"
            "  --ngram-min-match N        minimum ngram match length, 4-64\n"
            "  --ngram-archive-mib N      MiB of retained source archive for ngram proposals\n"
-           "  --ngram-session-mib N      MiB session-scoped ngram source budget (default 128);\n"
-           "                             used only with --ngram-archive-mib\n"
-           "  --ngram-native-sessions    retain ngram sources across compaction; requires\n"
-           "                             --ngram-archive-mib\n"
+           "  --ngram-session-mib N      MiB session-scoped ngram source budget (default 128)\n"
+           "  --ngram-native-sessions    retain ngram sources across compaction\n"
            "\n"
-           "VISION (off by default)\n"
-           "  --vision                   enable media and load the Vision GPU allocations\n"
-           "  --vision-offload auto|on|off  keep the vision tower in pinned system RAM\n"
-           "                             instead of VRAM; on adds no steady-state VRAM and\n"
-           "                             borrows device memory only while encoding an image\n"
-           "                             (default auto: on for Qwen3.8-Flash-Next, off for\n"
-           "                             Qwen3.5); on requires --vision\n"
+           "VISION\n"
+           "  --vision | --no-vision     explicitly enable or disable vision (REQUIRED; in TOML:\n"
+           "                             vision = true | false)\n"
+           "  --vision-offload auto|on|off\n"
+           "                             keep the vision tower in pinned Host RAM (REQUIRED when\n"
+           "                             --vision is set)\n"
            "  --vision-max-merged N      bound merged vision tokens, 64-32768 (default 32768)\n"
-           "  --media-cache-mib N        retained decoded-media cache\n"
-           "                             (default 1024; 0 disables)\n"
+           "  --media-cache-mib N        retained decoded-media cache (default 1024; 0 disables)\n"
            "  --media-live-mib N         cap on live BF16 patch payloads (default 2048)\n"
-           "  --media-preprocess-threads N  decode/preprocess workers (default 0 = auto,\n"
-           "                             at most 16 workers; explicit max 64)\n"
+           "  --media-preprocess-threads N  decode/preprocess workers (default 0 = auto, max 64)\n"
            "\n"
-           "SAMPLING (defaults come from the loaded model + thinking mode; server flags\n"
-           "and request fields override individual values)\n"
+           "SAMPLING\n"
            "  --temperature F            sampling temperature (0-2)\n"
            "  --top-p F                  nucleus probability (0-1)\n"
            "  --top-k N                  keep the top N tokens (0-20)\n"
@@ -580,73 +268,33 @@ std::string serve_usage_text(const char* argv0) {
            "  --frequency-penalty F      -2 to 2\n"
            "  --seed N                   fixed random seed\n"
            "  --greedy                   force temperature 0 (exact argmax)\n"
-           "  --no-thinking              disable the thinking mode (enabled by default)\n"
-           "  --preserve-thinking        retain closed-turn assistant reasoning\n"
-           "                             in later prompts\n"
-           "  --tolerant-tool-calls      recover complete Qwen calls with malformed wrapper or\n"
-           "                             suffix output, keep a final call cut by the output\n"
-           "                             budget and an undeclared name, and return complete\n"
-           "                             calls stranded in unclosed thinking (strict\n"
-           "                             all-or-nothing by default)\n"
+           "  --no-thinking              disable the thinking mode\n"
+           "  --preserve-thinking        retain closed-turn assistant reasoning in later prompts\n"
+           "  --tolerant-tool-calls      recover complete Qwen calls with malformed wrappers\n"
            "\n"
            "NETWORKING & RESOURCES\n"
-           "  --host H                   listen address (default 127.0.0.1)\n"
-           "  --port P                   listen port (default 8080)\n"
+           "  --host H                   listen address (REQUIRED)\n"
+           "  --port P                   listen port, 1-65535 (REQUIRED)\n"
            "  --api-key KEY              require this key on every request (default: none)\n"
-           "  --max-request-mib N        max request body in MiB (default 384; enforced\n"
-           "                             pre-parse)\n"
+           "  --max-request-mib N        max request body in MiB (default 384)\n"
            "  --max-pending-requests N   max queued requests (default 16)\n"
            "  --pending-timeout-ms N     queue timeout in ms (default 30000)\n"
-           "  --keep-alive-timeout-sec N seconds an HTTP connection stays open after its "
-           "response,\n"
-           "                             advertised as Keep-Alive: timeout=N and closed 10 s\n"
-           "                             later (default 360, longer than common client pools'\n"
-           "                             idle timeouts; range 1..3600)\n"
-           "  --max-http-clients N       ceiling on simultaneous open HTTP connections, each of\n"
-           "                             which holds a request worker while open (default 64;\n"
-           "                             raised to the admission size if smaller)\n"
+           "  --keep-alive-timeout-sec N HTTP keep-alive timeout in seconds, 1-3600 (default 360)\n"
+           "  --max-http-clients N       ceiling on simultaneous open HTTP connections (default 64)\n"
            "  --request-log-jsonl FILE   append full-precision server/request records\n"
-           "  --request-log-max-mib N    rotate FILE when it reaches N MiB: it becomes\n"
-           "                             FILE.1, older files shift up (default: one file\n"
-           "                             without a size limit)\n"
+           "  --request-log-max-mib N    rotate FILE when it reaches N MiB\n"
            "  --request-log-keep N       rotated files kept, 0-1000 (default 4)\n"
-           "  --route-trace FILE         write the model's internal per-round expert route\n"
-           "                             trace to FILE (Qwen3.8-Flash-Next only)\n"
+           "  --route-trace FILE         write internal per-round expert route trace\n"
            "  --response-store-max-records N Responses-state record cap (default 1024)\n"
-           "  --response-store-max-mib N      Responses-state byte cap in MiB (default 256)\n"
-           "  --log-stats-interval-ms N  throughput-log interval in ms\n"
-           "                             (default 5000; 0 disables)\n"
-           "  --log-colours on|off       colour the console stats lines (default off; on\n"
-           "                             colours the command-window log only, never file\n"
-           "                             logs)\n"
-           "  --log-stats-panel on|off   pin session averages (TTFT, cache hit, prefill,\n"
-           "                             decode, MTP/DFlash and n-gram acceptance) beneath\n"
-           "                             the console log (default on; interactive\n"
-           "                             terminals only)\n"
-           "  --log-level L              pretty stderr verbosity (trace|debug|info|warning|\n"
-           "                             error|critical|off; default info)\n"
-           "  --log-file PATH            also append plain timestamped log records to PATH\n"
-           "                             beside the console (each written as it is logged)\n"
-           "  --debug LIST               log the Engine's trace lines for these subsystems,\n"
-           "                             comma-separated: prefix-cache, disk, scheduler,\n"
-           "                             all (off by default; shown at any --log-level)\n"
+           "  --response-store-max-mib N Responses-state byte cap in MiB (default 256)\n"
+           "  --log-stats-interval-ms N  throughput-log interval in ms (default 5000; 0 disables)\n"
+           "  --log-colours on|off       colour console stats lines (default off)\n"
+           "  --log-stats-panel on|off   pin session averages beneath console log (default on)\n"
+           "  --log-level L              stderr verbosity (trace|debug|info|warning|error|critical|off)\n"
+           "  --log-file PATH            also append timestamped log records to PATH\n"
+           "  --debug LIST               Engine trace categories (prefix-cache,disk,scheduler,all)\n"
            "  --cors                     send permissive CORS headers for browser UIs\n"
-           "  --usage-chunk-choice       give the streamed usage chunk a zero-delta choice so\n"
-           "                             strict parsers that reject choices:[] accept it\n"
-           "\n"
-           "NOTES\n"
-           "  Qwen3.5 applies --vram-headroom-mib only with --kv-capacity auto (the\n"
-           "  default with the new prefix caching system).\n"
-           "  Options of the two prefix caching systems cannot be mixed.\n"
-           "  --vision-offload on requires --vision.\n"
-           "  --ngram-native-sessions requires --ngram-archive-mib.\n"
-           "  --request-log-max-mib requires --request-log-jsonl, and --request-log-keep\n"
-           "  requires --request-log-max-mib.\n"
-           "  --rope-yarn-factor is startup-fixed, finite [1,4] (default 1); it extends the\n"
-           "  allowed ceiling only, not --max-context.\n"
-           "  sampler defaults come from the loaded model and resolved thinking mode;\n"
-           "  server flags and request fields override individual values.\n"
-           "  --greedy forces temperature 0 (exact argmax).\n";
+           "  --usage-chunk-choice       emit zero-delta choice in streaming usage chunk\n";
 }
 
 const char* reasoning_loop_name(infernix::ReasoningLoopAction action) noexcept {
@@ -659,12 +307,15 @@ const char* reasoning_loop_name(infernix::ReasoningLoopAction action) noexcept {
 }
 
 bool is_loopback_host(std::string_view host) noexcept {
-    if (host.size() >= 2 && host.front() == '[' && host.back() == ']') { host = host.substr(1, host.size() - 2); }
+    if (host.size() >= 2 && host.front() == '[' && host.back() == ']') {
+        host = host.substr(1, host.size() - 2);
+    }
     return host == "localhost" || host == "::1" || host.starts_with("127.");
 }
 
 ServeOptions parse_serve_options(int argc, char** argv) {
     ServeOptions options;
+    options.context_cache.host_capacity = PolicyValue<std::size_t>::unset();
     options.startup_argv.reserve(static_cast<std::size_t>(argc));
     bool redact_next = false;
     for (int i = 0; i < argc; ++i) {
@@ -676,24 +327,29 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         options.startup_argv.emplace_back(argv[i] == nullptr ? "" : argv[i]);
         redact_next = options.startup_argv.back() == "--api-key";
     }
-    bool default_max_tokens_explicit = false;
-    bool kv_capacity_explicit        = false;
-    bool request_log_keep_explicit = false;
-    bool host_context_explicit     = false;
-    // Last prefix-cache flag seen, for the --no-prefix-reuse error.
-    const char* cache_option_flag = nullptr;
-    if (argc >= 2 && (std::string(argv[1]) == "--help" || std::string(argv[1]) == "-h")) {
+    if (argc >= 2 && (std::string_view(argv[1]) == "--help" || std::string_view(argv[1]) == "-h")) {
         options.help_requested = true;
         return options;
     }
-    product::ProgramArguments program = product::read_program_arguments(argc, argv, serve_config_program());
+
+    product::ProgramArguments program =
+        product::read_program_arguments(argc, argv, serve_config_program());
     if (program.model.empty()) {
         throw std::invalid_argument("artifact path is required: give it first on the command line or "
                                     "as `model` in the --config file");
     }
-    options.artifact_path    = product::expand_user_path(program.model);
-    options.config_path      = std::move(program.config_path);
-    options.config_arguments = product::redact_option_values(std::move(program.config_arguments), {"--api-key"});
+    options.artifact_path = product::expand_user_path(program.model);
+    options.config_path   = std::move(program.config_path);
+    options.config_arguments =
+        product::redact_option_values(std::move(program.config_arguments), {"--api-key"});
+
+    bool host_explicit               = false;
+    bool port_explicit               = false;
+    bool max_concurrency_explicit    = false;
+    bool default_max_tokens_explicit = false;
+    bool request_log_keep_explicit   = false;
+    const char* cache_option_flag    = nullptr;
+
     const std::vector<std::string>& arguments = program.arguments;
     for (std::size_t i = 0; i < arguments.size(); ++i) {
         const std::string arg    = arguments[i];
@@ -704,10 +360,15 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             return arguments[i].c_str();
         };
         if (find_option(arg) == nullptr) { throw std::invalid_argument("unknown argument: " + arg); }
+        if (product::parse_engine_config_option(options, arg, require_value)) { continue; }
+
         if (arg == "--host") {
-            options.host = require_value("--host");
+            options.host  = require_value("--host");
+            host_explicit = true;
+            if (options.host.empty()) { throw std::invalid_argument("--host must not be empty"); }
         } else if (arg == "--port") {
-            options.port = parse_nonnegative_int(require_value("--port"), "port");
+            options.port  = product::parse_nonnegative_int(require_value("--port"), "port");
+            port_explicit = true;
         } else if (arg == "--api-key") {
             options.api_key = require_value("--api-key");
         } else if (arg == "--model-id") {
@@ -716,35 +377,21 @@ ServeOptions parse_serve_options(int argc, char** argv) {
                 throw std::invalid_argument("--model-id must not be empty");
             }
         } else if (arg == "--served-model-name") {
-            // Repeatable; each value may itself be a comma-separated list.
             const std::string value(require_value("--served-model-name"));
             std::size_t begin = 0;
             while (begin <= value.size()) {
                 const std::size_t comma = value.find(',', begin);
-                const std::size_t end  = comma == std::string::npos ? value.size() : comma;
+                const std::size_t end   = comma == std::string::npos ? value.size() : comma;
                 std::size_t first = begin, last = end;
                 while (first < end && value[first] == ' ') { ++first; }
                 while (last > first && value[last - 1] == ' ') { --last; }
-                const std::string name  = value.substr(first, last - first);
-                if (name.empty()) { throw std::invalid_argument("--served-model-name must not be empty"); }
+                const std::string name = value.substr(first, last - first);
+                if (name.empty()) {
+                    throw std::invalid_argument("--served-model-name must not be empty");
+                }
                 options.served_model_names.push_back(name);
                 if (comma == std::string::npos) { break; }
                 begin = comma + 1;
-            }
-        } else if (arg == "--ngram-volume") {
-            options.ngram_volume_path = product::expand_user_path(require_value("--ngram-volume"));
-        } else if (arg == "--ngram-residency") {
-            options.ngram_residency = parse_ngram_residency(require_value("--ngram-residency"));
-        } else if (arg == "--expert-state") {
-            const std::string path = require_value("--expert-state");
-            options.expert_state =
-                path == "off" ? std::filesystem::path{} : std::filesystem::path(product::expand_user_path(path));
-        } else if (arg == "--expert-stripe") {
-            options.expert_stripe_path = product::expand_user_path(require_value("--expert-stripe"));
-        } else if (arg == "--chat-template") {
-            options.chat_template_path = product::expand_user_path(require_value("--chat-template"));
-            if (options.chat_template_path.empty()) {
-                throw std::invalid_argument("--chat-template must not be empty");
             }
         } else if (arg == "--claude-code-prompt") {
             const std::string_view value = require_value("--claude-code-prompt");
@@ -755,60 +402,34 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             } else {
                 throw std::invalid_argument("--claude-code-prompt accepts as-sent or local");
             }
-        } else if (arg == "--rope-yarn-factor") {
-            options.rope_yarn_factor =
-                parse_float_in(require_value("--rope-yarn-factor"), "rope-yarn-factor", 1.0F, 4.0F);
-        } else if (arg == "--max-context") {
-            options.max_context = static_cast<std::uint32_t>(
-                parse_nonnegative_int(require_value("--max-context"), "max-context"));
-        } else if (arg == "--kv-capacity") {
-            options.kv_capacity  = parse_kv_capacity(require_value("--kv-capacity"));
-            kv_capacity_explicit = true;
-        } else if (arg == "--vram-headroom-mib") {
-            options.vram_headroom_bytes =
-                parse_vram_headroom(require_value("--vram-headroom-mib"));
-        } else if (arg == "--vram-past-budget") {
-            options.vram_past_budget = true;
-        } else if (arg == "--expert-tail-skip") {
-            options.expert_tail_skip = static_cast<std::uint32_t>(
-                parse_nonnegative_int(require_value("--expert-tail-skip"), "expert-tail-skip"));
         } else if (arg == "--max-concurrency") {
             options.max_concurrency = static_cast<std::uint32_t>(
-                parse_nonnegative_int(require_value("--max-concurrency"), "max-concurrency"));
+                product::parse_nonnegative_int(require_value("--max-concurrency"), "max-concurrency"));
+            max_concurrency_explicit = true;
         } else if (arg == "--max-pending-requests") {
-            options.max_pending_requests = static_cast<std::uint32_t>(parse_nonnegative_int(
+            options.max_pending_requests = static_cast<std::uint32_t>(product::parse_nonnegative_int(
                 require_value("--max-pending-requests"), "max-pending-requests"));
         } else if (arg == "--pending-timeout-ms") {
-            options.pending_timeout_ms = static_cast<std::uint32_t>(
-                parse_nonnegative_int(require_value("--pending-timeout-ms"), "pending-timeout-ms"));
+            options.pending_timeout_ms = static_cast<std::uint32_t>(product::parse_nonnegative_int(
+                require_value("--pending-timeout-ms"), "pending-timeout-ms"));
         } else if (arg == "--keep-alive-timeout-sec") {
-            options.keep_alive_timeout_sec = static_cast<std::uint32_t>(parse_nonnegative_int(
-                require_value("--keep-alive-timeout-sec"), "keep-alive-timeout-sec"));
+            options.keep_alive_timeout_sec = static_cast<std::uint32_t>(
+                product::parse_nonnegative_int(require_value("--keep-alive-timeout-sec"),
+                                               "keep-alive-timeout-sec"));
         } else if (arg == "--max-http-clients") {
             options.max_http_clients = static_cast<std::uint32_t>(
-                parse_nonnegative_int(require_value("--max-http-clients"), "max-http-clients"));
-        } else if (arg == "--prefill-chunk") {
-            options.prefill_chunk = static_cast<std::uint32_t>(
-                parse_nonnegative_int(require_value("--prefill-chunk"), "prefill-chunk"));
-            if (options.prefill_chunk == 0) {
-                throw std::invalid_argument("--prefill-chunk must be a positive multiple of 128");
-            }
+                product::parse_nonnegative_int(require_value("--max-http-clients"), "max-http-clients"));
         } else if (arg == "--prefill-chunk-beside-decode") {
-            options.prefill_chunk_beside_decode = static_cast<std::uint32_t>(parse_nonnegative_int(
-                require_value("--prefill-chunk-beside-decode"), "prefill-chunk-beside-decode"));
-            if (options.prefill_chunk_beside_decode == 0) {
-                throw std::invalid_argument("--prefill-chunk-beside-decode must be a positive multiple of 128");
-            }
-        } else if (arg == "--prefill-split-workspace-mib") {
-            options.prefill_split_workspace_mib = static_cast<std::uint32_t>(parse_nonnegative_int(
-                require_value("--prefill-split-workspace-mib"), "prefill-split-workspace-mib"));
+            options.prefill_chunk_beside_decode = product::parse_prefill_chunk_policy(
+                require_value("--prefill-chunk-beside-decode"), "--prefill-chunk-beside-decode");
         } else if (arg == "--context-cost-presets") {
-            options.context_cost_presets = product::expand_user_path(require_value("--context-cost-presets"));
+            options.context_cost_presets =
+                product::expand_user_path(require_value("--context-cost-presets"));
             if (options.context_cost_presets.empty()) {
                 throw std::invalid_argument("--context-cost-presets must not be empty");
             }
         } else if (arg == "--log-stats-interval-ms") {
-            options.log_stats_interval_ms = static_cast<std::uint32_t>(parse_nonnegative_int(
+            options.log_stats_interval_ms = static_cast<std::uint32_t>(product::parse_nonnegative_int(
                 require_value("--log-stats-interval-ms"), "log-stats-interval-ms"));
         } else if (arg == "--log-colours") {
             const std::string_view value = require_value("--log-colours");
@@ -835,45 +456,55 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             }
         } else if (arg == "--max-request-mib") {
             const std::uint64_t mib =
-                parse_u64(require_value("--max-request-mib"), "max-request-mib");
+                product::parse_u64(require_value("--max-request-mib"), "max-request-mib");
             if (mib == 0 || mib > std::numeric_limits<std::size_t>::max() / (1ULL << 20)) {
                 throw std::invalid_argument("--max-request-mib is out of range");
             }
             options.max_request_bytes = static_cast<std::size_t>(mib << 20);
         } else if (arg == "--media-cache-mib") {
             const std::uint64_t mib =
-                parse_u64(require_value("--media-cache-mib"), "media-cache-mib");
+                product::parse_u64(require_value("--media-cache-mib"), "media-cache-mib");
             if (mib > std::numeric_limits<std::size_t>::max() / (1ULL << 20)) {
                 throw std::invalid_argument("--media-cache-mib is out of range");
             }
             options.media_cache_bytes = static_cast<std::size_t>(mib << 20);
         } else if (arg == "--media-live-mib") {
             const std::uint64_t mib =
-                parse_u64(require_value("--media-live-mib"), "media-live-mib");
+                product::parse_u64(require_value("--media-live-mib"), "media-live-mib");
             if (mib == 0 || mib > std::numeric_limits<std::size_t>::max() / (1ULL << 20)) {
                 throw std::invalid_argument("--media-live-mib is out of range");
             }
             options.media_live_bytes = static_cast<std::size_t>(mib << 20);
         } else if (arg == "--media-preprocess-threads") {
-            const int threads = parse_nonnegative_int(require_value("--media-preprocess-threads"),
-                                                      "media-preprocess-threads");
+            const int threads = product::parse_nonnegative_int(
+                require_value("--media-preprocess-threads"), "media-preprocess-threads");
             if (threads > 64) {
                 throw std::invalid_argument("--media-preprocess-threads must be in [0,64]");
             }
             options.media_preprocess_threads = static_cast<std::uint32_t>(threads);
         } else if (arg == "--device-snapshot-slots") {
+            const char* raw = require_value("--device-snapshot-slots");
             options.context_cache.hybrid.device_snapshot_slots =
-                static_cast<std::uint32_t>(parse_nonnegative_int(
-                    require_value("--device-snapshot-slots"), "device-snapshot-slots"));
+                std::string_view(raw) == "auto"
+                    ? PolicyValue<std::uint32_t>::automatic()
+                    : PolicyValue<std::uint32_t>::explicit_value(static_cast<std::uint32_t>(
+                          product::parse_nonnegative_int(raw, "device-snapshot-slots")));
             cache_option_flag = "--device-snapshot-slots";
         } else if (arg == "--cache-taps-per-request") {
+            const char* raw = require_value("--cache-taps-per-request");
             options.context_cache.hybrid.max_new_taps =
-                static_cast<std::uint32_t>(parse_nonnegative_int(
-                    require_value("--cache-taps-per-request"), "cache-taps-per-request"));
+                std::string_view(raw) == "auto"
+                    ? PolicyValue<std::uint32_t>::automatic()
+                    : PolicyValue<std::uint32_t>::explicit_value(static_cast<std::uint32_t>(
+                          product::parse_nonnegative_int(raw, "cache-taps-per-request")));
             cache_option_flag = "--cache-taps-per-request";
         } else if (arg == "--cache-tap-ladder") {
-            options.context_cache.hybrid.tap_ladder_tokens = static_cast<std::uint32_t>(
-                parse_nonnegative_int(require_value("--cache-tap-ladder"), "cache-tap-ladder"));
+            const char* raw = require_value("--cache-tap-ladder");
+            options.context_cache.hybrid.tap_ladder_tokens =
+                std::string_view(raw) == "auto"
+                    ? PolicyValue<std::uint32_t>::automatic()
+                    : PolicyValue<std::uint32_t>::explicit_value(static_cast<std::uint32_t>(
+                          product::parse_nonnegative_int(raw, "cache-tap-ladder")));
             cache_option_flag = "--cache-tap-ladder";
         } else if (arg == "--prefix-cache-file") {
             options.context_cache.hybrid.persistent_file =
@@ -890,26 +521,46 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             }
             cache_option_flag = "--prefix-cache-disk";
         } else if (arg == "--prefix-cache-disk-gib") {
-            const int gib = parse_nonnegative_int(require_value("--prefix-cache-disk-gib"), "prefix-cache-disk-gib");
-            if (gib == 0) { throw std::invalid_argument("--prefix-cache-disk-gib must be positive"); }
-            options.context_cache.hybrid.disk_capacity_bytes = static_cast<std::uint64_t>(gib) << 30U;
+            const char* raw = require_value("--prefix-cache-disk-gib");
+            if (std::string_view(raw) == "auto") {
+                options.context_cache.hybrid.disk_capacity_bytes =
+                    PolicyValue<std::uint64_t>::automatic();
+            } else {
+                const int gib = product::parse_nonnegative_int(raw, "prefix-cache-disk-gib");
+                if (gib == 0) {
+                    throw std::invalid_argument("--prefix-cache-disk-gib must be positive");
+                }
+                options.context_cache.hybrid.disk_capacity_bytes =
+                    PolicyValue<std::uint64_t>::explicit_value(static_cast<std::uint64_t>(gib)
+                                                               << 30U);
+            }
             cache_option_flag = "--prefix-cache-disk-gib";
         } else if (arg == "--prefix-cache-save-mins") {
-            const int minutes = parse_nonnegative_int(require_value("--prefix-cache-save-mins"), "prefix-cache-save-mins");
-            if (minutes == 0) { throw std::invalid_argument("--prefix-cache-save-mins must be positive"); }
+            const int minutes = product::parse_nonnegative_int(
+                require_value("--prefix-cache-save-mins"), "prefix-cache-save-mins");
+            if (minutes == 0) {
+                throw std::invalid_argument("--prefix-cache-save-mins must be positive");
+            }
             options.context_cache.hybrid.persistent_save_interval = std::chrono::minutes(minutes);
-            cache_option_flag = "--prefix-cache-save-mins";
+            cache_option_flag                                     = "--prefix-cache-save-mins";
         } else if (arg == "--no-queue-holds") {
             options.context_cache.hybrid.queue_holds = false;
             cache_option_flag                        = "--no-queue-holds";
         } else if (arg == "--cache-tool-hold-secs") {
-            const int seconds = parse_nonnegative_int(require_value("--cache-tool-hold-secs"),
-                                                      "cache-tool-hold-secs");
-            if (seconds > 3600) {
-                throw std::invalid_argument("--cache-tool-hold-secs must be in [0,3600]");
+            const char* raw = require_value("--cache-tool-hold-secs");
+            if (std::string_view(raw) == "auto") {
+                options.context_cache.hybrid.tool_call_hold =
+                    PolicyValue<std::chrono::milliseconds>::automatic();
+            } else {
+                const int seconds = product::parse_nonnegative_int(raw, "cache-tool-hold-secs");
+                if (seconds > 3600) {
+                    throw std::invalid_argument("--cache-tool-hold-secs must be in [0,3600]");
+                }
+                options.context_cache.hybrid.tool_call_hold =
+                    PolicyValue<std::chrono::milliseconds>::explicit_value(
+                        std::chrono::seconds(seconds));
             }
-            options.context_cache.hybrid.tool_call_hold = std::chrono::seconds(seconds);
-            cache_option_flag                           = "--cache-tool-hold-secs";
+            cache_option_flag = "--cache-tool-hold-secs";
         } else if (arg == "--cache-host-state") {
             const std::string value = require_value("--cache-host-state");
             if (value == "fp32") {
@@ -923,29 +574,33 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             }
             cache_option_flag = "--cache-host-state";
         } else if (arg == "--cache-tap-min-gap") {
-            options.context_cache.hybrid.tap_min_gap_tokens = static_cast<std::uint32_t>(
-                parse_nonnegative_int(require_value("--cache-tap-min-gap"), "cache-tap-min-gap"));
+            const char* raw = require_value("--cache-tap-min-gap");
+            options.context_cache.hybrid.tap_min_gap_tokens =
+                std::string_view(raw) == "auto"
+                    ? PolicyValue<std::uint32_t>::automatic()
+                    : PolicyValue<std::uint32_t>::explicit_value(static_cast<std::uint32_t>(
+                          product::parse_nonnegative_int(raw, "cache-tap-min-gap")));
             cache_option_flag = "--cache-tap-min-gap";
         } else if (arg == "--host-context-mib") {
-            options.context_cache.host_capacity_bytes =
-                parse_host_context_mib(require_value("--host-context-mib"));
-            host_context_explicit = true;
-            cache_option_flag     = "--host-context-mib";
+            options.context_cache.host_capacity =
+                product::parse_host_context_mib_policy(require_value("--host-context-mib"));
+            cache_option_flag = "--host-context-mib";
         } else if (arg == "--request-log-jsonl") {
-            options.request_log_jsonl = product::expand_user_path(require_value("--request-log-jsonl"));
+            options.request_log_jsonl =
+                product::expand_user_path(require_value("--request-log-jsonl"));
             if (options.request_log_jsonl.empty()) {
                 throw std::invalid_argument("--request-log-jsonl must not be empty");
             }
         } else if (arg == "--request-log-max-mib") {
             const std::uint64_t mib =
-                parse_u64(require_value("--request-log-max-mib"), "request-log-max-mib");
-            if (mib == 0 || mib > std::numeric_limits<std::uint64_t>::max() >> 20) {
+                product::parse_u64(require_value("--request-log-max-mib"), "request-log-max-mib");
+            if (mib == 0 || mib > (std::numeric_limits<std::uint64_t>::max() >> 20)) {
                 throw std::invalid_argument("--request-log-max-mib is out of range");
             }
             options.request_log_rotation.max_bytes = mib << 20;
         } else if (arg == "--request-log-keep") {
-            const int keep =
-                parse_nonnegative_int(require_value("--request-log-keep"), "request-log-keep");
+            const int keep = product::parse_nonnegative_int(require_value("--request-log-keep"),
+                                                            "request-log-keep");
             if (keep > static_cast<int>(kMaximumRequestLogKeep)) {
                 throw std::invalid_argument("--request-log-keep must be in [0,1000]");
             }
@@ -957,131 +612,21 @@ ServeOptions parse_serve_options(int argc, char** argv) {
                 throw std::invalid_argument("--route-trace must not be empty");
             }
         } else if (arg == "--response-store-max-records") {
-            const int records = parse_nonnegative_int(require_value("--response-store-max-records"),
-                                                      "response-store-max-records");
+            const int records = product::parse_nonnegative_int(
+                require_value("--response-store-max-records"), "response-store-max-records");
             if (records == 0) {
                 throw std::invalid_argument("--response-store-max-records must be positive");
             }
             options.response_store_max_records = static_cast<std::size_t>(records);
         } else if (arg == "--response-store-max-mib") {
-            const std::uint64_t mib =
-                parse_u64(require_value("--response-store-max-mib"), "response-store-max-mib");
+            const std::uint64_t mib = product::parse_u64(require_value("--response-store-max-mib"),
+                                                         "response-store-max-mib");
             if (mib == 0 || mib > std::numeric_limits<std::size_t>::max() / (1ULL << 20)) {
                 throw std::invalid_argument("--response-store-max-mib is out of range");
             }
             options.response_store_max_bytes = static_cast<std::size_t>(mib << 20);
-        } else if (arg == "--device") {
-            options.device = parse_nonnegative_int(require_value("--device"), "device");
-        } else if (arg == "--ram-headroom-mib") {
-            const std::uint64_t mib = parse_u64(require_value("--ram-headroom-mib"), "ram-headroom-mib");
-            if (mib > (std::numeric_limits<std::uint64_t>::max() >> 20)) {
-                throw std::invalid_argument("--ram-headroom-mib is out of range");
-            }
-            options.ram_headroom_bytes = mib << 20;
-        } else if (arg == "--expert-ram-mib") {
-            const std::string text = require_value("--expert-ram-mib");
-            if (text == "auto") {
-                options.expert_ram_bytes.reset();
-            } else {
-                const std::uint64_t mib = parse_u64(text.c_str(), "expert-ram-mib");
-                if (mib == 0 || mib > (std::numeric_limits<std::uint64_t>::max() >> 20)) {
-                    throw std::invalid_argument("--expert-ram-mib is out of range");
-                }
-                options.expert_ram_bytes = mib << 20;
-            }
-        } else if (arg == "--expert-swap") {
-            const std::string text = require_value("--expert-swap");
-            if (text == "on") { options.expert_swap = true; }
-            else if (text == "off") { options.expert_swap = false; }
-            else { throw std::invalid_argument("--expert-swap must be on or off"); }
-        } else if (arg == "--prefill-expert-stream") {
-            const std::string text = require_value("--prefill-expert-stream");
-            if (text == "on") {
-                options.prefill_expert_stream = true;
-            } else if (text == "off") {
-                options.prefill_expert_stream = false;
-            } else {
-                throw std::invalid_argument("--prefill-expert-stream must be on or off");
-            }
-        } else if (arg == "--experts") {
-            const std::string text = require_value("--experts");
-            if (text == "auto") {
-                options.experts.clear();
-            } else {
-                static_cast<void>(runtime::parse_experts_spec(text)); // grammar checked up front
-                options.experts = text;
-            }
-        } else if (arg == "--expert-placement") {
-            options.expert_placement =
-                std::filesystem::path(product::expand_user_path(require_value("--expert-placement")));
-            if (options.expert_placement.empty()) {
-                throw std::invalid_argument("--expert-placement must not be empty");
-            }
-        } else if (arg == "--expert-pin-mib") {
-            const std::string text = require_value("--expert-pin-mib");
-            if (text == "auto") {
-                options.expert_pin_bytes.reset();
-            } else {
-                const std::uint64_t mib = parse_u64(text.c_str(), "expert-pin-mib");
-                if (mib == 0 || mib > (std::numeric_limits<std::uint64_t>::max() >> 20)) {
-                    throw std::invalid_argument("--expert-pin-mib is out of range");
-                }
-                options.expert_pin_bytes = mib << 20;
-            }
-        } else if (arg == "--cpu-expert-workers") {
-            const std::string text = require_value("--cpu-expert-workers");
-            if (text == "auto") {
-                options.cpu_expert_workers.reset();
-            } else {
-                const std::uint64_t n = parse_u64(text.c_str(), "cpu-expert-workers");
-                if (n > runtime::kMaxCpuExpertWorkers) {
-                    throw std::invalid_argument("--cpu-expert-workers must be in [0,256]");
-                }
-                options.cpu_expert_workers = static_cast<std::uint32_t>(n);
-            }
-        } else if (arg == "--cpu-expert-jobs") {
-            const std::string text = require_value("--cpu-expert-jobs");
-            if (text == "auto") {
-                options.cpu_expert_jobs.reset();
-            } else {
-                const std::uint64_t n = parse_u64(text.c_str(), "cpu-expert-jobs");
-                if (n > runtime::kMaxCpuExpertJobs) {
-                    throw std::invalid_argument("--cpu-expert-jobs must be in [0,512]");
-                }
-                options.cpu_expert_jobs = static_cast<std::uint32_t>(n);
-            }
-        } else if (arg == "--cpu-pcie-share") {
-            const std::string text = require_value("--cpu-pcie-share");
-            const runtime::CpuPcieShareSpec spec = runtime::parse_cpu_pcie_share_spec(text);
-            options.cpu_pcie_share               = spec.is_auto ? std::string{} : text;
-        } else if (arg == "--kv-dtype") {
-            options.kv_cache = parse_kv_dtype(require_value("--kv-dtype"));
-        } else if (arg == "--logits-dtype") {
-            options.logits_dtype = product::parse_logits_dtype(require_value("--logits-dtype"));
-        } else if (arg == "--spec") {
-            options.speculative.backend =
-                product::parse_speculative_backend(require_value("--spec"));
-        } else if (arg == "--draft-tokens") {
-            product::apply_draft_tokens(options.speculative, require_value("--draft-tokens"));
-        } else if (arg == "--draft-model") {
-            options.speculative.draft_model =
-                std::filesystem::path(product::expand_user_path(require_value("--draft-model")));
-        } else if (arg == "--spec-min-p") {
-            options.speculative.draft_min_p = product::parse_draft_min_p(require_value("--spec-min-p"));
-        } else if (arg == "--draft-tree-nodes") {
-            product::apply_draft_tree_nodes(options.speculative,
-                                            require_value("--draft-tree-nodes"));
-        } else if (arg == "--draft-tree-paths") {
-            options.speculative.draft_tree_paths = static_cast<std::uint32_t>(
-                parse_nonnegative_int(require_value("--draft-tree-paths"), "draft-tree-paths"));
-        } else if (arg == "--ngram-draft-tokens") {
-            options.speculative.ngram_draft_tokens = static_cast<std::uint32_t>(
-                parse_nonnegative_int(require_value("--ngram-draft-tokens"), "ngram-draft-tokens"));
-        } else if (arg == "--ngram-min-match") {
-            options.speculative.ngram_min_match = static_cast<std::uint32_t>(
-                parse_nonnegative_int(require_value("--ngram-min-match"), "ngram-min-match"));
         } else if (arg == "--ngram-archive-mib" || arg == "--ngram-session-mib") {
-            const auto mib = parse_u64(require_value(arg.c_str()), arg.c_str());
+            const auto mib = product::parse_u64(require_value(arg.c_str()), arg.c_str());
             if (mib > std::numeric_limits<std::size_t>::max() / (1ULL << 20)) {
                 throw std::invalid_argument("ngram archive capacity is out of range");
             }
@@ -1091,12 +636,12 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         } else if (arg == "--ngram-native-sessions") {
             options.ngram_native_sessions = true;
         } else if (arg == "--default-max-tokens") {
-            options.default_max_tokens =
-                parse_nonnegative_int(require_value("--default-max-tokens"), "default-max-tokens");
+            options.default_max_tokens = product::parse_nonnegative_int(
+                require_value("--default-max-tokens"), "default-max-tokens");
             default_max_tokens_explicit = true;
         } else if (arg == "--default-thinking-budget") {
-            const std::uint64_t budget =
-                parse_u64(require_value("--default-thinking-budget"), "default-thinking-budget");
+            const std::uint64_t budget = product::parse_u64(
+                require_value("--default-thinking-budget"), "default-thinking-budget");
             if (budget == 0 || budget > std::numeric_limits<std::uint32_t>::max()) {
                 throw std::invalid_argument("--default-thinking-budget is out of range");
             }
@@ -1105,17 +650,6 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             options.thinking_budget_message = require_value("--thinking-budget-message");
             if (options.thinking_budget_message.empty()) {
                 throw std::invalid_argument("--thinking-budget-message must not be empty");
-            }
-        } else if (arg == "--reasoning-loop") {
-            const std::string_view value = require_value("--reasoning-loop");
-            if (value == "off") {
-                options.reasoning_loop = infernix::ReasoningLoopAction::Off;
-            } else if (value == "stop") {
-                options.reasoning_loop = infernix::ReasoningLoopAction::Stop;
-            } else if (value == "conclude") {
-                options.reasoning_loop = infernix::ReasoningLoopAction::Conclude;
-            } else {
-                throw std::invalid_argument("--reasoning-loop must be off, stop or conclude");
             }
         } else if (arg == "--end-in-thinking") {
             const std::string_view value = require_value("--end-in-thinking");
@@ -1126,34 +660,8 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             } else {
                 throw std::invalid_argument("--end-in-thinking must be refuse or allow");
             }
-        } else if (arg == "--vision") {
-            options.enable_vision = true;
-        } else if (arg == "--vision-offload") {
-            const std::string_view value = require_value("--vision-offload");
-            if (value == "auto") {
-                options.vision_offload = VisionOffload::Auto;
-            } else if (value == "on") {
-                options.vision_offload = VisionOffload::On;
-            } else if (value == "off") {
-                options.vision_offload = VisionOffload::Off;
-            } else {
-                throw std::invalid_argument("--vision-offload accepts auto, on or off");
-            }
-        } else if (arg == "--vision-max-merged") {
-            const std::uint32_t merged =
-                parse_nonnegative_int(require_value("--vision-max-merged"), "vision-max-merged");
-            if (merged < 64 || merged > 32768) {
-                throw std::invalid_argument("--vision-max-merged must be in [64, 32768]");
-            }
-            options.vision_max_merged_tokens = merged;
-        } else if (arg == "--no-cuda-graph") {
-            options.use_cuda_graph = false;
         } else if (arg == "--no-prefix-reuse") {
             options.allow_prefix_reuse = false;
-        } else if (arg == "--lm-head-draft") {
-            options.speculative.proposal_head = ProposalHead::Optimized;
-        } else if (arg == "--no-thinking") {
-            options.enable_thinking = false;
         } else if (arg == "--preserve-thinking") {
             options.preserve_thinking = true;
         } else if (arg == "--tolerant-tool-calls") {
@@ -1162,79 +670,67 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             options.enable_cors = true;
         } else if (arg == "--usage-chunk-choice") {
             options.usage_chunk_choice = true;
-        } else if (arg == "--temperature") {
-            options.sampling_overrides.temperature =
-                parse_float_in(require_value("--temperature"), "temperature", 0.0f, 2.0f);
-        } else if (arg == "--top-p") {
-            options.sampling_overrides.top_p =
-                parse_float_in(require_value("--top-p"), "top-p", 0.0f, 1.0f);
-        } else if (arg == "--top-k") {
-            const int top_k = parse_nonnegative_int(require_value("--top-k"), "top-k");
-            if (top_k > 20) { throw std::invalid_argument("top-k must be in [0,20]"); }
-            options.sampling_overrides.top_k = top_k;
-        } else if (arg == "--min-p") {
-            options.sampling_overrides.min_p =
-                parse_float_in(require_value("--min-p"), "min-p", 0.0f, 1.0f);
-        } else if (arg == "--presence-penalty") {
-            options.sampling_overrides.presence_penalty = parse_float_in(
-                require_value("--presence-penalty"), "presence-penalty", -2.0f, 2.0f);
-        } else if (arg == "--frequency-penalty") {
-            options.sampling_overrides.frequency_penalty = parse_float_in(
-                require_value("--frequency-penalty"), "frequency-penalty", -2.0f, 2.0f);
-        } else if (arg == "--seed") {
-            options.sampling_overrides.seed = parse_u64(require_value("--seed"), "seed");
-        } else if (arg == "--greedy") {
-            options.greedy = true;
-        } else if (arg == "--log-level") {
-            options.log_level = product::parse_log_level(require_value("--log-level"));
         } else if (arg == "--debug") {
             options.debug_categories = parse_debug_categories(require_value("--debug"));
         } else {
             throw std::logic_error("serve option " + arg + " has no parser");
         }
     }
-    if (!kv_capacity_explicit) {
-        // The prefix cache turns every Device page no active request holds into block cache,
-        // so it sizes the KV pool to free VRAM unless a capacity is given. Without a prefix cache
-        // pages beyond the active requests would sit unused.
-        options.kv_capacity = options.allow_prefix_reuse
-                                  ? KvCapacityPolicy::automatic()
-                                  : KvCapacityPolicy::explicit_capacity(options.max_context);
+
+    // Fail-fast check: every required core engine and server parameter must be explicitly passed.
+    std::vector<std::string> missing;
+    product::collect_missing_engine_config(options, missing);
+    if (!host_explicit) { missing.emplace_back("--host"); }
+    if (!port_explicit) { missing.emplace_back("--port"); }
+    if (!max_concurrency_explicit) { missing.emplace_back("--max-concurrency"); }
+    if (options.prefill_chunk_beside_decode.is_unset()) {
+        missing.emplace_back("--prefill-chunk-beside-decode");
     }
+    if (options.allow_prefix_reuse && options.context_cache.host_capacity.is_unset()) {
+        missing.emplace_back("--host-context-mib");
+    }
+    product::throw_if_missing_required(missing);
+
+    product::validate_engine_config_constraints(options);
+
     if (!options.allow_prefix_reuse) {
         if (cache_option_flag != nullptr) {
             throw std::invalid_argument(std::string(cache_option_flag) +
                                         " configures the prefix cache and cannot be combined "
                                         "with --no-prefix-reuse");
         }
+        options.context_cache.host_capacity = PolicyValue<std::size_t>::explicit_value(0);
     } else {
         std::filesystem::path& directory = options.context_cache.hybrid.disk_directory;
-        if (directory.empty() && options.context_cache.hybrid.disk_capacity_bytes) {
-            throw std::invalid_argument("--prefix-cache-disk-gib sizes --prefix-cache-disk, which is not set");
+        if (directory.empty() && options.context_cache.hybrid.disk_capacity_bytes.is_explicit()) {
+            throw std::invalid_argument(
+                "--prefix-cache-disk-gib sizes --prefix-cache-disk, which is not set");
         }
         if (!directory.empty()) {
-            // Resolved and checked now, as the file below is.
             directory = std::filesystem::absolute(directory).lexically_normal();
             std::error_code error;
-            if (std::filesystem::exists(directory, error) && !std::filesystem::is_directory(directory, error)) {
-                throw std::invalid_argument("--prefix-cache-disk " + directory.string() + " is not a directory");
+            if (std::filesystem::exists(directory, error) &&
+                !std::filesystem::is_directory(directory, error)) {
+                throw std::invalid_argument("--prefix-cache-disk " + directory.string() +
+                                            " is not a directory");
             }
             if (!std::filesystem::is_directory(directory.parent_path(), error)) {
-                throw std::invalid_argument("--prefix-cache-disk " + directory.string() + ": the directory " +
-                                            directory.parent_path().string() + " does not exist");
+                throw std::invalid_argument("--prefix-cache-disk " + directory.string() +
+                                            ": the directory " + directory.parent_path().string() +
+                                            " does not exist");
             }
         }
         std::filesystem::path& file = options.context_cache.hybrid.persistent_file;
         if (file.empty() && options.context_cache.hybrid.persistent_save_interval.count() != 0) {
-            throw std::invalid_argument("--prefix-cache-save-mins saves to --prefix-cache-file, which is not set");
+            throw std::invalid_argument(
+                "--prefix-cache-save-mins saves to --prefix-cache-file, which is not set");
         }
         if (!file.empty()) {
-            if (host_context_explicit && options.context_cache.host_capacity_bytes == 0) {
+            if (options.context_cache.host_capacity.is_explicit() &&
+                options.context_cache.host_capacity.resolved() == 0) {
                 throw std::invalid_argument(
                     "--prefix-cache-file saves the Host tier, which --host-context-mib 0 removes");
             }
-            // Resolved now, so the save at shutdown writes where startup read, and checked now,
-            // so an unusable location fails at launch rather than after a session of caching.
             file = std::filesystem::absolute(file).lexically_normal();
             std::error_code error;
             if (std::filesystem::is_directory(file, error)) {
@@ -1252,15 +748,9 @@ ServeOptions parse_serve_options(int argc, char** argv) {
     if (options.port <= 0 || options.port > 65535) {
         throw std::invalid_argument("--port must be in [1,65535]");
     }
-    if (options.max_context == 0) { throw std::invalid_argument("--max-context must be positive"); }
-    if (options.kv_capacity.mode == KvCapacityMode::Explicit &&
-        options.kv_capacity.explicit_tokens < options.max_context) {
-        throw std::invalid_argument("--kv-capacity must be at least --max-context");
-    }
     if (options.max_concurrency == 0 || options.max_concurrency > kMaximumConcurrency) {
         throw std::invalid_argument("--max-concurrency must be in [1,8]");
     }
-    // The HTTP pool starts one worker per admitted or pending request (and the Engine sizes its queue for them).
     if (options.max_pending_requests == 0 ||
         options.max_pending_requests > kMaximumPendingRequests) {
         throw std::invalid_argument("--max-pending-requests must be in [1," +
@@ -1269,33 +759,14 @@ ServeOptions parse_serve_options(int argc, char** argv) {
     if (options.pending_timeout_ms == 0) {
         throw std::invalid_argument("--pending-timeout-ms must be positive");
     }
-    // 1..3600 s; 0 would make every pooled connection die on the spot and rejoin the race
-    // the option exists to remove.
     if (options.keep_alive_timeout_sec == 0 || options.keep_alive_timeout_sec > 3600) {
         throw std::invalid_argument("--keep-alive-timeout-sec must be in [1,3600]");
     }
-    // Smaller values are legal but clamped up to the admission size at startup — an
-    // HTTP surface smaller than admitted requests would refuse connections the
-    // concurrency options just promised to serve.
     if (options.max_http_clients == 0) {
         throw std::invalid_argument("--max-http-clients must be positive");
     }
     if (options.max_request_bytes == 0) {
         throw std::invalid_argument("--max-request-mib must be positive");
-    }
-    // 0: the model's default (EngineOptions::prefill_chunk).
-    if (options.prefill_chunk % 128 != 0) {
-        throw std::invalid_argument("--prefill-chunk must be a positive multiple of 128");
-    }
-    if (options.prefill_chunk_beside_decode % 128 != 0) {
-        throw std::invalid_argument("--prefill-chunk-beside-decode must be a positive multiple of 128");
-    }
-    if (options.prefill_split_workspace_mib > kMaximumPrefillSplitWorkspaceMiB) {
-        throw std::invalid_argument("--prefill-split-workspace-mib must be in [0,16384]");
-    }
-    product::validate_speculative_cli_options(options.speculative);
-    if (options.vision_offload == VisionOffload::On && !options.enable_vision) {
-        throw std::invalid_argument("--vision-offload on requires --vision");
     }
     if (options.ngram_native_sessions && options.speculative.ngram_archive_bytes == 0) {
         throw std::invalid_argument("--ngram-native-sessions requires --ngram-archive-mib");
@@ -1306,10 +777,8 @@ ServeOptions parse_serve_options(int argc, char** argv) {
     if (request_log_keep_explicit && options.request_log_rotation.max_bytes == 0) {
         throw std::invalid_argument("--request-log-keep requires --request-log-max-mib");
     }
-    if (default_max_tokens_explicit) {
-        if (options.default_max_tokens <= 0) {
-            throw std::invalid_argument("--default-max-tokens must be positive");
-        }
+    if (default_max_tokens_explicit && options.default_max_tokens <= 0) {
+        throw std::invalid_argument("--default-max-tokens must be positive");
     }
     return options;
 }

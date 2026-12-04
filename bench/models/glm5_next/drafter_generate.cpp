@@ -84,7 +84,9 @@ int main(int argc, char** argv) {
         options.kv_capacity          = infernix::KvCapacityPolicy::automatic();
         options.max_concurrency      = concurrency;
         options.max_pending_requests = 2 * concurrency;
-        options.experts_spec         = experts;
+        if (!experts.empty()) {
+            options.experts = infernix::PolicyValue<std::string>::explicit_value(experts);
+        }
         infernix::Engine engine(options);
         std::printf("engine up; %zu records to answer (%zu done)\n", records.size(), done.size());
         std::fflush(stdout);

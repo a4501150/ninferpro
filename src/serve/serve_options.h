@@ -1,11 +1,13 @@
 #pragma once
 
 #include "infernix/types.h"
+#include "product/config/engine_config.h"
 #include "product/logging/logging.h"
 #include "serve/request.h"
 
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -32,92 +34,42 @@ struct RequestLogRotation {
     std::uint32_t keep      = kDefaultRequestLogKeep; // rotated files kept: PATH.1 .. PATH.keep
 };
 
-struct ServeOptions {
+struct ServeOptions : product::EngineConfig {
     bool help_requested = false;
-    std::string artifact_path;
-    std::filesystem::path chat_template_path;
-    std::filesystem::path ngram_volume_path;
-    NgramResidency ngram_residency = NgramResidency::Auto;
-    // --expert-state FILE|off: absent uses the artifact path + .expert-state, "off" disables.
-    std::optional<std::filesystem::path> expert_state;
-    // --expert-stripe FILE: the experts' record tails on a second drive (EngineOptions::expert_stripe_path).
-    std::filesystem::path expert_stripe_path;
-    std::string host = "127.0.0.1";
-    int port         = 8080;
+    std::string host    = "127.0.0.1";
+    int port            = 8080;
     std::string api_key;                          // empty => no auth
     std::optional<std::string> model_id_override; // unset => artifact metadata.name
     // --served-model-name NAME (repeatable, comma-separated): further names clients may send and
     // /v1/models lists beside the public id; the public id itself accepts requests unchanged.
     std::vector<std::string> served_model_names;
-    std::string request_log_jsonl;                // empty => structured request logging disabled
+    std::string request_log_jsonl; // empty => structured request logging disabled
     RequestLogRotation request_log_rotation;
     // --route-trace FILE: writes the model's internal per-round route trace (route_trace.h).
-    std::filesystem::path route_trace;            // empty => no trace written
-    float rope_yarn_factor             = 1.0F;
-    std::uint32_t max_context          = 8192;
-    KvCapacityPolicy kv_capacity       = KvCapacityPolicy::explicit_capacity(8192);
-    std::optional<std::size_t> vram_headroom_bytes; // empty: the model's automatic headroom
-    bool vram_past_budget = false;
-    std::uint32_t expert_tail_skip = 0; // EngineOptions::expert_tail_skip
-    bool expert_swap = true;             // EngineOptions::expert_swap (--expert-swap off freezes)
-    bool prefill_expert_stream =
-        true; // EngineOptions::prefill_expert_stream (--prefill-expert-stream off stages)
-    std::uint32_t max_concurrency      = 1;
+    std::filesystem::path route_trace; // empty => no trace written
+    std::uint32_t max_concurrency = 1;
     // At most kMaximumPendingRequests: the HTTP pool starts a worker for each admitted or pending request.
     std::uint32_t max_pending_requests = 16;
     std::uint32_t pending_timeout_ms   = 30000;
     // HTTP keep-alive: how long a finished response's connection stays open for the next
     // request (the HTTP server's own pool, not TCP keepalive), advertised as
-    // `Keep-Alive: timeout=`; the close follows it by kKeepAliveBufferSec. The cpp-httplib
-    // default of 5 s closes pooled connections between agent turns, so long-idle reuse pays a
-    // reconnect and can race the close. The timeout close itself is graceful (FIN-first drain),
-    // and a request that does land re-arms the window — nothing else needs to retire a
-    // connection deliberately. A client that probes a pooled socket before reuse can still
-    // write a request between its probe and a close in flight, and loses it (a POST is not
-    // retried), so the server must not close first: clients that read the Keep-Alive header
-    // retire before the buffered close; clients that do not are outlasted by the window, which
-    // must exceed their pools' idle timeout (Bun's fetch, opencode's client: 5 minutes on a
-    // minute wheel, so 4-5). An open connection holds a request worker, bounded by
-    // max_http_clients.
+    // `Keep-Alive: timeout=`; the close follows it by kKeepAliveBufferSec.
     std::uint32_t keep_alive_timeout_sec = 360;
-    // Ceiling on simultaneous open HTTP connections. cpp-httplib runs each connection's
-    // keep-alive loop as a pool task, so an open connection — idle or not — holds a worker;
-    // the pool already enforced this bound with max_n hardwired to the admission size. Base
-    // (admission-sized) workers stay permanently reachable; connections up to this ceiling
-    // hold a worker each; beyond it, connections queue (max_pending_requests deep) and are
-    // then refused. Values below the admission requirement are raised to it at startup.
+    // Ceiling on simultaneous open HTTP connections.
     std::uint32_t max_http_clients = 64;
-    std::uint32_t prefill_chunk        = 0; // 0: the model's default (EngineOptions)
-    std::uint32_t prefill_chunk_beside_decode = 0; // 0: the model's default (EngineOptions)
-    std::uint32_t prefill_split_workspace_mib = kDefaultPrefillSplitWorkspaceMiB;
+    PolicyValue<std::uint32_t> prefill_chunk_beside_decode =
+        PolicyValue<std::uint32_t>::unset();
     std::filesystem::path context_cost_presets;
     std::uint32_t log_stats_interval_ms    = 5000; // 0 disables periodic Engine throughput logs
     std::size_t max_request_bytes          = kDefaultMaxRequestBytes;
     std::size_t media_cache_bytes          = kDefaultMediaCacheBytes;
     std::size_t media_live_bytes           = kDefaultMediaLiveBytes;
-    std::uint64_t ram_headroom_bytes       = kDefaultRamHeadroomBytes;
-    std::optional<std::uint64_t> expert_ram_bytes; // --expert-ram-mib; empty: the RAM ledger's share
-    std::optional<std::uint64_t> expert_pin_bytes; // --expert-pin-mib; empty: what the OS lets it pin
-    std::string experts;                // --experts vram=..,ram=..[,ssd=..]; empty: the automatic placement
-    std::filesystem::path expert_placement;         // --expert-placement; empty: none
-    std::optional<std::uint32_t> cpu_expert_workers; // --cpu-expert-workers N|auto (0 disables CPU offload)
-    std::optional<std::uint32_t> cpu_expert_jobs;    // --cpu-expert-jobs N|auto (0 disables CPU offload)
-    std::string cpu_pcie_share;                      // --cpu-pcie-share auto|N|P%|narrow,wide[@cols]
     std::uint32_t media_preprocess_threads = 0;
     std::size_t response_store_max_records = kDefaultResponseStoreRecords;
     std::size_t response_store_max_bytes   = kDefaultResponseStoreBytes;
-    int device                             = 0;
-    KvCacheStorage kv_cache                = KvCacheStorage::BFloat16;
-    LogitsDtype logits_dtype               = LogitsDtype::FP32;
-    SpeculativeOptions speculative;
-    bool ngram_native_sessions = false;
+    bool ngram_native_sessions             = false;
     ContextCacheOptions context_cache;
-    bool enable_vision                     = false;
-    VisionOffload vision_offload                    = VisionOffload::Auto;
-    std::uint32_t vision_max_merged_tokens = 32768;
-    bool use_cuda_graph                    = true;
-    bool allow_prefix_reuse                = true;
-    std::optional<bool> enable_thinking;
+    bool allow_prefix_reuse = true;
     std::optional<bool> preserve_thinking;
     // Recover complete Qwen calls with malformed wrapper/suffix output (opt-in; strict by default).
     bool tolerant_tool_calls = false;
@@ -128,26 +80,15 @@ struct ServeOptions {
     // End-of-thinking message fed to the model when it hits the thinking budget; empty
     // preserves the model's built-in control suffix.
     std::string thinking_budget_message;
-    // --reasoning-loop off|stop|conclude: the reasoning-loop guard for thinking requests without a
-    // token constraint (off by default).
-    infernix::ReasoningLoopAction reasoning_loop = infernix::ReasoningLoopAction::Off;
-    // --end-in-thinking refuse|allow: whether a turn may end while its thinking is open (refuse by
-    // default: ThinkingControlOptions::end_turn_in_thinking off).
+    // --end-in-thinking refuse|allow: whether a turn may end while its thinking is open.
     bool end_turn_in_thinking = false;
-    int default_max_tokens = kDefaultMaxTokens;
-    bool enable_cors       = false; // send permissive CORS headers for browser UIs
-    bool log_colours       = false; // --log-colours on|off: colour the console stats lines
+    int default_max_tokens    = kDefaultMaxTokens;
+    bool enable_cors          = false; // send permissive CORS headers for browser UIs
+    bool log_colours          = false; // --log-colours on|off: colour the console stats lines
     // --log-stats-panel on|off: pin the session statistics beneath the console log (terminal only).
     bool log_stats_panel = true;
-    // --usage-chunk-choice: emit the streaming usage chunk with a zero-delta choice instead of the
-    // OpenAI-conformant empty choices array. Strict client parsers (GitHub Copilot) reject the
-    // empty array as "Response contained no choices"; the extra choice is inert for other clients.
+    // --usage-chunk-choice: emit the streaming usage chunk with a zero-delta choice.
     bool usage_chunk_choice = false;
-    // Process-level explicit overrides layered between registered model/mode defaults and request
-    // fields. An omitted seed is replaced per request with a fresh random seed.
-    SamplingOverrides sampling_overrides;
-    bool greedy                 = false; // --greedy: force temperature 0 (exact argmax)
-    product::LogLevel log_level = product::LogLevel::Info;
     std::string log_file; // --log-file PATH: duplicate log records to a plain file beside the console
     // --debug CATEGORIES: the DebugCategory bits whose Engine trace lines are logged.
     std::uint32_t debug_categories = 0;
@@ -162,8 +103,9 @@ struct ServeOptions {
 
 // argv[1] is the artifact path and the rest are options. `--config FILE` reads further options, and
 // the artifact path when the command line has none, from a TOML file keyed by their long names
-// without the dashes (product/config/config_file.h); options on the command line override the
-// file, and the file overrides the defaults.
+// without the dashes (product/config/config_file.h); options on the command line override the file.
+// All required core engine and server parameters must be supplied explicitly (or as `"auto"` where
+// supported); missing required parameters fail fast.
 ServeOptions parse_serve_options(int argc, char** argv);
 // "off", "stop" or "conclude".
 const char* reasoning_loop_name(infernix::ReasoningLoopAction action) noexcept;

@@ -98,8 +98,7 @@ public:
           pending_timeout_(std::chrono::milliseconds(options.pending_timeout_ms)),
           queue_holds_(options.context_cache.enabled && options.context_cache.hybrid.queue_holds),
           tool_call_hold_(options.context_cache.enabled
-                              ? options.context_cache.hybrid.tool_call_hold.value_or(
-                                    std::chrono::milliseconds{0})
+                              ? options.context_cache.hybrid.tool_call_hold.resolved()
                               : std::chrono::milliseconds{0}) {
         if (max_concurrency_ == 0 || max_concurrency_ > kMaximumConcurrency ||
             options.max_pending_requests == 0 || pending_timeout_.count() <= 0) {

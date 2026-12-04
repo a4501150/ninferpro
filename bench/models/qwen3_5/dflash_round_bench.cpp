@@ -212,7 +212,7 @@ int run(const Options& options) {
     engine.max_context   = static_cast<std::uint32_t>(per_request_capacity);
     engine.kv_capacity =
         infernix::KvCapacityPolicy::explicit_capacity(static_cast<std::uint32_t>(capacity));
-    engine.prefill_chunk             = 128;
+    engine.prefill_chunk = infernix::PolicyValue<std::uint32_t>::explicit_value(128);
     engine.kv_cache                  = infernix::KvCacheStorage::BFloat16;
     engine.speculative.backend       = infernix::SpeculativeBackend::DFlash;
     engine.speculative.draft_tokens  = options.draft_tokens;

@@ -323,6 +323,17 @@ def server_command(
         str(PENDING_TIMEOUT_MS),
         "--prefill-chunk",
         str(args.prefill_chunk),
+        "--prefill-chunk-beside-decode",
+        "auto",
+        "--experts",
+        "auto",
+        "--cpu-expert-workers",
+        "auto",
+        "--cpu-expert-jobs",
+        "auto",
+        "--cpu-pcie-share",
+        "auto",
+        "--no-vision",
         "--log-stats-interval-ms",
         str(STATS_INTERVAL_MS),
         "--device",
@@ -343,6 +354,8 @@ def server_command(
                 "--lm-head-draft",
             ]
         )
+    else:
+        command.extend(["--spec", "none"])
     command.extend(args.serve_arg)
     if point.sampling_mode == "greedy":
         command.append("--greedy")

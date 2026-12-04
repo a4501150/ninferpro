@@ -474,6 +474,29 @@ void test_frame_target() {
             "the frame clamp caps the target");
 }
 
+void test_clamp_auto_prefix_host_bytes() {
+    HostMemoryDemand d       = flash_next();
+    const std::uint64_t need = need_for_full(d);
+    const std::uint64_t desired = 12 * kGiB;
+    const std::uint64_t floor   = 2 * kGiB;
+
+    // Plenty of spare RAM (half of 30 GiB > 12 GiB): keeps desired untouched.
+    const auto plenty =
+        clamp_auto_prefix_host_bytes(snapshot(need + 30 * kGiB, 200 * kGiB), d, desired, floor);
+    require(plenty == desired, "abundant RAM preserves auto prefix Host capacity");
+
+    // Moderate spare RAM (half of 10 GiB ~ 5 GiB): clamps below desired and >= floor on 64 MiB step.
+    const auto tight =
+        clamp_auto_prefix_host_bytes(snapshot(need + 10 * kGiB, 200 * kGiB), d, desired, floor);
+    require(tight >= floor && tight < desired && (tight % (64 * kMiB)) == 0,
+            "tight RAM clamps auto prefix Host capacity to half of spare RAM on 64 MiB boundary");
+
+    // Starved RAM (below full expert need): clamps down to floor, never below it.
+    const auto starved =
+        clamp_auto_prefix_host_bytes(snapshot(need - 4 * kGiB, 200 * kGiB), d, desired, floor);
+    require(starved == floor, "starved RAM clamps auto prefix Host capacity to floor");
+}
+
 } // namespace
 
 int main() {
@@ -492,6 +515,7 @@ int main() {
         test_sizing();
         test_spill();
         test_frame_target();
+        test_clamp_auto_prefix_host_bytes();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL: %s\n", error.what());
         return 1;

@@ -97,13 +97,23 @@ Production uses `configs/Qwen3.8-Flash-Next.toml` (`vram=100%` by default on a 9
 build/apps/infernix-serve --config configs/Qwen3.8-Flash-Next.toml
 ```
 
-Or directly on the command line (smaller cards omit `vram=100%` or pass `--experts vram=...,ram=...`):
+Or override a profile from the command line (for example, switching a smaller card off `vram=100%`):
 
 ```bash
-infernix-serve <artifact>.infernix --ngram-volume Qwen3.8-Flash-Next-BF16.ngram --kv-dtype int8 \
-  --max-context 262144 --max-concurrency 6 \
+build/apps/infernix-serve --config configs/Qwen3.8-Flash-Next.toml --experts vram=50%,ram=50%
+```
+
+Or pass every required engine and serve flag directly on the command line:
+
+```bash
+infernix-serve <artifact>.infernix --host 0.0.0.0 --port 8000 \
+  --ngram-volume Qwen3.8-Flash-Next-BF16.ngram --ngram-residency volume \
+  --kv-dtype int8 --max-context 262144 --kv-capacity auto --max-concurrency 6 \
+  --experts auto --prefill-chunk auto --prefill-chunk-beside-decode auto \
+  --cpu-expert-workers auto --cpu-expert-jobs auto --cpu-pcie-share auto \
+  --host-context-mib auto \
   --spec dflash2 --draft-model Qwen3.8-Flash-Next-DFlash2-Infernix.infernix \
-  --draft-tokens auto --lm-head-draft --vision
+  --draft-tokens auto --lm-head-draft --vision --vision-offload auto
 ```
 
 Model-specific options:
@@ -116,9 +126,10 @@ Model-specific options:
 - **Elastic KV under partial VRAM placements.** When not all experts sit in VRAM, startup maps
   only the first 32K tokens of KV and grows into expert frames on demand, returning freed memory
   when requests finish (resident `vram=100%` maps the full KV pool upfront).
-- **Prefill chunking (`--prefill-chunk`, `--prefill-chunk-beside-decode`).** Default prefill chunk
-  is 16,384 tokens. While another lane decodes, prompts split to `--prefill-chunk-beside-decode`
-  (default 1,024) and ride inside the decode round's Forward (mixed rounds).
+- **Prefill chunking (`--prefill-chunk`, `--prefill-chunk-beside-decode`).** `--prefill-chunk auto`
+  resolves to 16,384 tokens. While another lane decodes, prompts split to
+  `--prefill-chunk-beside-decode` (`auto` resolves to 1,024) and ride inside the decode round's
+  Forward (mixed rounds).
 - **Speculation (`--spec dflash2` or `--spec mtp`, `--ngram-draft-tokens`).** DFlash2
   (`--draft-tokens auto --lm-head-draft`, 776 MB companion artifact) is recommended and runs
   batched drafting at any concurrency with an online cost fit. MTP (`--spec mtp --draft-tokens
@@ -157,10 +168,12 @@ uses RAM only when every routed expert also fits in RAM alongside it (BF16 stays
 
 ## Prefix cache and Disk tier
 
-`infernix-serve` enables the hybrid prefix cache by default
+`infernix-serve` enables the hybrid prefix cache unless `--no-prefix-reuse` is passed
 ([design §15](maintainer/qwen3_8-flash-next-design.md#15-prefix-cache-preemption-and-scheduling)).
-Host RAM defaults to `--host-context-mib 8192` (~110 MiB per snapshot). `--device-snapshot-slots`
-and `--prefix-cache-file` are not used by this model.
+Pass `--host-context-mib N` (production profile uses `8192`, ~110 MiB per snapshot) or
+`--host-context-mib auto` (scales with `max-context`, KV dtype, and KV pool oversubscription,
+clamped to half of spare Host RAM with a 2 GiB floor). `--device-snapshot-slots` and
+`--prefix-cache-file` are not used by this model.
 
 **Optional SSD tier (Linux only):** `--prefix-cache-disk DIR` (`--prefix-cache-disk-gib N`,
 default 64 GiB) adds a persistent cuFile-backed SSD tier (GPUDirect Storage with `nvidia_fs`,

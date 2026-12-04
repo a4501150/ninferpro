@@ -13,6 +13,7 @@
 namespace infernix::product {
 
 [[nodiscard]] inline SpeculativeBackend parse_speculative_backend(std::string_view value) {
+    if (value == "none") { return SpeculativeBackend::None; }
     if (value == "mtp") { return SpeculativeBackend::Mtp; }
     if (value == "dflash") { return SpeculativeBackend::DFlash; }
     if (value == "dflash2") { return SpeculativeBackend::DFlash2; }
@@ -45,11 +46,11 @@ namespace infernix::product {
     return static_cast<float>(probability);
 }
 
-// "0.5"-style text of --spec-min-p, or "default" when unset.
+// "0.5"-style text of --spec-min-p, or "default" when automatic.
 [[nodiscard]] inline std::string draft_min_p_text(const SpeculativeOptions& options) {
-    if (!options.draft_min_p) { return "default"; }
+    if (!options.draft_min_p.is_explicit()) { return "default"; }
     char text[32];
-    std::snprintf(text, sizeof(text), "%g", static_cast<double>(*options.draft_min_p));
+    std::snprintf(text, sizeof(text), "%g", static_cast<double>(options.draft_min_p.resolved()));
     return text;
 }
 
@@ -159,7 +160,7 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
             }
         }
     }
-    if (options.draft_min_p && options.backend != SpeculativeBackend::Mtp &&
+    if (options.draft_min_p.is_explicit() && options.backend != SpeculativeBackend::Mtp &&
         options.backend != SpeculativeBackend::DFlash2) {
         throw std::invalid_argument("--spec-min-p requires --spec mtp or dflash2");
     }

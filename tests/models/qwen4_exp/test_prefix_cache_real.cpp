@@ -153,13 +153,14 @@ infernix::EngineOptions base_options(const char* artifact, const char* ngram) {
     options.max_context          = 4096;
     // 72 pages (+1 copy-on-write page): a 3,900-token pressure prompt evicts nearly every block.
     options.kv_capacity          = infernix::KvCapacityPolicy::explicit_capacity(4608);
-    options.prefill_chunk        = kChunk;
+    options.prefill_chunk        = infernix::PolicyValue<std::uint32_t>::explicit_value(kChunk);
     const char* kv               = std::getenv("INFERNIX_QWEN4_KV");
     options.kv_cache             = kv != nullptr ? infernix::test::parse_kv_cache_storage(kv)
                                                  : infernix::KvCacheStorage::Int8Group64;
     options.max_concurrency      = 1;
     options.max_pending_requests = 1;
-    options.context_cache.host_capacity_bytes = 2ULL << 30;
+    options.context_cache.host_capacity =
+        infernix::PolicyValue<std::size_t>::explicit_value(2ULL << 30);
     return options;
 }
 
@@ -383,7 +384,8 @@ int run_zero_token(const char* artifact, const char* ngram, bool mtp) {
     // The four prompts' images (their prompt-end captures and taps) must all fit beside the cached
     // blocks, and the capture's fresh tail page needs a free pool page: refusals of either would
     // make the reuse checks measure capacity, not the zero-token path.
-    zero.context_cache.host_capacity_bytes = 8ULL << 30;
+    zero.context_cache.host_capacity =
+        infernix::PolicyValue<std::size_t>::explicit_value(8ULL << 30);
     zero.kv_capacity                        = infernix::KvCapacityPolicy::explicit_capacity(9216);
     infernix::Engine engine(zero);
     int failures = 0;
@@ -469,8 +471,9 @@ std::filesystem::path disk_directory(const char* name) {
 }
 
 void use_disk(infernix::EngineOptions& options, const std::filesystem::path& directory, const char* identity) {
-    options.context_cache.hybrid.disk_directory      = directory;
-    options.context_cache.hybrid.disk_capacity_bytes = 4ULL << 30;
+    options.context_cache.hybrid.disk_directory = directory;
+    options.context_cache.hybrid.disk_capacity_bytes =
+        infernix::PolicyValue<std::uint64_t>::explicit_value(4ULL << 30);
     options.context_cache.hybrid.persistent_identity = identity;
 }
 
@@ -503,7 +506,8 @@ int run_zero_token_disk(const char* artifact, const char* ngram, bool mtp, bool 
     std::filesystem::remove_all(directory, ignored);
     infernix::EngineOptions zero = base_options(artifact, ngram);
     use_mode(zero, mtp);
-    zero.context_cache.host_capacity_bytes = host ? 8ULL << 30 : 0U;
+    zero.context_cache.host_capacity =
+        infernix::PolicyValue<std::size_t>::explicit_value(host ? 8ULL << 30 : 0U);
     zero.kv_capacity                       = infernix::KvCapacityPolicy::explicit_capacity(9216);
     use_disk(zero, directory, "zero");
     const std::size_t tokens               = mtp ? 1536 : 1500;
@@ -607,7 +611,8 @@ int run_disk_pressure(const char* artifact, const char* ngram, bool mtp) {
     std::filesystem::remove_all(directory, ignored);
     infernix::EngineOptions options = base_options(artifact, ngram);
     use_mode(options, mtp);
-    options.context_cache.host_capacity_bytes = 400ULL << 20;
+    options.context_cache.host_capacity =
+        infernix::PolicyValue<std::size_t>::explicit_value(400ULL << 20);
     options.kv_capacity                       = infernix::KvCapacityPolicy::explicit_capacity(9216);
     use_disk(options, directory, "pressure");
     int failures = 0;

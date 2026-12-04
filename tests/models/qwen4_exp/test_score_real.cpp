@@ -74,10 +74,13 @@ int main(int argc, char** argv) {
         infernix::EngineOptions options;
         options.artifact_path = artifact;
         if (const char* ngram = std::getenv("INFERNIX_QWEN4_NGRAM")) { options.ngram_volume_path = ngram; }
-        if (const char* mib = std::getenv("INFERNIX_EXPERT_RAM_MIB")) { options.expert_ram_bytes = std::stoull(mib) << 20; }
+        if (const char* mib = std::getenv("INFERNIX_EXPERT_RAM_MIB")) {
+            options.expert_ram_bytes =
+                infernix::PolicyValue<std::uint64_t>::explicit_value(std::stoull(mib) << 20);
+        }
         options.purpose       = infernix::EnginePurpose::CausalScoring;
         options.max_context   = static_cast<std::uint32_t>(ids.size());
-        options.prefill_chunk = chunk;
+        options.prefill_chunk = infernix::PolicyValue<std::uint32_t>::explicit_value(chunk);
         options.kv_cache      = infernix::KvCacheStorage::Int8Group64;
         infernix::Engine engine(options);
         infernix::ScoreOptions score;

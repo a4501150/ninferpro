@@ -322,6 +322,7 @@ void append_timings_json(std::ostringstream& out, const GenerationTimings& timin
 
 const char* ngram_residency_name(NgramResidency residency) {
     switch (residency) {
+    case NgramResidency::Unset: return "unset";
     case NgramResidency::Ram: return "ram";
     case NgramResidency::Volume: return "volume";
     case NgramResidency::Auto: break;
@@ -580,7 +581,8 @@ BenchOptions parse_args(int argc, char** argv) {
         } else if (arg == "--draft-model") {
             options.speculative.draft_model = std::filesystem::path(std::string(value("--draft-model")));
         } else if (arg == "--spec-min-p") {
-            options.speculative.draft_min_p = product::parse_draft_min_p(value("--spec-min-p"));
+            options.speculative.draft_min_p =
+                PolicyValue<float>::explicit_value(product::parse_draft_min_p(value("--spec-min-p")));
         } else if (arg == "--ngram-draft-tokens") {
             options.speculative.ngram_draft_tokens =
                 parse_u32(value("--ngram-draft-tokens"), "ngram-draft-tokens", true);
@@ -1016,7 +1018,7 @@ std::string format_json(const BenchEnvironment& env, const std::string& command,
         << "    \"ngram_draft_tokens\": " << env.speculative.ngram_draft_tokens << ",\n"
         << "    \"ngram_min_match\": " << env.speculative.ngram_min_match << ",\n"
         << "    \"spec_min_p\": "
-        << (env.speculative.draft_min_p ? product::draft_min_p_text(env.speculative) : "null")
+        << (env.speculative.draft_min_p.is_explicit() ? product::draft_min_p_text(env.speculative) : "null")
         << ",\n"
         << "    \"proposal_head\": \"" << proposal_head_name(env.speculative.proposal_head)
         << "\",\n"
@@ -1152,7 +1154,7 @@ std::string format_csv(const BenchEnvironment& env, const std::vector<TestResult
             << product::speculative_backend_name(env.speculative.backend) << ','
             << env.speculative.draft_tokens << ',' << env.speculative.ngram_draft_tokens << ','
             << env.speculative.ngram_min_match << ','
-            << (env.speculative.draft_min_p ? product::draft_min_p_text(env.speculative) : "") << ','
+            << (env.speculative.draft_min_p.is_explicit() ? product::draft_min_p_text(env.speculative) : "") << ','
             << proposal_head_name(env.speculative.proposal_head) << ','
             << decode_path_name(env.use_cuda_graph, env.speculative) << ','
             << kv_cache_name(env.kv_cache) << ',' << product::logits_dtype_name(env.logits_dtype)

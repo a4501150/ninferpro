@@ -135,12 +135,12 @@ int main() {
         if (ngram != nullptr) { options.ngram_volume_path = ngram; }
         options.max_context     = 12288;
         options.max_concurrency = 2;
-        options.prefill_chunk   = 1024; // the long prompt walks a span of several calls, step by step
+        options.prefill_chunk   = infernix::PolicyValue<std::uint32_t>::explicit_value(1024); // the long prompt walks a span of several calls, step by step
         options.kv_cache        = infernix::KvCacheStorage::Int8Group64;
         options.kv_capacity     = infernix::KvCapacityPolicy::explicit_capacity(24576);
         // Fewer experts than the artifact holds stay in RAM: the rest are read from the SSD tier,
         // and the walk's calls publish fetch requests for them.
-        options.expert_ram_bytes      = 24ULL << 30;
+        options.expert_ram_bytes = infernix::PolicyValue<std::uint64_t>::explicit_value(24ULL << 30);
         options.context_cache.enabled = false; // every prompt prefills in full, the walk included
         options.diagnostic_observer.callback = [&](const infernix::Diagnostic& d) {
             const std::lock_guard<std::mutex> lock(diagnostics_mutex);
@@ -151,7 +151,7 @@ int main() {
 
         const std::vector<infernix::TokenId> long_prompt = engine.tokenize_text(reports(260));
         std::printf("long prompt: %zu tokens\n", long_prompt.size());
-        check(long_prompt.size() >= 6 * options.prefill_chunk, "the long prompt spans several prefill calls");
+        check(long_prompt.size() >= 6 * options.prefill_chunk.resolved(), "the long prompt spans several prefill calls");
         constexpr std::uint32_t kStoryTokens = 400, kAnswerTokens = 24;
 
         // The short request decodes; once it has committed a few tokens the long prompt is admitted

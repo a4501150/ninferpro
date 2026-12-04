@@ -548,7 +548,7 @@ std::string format_server_start_json(
     const infernix::ContextCostSummary& context_cost = load.context_cost;
     const std::uint64_t total_device_state_slots =
         static_cast<std::uint64_t>(engine_options.max_concurrency) +
-        cache.hybrid.device_snapshot_slots.value();
+        cache.hybrid.device_snapshot_slots.resolved();
     record["engine"] =
         Json{{"device", engine_options.device},
              {"max_context", engine_options.max_context},
@@ -559,7 +559,7 @@ std::string format_server_start_json(
              {"max_concurrency", engine_options.max_concurrency},
              {"max_pending_requests", engine_options.max_pending_requests},
              {"pending_timeout_ms", engine_options.pending_timeout_ms},
-             {"prefill_chunk", engine_options.prefill_chunk},
+             {"prefill_chunk", engine_options.prefill_chunk.resolved()},
              {"prefill_split_workspace_mib", engine_options.prefill_split_workspace_mib},
              {"log_stats_interval_ms", options.log_stats_interval_ms},
              {"kv_cache", kv_cache_name(engine_options.kv_cache)},
@@ -572,17 +572,17 @@ std::string format_server_start_json(
              {"speculative_draft_window", engine_options.speculative.draft_tokens},
              {"speculative_draft_auto", engine_options.speculative.draft_tokens_auto},
              {"expert_tail_skip", engine_options.expert_tail_skip},
-             {"cpu_expert_workers", engine_options.cpu_expert_workers
-                                        ? Json(*engine_options.cpu_expert_workers)
+             {"cpu_expert_workers", engine_options.cpu_expert_workers.is_explicit()
+                                        ? Json(engine_options.cpu_expert_workers.resolved())
                                         : Json("auto")},
-             {"cpu_expert_jobs", engine_options.cpu_expert_jobs
-                                     ? Json(*engine_options.cpu_expert_jobs)
+             {"cpu_expert_jobs", engine_options.cpu_expert_jobs.is_explicit()
+                                     ? Json(engine_options.cpu_expert_jobs.resolved())
                                      : Json("auto")},
-             {"cpu_pcie_share", engine_options.cpu_pcie_share_spec.empty()
-                                    ? Json("auto")
-                                    : Json(engine_options.cpu_pcie_share_spec)},
-             {"spec_min_p", engine_options.speculative.draft_min_p
-                                ? Json(static_cast<double>(*engine_options.speculative.draft_min_p))
+             {"cpu_pcie_share", engine_options.cpu_pcie_share.is_explicit()
+                                    ? Json(engine_options.cpu_pcie_share.resolved())
+                                    : Json("auto")},
+             {"spec_min_p", engine_options.speculative.draft_min_p.is_explicit()
+                                ? Json(static_cast<double>(engine_options.speculative.draft_min_p.resolved()))
                                 : Json(nullptr)},
              {"draft_tree_nodes", engine_options.speculative.draft_tree_nodes},
              {"draft_tree_auto", engine_options.speculative.draft_tree_auto},
@@ -602,9 +602,9 @@ std::string format_server_start_json(
                                    {"preset_path", context_cost.preset_path.string()}}},
              {"context_cache", Json{{"enabled", cache.enabled},
                                     {"device_snapshot_slots",
-                                     cache.hybrid.device_snapshot_slots.value()},
+                                     cache.hybrid.device_snapshot_slots.resolved()},
                                     {"total_device_state_slots", total_device_state_slots},
-                                    {"host_capacity_bytes", cache.host_capacity_bytes.value()}}}};
+                                    {"host_capacity_bytes", cache.host_capacity_bytes()}}}};
     record["sampling_defaults"] =
         Json{{"thinking", preset_json(sampling_defaults.thinking)},
              {"non_thinking", preset_json(sampling_defaults.non_thinking)},

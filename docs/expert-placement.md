@@ -23,11 +23,12 @@ Policies such as "leave 32 GB of VRAM and 24 GB of RAM free for a game" live in 
 
 ## Startup placement forms
 
-- **Default (no flags).** The engine probes whether every routed expert fits in VRAM beside the
-  fully mapped KV pool and fixed allocations. When it fits (for example, Qwen3.8-Flash-Next on a
-  96 GB card), every expert stays resident in VRAM with no eviction or lending and the RAM tier
-  sits at its startup floor. Otherwise startup falls back to the maximal RAM tier (all remaining
-  experts in pinned RAM, hot experts cached in VRAM).
+- **`--experts auto`.** Required unless `--expert-placement` or `--expert-ram-mib` is passed. The
+  engine probes whether every routed expert fits in VRAM beside the fully mapped KV pool and fixed
+  allocations. When it fits (for example, Qwen3.8-Flash-Next on a 96 GB card), every expert stays
+  resident in VRAM with no eviction or lending and the RAM tier sits at its startup floor.
+  Otherwise startup selects the maximal RAM tier (all remaining experts in pinned RAM, hot experts
+  cached in VRAM).
 - **`--experts SPEC`.** Shares adding up to 100 % or explicit counts, ranked by usage: tiers left
   out take the remainder (`ssd`) or 0 (`ram`); `vram` is required; `vram=all` (`100%`) requires
   full VRAM residency and fails startup if it does not fit; shares and counts cannot be mixed.
@@ -147,10 +148,10 @@ During decode and verification, host-memory expert misses are split between GPU 
 the CPU worker team (`src/models/offload/cpu_offload_policy.*`). Outputs are bit-exact regardless
 of the split; SSD-only misses always go to CPU first up to `--cpu-expert-jobs`.
 
-All three knobs default to `auto` and accept manual overrides on the command line or in
+All three knobs are required and accept `auto` or manual overrides on the command line or in
 `configs/*.toml`:
 
-| Option / TOML key | Accepted values | Default (`auto`) |
+| Option / TOML key | Accepted values | `auto` resolution |
 |---|---|---|
 | `--cpu-expert-workers` (`cpu-expert-workers`) | `auto` or `0..256` (`0` disables CPU-served misses) | 14 (16 for Qwen3.8 GGUF), clamped to host hardware threads |
 | `--cpu-expert-jobs` (`cpu-expert-jobs`) | `auto` or `0..512` (`0` disables CPU-served misses) | 16 per layer call |

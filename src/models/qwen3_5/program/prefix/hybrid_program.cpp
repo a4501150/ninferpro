@@ -77,11 +77,11 @@ void ProgramImpl::create_hybrid_prefix_cache(const StartupObserver& observer) {
     const HybridHostLayout host = plan_hybrid_host_layout(text_pool.geometry(), backend_geometry,
                                                           state_images->host_layout().image_bytes);
     const std::uint32_t slabs =
-        hybrid_host_slabs(host, context_cache.host_capacity_bytes.value_or(0U));
+        hybrid_host_slabs(host, context_cache.host_capacity_bytes());
     const HybridPrefixCacheOptions& options = context_cache.hybrid;
-    const std::uint32_t device_slots        = options.device_snapshot_slots.value_or(0U);
-    if (device_slots == 0 || !options.max_new_taps || !options.tap_ladder_tokens ||
-        !options.tap_min_gap_tokens) {
+    const std::uint32_t device_slots        = options.device_snapshot_slots.resolved();
+    if (device_slots == 0 || options.max_new_taps.resolved() == 0 ||
+        options.tap_ladder_tokens.resolved() == 0 || options.tap_min_gap_tokens.resolved() == 0) {
         throw std::logic_error("hybrid prefix cache options are not normalized");
     }
     pc::PrefixIndexConfig config;
@@ -97,9 +97,9 @@ void ProgramImpl::create_hybrid_prefix_cache(const StartupObserver& observer) {
     config.cost                  = hybrid_cost_;
     config.cost.chunk_tokens     = prefill_chunk;
     const pc::TapPlannerConfig taps{
-        .max_new_taps   = *options.max_new_taps,
-        .ladder_tokens  = *options.tap_ladder_tokens,
-        .min_gap_tokens = *options.tap_min_gap_tokens,
+        .max_new_taps   = options.max_new_taps.resolved(),
+        .ladder_tokens  = options.tap_ladder_tokens.resolved(),
+        .min_gap_tokens = options.tap_min_gap_tokens.resolved(),
     };
     const std::uint64_t host_bytes = static_cast<std::uint64_t>(slabs) * host.slab_bytes;
     std::optional<StartupPhaseScope> phase;

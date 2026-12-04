@@ -74,28 +74,29 @@ Key options specific to GLM-5.3-Flash:
   tokens. Setting an explicit `--kv-capacity` (such as `1048576` with `--max-context 524288` and
   `--max-concurrency 6`) allocates one fixed paged KV pool shared across lanes; requests reserve
   pages incrementally as they prefill and decode, evicting unpinned prefix-cache blocks or
-  pausing/Replaying a younger lane if active tokens exceed the pool. Omitting `--kv-capacity`
+  pausing/Replaying a younger lane if active tokens exceed the pool. Passing `--kv-capacity auto`
   allocates `max-concurrency * max-context`.
 - **Prefix cache (`--host-context-mib`, `--prefix-cache-disk`, `--prefix-cache-disk-gib`).**
   Uses the centralized 3-tier cache: VRAM KV pages and idle-lane GPU snapshot mirrors backed by
   pinned Host RAM and/or a persistent Linux cuFile Disk tier (`--host-context-mib 0` is allowed
   with `--prefix-cache-disk`; `--prefix-cache-file`, `--device-snapshot-slots`, and
   `--cache-tool-hold-secs` are refused).
-  Taps land on the prefill chunk grid plus value-gated prompt-end zero-token resume. When
-  `--host-context-mib` is omitted, it auto-sizes to 1 full `max-context` line plus 512 MiB
-  headroom (floor 2 GiB) when all lanes fit in the KV pool, 2 lines when
-  `max-concurrency * max-context / kv-capacity <= 2`, and 3 lines above 2× (11.25 GiB at 6 × 524K
-  over a 1M INT8 pool), clamped against spare Host RAM after RAM experts.
+  Taps land on the prefill chunk grid plus value-gated prompt-end zero-token resume. Passing
+  `--host-context-mib auto` sizes to 1 full `max-context` line plus 512 MiB headroom (floor 2 GiB)
+  when all lanes fit in the KV pool, 2 lines when `max-concurrency * max-context / kv-capacity <= 2`,
+  and 3 lines above 2× (11.25 GiB at 6 × 524K over a 1M INT8 pool), clamped against half of spare
+  Host RAM after RAM experts.
 - **Speculative decoding (`--spec dflash2 --draft-model FILE --draft-tokens auto`).** Uses a
   per-batch-size online `RoundCostModel` over calibrated draft probabilities: one-row rounds verify
   0..5 drafts (0 falls back to plain decode), and multi-row rounds (batch 2..4, capped at
   `batch * (k + 1) <= 8`; batch 5+ decode plainly) gate shared drafting on measured per-batch verify
   cost vs plain decode (disabling automatically when multi-row expert misses erase the gain). Fixed
   `--draft-tokens 1..7` and `--spec-min-p P` are supported.
-- **Prefill (`--prefill-chunk`, `--prefill-expert-stream`).** Defaults to 4,096-token chunks with
-  the streamed expert ring on; layer-major walks activate automatically on long prompts to avoid
-  re-reading cold experts per chunk. Wide prefill expert calls run `WideA16::kA4Residual` (NVFP4)
-  and `WideA16::kGgmlBf16` (GSQ-Q4) unconditionally across KV formats.
+- **Prefill (`--prefill-chunk`, `--prefill-expert-stream`).** `--prefill-chunk auto` selects
+  2,048-token chunks (`--prefill-chunk-beside-decode auto` selects 1,024) with the streamed expert
+  ring on; layer-major walks activate automatically on long prompts to avoid re-reading cold experts
+  per chunk. Wide prefill expert calls run `WideA16::kA4Residual` (NVFP4) and `WideA16::kGgmlBf16`
+  (GSQ-Q4) unconditionally across KV formats.
 - **Vision (`--vision`, `--vision-offload auto|on|off`).** `auto` streams the 1.13 GB vision tower
   from pinned RAM through lent expert frames (~2.5 ms upload overhead over resident).
 - **Reasoning (`--reasoning-effort low|high|max`).** Defaults to `max`; individual requests may

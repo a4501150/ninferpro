@@ -197,15 +197,16 @@ int test_cli_contract() {
             }
         }
     }
-    // --spec-min-p: unset keeps the model default; a probability in [0,1] with MTP only.
-    failures += expect(!parse_for_test({"infernix_bench", "--weights", "model.ninfer", "--spec", "mtp",
-                                        "--draft-tokens", "3"})
-                            .speculative.draft_min_p,
+    // --spec-min-p: automatic keeps the model default; a probability in [0,1] with MTP only.
+    failures += expect(parse_for_test({"infernix_bench", "--weights", "model.ninfer", "--spec", "mtp",
+                                       "--draft-tokens", "3"})
+                           .speculative.draft_min_p.is_auto(),
                        "--spec-min-p defaults to the model's value");
     for (const std::string p : {"0", "0.35", "1"}) {
         const auto gated = parse_for_test(
             {"infernix_bench", "--weights", "model.ninfer", "--spec", "mtp", "--draft-tokens", "3", "--spec-min-p", p});
-        failures += expect(gated.speculative.draft_min_p && *gated.speculative.draft_min_p == std::stof(p),
+        failures += expect(gated.speculative.draft_min_p.is_explicit() &&
+                               gated.speculative.draft_min_p.resolved() == std::stof(p),
                            "--spec-min-p keeps its probability");
     }
     for (const auto& arguments : std::vector<std::vector<std::string>>{
@@ -512,7 +513,7 @@ int test_report_contract() {
                        "report identifies ngram configuration independently");
     failures += expect(report.at("config").at("spec_min_p").is_null(), "unset --spec-min-p reports null");
     auto gated_env                    = env;
-    gated_env.speculative.draft_min_p = 0.25F;
+    gated_env.speculative.draft_min_p = infernix::PolicyValue<float>::explicit_value(0.25F);
     failures += expect(Json::parse(qb::format_json(gated_env, "infernix_bench", results))
                                .at("config")
                                .at("spec_min_p") == 0.25,

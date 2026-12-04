@@ -74,7 +74,8 @@ int run(const char* artifact, const char* ngram, const char* drafter) {
         options.max_concurrency = 2;
         options.kv_cache        = infernix::KvCacheStorage::Int8Group64;
         options.kv_capacity     = infernix::KvCapacityPolicy::explicit_capacity(8192);
-        options.context_cache.host_capacity_bytes = 2ULL << 30;
+        options.context_cache.host_capacity =
+            infernix::PolicyValue<std::size_t>::explicit_value(2ULL << 30);
         options.diagnostic_observer.callback = [&](const infernix::Diagnostic& d) {
             const std::lock_guard<std::mutex> lock(diagnostics_mutex);
             diagnostics.push_back(d.message);

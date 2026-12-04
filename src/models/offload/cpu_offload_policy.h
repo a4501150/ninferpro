@@ -7,8 +7,9 @@
 // class, measured host-to-device PCIe link speed and any manual overrides from EngineOptions
 // (CpuOffloadConfig). Resolution runs once at startup with zero hot-path overhead.
 
+#include "infernix/types.h"
+
 #include <cstdint>
-#include <optional>
 #include <string>
 
 namespace infernix::models::offload {
@@ -24,11 +25,11 @@ enum class CpuExpertFormat : std::uint8_t {
     Fp8Block,
 };
 
-// User/TOML/CLI overrides forwarded from EngineOptions (unset/empty selects automatic policy).
+// User/TOML/CLI overrides forwarded from EngineOptions (Automatic selects link-tier + format policy).
 struct CpuOffloadConfig {
-    std::optional<std::uint32_t> workers;
-    std::optional<std::uint32_t> jobs;
-    std::string pcie_share_spec; // empty or "auto": automatic link-tier + format policy
+    PolicyValue<std::uint32_t> workers = PolicyValue<std::uint32_t>::automatic();
+    PolicyValue<std::uint32_t> jobs    = PolicyValue<std::uint32_t>::automatic();
+    PolicyValue<std::string> pcie_share = PolicyValue<std::string>::automatic();
 };
 
 // Family-supplied automatic defaults (zero-cost plain data).

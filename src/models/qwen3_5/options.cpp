@@ -5,7 +5,7 @@
 namespace infernix::models::qwen3_5 {
 
 void validate_headroom(const EngineOptions& options) {
-    if (options.vram_headroom_bytes.has_value()) {
+    if (options.vram_headroom_bytes.is_explicit()) {
         throw std::invalid_argument(
             "Qwen3.5 applies --vram-headroom-mib only with --kv-capacity auto");
     }
@@ -52,11 +52,14 @@ void validate_draft_min_p(const EngineOptions& options) {
 void resolve_cache(ContextCacheOptions& cache, const EngineOptions& options, std::uint32_t concurrency,
                    bool host_tier) {
     (void)options;
-    cache.hybrid.device_snapshot_slots =
-        cache.hybrid.device_snapshot_slots.value_or(concurrency + (host_tier ? 1U : 2U));
-    cache.hybrid.tool_call_hold = cache.hybrid.tool_call_hold.value_or(kDefaultToolCallHold);
+    if (cache.hybrid.device_snapshot_slots.is_auto()) {
+        cache.hybrid.device_snapshot_slots.resolve(concurrency + (host_tier ? 1U : 2U));
+    }
+    if (cache.hybrid.tool_call_hold.is_auto()) {
+        cache.hybrid.tool_call_hold.resolve(kDefaultToolCallHold);
+    }
     // The shared range check keeps [1,64]; an explicitly disabled slot count is refused here.
-    if (cache.hybrid.device_snapshot_slots.value_or(0U) == 0U) {
+    if (cache.hybrid.device_snapshot_slots.resolved() == 0U) {
         throw std::invalid_argument("hybrid device snapshot slots must be in [1,64]");
     }
 }

@@ -68,7 +68,7 @@ infernix::EngineOptions engine_options(const char* artifact) {
     options.kv_capacity           = infernix::KvCapacityPolicy::automatic();
     // A RAM tier of 24 GiB: the rest of the experts are read from the artifact (and the test
     // fits its memory cap; every expert pinned would take 160 GiB).
-    options.expert_ram_bytes = 24ULL << 30;
+    options.expert_ram_bytes = infernix::PolicyValue<std::uint64_t>::explicit_value(24ULL << 30);
     return options;
 }
 

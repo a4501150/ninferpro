@@ -89,11 +89,12 @@ infernix::EngineOptions base_options(const char* artifact, const char* ngram, bo
     options.max_context          = 4096;
     // 72 pages (+ copy-on-write pages): a 3,900-token pressure prompt evicts nearly every block.
     options.kv_capacity          = infernix::KvCapacityPolicy::explicit_capacity(4608);
-    options.prefill_chunk        = kChunk;
+    options.prefill_chunk        = infernix::PolicyValue<std::uint32_t>::explicit_value(kChunk);
     options.kv_cache             = infernix::KvCacheStorage::Int8Group64;
     options.max_concurrency      = 2;
     options.max_pending_requests = 4;
-    options.context_cache.host_capacity_bytes = 2ULL << 30;
+    options.context_cache.host_capacity =
+        infernix::PolicyValue<std::size_t>::explicit_value(2ULL << 30);
     if (mtp) {
         options.speculative.backend      = infernix::SpeculativeBackend::Mtp;
         options.speculative.draft_tokens = 3;

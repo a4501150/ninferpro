@@ -763,8 +763,21 @@ def server_command(
         "262144",
         "--kv-capacity",
         "262144",
+        "--max-concurrency",
+        "1",
         "--prefill-chunk",
         "1024",
+        "--prefill-chunk-beside-decode",
+        "auto",
+        "--experts",
+        "auto",
+        "--cpu-expert-workers",
+        "auto",
+        "--cpu-expert-jobs",
+        "auto",
+        "--cpu-pcie-share",
+        "auto",
+        "--no-vision",
         "--log-stats-interval-ms",
         "0",
         "--device",
@@ -785,6 +798,8 @@ def server_command(
                 "--lm-head-draft",
             ]
         )
+    else:
+        command.extend(["--spec", "none"])
     if spec.sampling_mode == "greedy":
         command.append("--greedy")
     else:

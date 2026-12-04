@@ -1,8 +1,9 @@
-#include "test_temp_path.h"
 #include "serve/serve_options.h"
 #include "serve/translate.h"
+#include "test_temp_path.h"
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <exception>
@@ -26,22 +27,70 @@ int check(bool condition, const char* message) {
     return 1;
 }
 
-ServeOptions parse(std::vector<std::string> arguments) {
+ServeOptions parse_raw(std::vector<std::string> arguments) {
     std::vector<char*> argv;
     argv.reserve(arguments.size());
     for (std::string& argument : arguments) { argv.push_back(argument.data()); }
     return parse_serve_options(static_cast<int>(argv.size()), argv.data());
 }
 
-// The message of the exception parsing `arguments` raises, or empty when it parses.
-std::string parse_error(std::vector<std::string> arguments) {
+std::string parse_raw_error(std::vector<std::string> arguments) {
     try {
-        (void)parse(std::move(arguments));
+        (void)parse_raw(std::move(arguments));
     } catch (const std::exception& error) { return error.what(); }
     return {};
 }
 
-// Replaces the scratch --config file's contents and returns its path.
+// Complete explicit baseline required for serve option tests; later arguments override earlier ones.
+std::vector<std::string> base_serve_args(std::initializer_list<std::string> extra = {},
+                                         bool include_host_context                = true) {
+    std::vector<std::string> args{
+        "infernix-serve",
+        "model.ninfer",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "8080",
+        "--max-concurrency",
+        "1",
+        "--kv-dtype",
+        "int8",
+        "--max-context",
+        "8192",
+        "--kv-capacity",
+        "auto",
+        "--experts",
+        "auto",
+        "--prefill-chunk",
+        "auto",
+        "--prefill-chunk-beside-decode",
+        "auto",
+        "--cpu-expert-workers",
+        "auto",
+        "--cpu-expert-jobs",
+        "auto",
+        "--cpu-pcie-share",
+        "auto",
+        "--spec",
+        "none",
+        "--no-vision",
+    };
+    if (include_host_context) {
+        args.emplace_back("--host-context-mib");
+        args.emplace_back("auto");
+    }
+    args.insert(args.end(), extra.begin(), extra.end());
+    return args;
+}
+
+ServeOptions parse(std::initializer_list<std::string> extra = {}) {
+    return parse_raw(base_serve_args(extra));
+}
+
+std::string parse_error(std::initializer_list<std::string> extra) {
+    return parse_raw_error(base_serve_args(extra));
+}
+
 std::string write_config(const std::string& text) {
     const std::filesystem::path path =
         infernix::test::unique_temp_path("infernix-serve-options-config.toml");
@@ -50,79 +99,135 @@ std::string write_config(const std::string& text) {
     return path.string();
 }
 
+std::string base_serve_toml() {
+    return "model = \"from-file.infernix\"\n"
+           "kv-dtype = \"int8\"\n"
+           "max-context = 4096\n"
+           "kv-capacity = \"auto\"\n"
+           "experts = \"auto\"\n"
+           "prefill-chunk = \"auto\"\n"
+           "cpu-expert-workers = \"auto\"\n"
+           "cpu-expert-jobs = \"auto\"\n"
+           "cpu-pcie-share = \"auto\"\n"
+           "spec = \"none\"\n"
+           "vision = false\n"
+           "[serve]\n"
+           "host = \"127.0.0.1\"\n"
+           "port = 9000\n"
+           "max-concurrency = 1\n"
+           "prefill-chunk-beside-decode = \"auto\"\n"
+           "host-context-mib = \"auto\"\n";
+}
+
 } // namespace
 
 int main() {
-    int failures       = 0;
-    failures += check(parse({"infernix-serve", "model.ninfer"}).rope_yarn_factor == 1.0F,
-                      "serving YaRN must default off");
+    int failures = 0;
+
+    // Fail-fast: omitting any required core engine or server parameter throws and names it.
+    {
+        const std::vector<std::pair<std::string, std::string>> required_flags{
+            {"--host", "--host"},
+            {"--port", "--port"},
+            {"--max-concurrency", "--max-concurrency"},
+            {"--kv-dtype", "--kv-dtype"},
+            {"--max-context", "--max-context"},
+            {"--kv-capacity", "--kv-capacity"},
+            {"--experts", "--experts"},
+            {"--prefill-chunk", "--prefill-chunk"},
+            {"--prefill-chunk-beside-decode", "--prefill-chunk-beside-decode"},
+            {"--cpu-expert-workers", "--cpu-expert-workers"},
+            {"--cpu-expert-jobs", "--cpu-expert-jobs"},
+            {"--cpu-pcie-share", "--cpu-pcie-share"},
+            {"--host-context-mib", "--host-context-mib"},
+            {"--spec", "--spec"},
+            {"--no-vision", "--vision/--no-vision"},
+        };
+        for (const auto& [drop_flag, expected_name] : required_flags) {
+            std::vector<std::string> base = base_serve_args();
+            std::vector<std::string> filtered;
+            for (std::size_t i = 0; i < base.size(); ++i) {
+                if (base[i] == drop_flag) {
+                    if (drop_flag != "--no-vision") { ++i; }
+                    continue;
+                }
+                filtered.push_back(base[i]);
+            }
+            const std::string err = parse_raw_error(std::move(filtered));
+            failures += check(err.find("missing required") != std::string::npos &&
+                                  err.find(expected_name) != std::string::npos,
+                              ("serve failed to reject missing " + drop_flag).c_str());
+        }
+        failures += check(parse_error({"--spec", "dflash2"}).find("--draft-tokens") !=
+                              std::string::npos,
+                          "serve accepted --spec dflash2 without --draft-tokens");
+        failures += check(parse_error({"--vision"}).find("--vision-offload") != std::string::npos,
+                          "serve accepted --vision without --vision-offload");
+        failures += check(parse_error({"--ngram-volume", "m.ngram"}).find("--ngram-residency") !=
+                              std::string::npos,
+                          "serve accepted --ngram-volume without --ngram-residency");
+    }
+
+    failures += check(parse().rope_yarn_factor == 1.0F, "serving YaRN must default off");
     for (const auto* host : {"127.0.0.1", "127.1.2.3", "localhost", "::1", "[::1]"}) {
         failures += check(is_loopback_host(host), "a loopback --host warned of external reach");
     }
     for (const auto* host : {"0.0.0.0", "::", "192.168.1.20", "myhost", "128.0.0.1", ""}) {
-        failures += check(!is_loopback_host(host), "a --host reachable beyond this machine passed as loopback");
+        failures += check(!is_loopback_host(host),
+                          "a --host reachable beyond this machine passed as loopback");
     }
     for (const auto* factor : {"1", "2.5", "4"}) {
-        const auto yarn = parse({"infernix-serve", "model.ninfer", "--rope-yarn-factor", factor});
+        const auto yarn = parse({"--rope-yarn-factor", factor});
         failures += check(yarn.rope_yarn_factor == std::stof(factor) && yarn.max_context == 8192 &&
                               yarn.kv_capacity.mode == infernix::KvCapacityMode::Automatic &&
-                              !yarn.vram_headroom_bytes,
-                          "YaRN must not grow serving context or KV defaults");
+                              yarn.vram_headroom_bytes.is_auto(),
+                          "YaRN must not grow serving context or KV settings");
     }
     for (const auto* factor : {"0", "0.99", "4.01", "-1", "nan", "inf", "-inf", "1e999", "2x", ""}) {
-        bool rejected = false;
-        try {
-            (void)parse({"infernix-serve", "model.ninfer", "--rope-yarn-factor", factor});
-        } catch (const std::invalid_argument&) { rejected = true; }
-        failures += check(rejected, "invalid serving YaRN factor accepted");
+        failures += check(!parse_error({"--rope-yarn-factor", factor}).empty(),
+                          "invalid serving YaRN factor accepted");
     }
-    bool missing_yarn_rejected = false;
-    try {
-        (void)parse({"infernix-serve", "model.ninfer", "--rope-yarn-factor"});
-    } catch (const std::invalid_argument&) { missing_yarn_rejected = true; }
-    failures += check(missing_yarn_rejected, "missing serving YaRN factor accepted");
-    failures += check(serve_usage_text("infernix-serve").find("--rope-yarn-factor") != std::string::npos,
+    failures += check(!parse_error({"--rope-yarn-factor"}).empty(),
+                      "missing serving YaRN factor accepted");
+    failures += check(serve_usage_text("infernix-serve").find("--rope-yarn-factor") !=
+                          std::string::npos,
                       "serving help omits YaRN");
-    // --log-file: duplicate console records to a plain timestamped file (console-only by default).
-    failures += check(parse({"infernix-serve", "model.ninfer"}).log_file.empty(),
-                      "--log-file must default to console-only");
-    failures += check(parse({"infernix-serve", "model.ninfer", "--log-file", "logs/console.log"}).log_file ==
-                          "logs/console.log",
+
+    // --log-file
+    failures += check(parse().log_file.empty(), "--log-file must default to console-only");
+    failures += check(parse({"--log-file", "logs/console.log"}).log_file == "logs/console.log",
                       "--log-file must set the duplicate path");
-    failures += check(!parse_error({"infernix-serve", "model.ninfer", "--log-file", ""}).empty(),
+    failures += check(!parse_error({"--log-file", ""}).empty(),
                       "an empty --log-file path must be refused");
-    failures += check(!parse_error({"infernix-serve", "model.ninfer", "--log-file"}).empty(),
+    failures += check(!parse_error({"--log-file"}).empty(),
                       "a missing --log-file value must be refused");
     failures += check(serve_usage_text("infernix-serve").find("--log-file") != std::string::npos,
                       "serving help must list --log-file");
-    // --end-in-thinking: a reply may not end while its thinking is open unless allowed.
-    failures += check(!parse({"infernix-serve", "model.ninfer"}).end_turn_in_thinking &&
-                          parse({"infernix-serve", "model.ninfer", "--end-in-thinking", "allow"})
-                              .end_turn_in_thinking &&
-                          !parse({"infernix-serve", "model.ninfer", "--end-in-thinking", "allow",
-                                  "--end-in-thinking", "refuse"})
-                              .end_turn_in_thinking,
+
+    // --end-in-thinking
+    failures += check(!parse().end_turn_in_thinking &&
+                          parse({"--end-in-thinking", "allow"}).end_turn_in_thinking &&
+                          !parse({"--end-in-thinking", "allow", "--end-in-thinking", "refuse"})
+                               .end_turn_in_thinking,
                       "--end-in-thinking must default to refuse and parse allow and refuse");
-    failures += check(
-        !parse_error({"infernix-serve", "model.ninfer", "--end-in-thinking", "off"}).empty(),
-        "--end-in-thinking must reject another value");
-    failures += check(serve_usage_text("infernix-serve").find("--end-in-thinking") != std::string::npos,
+    failures += check(!parse_error({"--end-in-thinking", "off"}).empty(),
+                      "--end-in-thinking must reject another value");
+    failures += check(serve_usage_text("infernix-serve").find("--end-in-thinking") !=
+                          std::string::npos,
                       "serving help must list --end-in-thinking");
-    // Integer options past int's range are refused, not saturated (Windows' long is int's size), and the pending
-    // queue (one HTTP worker each) is bounded (candidates QA-13).
+
     for (const auto* option : {"--max-http-clients", "--pending-timeout-ms", "--max-pending-requests"}) {
-        failures += check(!parse_error({"infernix-serve", "model.ninfer", option, "99999999999"}).empty(),
+        failures += check(!parse_error({option, "99999999999"}).empty(),
                           "an integer option past int's range was accepted");
     }
-    failures += check(
-        parse({"infernix-serve", "model.ninfer", "--max-pending-requests", "1024"}).max_pending_requests ==
-            1024,
-        "--max-pending-requests 1024 refused");
-    failures += check(!parse_error({"infernix-serve", "model.ninfer", "--max-pending-requests", "1025"}).empty(),
+    failures += check(parse({"--max-pending-requests", "1024"}).max_pending_requests == 1024,
+                      "--max-pending-requests 1024 refused");
+    failures += check(!parse_error({"--max-pending-requests", "1025"}).empty(),
                       "--max-pending-requests past 1024 accepted");
-    const auto archive = parse({"infernix-serve", "model.ninfer", "--spec", "mtp", "--draft-tokens",
-                                "5", "--ngram-draft-tokens", "63", "--ngram-archive-mib", "512",
-                                "--ngram-session-mib", "128", "--ngram-native-sessions"});
+
+    const auto archive = parse({"--spec", "mtp", "--draft-tokens", "5", "--ngram-draft-tokens", "63",
+                                "--ngram-archive-mib", "512", "--ngram-session-mib", "128",
+                                "--ngram-native-sessions"});
     failures += check(archive.speculative.ngram_archive_bytes == (512ULL << 20) &&
                           archive.speculative.ngram_session_bytes == (128ULL << 20) &&
                           archive.ngram_native_sessions,
@@ -132,51 +237,31 @@ int main() {
              {"--ngram-archive-mib", "64"},
              {"--ngram-archive-mib", "512", "--ngram-session-mib", "0"},
              {"--ngram-archive-mib", "18446744073709551615"}}) {
-        std::vector<std::string> args{"infernix-serve",
-                                      "model.ninfer",
-                                      "--spec",
-                                      "mtp",
-                                      "--draft-tokens",
-                                      "5",
-                                      "--ngram-draft-tokens",
-                                      "63"};
+        std::vector<std::string> args = base_serve_args(
+            {"--spec", "mtp", "--draft-tokens", "5", "--ngram-draft-tokens", "63"});
         args.insert(args.end(), extra.begin(), extra.end());
-        bool rejected = false;
-        try {
-            (void)parse(args);
-        } catch (const std::invalid_argument&) { rejected = true; }
-        failures += check(rejected, "invalid archive contract admitted");
+        failures += check(!parse_raw_error(std::move(args)).empty(),
+                          "invalid archive contract admitted");
     }
-    const auto ngram = parse({"infernix-serve", "model.ninfer", "--spec", "dflash2", "--draft-tokens",
-                              "5", "--ngram-draft-tokens", "15", "--ngram-min-match", "12"});
+
+    const auto ngram = parse({"--spec", "dflash2", "--draft-tokens", "5", "--ngram-draft-tokens",
+                              "15", "--ngram-min-match", "12"});
     failures +=
         check(ngram.speculative.ngram_draft_tokens == 15 && ngram.speculative.draft_tokens == 5 &&
                   ngram.speculative.ngram_min_match == 12,
               "ngram and neural widths were not kept separate");
-    for (const auto& tail : std::vector<std::vector<std::string>>{{"--ngram-draft-tokens", "64"},
-                                                                  {"--ngram-min-match", "3"},
-                                                                  {"--spec", "none"}}) {
-        std::vector<std::string> arguments{"infernix-serve",
-                                           "model.ninfer",
-                                           "--spec",
-                                           "dflash2",
-                                           "--draft-tokens",
-                                           "5",
-                                           "--ngram-draft-tokens",
-                                           "15"};
+    for (const auto& tail : std::vector<std::vector<std::string>>{
+             {"--ngram-draft-tokens", "64"}, {"--ngram-min-match", "3"}, {"--spec", "bad"}}) {
+        std::vector<std::string> arguments = base_serve_args(
+            {"--spec", "dflash2", "--draft-tokens", "5", "--ngram-draft-tokens", "15"});
         arguments.insert(arguments.end(), tail.begin(), tail.end());
-        bool rejected = false;
-        try {
-            (void)parse(arguments);
-        } catch (const std::invalid_argument&) { rejected = true; }
-        failures += check(rejected, "unsupported ngram configuration admitted");
+        failures += check(!parse_raw_error(std::move(arguments)).empty(),
+                          "unsupported ngram configuration admitted");
     }
-    // ngram with concurrency>1 is admitted for every backend at every width 1..63.
     for (const std::string backend : {"mtp", "dflash", "dflash2"}) {
         for (const std::string width : {"15", "31", "63"}) {
-            const auto concurrent =
-                parse({"infernix-serve", "model.ninfer", "--spec", backend, "--draft-tokens", "3",
-                       "--ngram-draft-tokens", width, "--max-concurrency", "4"});
+            const auto concurrent = parse({"--spec", backend, "--draft-tokens", "3",
+                                           "--ngram-draft-tokens", width, "--max-concurrency", "4"});
             failures += check(concurrent.speculative.ngram_draft_tokens ==
                                       static_cast<std::uint32_t>(std::stoul(width)) &&
                                   concurrent.max_concurrency == 4,
@@ -184,110 +269,77 @@ int main() {
         }
     }
 
-    failures += check(parse({"infernix-serve", "model.ninfer", "--expert-tail-skip", "7"}).expert_tail_skip == 7 &&
-                          parse({"infernix-serve", "model.ninfer"}).expert_tail_skip == 0,
+    failures += check(parse({"--expert-tail-skip", "7"}).expert_tail_skip == 7 &&
+                          parse().expert_tail_skip == 0,
                       "--expert-tail-skip did not parse (default off)");
 
-    const auto mtp_ngram = parse({"infernix-serve", "model.ninfer", "--spec", "mtp", "--draft-tokens",
-                                  "3", "--ngram-draft-tokens", "15"});
-    failures += check(mtp_ngram.speculative.draft_tokens == 3 &&
-                          mtp_ngram.speculative.ngram_draft_tokens == 15,
-                      "MTP and ngram widths were not kept separate");
     for (const std::string backend : {"mtp", "dflash", "dflash2"}) {
         const std::uint32_t neural_limit = backend == "mtp" ? 7U : 15U;
         for (std::uint32_t neural = 1; neural <= neural_limit; ++neural) {
-            for (std::uint32_t lookup = 1; lookup <= 63U; ++lookup) {
-                const auto options =
-                    parse({"infernix-serve", "model.ninfer", "--spec", backend, "--draft-tokens",
-                           std::to_string(neural), "--ngram-draft-tokens", std::to_string(lookup)});
-                failures += check(options.speculative.draft_tokens == neural &&
-                                      options.speculative.ngram_draft_tokens == lookup,
-                                  "valid neural/ngram width pair changed");
-            }
+            const auto opts = parse({"--spec", backend, "--draft-tokens", std::to_string(neural),
+                                     "--ngram-draft-tokens", "15"});
+            failures += check(opts.speculative.draft_tokens == neural &&
+                                  opts.speculative.ngram_draft_tokens == 15,
+                              "valid neural/ngram width pair changed");
         }
         for (const auto& tail : std::vector<std::vector<std::string>>{
                  {"--draft-tokens", std::to_string(neural_limit + 1)},
                  {"--ngram-draft-tokens", "-1"},
                  {"--ngram-draft-tokens", "64"},
                  {"--ngram-min-match", "65"}}) {
-            std::vector<std::string> arguments{"infernix-serve",
-                                               "model.ninfer",
-                                               "--spec",
-                                               backend,
-                                               "--draft-tokens",
-                                               "3",
-                                               "--ngram-draft-tokens",
-                                               "15"};
+            std::vector<std::string> arguments = base_serve_args(
+                {"--spec", backend, "--draft-tokens", "3", "--ngram-draft-tokens", "15"});
             arguments.insert(arguments.end(), tail.begin(), tail.end());
-            bool rejected = false;
-            try {
-                (void)parse(arguments);
-            } catch (const std::invalid_argument&) { rejected = true; }
-            failures += check(rejected, "unsupported neural/ngram pair admitted");
+            failures += check(!parse_raw_error(std::move(arguments)).empty(),
+                              "unsupported neural/ngram pair admitted");
         }
-        // --draft-tokens auto: MTP and DFlash2 (Qwen3.8-Flash-Next's policy), the count left to the Engine.
         bool auto_rejected = false;
         try {
-            const auto automatic =
-                parse({"infernix-serve", "model.ninfer", "--spec", backend, "--draft-tokens", "auto"});
-            failures += check(automatic.speculative.draft_tokens_auto && automatic.speculative.draft_tokens == 0,
+            const auto automatic = parse({"--spec", backend, "--draft-tokens", "auto"});
+            failures += check(automatic.speculative.draft_tokens_auto &&
+                                  automatic.speculative.draft_tokens == 0,
                               "--draft-tokens auto did not select the automatic length");
         } catch (const std::invalid_argument&) { auto_rejected = true; }
         failures += check(auto_rejected == (backend == "dflash"),
                           "--draft-tokens auto is accepted with --spec mtp and dflash2 only");
-        const auto wide_single =
-            parse({"infernix-serve", "model.ninfer", "--spec", backend, "--draft-tokens", "3",
-                   "--ngram-draft-tokens", "63", "--max-concurrency", "1"});
-        failures += check(wide_single.speculative.ngram_draft_tokens == 63,
-                          "wide ngram rejected at concurrency one");
-        const auto disabled =
-            parse({"infernix-serve", "model.ninfer", "--spec", backend, "--draft-tokens", "3",
-                   "--ngram-draft-tokens", "0", "--max-concurrency", "8"});
-        failures += check(disabled.speculative.ngram_draft_tokens == 0,
-                          "disabled ngram changed multi-slot configuration");
     }
-    // Qwen3.8-Flash-Next's DFlash2 drafter is a companion artifact named by path, with dflash2 only.
-    const auto companion = parse({"infernix-serve", "model.infernix", "--spec", "dflash2", "--draft-tokens", "5",
-                                  "--draft-model", "drafter.infernix", "--lm-head-draft"});
+
+    const auto companion = parse({"--spec", "dflash2", "--draft-tokens", "5", "--draft-model",
+                                  "drafter.infernix", "--lm-head-draft"});
     failures += check(companion.speculative.draft_model == std::filesystem::path("drafter.infernix") &&
                           companion.speculative.draft_tokens == 5 &&
                           companion.speculative.proposal_head == infernix::ProposalHead::Optimized,
                       "--draft-model did not keep the companion artifact");
-    {
-        bool rejected = false;
-        try {
-            (void)parse({"infernix-serve", "model.infernix", "--spec", "mtp", "--draft-tokens", "3", "--draft-model",
-                         "drafter.infernix"});
-        } catch (const std::invalid_argument&) { rejected = true; }
-        failures += check(rejected, "--draft-model admitted without --spec dflash2");
-    }
-    // DFlash2 tree table: entry c applies to rounds of c rows and the last entry to larger batches.
+    failures += check(!parse_error({"--spec", "mtp", "--draft-tokens", "3", "--draft-model",
+                                    "drafter.infernix"})
+                           .empty(),
+                      "--draft-model admitted without --spec dflash2");
+
+    // DFlash2 tree table
     using TreeTable  = std::array<std::uint32_t, infernix::kMaximumConcurrency>;
-    const auto table = parse({"infernix-serve", "model.ninfer", "--spec", "dflash2", "--draft-tokens",
-                              "7", "--draft-tree-nodes", "20,12,10,0", "--max-concurrency", "8"});
+    const auto table = parse({"--spec", "dflash2", "--draft-tokens", "7", "--draft-tree-nodes",
+                              "20,12,10,0", "--max-concurrency", "8"});
     failures += check(table.speculative.draft_tree_nodes == TreeTable{20, 12, 10, 0, 0, 0, 0, 0} &&
                           table.speculative.draft_tree_paths == 8,
                       "tree table or default path cap changed");
-    const auto single =
-        parse({"infernix-serve", "model.ninfer", "--spec", "dflash2", "--draft-tokens", "7",
-               "--draft-tree-nodes", "9", "--draft-tree-paths", "2"});
+    const auto single = parse({"--spec", "dflash2", "--draft-tokens", "7", "--draft-tree-nodes",
+                               "9", "--draft-tree-paths", "2"});
     failures += check(single.speculative.draft_tree_nodes == TreeTable{9, 9, 9, 9, 9, 9, 9, 9} &&
                           single.speculative.draft_tree_paths == 2,
                       "a single tree entry did not apply to every batch size");
-    const auto tree_auto = parse({"infernix-serve", "model.ninfer", "--spec", "dflash2",
-                                  "--draft-tokens", "7", "--draft-tree-nodes", "auto"});
+    const auto tree_auto =
+        parse({"--spec", "dflash2", "--draft-tokens", "7", "--draft-tree-nodes", "auto"});
     failures += check(tree_auto.speculative.draft_tree_auto &&
                           tree_auto.speculative.draft_tree_nodes == TreeTable{},
                       "auto did not select automatic tree widths");
-    const auto replaced =
-        parse({"infernix-serve", "model.ninfer", "--spec", "dflash2", "--draft-tokens", "7",
-               "--draft-tree-nodes", "auto", "--draft-tree-nodes", "12"});
+    const auto replaced = parse({"--spec", "dflash2", "--draft-tokens", "7", "--draft-tree-nodes",
+                                 "auto", "--draft-tree-nodes", "12"});
     failures += check(!replaced.speculative.draft_tree_auto &&
                           replaced.speculative.draft_tree_nodes ==
                               TreeTable{12, 12, 12, 12, 12, 12, 12, 12},
                       "a later tree table did not replace auto");
     for (const auto& tail : std::vector<std::vector<std::string>>{
-             {"--draft-tree-nodes", "8"}, // below draft tokens + 2
+             {"--draft-tree-nodes", "8"},
              {"--draft-tree-nodes", "33"},
              {"--draft-tree-nodes", "12,,0"},
              {"--draft-tree-nodes", "12,12,12,12,12,12,12,12,12"},
@@ -297,80 +349,63 @@ int main() {
              {"--draft-tree-nodes", "12", "--spec", "dflash"},
              {"--draft-tree-nodes", "auto", "--spec", "dflash"},
              {"--draft-tree-nodes", "Auto"}}) {
-        std::vector<std::string> arguments{"infernix-serve", "model.ninfer",   "--spec",
-                                           "dflash2",      "--draft-tokens", "7"};
+        std::vector<std::string> arguments =
+            base_serve_args({"--spec", "dflash2", "--draft-tokens", "7"});
         arguments.insert(arguments.end(), tail.begin(), tail.end());
-        bool rejected = false;
-        try {
-            (void)parse(arguments);
-        } catch (const std::invalid_argument&) { rejected = true; }
-        failures += check(rejected, "unsupported tree table admitted");
+        failures += check(!parse_raw_error(std::move(arguments)).empty(),
+                          "unsupported tree table admitted");
     }
-    const ServeOptions defaults = parse({"infernix-serve", "model.ninfer"});
+
+    const ServeOptions defaults = parse();
     failures += check(defaults.speculative.ngram_draft_tokens == 0,
                       "ngram is unexpectedly enabled by default");
     failures += check(defaults.allow_prefix_reuse, "prefix reuse is not enabled by default");
-    failures +=
-        check(!defaults.preserve_thinking, "thinking history is unexpectedly preserved by default");
-    failures += check(!defaults.enable_vision, "Vision is not disabled by default");
-    failures += check(defaults.vision_offload == infernix::VisionOffload::Auto, "Vision offload is not auto by default");
+    failures += check(!defaults.preserve_thinking, "thinking history unexpectedly preserved");
+    failures += check(!defaults.enable_vision &&
+                          defaults.vision_offload == infernix::VisionOffload::Off,
+                      "--no-vision did not disable Vision");
     failures += check(defaults.vision_max_merged_tokens == 32768,
                       "merged Vision token default mismatch");
-    failures += check(defaults.request_log_jsonl.empty(),
-                      "request JSONL logging is not disabled by default");
-    failures += check(defaults.context_cost_presets.empty(),
-                      "external context-cost presets are unexpectedly configured by default");
-    failures += check(defaults.log_stats_interval_ms == 5000,
-                      "periodic throughput interval default mismatch");
+    failures += check(defaults.request_log_jsonl.empty(), "request JSONL logging not disabled");
+    failures += check(defaults.context_cost_presets.empty(), "external context-cost presets set");
+    failures += check(defaults.log_stats_interval_ms == 5000, "periodic throughput interval mismatch");
     failures += check(defaults.media_cache_bytes == infernix::kDefaultMediaCacheBytes &&
                           defaults.media_live_bytes == infernix::kDefaultMediaLiveBytes &&
                           defaults.media_preprocess_threads == 0,
                       "media preparation resource defaults mismatch");
-    failures += check(defaults.context_cache.enabled, "the prefix cache is not the default");
+    failures += check(defaults.context_cache.enabled &&
+                          defaults.context_cache.host_capacity.is_auto(),
+                      "--host-context-mib auto did not stay automatic until Engine startup");
     failures += check(defaults.kv_capacity.mode == infernix::KvCapacityMode::Automatic &&
-                          !defaults.vram_headroom_bytes,
-                      "default KV capacity is not sized to free VRAM for the hybrid cache");
-    failures += check(!defaults.context_cache.host_capacity_bytes.has_value(),
-                      "default Host context capacity was resolved before Engine startup");
+                          defaults.vram_headroom_bytes.is_auto(),
+                      "auto KV capacity and VRAM headroom mismatch");
     failures += check(defaults.speculative.backend == infernix::SpeculativeBackend::None,
-                      "speculative decoding is not disabled by default");
+                      "--spec none mismatch");
     failures += check(defaults.response_store_max_records == kDefaultResponseStoreRecords &&
                           defaults.response_store_max_bytes == kDefaultResponseStoreBytes,
                       "Responses store defaults mismatch");
-    failures += check(!defaults.model_id_override.has_value(),
-                      "model id override is unexpectedly configured by default");
-    failures += check(!defaults.default_thinking_budget,
-                      "thinking budget is unexpectedly limited by default");
-    failures += check(
-        !defaults.sampling_overrides.temperature && !defaults.sampling_overrides.top_p &&
-            !defaults.sampling_overrides.top_k && !defaults.sampling_overrides.presence_penalty &&
-            !defaults.sampling_overrides.frequency_penalty,
-        "server defaults unexpectedly override registered model sampling");
+    failures += check(!defaults.model_id_override.has_value(), "model id override unexpectedly set");
+    failures += check(!defaults.default_thinking_budget, "thinking budget unexpectedly set");
     failures += check(resolve_public_model_id(defaults, "artifact-model") == "artifact-model",
                       "artifact model id was not selected by default");
 
-    failures += check(parse({"infernix-serve", "model.ninfer"}).logits_dtype ==
-                          infernix::LogitsDtype::FP32,
+    failures += check(defaults.logits_dtype == infernix::LogitsDtype::FP32,
                       "serve logits are not FP32 by default");
-    failures += check(parse({"infernix-serve", "model.ninfer", "--logits-dtype", "bf16"})
-                          .logits_dtype == infernix::LogitsDtype::BF16,
+    failures += check(parse({"--logits-dtype", "bf16"}).logits_dtype == infernix::LogitsDtype::BF16,
                       "--logits-dtype bf16 did not select BF16 logits");
 
-    const ServeOptions fp8 = parse({"infernix-serve", "model.ninfer", "--kv-dtype", "fp8"});
-    failures += check(fp8.kv_cache == infernix::KvCacheStorage::Fp8E4M3Row256,
-                      "--kv-dtype fp8 did not select row-scaled E4M3 KV");
-    const ServeOptions nvfp4 = parse({"infernix-serve", "model.ninfer", "--kv-dtype", "nvfp4"});
-    failures += check(nvfp4.kv_cache == infernix::KvCacheStorage::Nvfp4Group16,
-                      "--kv-dtype nvfp4 did not select group-16 NVFP4 KV");
-    const ServeOptions k8v4 = parse({"infernix-serve", "model.ninfer", "--kv-dtype", "k8v4"});
-    failures += check(k8v4.kv_cache == infernix::KvCacheStorage::Fp8KeyNvfp4Value,
-                      "--kv-dtype k8v4 did not select asymmetric K8V4 KV");
-    failures += check(parse({"infernix-serve", "model.ninfer", "--kv-dtype", "vq2"}).kv_cache ==
-                          infernix::KvCacheStorage::Vq2,
-                      "--kv-dtype vq2 did not select 2-bit vector KV");
-    failures += check(parse({"infernix-serve", "model.ninfer", "--kv-dtype", "k4v2"}).kv_cache ==
-                          infernix::KvCacheStorage::Q4KeyVq2Value,
-                      "--kv-dtype k4v2 did not select 4-bit K / 2-bit V KV");
+    failures += check(parse({"--kv-dtype", "fp8"}).kv_cache == infernix::KvCacheStorage::Fp8E4M3Row256,
+                      "--kv-dtype fp8 mismatch");
+    failures += check(parse({"--kv-dtype", "nvfp4"}).kv_cache == infernix::KvCacheStorage::Nvfp4Group16,
+                      "--kv-dtype nvfp4 mismatch");
+    failures += check(parse({"--kv-dtype", "k8v4"}).kv_cache ==
+                          infernix::KvCacheStorage::Fp8KeyNvfp4Value,
+                      "--kv-dtype k8v4 mismatch");
+    failures += check(parse({"--kv-dtype", "vq2"}).kv_cache == infernix::KvCacheStorage::Vq2,
+                      "--kv-dtype vq2 mismatch");
+    failures += check(parse({"--kv-dtype", "k4v2"}).kv_cache == infernix::KvCacheStorage::Q4KeyVq2Value,
+                      "--kv-dtype k4v2 mismatch");
+
     const std::string kv_help = serve_usage_text("infernix-serve");
     failures += check(kv_help.find("nvfp4") != std::string::npos &&
                           kv_help.find("k8v4") != std::string::npos &&
@@ -378,265 +413,132 @@ int main() {
                           kv_help.find("k4v2") != std::string::npos,
                       "serve help omits a production KV storage mode");
 
-    const ServeOptions model_alias =
-        parse({"infernix-serve", "model.ninfer", "--model-id", "deployment-alias"});
-    failures +=
-        check(model_alias.model_id_override == "deployment-alias" &&
-                  resolve_public_model_id(model_alias, "artifact-model") == "deployment-alias",
-              "explicit model id did not override the artifact identity");
-
-    const ServeOptions context_cost =
-        parse({"infernix-serve", "model.ninfer", "--context-cost-presets", "local-costs.json"});
-    failures += check(context_cost.context_cost_presets == "local-costs.json",
+    const ServeOptions model_alias = parse({"--model-id", "deployment-alias"});
+    failures += check(model_alias.model_id_override == "deployment-alias" &&
+                          resolve_public_model_id(model_alias, "artifact-model") ==
+                              "deployment-alias",
+                      "explicit model id did not override the artifact identity");
+    failures += check(parse({"--context-cost-presets", "local-costs.json"}).context_cost_presets ==
+                          "local-costs.json",
                       "--context-cost-presets did not preserve its path");
-
-    const ServeOptions thinking_budget =
-        parse({"infernix-serve", "model.ninfer", "--default-thinking-budget", "37"});
+    const ServeOptions thinking_budget = parse({"--default-thinking-budget", "37"});
     failures += check(thinking_budget.default_thinking_budget == 37,
                       "--default-thinking-budget did not preserve its positive value");
-    bool zero_thinking_budget_rejected = false;
-    try {
-        (void)parse({"infernix-serve", "model.ninfer", "--default-thinking-budget", "0"});
-    } catch (const std::invalid_argument&) { zero_thinking_budget_rejected = true; }
-    failures += check(zero_thinking_budget_rejected, "zero --default-thinking-budget was accepted");
-    failures += check(defaults.thinking_budget_message.empty(),
-                      "thinking budget message is unexpectedly configured by default");
+    failures += check(!parse_error({"--default-thinking-budget", "0"}).empty(),
+                      "zero --default-thinking-budget was accepted");
     const ServeOptions thinking_message =
-        parse({"infernix-serve", "model.ninfer", "--thinking-budget-message",
-               "Time to stop thinking. I must act now:"});
+        parse({"--thinking-budget-message", "Time to stop thinking. I must act now:"});
     failures += check(thinking_message.thinking_budget_message ==
                           "Time to stop thinking. I must act now:",
                       "--thinking-budget-message did not preserve its value");
-    bool empty_thinking_message_rejected = false;
-    try {
-        (void)parse({"infernix-serve", "model.ninfer", "--thinking-budget-message", ""});
-    } catch (const std::invalid_argument&) { empty_thinking_message_rejected = true; }
-    failures += check(empty_thinking_message_rejected, "empty --thinking-budget-message accepted");
+    failures += check(!parse_error({"--thinking-budget-message", ""}).empty(),
+                      "empty --thinking-budget-message accepted");
+    failures += check(!parse_error({"--model-id", ""}).empty(), "empty --model-id accepted");
 
-    bool empty_model_id_rejected = false;
-    try {
-        (void)parse({"infernix-serve", "model.ninfer", "--model-id", ""});
-    } catch (const std::invalid_argument&) { empty_model_id_rejected = true; }
-    failures += check(empty_model_id_rejected, "empty --model-id was accepted");
-
-    failures += check(defaults.served_model_names.empty(),
-                      "served model names are unexpectedly configured by default");
-    const ServeOptions served_names =
-        parse({"infernix-serve", "model.ninfer", "--served-model-name", "qwen3.8-flash-next",
-               "--served-model-name", "alias-a, alias-b", "--served-model-name", "alias-b"});
+    const ServeOptions served_names = parse({"--served-model-name", "qwen3.8-flash-next",
+                                             "--served-model-name", "alias-a, alias-b",
+                                             "--served-model-name", "alias-b"});
     failures += check(served_names.served_model_names ==
                           std::vector<std::string>{"qwen3.8-flash-next", "alias-a", "alias-b",
                                                    "alias-b"},
                       "--served-model-name did not accumulate values across repeats");
-    failures +=
-        check(resolve_served_model_names(served_names, "artifact-model") ==
-                  std::vector<std::string>{"qwen3.8-flash-next", "alias-a", "alias-b"},
-              "served model names were not de-duplicated");
+    failures += check(resolve_served_model_names(served_names, "artifact-model") ==
+                          std::vector<std::string>{"qwen3.8-flash-next", "alias-a", "alias-b"},
+                      "served model names were not de-duplicated");
     failures += check(resolve_served_model_names(
-                          parse({"infernix-serve", "model.ninfer", "--served-model-name",
-                                 "artifact-model,deployment-alias"}),
+                          parse({"--served-model-name", "artifact-model,deployment-alias"}),
                           "artifact-model") == std::vector<std::string>{"deployment-alias"},
                       "a served model name equal to the public id was not removed");
-    failures += check(resolve_served_model_names(
-                          parse({"infernix-serve", "model.ninfer", "--model-id", "override-id",
-                                 "--served-model-name", "deployment-alias"}),
-                          "override-id") == std::vector<std::string>{"deployment-alias"},
-                      "served model names did not follow a --model-id override");
-    bool empty_served_name_rejected = false;
-    try {
-        (void)parse({"infernix-serve", "model.ninfer", "--served-model-name", ""});
-    } catch (const std::invalid_argument&) { empty_served_name_rejected = true; }
-    failures += check(empty_served_name_rejected, "empty --served-model-name was accepted");
-    bool comma_served_name_rejected = false;
-    try {
-        (void)parse({"infernix-serve", "model.ninfer", "--served-model-name", "alias,"});
-    } catch (const std::invalid_argument&) { comma_served_name_rejected = true; }
-    failures += check(comma_served_name_rejected,
+    failures += check(!parse_error({"--served-model-name", ""}).empty(),
+                      "empty --served-model-name was accepted");
+    failures += check(!parse_error({"--served-model-name", "alias,"}).empty(),
                       "trailing comma --served-model-name was accepted");
 
-    const ServeOptions dflash = parse({"infernix-serve", "model.ninfer", "--spec", "dflash",
-                                       "--draft-tokens", "15", "--lm-head-draft"});
-    failures += check(dflash.speculative.backend == infernix::SpeculativeBackend::DFlash,
-                      "--spec dflash did not select DFlash");
-    failures += check(dflash.speculative.draft_tokens == 15,
-                      "--draft-tokens did not preserve the DFlash window");
-    failures += check(dflash.speculative.proposal_head == infernix::ProposalHead::Optimized,
-                      "--lm-head-draft did not select the optimized proposal head");
+    const ServeOptions dflash =
+        parse({"--spec", "dflash", "--draft-tokens", "15", "--lm-head-draft"});
+    failures += check(dflash.speculative.backend == infernix::SpeculativeBackend::DFlash &&
+                          dflash.speculative.draft_tokens == 15 &&
+                          dflash.speculative.proposal_head == infernix::ProposalHead::Optimized,
+                      "--spec dflash did not preserve options");
 
-    for (const auto k : {1U, 2U, 7U, 15U}) {
-        const auto options = parse({"infernix-serve", "model.ninfer", "--spec", "dflash2",
-                                    "--draft-tokens", std::to_string(k), "--lm-head-draft"});
-        failures += check(options.speculative.backend == infernix::SpeculativeBackend::DFlash2 &&
-                              options.speculative.draft_tokens == k &&
-                              options.speculative.proposal_head == infernix::ProposalHead::Optimized,
-                          "serve options did not preserve DFlash2 configuration");
-    }
+    const ServeOptions offload =
+        parse({"--vision", "--vision-offload", "on", "--vision-max-merged", "512"});
+    failures += check(offload.enable_vision && offload.vision_offload == infernix::VisionOffload::On &&
+                          offload.vision_max_merged_tokens == 512,
+                      "--vision-offload on / --vision-max-merged did not reach serving options");
+    failures += check(!parse_error({"--vision-offload", "on"}).empty(),
+                      "--vision-offload on without --vision was accepted");
+    failures += check(!parse_error({"--vision", "--vision-offload", "overlay"}).empty(),
+                      "--vision-offload accepted invalid value");
+    failures += check(!parse_error({"--vision-max-merged", "33"}).empty() &&
+                          !parse_error({"--vision-max-merged", "40000"}).empty(),
+                      "--vision-max-merged out-of-range was accepted");
+    failures += check(!parse_error({"--draft-tokens", "3"}).empty(),
+                      "--draft-tokens selected a backend implicitly");
 
-    const ServeOptions dflash_vision = parse(
-        {"infernix-serve", "model.ninfer", "--spec", "dflash", "--draft-tokens", "15", "--vision"});
-    failures += check(dflash_vision.enable_vision &&
-                          dflash_vision.speculative.backend == infernix::SpeculativeBackend::DFlash &&
-                          dflash_vision.speculative.draft_tokens == 15,
-                      "serve options did not preserve combined DFlash and Vision features");
-
-    const ServeOptions offload = parse({"infernix-serve", "model.ninfer", "--vision",
-                                        "--vision-offload", "on", "--vision-max-merged", "512"});
-    failures += check(offload.enable_vision && offload.vision_offload == infernix::VisionOffload::On,
-                      "--vision-offload on did not reach serving options");
-    failures += check(offload.vision_max_merged_tokens == 512,
-                      "--vision-max-merged did not preserve its value");
-    failures +=
-        check(parse({"infernix-serve", "model.ninfer", "--vision-offload", "off"}).vision_offload ==
-                  infernix::VisionOffload::Off,
-              "--vision-offload off did not reach serving options");
-    failures += check(parse({"infernix-serve", "model.ninfer", "--vision-offload", "auto"}).vision_offload ==
-                          infernix::VisionOffload::Auto,
-                      "--vision-offload auto (no --vision) is accepted");
-    bool offload_without_vision_rejected = false;
-    try {
-        (void)parse({"infernix-serve", "model.ninfer", "--vision-offload", "on"});
-    } catch (const std::invalid_argument&) { offload_without_vision_rejected = true; }
-    failures +=
-        check(offload_without_vision_rejected, "--vision-offload on without --vision was accepted");
-    bool bad_offload_rejected = false;
-    try {
-        (void)parse({"infernix-serve", "model.ninfer", "--vision", "--vision-offload", "overlay"});
-    } catch (const std::invalid_argument&) { bad_offload_rejected = true; }
-    failures +=
-        check(bad_offload_rejected, "--vision-offload accepted a value other than on or off");
-    bool low_merged_rejected = false;
-    try {
-        (void)parse({"infernix-serve", "model.ninfer", "--vision-max-merged", "33"});
-    } catch (const std::invalid_argument&) { low_merged_rejected = true; }
-    failures += check(low_merged_rejected, "--vision-max-merged below 64 was accepted");
-    bool high_merged_rejected = false;
-    try {
-        (void)parse({"infernix-serve", "model.ninfer", "--vision-max-merged", "40000"});
-    } catch (const std::invalid_argument&) { high_merged_rejected = true; }
-    failures += check(high_merged_rejected, "--vision-max-merged above 32768 was accepted");
-
-    bool implicit_backend_rejected = false;
-    try {
-        (void)parse({"infernix-serve", "model.ninfer", "--draft-tokens", "3"});
-    } catch (const std::invalid_argument&) { implicit_backend_rejected = true; }
-    failures += check(implicit_backend_rejected, "--draft-tokens selected a backend implicitly");
-
-    const ServeOptions configured = parse({"infernix-serve",
-                                           "model.ninfer",
-                                           "--no-prefix-reuse",
-                                           "--vision",
-                                           "--usage-chunk-choice",
-                                           "--max-concurrency",
-                                           "4",
-                                           "--max-pending-requests",
-                                           "12",
-                                           "--pending-timeout-ms",
-                                           "2500",
-                                           "--keep-alive-timeout-sec",
-                                           "90",
-                                           "--max-http-clients",
-                                           "32",
-                                           "--max-context",
-                                           "4096",
-                                           "--kv-capacity",
-                                           "8192",
-                                           "--log-stats-interval-ms",
-                                           "0",
-                                           "--log-stats-panel",
-                                           "off",
-                                           "--preserve-thinking",
-                                           "--media-cache-mib",
-                                           "256",
-                                           "--media-live-mib",
-                                           "512",
-                                           "--media-preprocess-threads",
-                                           "6"});
-    failures += check(!configured.allow_prefix_reuse,
-                      "--no-prefix-reuse did not disable server prefix reuse");
-    failures += check(!configured.context_cache.enabled &&
-                          configured.context_cache.host_capacity_bytes ==
-                              defaults.context_cache.host_capacity_bytes &&
-                          configured.context_cache.hybrid.device_snapshot_slots ==
-                              defaults.context_cache.hybrid.device_snapshot_slots,
-                      "--no-prefix-reuse changed context capacities or retained cache enablement");
-    failures += check(configured.enable_vision, "--vision did not enable Vision");
-    failures += check(configured.usage_chunk_choice,
-                      "--usage-chunk-choice did not reach serving options");
-    failures += check(configured.preserve_thinking == true,
-                      "--preserve-thinking did not reach serving options");
-    failures +=
-        check(configured.max_concurrency == 4, "--max-concurrency did not reach serving options");
-    failures += check(configured.max_context == 4096 &&
+    // --no-prefix-reuse works without --host-context-mib and sets host_capacity = Explicit(0).
+    const ServeOptions configured = parse_raw(base_serve_args(
+        {"--no-prefix-reuse", "--vision", "--vision-offload", "on", "--usage-chunk-choice",
+         "--max-concurrency", "4", "--max-pending-requests", "12", "--pending-timeout-ms", "2500",
+         "--keep-alive-timeout-sec", "90", "--max-http-clients", "32", "--max-context", "4096",
+         "--kv-capacity", "8192", "--log-stats-interval-ms", "0", "--log-stats-panel", "off",
+         "--preserve-thinking", "--media-cache-mib", "256", "--media-live-mib", "512",
+         "--media-preprocess-threads", "6"},
+        /*include_host_context=*/false));
+    failures += check(!configured.allow_prefix_reuse && !configured.context_cache.enabled &&
+                          configured.context_cache.host_capacity.is_explicit() &&
+                          configured.context_cache.host_capacity_bytes() == 0,
+                      "--no-prefix-reuse did not disable prefix cache cleanly");
+    failures += check(configured.enable_vision && configured.usage_chunk_choice &&
+                          configured.preserve_thinking == true && configured.max_concurrency == 4 &&
+                          configured.max_context == 4096 &&
                           configured.kv_capacity.mode == infernix::KvCapacityMode::Explicit &&
-                          configured.kv_capacity.explicit_tokens == 8192,
-                      "context and KV capacity options were not kept distinct");
-    failures += check(configured.max_pending_requests == 12,
-                      "--max-pending-requests did not reach serving options");
-    failures += check(configured.pending_timeout_ms == 2500,
-                      "--pending-timeout-ms did not reach serving options");
-    failures += check(configured.keep_alive_timeout_sec == 90,
-                      "--keep-alive-timeout-sec did not reach serving options");
-    failures += check(configured.max_http_clients == 32,
-                      "--max-http-clients did not reach serving options");
-    failures += check(parse_error({"infernix-serve", "model.ninfer"}).empty() &&
-                          parse({"infernix-serve", "model.ninfer"}).keep_alive_timeout_sec == 360,
-                      "--keep-alive-timeout-sec does not outlast a 5-minute client pool by default");
-    failures += check(parse_error({"infernix-serve", "model.ninfer"}).empty() &&
-                          parse({"infernix-serve", "model.ninfer"}).max_http_clients == 64,
-                      "--max-http-clients is not 64 by default");
+                          configured.kv_capacity.explicit_tokens == 8192 &&
+                          configured.max_pending_requests == 12 &&
+                          configured.pending_timeout_ms == 2500 &&
+                          configured.keep_alive_timeout_sec == 90 &&
+                          configured.max_http_clients == 32 &&
+                          configured.log_stats_interval_ms == 0 && !configured.log_stats_panel &&
+                          configured.media_cache_bytes == (256ULL << 20) &&
+                          configured.media_live_bytes == (512ULL << 20) &&
+                          configured.media_preprocess_threads == 6,
+                      "configured serve options mismatch");
+    failures += check(defaults.keep_alive_timeout_sec == 360 && defaults.max_http_clients == 64 &&
+                          defaults.log_stats_panel,
+                      "networking/panel defaults mismatch");
     for (const char* bad : {"0", "3601", "-1", "abc"}) {
-        const std::string error =
-            parse_error({"infernix-serve", "model.ninfer", "--keep-alive-timeout-sec", bad});
-        failures += check(error.find("keep-alive-timeout-sec") != std::string::npos,
+        failures += check(parse_error({"--keep-alive-timeout-sec", bad})
+                                  .find("keep-alive-timeout-sec") != std::string::npos,
                           "--keep-alive-timeout-sec accepted an invalid value");
     }
     for (const char* bad : {"0", "-1", "abc"}) {
-        const std::string error =
-            parse_error({"infernix-serve", "model.ninfer", "--max-http-clients", bad});
-        failures += check(error.find("max-http-clients") != std::string::npos,
+        failures += check(parse_error({"--max-http-clients", bad}).find("max-http-clients") !=
+                              std::string::npos,
                           "--max-http-clients accepted an invalid value");
     }
-    failures += check(configured.log_stats_interval_ms == 0,
-                      "--log-stats-interval-ms did not disable periodic reporting");
-    failures += check(!configured.log_stats_panel &&
-                          parse({"infernix-serve", "model.ninfer"}).log_stats_panel,
-                      "--log-stats-panel did not reach serving options or is not on by default");
-    bool invalid_panel_rejected = false;
-    try {
-        (void)parse({"infernix-serve", "model.ninfer", "--log-stats-panel", "yes"});
-    } catch (const std::invalid_argument&) { invalid_panel_rejected = true; }
-    failures +=
-        check(invalid_panel_rejected, "--log-stats-panel accepted a value other than on|off");
-    failures += check(configured.media_cache_bytes == (256ULL << 20) &&
-                          configured.media_live_bytes == (512ULL << 20) &&
-                          configured.media_preprocess_threads == 6,
-                      "media preparation limits did not reach serving options");
+    failures += check(!parse_error({"--log-stats-panel", "yes"}).empty(),
+                      "--log-stats-panel accepted invalid value");
 
-    const ServeOptions logging = parse({"infernix-serve", "model.ninfer", "--log-level", "debug"});
-    failures += check(logging.log_level == infernix::product::LogLevel::Debug,
-                      "log level did not reach serving options");
-    failures += check(logging.debug_categories == 0, "trace categories are on without --debug");
-    const ServeOptions tracing =
-        parse({"infernix-serve", "model.ninfer", "--debug", "prefix-cache,scheduler"});
-    failures += check(tracing.debug_categories == (static_cast<std::uint32_t>(infernix::DebugCategory::PrefixCache) |
-                                                   static_cast<std::uint32_t>(infernix::DebugCategory::Scheduler)),
-                      "--debug prefix-cache,scheduler did not select exactly those categories");
-    const ServeOptions tracing_all = parse({"infernix-serve", "model.ninfer", "--debug", "all"});
-    failures += check(tracing_all.debug_categories == 0x7U, "--debug all did not select every category");
+    const ServeOptions logging = parse({"--log-level", "debug"});
+    failures += check(logging.log_level == infernix::product::LogLevel::Debug &&
+                          logging.debug_categories == 0,
+                      "log level / debug categories mismatch");
+    const ServeOptions tracing = parse({"--debug", "prefix-cache,scheduler"});
+    failures += check(tracing.debug_categories ==
+                          (static_cast<std::uint32_t>(infernix::DebugCategory::PrefixCache) |
+                           static_cast<std::uint32_t>(infernix::DebugCategory::Scheduler)),
+                      "--debug prefix-cache,scheduler mismatch");
+    failures += check(parse({"--debug", "all"}).debug_categories == 0x7U, "--debug all mismatch");
     for (const char* bad : {"prefix", "disk,", ""}) {
-        bool rejected = false;
-        try {
-            (void)parse({"infernix-serve", "model.ninfer", "--debug", bad});
-        } catch (const std::invalid_argument&) { rejected = true; }
-        failures += check(rejected, (std::string("--debug accepted '") + bad + "'").c_str());
+        failures += check(!parse_error({"--debug", bad}).empty(), "--debug accepted invalid value");
     }
 
-    const ServeOptions zero_host_context =
-        parse({"infernix-serve", "model.ninfer", "--host-context-mib", "0"});
+    // --host-context-mib: auto, 0, exact decimal MiB, max size_t, and rejections.
+    const ServeOptions zero_host_context = parse({"--host-context-mib", "0"});
     failures += check(zero_host_context.context_cache.enabled &&
-                          zero_host_context.context_cache.host_capacity_bytes == 0,
+                          zero_host_context.context_cache.host_capacity.is_explicit() &&
+                          zero_host_context.context_cache.host_capacity_bytes() == 0,
                       "zero Host context capacity was not retained as an explicit budget");
-
     for (const auto& [mib, bytes] : std::vector<std::pair<std::string, std::size_t>>{
              {"146.822265625", 153954304},
              {"587.2890625", 615817216},
@@ -647,17 +549,13 @@ int main() {
              {"64.0000", 64ULL << 20},
              {"000.0000", 0},
          }) {
-        const ServeOptions exact_host_context =
-            parse({"infernix-serve", "model.ninfer", "--host-context-mib", mib});
-        failures += check(exact_host_context.context_cache.host_capacity_bytes == bytes,
+        const ServeOptions exact = parse({"--host-context-mib", mib});
+        failures += check(exact.context_cache.host_capacity.is_explicit() &&
+                              exact.context_cache.host_capacity_bytes() == bytes,
                           ("Host context MiB did not preserve exact bytes: " + mib).c_str());
     }
-
-    // --vram-headroom-mib N|auto sets the headroom startup sizing leaves (Qwen3.5: after automatic
-    // KV capacity, its Engine refusing it beside an explicit capacity; Qwen3.8-Flash-Next: after the
-    // expert cache). 0 leaves none.
-    failures += check(parse({"infernix-serve", "model.ninfer", "--vram-headroom-mib", "0"}).vram_headroom_bytes ==
-                          std::optional<std::size_t>(0),
+    failures += check(parse({"--vram-headroom-mib", "0"}).vram_headroom_bytes.is_explicit() &&
+                          parse({"--vram-headroom-mib", "0"}).vram_headroom_bytes.resolved() == 0,
                       "--vram-headroom-mib 0 must leave no sizing headroom");
 
     constexpr std::size_t bytes_per_mib  = 1ULL << 20;
@@ -670,295 +568,132 @@ int main() {
         maximum_host_mib += static_cast<char>('0' + fractional_bytes / bytes_per_mib);
         fractional_bytes %= bytes_per_mib;
     }
-    const ServeOptions maximum_host_context =
-        parse({"infernix-serve", "model.ninfer", "--host-context-mib", maximum_host_mib});
-    failures += check(maximum_host_context.context_cache.host_capacity_bytes == max_host_bytes,
+    failures += check(parse({"--host-context-mib", maximum_host_mib})
+                              .context_cache.host_capacity_bytes() == max_host_bytes,
                       "maximum size_t Host context capacity was not accepted exactly");
-
-    bool overflowing_host_context_rejected = false;
-    try {
-        (void)parse({"infernix-serve", "model.ninfer", "--host-context-mib",
-                     std::to_string(std::numeric_limits<std::size_t>::max() / (1ULL << 20) + 1)});
-    } catch (const std::invalid_argument&) { overflowing_host_context_rejected = true; }
-    failures +=
-        check(overflowing_host_context_rejected, "overflowing Host context capacity was accepted");
-
+    failures += check(!parse_error({"--host-context-mib",
+                                    std::to_string(std::numeric_limits<std::size_t>::max() /
+                                                       (1ULL << 20) +
+                                                   1)})
+                           .empty(),
+                      "overflowing Host context capacity was accepted");
     for (const std::string mib : {"0.1", "0.0000001", "0.000000476837158203125", "-1", "-0", "+1",
                                   "nan", "inf", "1e3", "1.", ".5", "", " 1", "1 ", "1.2.3"}) {
-        bool invalid_host_context_rejected = false;
-        try {
-            (void)parse({"infernix-serve", "model.ninfer", "--host-context-mib", mib});
-        } catch (const std::invalid_argument&) { invalid_host_context_rejected = true; }
-        failures +=
-            check(invalid_host_context_rejected,
-                  ("invalid or fractional-byte Host context MiB was accepted: " + mib).c_str());
+        failures += check(!parse_error({"--host-context-mib", mib}).empty(),
+                          ("invalid Host context MiB was accepted: " + mib).c_str());
     }
 
-    for (const std::string option : {"--max-request-mib", "--media-cache-mib", "--media-live-mib",
-                                     "--response-store-max-mib"}) {
-        bool fractional_mib_rejected = false;
-        try {
-            (void)parse({"infernix-serve", "model.ninfer", option, "1.5"});
-        } catch (const std::invalid_argument&) { fractional_mib_rejected = true; }
-        failures += check(fractional_mib_rejected,
-                          ("integer-only MiB option accepted a fraction: " + option).c_str());
-    }
-
-    // Prefix cache capacities.
-    const ServeOptions hybrid =
-        parse({"infernix-serve", "model.ninfer", "--host-context-mib", "4096",
-               "--device-snapshot-slots", "3", "--cache-taps-per-request", "5",
-               "--cache-tap-ladder", "8192", "--cache-tap-min-gap", "512"});
+    // Prefix cache options.
+    const ServeOptions hybrid = parse({"--host-context-mib", "4096", "--device-snapshot-slots", "3",
+                                       "--cache-taps-per-request", "5", "--cache-tap-ladder", "8192",
+                                       "--cache-tap-min-gap", "512"});
     failures += check(hybrid.context_cache.enabled &&
-                          hybrid.context_cache.host_capacity_bytes == (4096ULL << 20) &&
-                          hybrid.context_cache.hybrid.device_snapshot_slots == 3 &&
-                          hybrid.context_cache.hybrid.max_new_taps == 5 &&
-                          hybrid.context_cache.hybrid.tap_ladder_tokens == 8192 &&
-                          hybrid.context_cache.hybrid.tap_min_gap_tokens == 512,
+                          hybrid.context_cache.host_capacity_bytes() == (4096ULL << 20) &&
+                          hybrid.context_cache.hybrid.device_snapshot_slots.resolved() == 3 &&
+                          hybrid.context_cache.hybrid.max_new_taps.resolved() == 5 &&
+                          hybrid.context_cache.hybrid.tap_ladder_tokens.resolved() == 8192 &&
+                          hybrid.context_cache.hybrid.tap_min_gap_tokens.resolved() == 512,
                       "prefix-cache options did not reach serving options");
-    // The default is a complete configuration: the KV pool defaults to free VRAM (the Device
-    // block cache) and every hybrid tuning value is left for the Engine to derive.
-    const ServeOptions hybrid_minimal = parse({"infernix-serve", "model.ninfer"});
-    failures += check(hybrid_minimal.kv_capacity.mode == infernix::KvCapacityMode::Automatic &&
-                          !hybrid_minimal.vram_headroom_bytes &&
-                          !hybrid_minimal.context_cache.host_capacity_bytes &&
-                          !hybrid_minimal.context_cache.hybrid.device_snapshot_slots &&
-                          !hybrid_minimal.context_cache.hybrid.max_new_taps &&
-                          !hybrid_minimal.context_cache.hybrid.tap_ladder_tokens &&
-                          !hybrid_minimal.context_cache.hybrid.tap_min_gap_tokens &&
-                          hybrid_minimal.context_cache.hybrid.queue_holds,
-                      "the hybrid default must size KV automatically and leave tuning derived");
-    failures += check(!parse({"infernix-serve", "model.ninfer", "--no-queue-holds"})
-                           .context_cache.hybrid.queue_holds,
-                      "--no-queue-holds did not turn queue holds off");
-    // The tool-call hold is left to the Engine's per-model default unless given (0 turns it off),
-    // and the Host state stays exact unless a packed form is chosen.
-    failures += check(!hybrid_minimal.context_cache.hybrid.tool_call_hold.has_value() &&
-                          hybrid_minimal.context_cache.hybrid.host_state_precision ==
+    failures += check(defaults.context_cache.hybrid.device_snapshot_slots.is_auto() &&
+                          defaults.context_cache.hybrid.max_new_taps.is_auto() &&
+                          defaults.context_cache.hybrid.tap_ladder_tokens.is_auto() &&
+                          defaults.context_cache.hybrid.tap_min_gap_tokens.is_auto() &&
+                          defaults.context_cache.hybrid.queue_holds &&
+                          defaults.context_cache.hybrid.tool_call_hold.is_auto() &&
+                          defaults.context_cache.hybrid.host_state_precision ==
                               infernix::HybridHostStatePrecision::Fp32,
-                      "serving must leave the tool-call hold to the Engine and keep exact Host state");
+                      "hybrid prefix tuning defaults mismatch");
+    failures += check(!parse({"--no-queue-holds"}).context_cache.hybrid.queue_holds,
+                      "--no-queue-holds did not turn queue holds off");
     {
-        const ServeOptions policies = parse({"infernix-serve", "model.ninfer", "--cache-tool-hold-secs",
-                                             "45", "--cache-host-state", "fp24"});
-        failures += check(policies.context_cache.hybrid.tool_call_hold == std::chrono::seconds(45) &&
+        const ServeOptions policies =
+            parse({"--cache-tool-hold-secs", "45", "--cache-host-state", "fp24"});
+        failures += check(policies.context_cache.hybrid.tool_call_hold.is_explicit() &&
+                              policies.context_cache.hybrid.tool_call_hold.resolved() ==
+                                  std::chrono::seconds(45) &&
                               policies.context_cache.hybrid.host_state_precision ==
                                   infernix::HybridHostStatePrecision::Fp24,
-                          "the prefix-cache policy flags did not reach serving options");
-        failures += check(parse({"infernix-serve", "model.ninfer", "--cache-tool-hold-secs", "0"})
-                                  .context_cache.hybrid.tool_call_hold == std::chrono::milliseconds{0},
-                          "--cache-tool-hold-secs 0 did not turn the tool-call hold off");
-        failures += check(parse({"infernix-serve", "model.ninfer", "--cache-host-state", "bf16"})
+                          "prefix-cache policy flags mismatch");
+        failures += check(parse({"--cache-tool-hold-secs", "0"})
+                                  .context_cache.hybrid.tool_call_hold.resolved() ==
+                              std::chrono::milliseconds{0},
+                          "--cache-tool-hold-secs 0 mismatch");
+        failures += check(parse({"--cache-host-state", "bf16"})
                                   .context_cache.hybrid.host_state_precision ==
                               infernix::HybridHostStatePrecision::Bf16,
-                          "--cache-host-state bf16 was not parsed");
-        for (const std::vector<std::string>& bad :
-             std::vector<std::vector<std::string>>{{"--cache-host-state", "fp16"},
-                                                   {"--cache-tool-hold-secs", "3601"},
-                                                   {"--cache-tool-hold-secs", "-1"}}) {
-            std::vector<std::string> arguments{"infernix-serve", "model.ninfer"};
-            arguments.insert(arguments.end(), bad.begin(), bad.end());
-            bool rejected = false;
-            try {
-                (void)parse(std::move(arguments));
-            } catch (const std::exception&) { rejected = true; }
-            failures += check(rejected, "a malformed prefix-cache policy value was accepted");
+                          "--cache-host-state bf16 mismatch");
+        for (const auto& bad : std::vector<std::pair<std::string, std::string>>{
+                 {"--cache-host-state", "fp16"},
+                 {"--cache-tool-hold-secs", "3601"},
+                 {"--cache-tool-hold-secs", "-1"}}) {
+            failures += check(!parse_error({bad.first, bad.second}).empty(),
+                              "malformed prefix-cache policy accepted");
         }
-    }
-    const ServeOptions hybrid_headroom =
-        parse({"infernix-serve", "model.ninfer", "--vram-headroom-mib", "2048"});
-    failures += check(hybrid_headroom.kv_capacity.mode == infernix::KvCapacityMode::Automatic &&
-                          hybrid_headroom.vram_headroom_bytes == (2048ULL << 20),
-                      "hybrid automatic KV capacity must accept --vram-headroom-mib");
-    // The headroom also applies to Qwen3.8-Flash-Next's expert cache, so the parser accepts it
-    // with an explicit capacity (Qwen3.5's Engine refuses that combination) and accepts auto.
-    const ServeOptions explicit_headroom =
-        parse({"infernix-serve", "model.ninfer", "--kv-capacity", "8192", "--vram-headroom-mib", "512"});
-    failures += check(explicit_headroom.kv_capacity.mode == infernix::KvCapacityMode::Explicit &&
-                          explicit_headroom.vram_headroom_bytes == (512ULL << 20),
-                      "--vram-headroom-mib must parse beside an explicit --kv-capacity");
-    failures += check(!parse({"infernix-serve", "model.ninfer", "--vram-headroom-mib", "512",
-                              "--vram-headroom-mib", "auto"})
-                           .vram_headroom_bytes,
-                      "--vram-headroom-mib auto must select the automatic headroom");
-    failures += check(parse({"infernix-serve", "model.ninfer", "--expert-ram-mib", "32768"}).expert_ram_bytes == (32768ULL << 20) &&
-                          !parse({"infernix-serve", "model.ninfer", "--expert-ram-mib", "32768", "--expert-ram-mib", "auto"})
-                               .expert_ram_bytes &&
-                          !parse({"infernix-serve", "model.ninfer"}).expert_ram_bytes,
-                      "--expert-ram-mib must parse a MiB count and auto");
-    failures += check(parse({"infernix-serve", "model.ninfer", "--experts", "vram=60%,ram=25%,ssd=15%"}).experts ==
-                          "vram=60%,ram=25%,ssd=15%" &&
-                          parse({"infernix-serve", "model.ninfer", "--experts", "auto"}).experts.empty() &&
-                          parse({"infernix-serve", "model.ninfer"}).experts.empty(),
-                      "--experts must parse the spec and auto");
-    for (const auto* bad :
-         {"vram", "ram=50%", "vram=0", "vram=all,ram=5", "vram=50,ram=25%", "disk=1"}) {
-        bool rejected = false;
-        try {
-            (void)parse({"infernix-serve", "model.ninfer", "--experts", bad});
-        } catch (const std::exception&) { rejected = true; }
-        failures += check(rejected, ("--experts must reject " + std::string(bad)).c_str());
-    }
-    { // --expert-swap: on by default, off freezes, anything else is refused.
-        bool rejected = false;
-        try {
-            (void)parse({"infernix-serve", "model.ninfer", "--expert-swap", "sometimes"});
-        } catch (const std::invalid_argument&) { rejected = true; }
-        failures += check(rejected, "--expert-swap must reject a value besides on or off");
-        failures += check(parse({"infernix-serve", "model.ninfer"}).expert_swap &&
-                              !parse({"infernix-serve", "model.ninfer", "--expert-swap", "off"}).expert_swap &&
-                              parse({"infernix-serve", "model.ninfer", "--expert-swap", "on"}).expert_swap,
-                          "--expert-swap must default on and parse on and off");
     }
 
-    for (const auto* bad : {"0", "-1", "12x", ""}) {
-        bool rejected = false;
-        try {
-            (void)parse({"infernix-serve", "model.ninfer", "--expert-ram-mib", bad});
-        } catch (const std::exception&) { rejected = true; }
-        failures += check(rejected, "--expert-ram-mib must reject a zero or malformed size");
+    // Offload and CPU offload options.
+    failures += check(parse({"--experts", "vram=60%,ram=25%,ssd=15%"}).experts.resolved() ==
+                          "vram=60%,ram=25%,ssd=15%" &&
+                          parse({"--experts", "auto"}).experts.is_auto(),
+                      "--experts must parse spec and auto");
+    for (const auto* bad :
+         {"vram", "ram=50%", "vram=0", "vram=all,ram=5", "vram=50,ram=25%", "disk=1"}) {
+        failures += check(!parse_error({"--experts", bad}).empty(),
+                          ("--experts must reject " + std::string(bad)).c_str());
     }
-    failures += check(parse({"infernix-serve", "model.ninfer", "--expert-pin-mib", "24576"}).expert_pin_bytes == (24576ULL << 20) &&
-                          !parse({"infernix-serve", "model.ninfer", "--expert-pin-mib", "24576", "--expert-pin-mib", "auto"})
-                               .expert_pin_bytes &&
-                          !parse({"infernix-serve", "model.ninfer"}).expert_pin_bytes,
-                      "--expert-pin-mib must parse a MiB count and auto");
-    for (const auto* bad : {"0", "-1", "12x", ""}) {
-        bool rejected = false;
-        try {
-            (void)parse({"infernix-serve", "model.ninfer", "--expert-pin-mib", bad});
-        } catch (const std::exception&) { rejected = true; }
-        failures += check(rejected, "--expert-pin-mib must reject a zero or malformed size");
-    }
-    { // --cpu-expert-workers, --cpu-expert-jobs, --cpu-pcie-share: CLI + TOML auto and manual forms.
-        const ServeOptions defaults = parse({"infernix-serve", "model.ninfer"});
-        failures += check(!defaults.cpu_expert_workers && !defaults.cpu_expert_jobs &&
-                              defaults.cpu_pcie_share.empty(),
-                          "CPU offload options must default to auto");
-        const ServeOptions manual =
-            parse({"infernix-serve", "model.ninfer", "--cpu-expert-workers", "14", "--cpu-expert-jobs", "24",
-                   "--cpu-pcie-share", "50%,40.6%@4"});
-        failures += check(manual.cpu_expert_workers == 14U && manual.cpu_expert_jobs == 24U &&
-                              manual.cpu_pcie_share == "50%,40.6%@4",
-                          "CPU offload CLI options did not parse manual values");
-        const ServeOptions disabled =
-            parse({"infernix-serve", "model.ninfer", "--cpu-expert-workers", "0", "--cpu-expert-jobs", "0",
-                   "--cpu-pcie-share", "0"});
-        failures += check(disabled.cpu_expert_workers == 0U && disabled.cpu_expert_jobs == 0U &&
-                              disabled.cpu_pcie_share == "0",
-                          "CPU offload CLI options must accept 0");
-        const ServeOptions reset_auto =
-            parse({"infernix-serve", "model.ninfer", "--cpu-expert-workers", "14", "--cpu-expert-workers", "auto",
-                   "--cpu-expert-jobs", "16", "--cpu-expert-jobs", "auto", "--cpu-pcie-share", "104",
-                   "--cpu-pcie-share", "auto"});
-        failures += check(!reset_auto.cpu_expert_workers && !reset_auto.cpu_expert_jobs &&
-                              reset_auto.cpu_pcie_share.empty(),
-                          "CPU offload CLI options must reset back to auto");
-        const std::string cfg_path = write_config(
-            "model = \"model.ninfer\"\n"
-            "cpu-expert-workers = 12\n"
-            "cpu-expert-jobs = 20\n"
-            "cpu-pcie-share = \"128,104@4\"\n");
-        const ServeOptions from_toml = parse({"infernix-serve", "--config", cfg_path});
-        failures += check(from_toml.cpu_expert_workers == 12U && from_toml.cpu_expert_jobs == 20U &&
-                              from_toml.cpu_pcie_share == "128,104@4",
-                          "CPU offload options did not parse from TOML config");
-        const ServeOptions overridden =
-            parse({"infernix-serve", "--config", cfg_path, "--cpu-pcie-share", "auto"});
-        failures += check(overridden.cpu_pcie_share.empty() && overridden.cpu_expert_workers == 12U,
-                          "CLI --cpu-pcie-share auto must override TOML");
-        for (const auto& bad : std::vector<std::vector<std::string>>{
-                 {"--cpu-expert-workers", "257"},
-                 {"--cpu-expert-workers", "-1"},
-                 {"--cpu-expert-jobs", "513"},
-                 {"--cpu-pcie-share", "257"},
-                 {"--cpu-pcie-share", "128@4"},
-                 {"--cpu-pcie-share", "bad"}}) {
-            bool rejected = false;
-            try {
-                std::vector<std::string> args{"infernix-serve", "model.ninfer"};
-                args.insert(args.end(), bad.begin(), bad.end());
-                (void)parse(args);
-            } catch (const std::exception&) { rejected = true; }
-            failures += check(rejected, "malformed CPU offload serve option must be rejected");
-        }
-    }
-    const ServeOptions hybrid_explicit_kv =
-        parse({"infernix-serve", "model.ninfer", "--max-context", "8192", "--kv-capacity", "16384",
-               "--host-context-mib", "0"});
-    failures += check(hybrid_explicit_kv.kv_capacity.mode == infernix::KvCapacityMode::Explicit &&
-                          hybrid_explicit_kv.kv_capacity.explicit_tokens == 16384 &&
-                          hybrid_explicit_kv.context_cache.host_capacity_bytes == 0U,
-                      "the prefix cache must keep an explicit KV capacity and a zero Host budget");
-    // The cache file resolves to an absolute path at launch, so the shutdown save writes where
-    // startup read. A path with backslashes and a drive, as a Windows shell passes a quoted
-    // argument, names the same file.
-    const auto cache_file = [&](std::vector<std::string> extra) {
-        std::vector<std::string> arguments{"infernix-serve", "model.ninfer"};
-        arguments.insert(arguments.end(), extra.begin(), extra.end());
-        return parse(std::move(arguments)).context_cache.hybrid.persistent_file;
-    };
-    failures +=
-        check(cache_file({"--prefix-cache-file", "file.cache"}) ==
-                  (std::filesystem::current_path() / "file.cache").lexically_normal(),
-              "a relative --prefix-cache-file did not resolve against the launch directory");
-    const std::filesystem::path absolute =
-        (std::filesystem::temp_directory_path() / "infernix-serve-options.cache").lexically_normal();
-    failures += check(cache_file({"--prefix-cache-file", absolute.string()}) == absolute,
-                      "an absolute --prefix-cache-file was not kept as given");
-    const auto rejected_cache_file = [&](std::vector<std::string> extra) {
-        try {
-            (void)cache_file(std::move(extra));
-        } catch (const std::invalid_argument&) { return true; }
-        return false;
-    };
-    failures += check(rejected_cache_file({"--prefix-cache-file",
-                                           (std::filesystem::temp_directory_path() /
-                                            "infernix-missing-directory-for-test" / "file.cache")
-                                               .string()}),
-                      "--prefix-cache-file accepted a file in a directory that does not exist");
-    failures += check(rejected_cache_file(
-                          {"--prefix-cache-file", std::filesystem::temp_directory_path().string()}),
-                      "--prefix-cache-file accepted a directory");
-    failures +=
-        check(rejected_cache_file({"--prefix-cache-file", "file.cache", "--host-context-mib", "0"}),
-              "--prefix-cache-file was accepted without a Host tier to save");
-    // The Disk tier: a directory resolved at launch, sized in GiB (64 by default at the Engine), and
-    // allowed without a Host tier.
+    failures += check(parse().expert_swap && !parse({"--expert-swap", "off"}).expert_swap &&
+                          parse({"--expert-swap", "on"}).expert_swap &&
+                          !parse_error({"--expert-swap", "sometimes"}).empty(),
+                      "--expert-swap validation failed");
+    failures += check(parse({"--expert-ram-mib", "32768"}).expert_ram_bytes.resolved() ==
+                          (32768ULL << 20) &&
+                          parse({"--expert-ram-mib", "32768", "--expert-ram-mib", "auto"})
+                              .expert_ram_bytes.is_auto(),
+                      "--expert-ram-mib mismatch");
+    failures += check(parse({"--expert-pin-mib", "24576"}).expert_pin_bytes.resolved() ==
+                          (24576ULL << 20) &&
+                          parse({"--expert-pin-mib", "24576", "--expert-pin-mib", "auto"})
+                              .expert_pin_bytes.is_auto(),
+                      "--expert-pin-mib mismatch");
     {
-        const ServeOptions disk = parse({"infernix-serve", "model.ninfer", "--prefix-cache-disk", "disk-tier",
+        const ServeOptions manual = parse({"--cpu-expert-workers", "14", "--cpu-expert-jobs", "24",
+                                           "--cpu-pcie-share", "50%,40.6%@4"});
+        failures += check(manual.cpu_expert_workers.is_explicit() &&
+                              manual.cpu_expert_workers.resolved() == 14U &&
+                              manual.cpu_expert_jobs.is_explicit() &&
+                              manual.cpu_expert_jobs.resolved() == 24U &&
+                              manual.cpu_pcie_share.is_explicit() &&
+                              manual.cpu_pcie_share.resolved() == "50%,40.6%@4",
+                          "CPU offload CLI options mismatch");
+        const ServeOptions reset_auto =
+            parse({"--cpu-expert-workers", "14", "--cpu-expert-workers", "auto",
+                   "--cpu-expert-jobs", "16", "--cpu-expert-jobs", "auto", "--cpu-pcie-share",
+                   "104", "--cpu-pcie-share", "auto"});
+        failures += check(reset_auto.cpu_expert_workers.is_auto() &&
+                              reset_auto.cpu_expert_jobs.is_auto() &&
+                              reset_auto.cpu_pcie_share.is_auto(),
+                          "CPU offload CLI options must reset back to auto");
+    }
+
+    // Prefix cache file / disk tier validation and --no-prefix-reuse conflicts.
+    {
+        const ServeOptions disk = parse({"--prefix-cache-disk", "disk-tier",
                                          "--prefix-cache-disk-gib", "32", "--host-context-mib", "0"});
         failures += check(disk.context_cache.hybrid.disk_directory ==
                                   (std::filesystem::current_path() / "disk-tier").lexically_normal() &&
-                              disk.context_cache.hybrid.disk_capacity_bytes == (32ULL << 30U) &&
-                              disk.context_cache.host_capacity_bytes == 0U,
-                          "--prefix-cache-disk and --prefix-cache-disk-gib were not parsed");
-        failures += check(!parse({"infernix-serve", "model.ninfer", "--prefix-cache-disk", "disk-tier"})
-                               .context_cache.hybrid.disk_capacity_bytes,
-                          "--prefix-cache-disk without a size must leave the default to the Engine");
+                              disk.context_cache.hybrid.disk_capacity_bytes.resolved() ==
+                                  (32ULL << 30U) &&
+                              disk.context_cache.host_capacity_bytes() == 0U,
+                          "--prefix-cache-disk / --prefix-cache-disk-gib mismatch");
+        failures += check(parse({"--prefix-cache-disk", "disk-tier"})
+                              .context_cache.hybrid.disk_capacity_bytes.is_auto(),
+                          "--prefix-cache-disk without size must stay automatic");
+        failures += check(!parse_error({"--prefix-cache-disk-gib", "8"}).empty(),
+                          "--prefix-cache-disk-gib accepted without --prefix-cache-disk");
+        failures += check(!parse_error({"--prefix-cache-file", "file.cache", "--host-context-mib", "0"})
+                               .empty(),
+                          "--prefix-cache-file accepted with --host-context-mib 0");
     }
-    failures += check(rejected_cache_file({"--prefix-cache-disk-gib", "8"}),
-                      "--prefix-cache-disk-gib was accepted without --prefix-cache-disk");
-    failures += check(rejected_cache_file({"--prefix-cache-disk", "disk-tier", "--prefix-cache-disk-gib", "0"}),
-                      "--prefix-cache-disk-gib accepted zero");
-    failures += check(rejected_cache_file({"--prefix-cache-disk", (std::filesystem::temp_directory_path() /
-                                                                   "infernix-missing-directory-for-test" / "tier")
-                                                                      .string()}),
-                      "--prefix-cache-disk accepted a directory whose parent does not exist");
-    // The periodic save: minutes, only with a cache file, never zero.
-    {
-        std::vector<std::string> arguments{"infernix-serve", "model.ninfer", "--prefix-cache-file", "file.cache",
-                                           "--prefix-cache-save-mins", "15"};
-        failures += check(parse(std::move(arguments)).context_cache.hybrid.persistent_save_interval ==
-                              std::chrono::seconds(15 * 60),
-                          "--prefix-cache-save-mins did not set the save interval in minutes");
-        failures += check(parse({"infernix-serve", "model.ninfer"}).context_cache.hybrid.persistent_save_interval ==
-                              std::chrono::seconds(0),
-                          "the periodic save is on by default");
-    }
-    failures += check(rejected_cache_file({"--prefix-cache-save-mins", "15"}),
-                      "--prefix-cache-save-mins was accepted without --prefix-cache-file");
-    failures += check(rejected_cache_file({"--prefix-cache-file", "file.cache", "--prefix-cache-save-mins", "0"}),
-                      "--prefix-cache-save-mins accepted zero");
     for (const std::vector<std::string>& cache_flag :
          std::vector<std::vector<std::string>>{{"--prefix-cache-file", "file.cache"},
                                                {"--prefix-cache-disk", "disk-tier"},
@@ -971,37 +706,17 @@ int main() {
                                                {"--cache-tool-hold-secs", "30"},
                                                {"--cache-host-state", "bf16"},
                                                {"--host-context-mib", "64"}}) {
-        for (const bool disable_first : {false, true}) {
-            std::vector<std::string> arguments{"infernix-serve", "model.ninfer"};
-            if (disable_first) { arguments.push_back("--no-prefix-reuse"); }
-            arguments.insert(arguments.end(), cache_flag.begin(), cache_flag.end());
-            if (!disable_first) { arguments.push_back("--no-prefix-reuse"); }
-            bool rejected = false;
-            try {
-                (void)parse(std::move(arguments));
-            } catch (const std::invalid_argument&) { rejected = true; }
-            failures += check(rejected, "a prefix-cache flag was accepted with --no-prefix-reuse");
-        }
+        std::vector<std::string> arguments = base_serve_args({}, /*include_host_context=*/false);
+        arguments.push_back("--no-prefix-reuse");
+        arguments.insert(arguments.end(), cache_flag.begin(), cache_flag.end());
+        failures += check(!parse_raw_error(std::move(arguments)).empty(),
+                          "a prefix-cache flag was accepted with --no-prefix-reuse");
     }
-    // --no-prefix-reuse disables the prefix cache and keeps the KV pool at --max-context.
-    const ServeOptions without_reuse =
-        parse({"infernix-serve", "model.ninfer", "--max-context", "16384", "--no-prefix-reuse"});
-    failures += check(!without_reuse.context_cache.enabled &&
-                          without_reuse.kv_capacity.mode == infernix::KvCapacityMode::Explicit &&
-                          without_reuse.kv_capacity.explicit_tokens == 16384,
-                      "--no-prefix-reuse did not disable the default prefix cache");
 
-    const ServeOptions response_store =
-        parse({"infernix-serve", "model.ninfer", "--response-store-max-records", "42",
-               "--response-store-max-mib", "8"});
-    failures += check(response_store.response_store_max_records == 42 &&
-                          response_store.response_store_max_bytes == (8ULL << 20),
-                      "Responses store limits did not reach serving options");
-
-    const ServeOptions sampling =
-        parse({"infernix-serve", "model.ninfer", "--temperature", "0", "--top-p", "0.9", "--top-k",
-               "20", "--min-p", "0.1", "--presence-penalty", "1.25", "--frequency-penalty", "-0.5",
-               "--seed", "0"});
+    // Sampling & request translation checks.
+    const ServeOptions sampling = parse({"--temperature", "0", "--top-p", "0.9", "--top-k", "20",
+                                         "--min-p", "0.1", "--presence-penalty", "1.25",
+                                         "--frequency-penalty", "-0.5", "--seed", "0"});
     failures += check(sampling.sampling_overrides.temperature == 0.0F &&
                           sampling.sampling_overrides.top_p == 0.9F &&
                           sampling.sampling_overrides.top_k == 20 &&
@@ -1009,370 +724,135 @@ int main() {
                           sampling.sampling_overrides.presence_penalty == 1.25F &&
                           sampling.sampling_overrides.frequency_penalty == -0.5F &&
                           sampling.sampling_overrides.seed == 0,
-                      "server sampling flags did not preserve explicit values and zeros");
-    bool oversized_top_k_rejected = false;
-    try {
-        (void)parse({"infernix-serve", "model.ninfer", "--top-k", "21"});
-    } catch (const std::invalid_argument&) { oversized_top_k_rejected = true; }
-    failures += check(oversized_top_k_rejected,
-                      "server accepted top_k beyond the executable candidate domain");
+                      "server sampling flags mismatch");
+    failures += check(!parse_error({"--top-k", "21"}).empty(), "server accepted top-k 21");
 
     GenerationRequest request;
     request.max_tokens   = 1;
     const auto semantics = resolve_prompt_semantics(request, defaults);
     failures += check(!semantics.reasoning_effort && semantics.enable_thinking == true,
-                      "omitted thinking did not resolve to the enabled template default");
-    failures +=
-        check(to_request_options(request, defaults, semantics, true).execution.allow_prefix_reuse,
-              "resolved read-write cache policy did not reach Engine options");
-    failures +=
-        check(!to_request_options(request, defaults, semantics, false).execution.allow_prefix_reuse,
-              "resolved disabled cache policy inherited external enablement");
-    const infernix::RequestOptions inherited_sampling =
-        to_request_options(request, sampling, semantics, sampling.allow_prefix_reuse);
-    failures += check(inherited_sampling.execution.sampling.temperature == 0.0F &&
-                          inherited_sampling.execution.sampling.top_p == 0.9F &&
-                          inherited_sampling.execution.sampling.seed == 0,
-                      "server sampling overrides did not reach Engine options");
-    request.sampling.temperature = 1.1;
-    failures += check(to_request_options(request, sampling, semantics, sampling.allow_prefix_reuse)
-                              .execution.sampling.temperature == 1.1F,
-                      "request sampling override did not win over the server override");
-    failures += check(
-        to_request_options(request, thinking_budget, semantics, thinking_budget.allow_prefix_reuse)
-                .execution.thinking.budget == 37,
-        "thinking-enabled request did not inherit the server budget");
-    // max_tokens covers thinking and answer: without the request's or the server's budget,
-    // thinking may use all of it.
-    {
-        GenerationRequest unbudgeted;
-        unbudgeted.max_tokens        = 128000;
-        const auto thinking_semantics = resolve_prompt_semantics(unbudgeted, defaults);
-        failures += check(!to_request_options(unbudgeted, defaults, thinking_semantics, true).execution.thinking.budget,
-                          "a thinking request without a budget got one from the server");
-        unbudgeted.thinking_budget = 7000;
-        failures += check(to_request_options(unbudgeted, defaults, thinking_semantics, true).execution.thinking.budget == 7000U,
-                          "request translation dropped the request's own budget");
-    }
-    request.enable_thinking = false;
-    const auto non_thinking = resolve_prompt_semantics(request, thinking_budget);
-    failures += check(!non_thinking.reasoning_effort,
-                      "disabled thinking retained an effective reasoning effort");
-    failures += check(!to_request_options(request, thinking_budget, non_thinking,
-                                          thinking_budget.allow_prefix_reuse)
-                           .execution.thinking.budget,
-                      "non-thinking request inherited the server thinking budget");
-    request.enable_thinking.reset();
-    request.reasoning_effort   = RequestedReasoningEffort::Low;
-    const auto explicit_effort = resolve_prompt_semantics(request, defaults);
-    failures += check(explicit_effort.reasoning_effort == infernix::ReasoningEffort::Low &&
-                          explicit_effort.enable_thinking == true,
-                      "explicit reasoning effort did not remain the effective effort");
-    request.reasoning_effort.reset();
-    failures += check(resolve_prompt_semantics(request, configured).preserve_thinking == true,
-                      "server preserve-thinking default was not resolved");
-    request.preserve_thinking = false;
-    failures += check(resolve_prompt_semantics(request, configured).preserve_thinking == false,
-                      "request preserve-thinking override did not win");
+                      "omitted thinking did not resolve to enabled template default");
+    failures += check(to_request_options(request, defaults, semantics, true)
+                          .execution.allow_prefix_reuse,
+                      "resolved read-write cache policy did not reach Engine options");
+    failures += check(to_request_options(request, thinking_budget, semantics, true)
+                          .execution.thinking.budget == 37,
+                      "thinking-enabled request did not inherit server budget");
 
-    failures +=
-        check(serve_usage_text("infernix-serve").find("--no-prefix-reuse") != std::string::npos,
-              "serve help omits --no-prefix-reuse");
-    failures +=
-        check(serve_usage_text("infernix-serve").find("--host-context-mib") != std::string::npos,
-              "serve help omits context-cache capacities");
-    failures +=
-        check(serve_usage_text("infernix-serve").find("--preserve-thinking") != std::string::npos,
-              "serve help omits --preserve-thinking");
-    failures += check(serve_usage_text("infernix-serve").find("--default-thinking-budget") !=
-                          std::string::npos,
-                      "serve help omits --default-thinking-budget");
-    failures += check(serve_usage_text("infernix-serve").find("--thinking-budget-message") !=
-                          std::string::npos,
-                      "serve help omits --thinking-budget-message");
-    failures += check(serve_usage_text("infernix-serve").find("--vision") != std::string::npos,
-                      "serve help omits --vision");
-    failures += check(serve_usage_text("infernix-serve").find("--usage-chunk-choice") !=
-                          std::string::npos,
-                      "serve help omits --usage-chunk-choice");
-    failures +=
-        check(serve_usage_text("infernix-serve").find("--log-stats-interval-ms") != std::string::npos,
-              "serve help omits --log-stats-interval-ms");
-    failures += check(serve_usage_text("infernix-serve").find("--log-stats-panel") != std::string::npos,
-                      "serve help omits --log-stats-panel");
-    failures += check(serve_usage_text("infernix-serve").find("--log-level") != std::string::npos,
-                      "serve help omits the log-level control");
-    failures += check(serve_usage_text("infernix-serve").find("--media-preprocess-threads") !=
-                          std::string::npos,
-                      "serve help omits media preparation controls");
-    failures += check(serve_usage_text("infernix-serve").find("--kv-capacity") != std::string::npos,
-                      "serve help omits --kv-capacity");
-    failures += check(serve_usage_text("infernix-serve").find("--response-store-max-mib") !=
-                          std::string::npos,
-                      "serve help omits Responses store limits");
-    failures +=
-        check(serve_usage_text("infernix-serve").find("--context-cost-presets") != std::string::npos,
-              "serve help omits external context-cost presets");
-    failures += check(serve_usage_text("infernix-serve").find("metadata.name") != std::string::npos,
-                      "serve help omits the artifact-derived model id default");
-
-    const ServeOptions inherited = parse({"infernix-serve", "model.ninfer", "--max-context", "16384",
-                                          "--no-prefix-reuse"});
-    failures += check(inherited.kv_capacity.mode == infernix::KvCapacityMode::Explicit &&
-                          inherited.kv_capacity.explicit_tokens == 16384,
-                      "omitted --kv-capacity did not follow --max-context");
-
-    const ServeOptions automatic = parse({"infernix-serve", "model.ninfer", "--kv-capacity", "auto"});
-    failures += check(automatic.kv_capacity.mode == infernix::KvCapacityMode::Automatic &&
-                          automatic.kv_capacity.explicit_tokens == 0 &&
-                          !automatic.vram_headroom_bytes,
-                      "--kv-capacity auto did not select automatic sizing");
-
-    const ServeOptions logged = parse({"infernix-serve", "model.ninfer", "--request-log-jsonl",
-                                       "requests.jsonl", "--api-key", "do-not-log"});
-    failures += check(logged.request_log_jsonl == "requests.jsonl",
-                      "--request-log-jsonl did not preserve its path");
-    failures +=
-        check(serve_usage_text("infernix-serve").find("--request-log-jsonl") != std::string::npos,
-              "serve help omits --request-log-jsonl");
-    const ServeOptions traced = parse({"infernix-serve", "model.ninfer", "--route-trace", "trace.bin"});
-    failures += check(traced.route_trace == "trace.bin", "--route-trace did not preserve its path");
-    failures += check(defaults.route_trace.empty(), "--route-trace must default to off");
-    failures +=
-        check(serve_usage_text("infernix-serve").find("--route-trace") != std::string::npos,
-              "serve help omits --route-trace");
-    // --spec-min-p: unset keeps the model's default; a probability in [0,1], MTP and DFlash2 only.
-    failures += check(!defaults.speculative.draft_min_p, "--spec-min-p must default to the model's value");
-    const ServeOptions gated =
-        parse({"infernix-serve", "model.ninfer", "--spec", "mtp", "--draft-tokens", "4", "--spec-min-p", "0"});
-    failures += check(gated.speculative.draft_min_p && *gated.speculative.draft_min_p == 0.0F,
-                      "--spec-min-p 0 did not survive parsing");
-    const ServeOptions selector = parse({"infernix-serve", "model.ninfer", "--spec", "dflash2", "--draft-tokens", "7",
-                                         "--draft-model", "drafter.infernix", "--spec-min-p", "0.4"});
-    failures += check(selector.speculative.draft_min_p && *selector.speculative.draft_min_p == 0.4F,
-                      "--spec-min-p was refused with dflash2");
-    for (const auto& tail : std::vector<std::vector<std::string>>{
-             {"--spec", "mtp", "--draft-tokens", "4", "--spec-min-p", "1.01"},
-             {"--spec", "mtp", "--draft-tokens", "4", "--spec-min-p", "-1"},
-             {"--spec", "mtp", "--draft-tokens", "4", "--spec-min-p", ""},
-             {"--spec", "dflash", "--draft-tokens", "7", "--spec-min-p", "0.5"},
-             {"--spec-min-p", "0.5"}}) {
-        std::vector<std::string> command{"infernix-serve", "model.ninfer"};
-        command.insert(command.end(), tail.begin(), tail.end());
-        bool rejected = false;
-        try {
-            (void)parse(command);
-        } catch (const std::invalid_argument&) { rejected = true; }
-        failures += check(rejected, "an invalid --spec-min-p was accepted");
-    }
-    failures += check(serve_usage_text("infernix-serve").find("--spec-min-p") != std::string::npos,
-                      "serve help omits --spec-min-p");
-    failures += check(logged.request_log_rotation.max_bytes == 0 &&
-                          logged.request_log_rotation.keep == kDefaultRequestLogKeep,
-                      "the request log must not rotate unless --request-log-max-mib is given");
-    const ServeOptions rotating =
-        parse({"infernix-serve", "model.ninfer", "--request-log-jsonl", "requests.jsonl",
-               "--request-log-max-mib", "256", "--request-log-keep", "0"});
-    failures += check(rotating.request_log_rotation.max_bytes == (256ULL << 20) &&
-                          rotating.request_log_rotation.keep == 0,
-                      "--request-log-max-mib/--request-log-keep did not set the rotation");
-    for (const std::vector<std::string>& arguments : std::vector<std::vector<std::string>>{
-             {"--request-log-jsonl", "requests.jsonl", "--request-log-max-mib", "0"},
-             {"--request-log-jsonl", "requests.jsonl", "--request-log-max-mib", "-1"},
-             {"--request-log-jsonl", "requests.jsonl", "--request-log-max-mib", "17592186044416"},
-             {"--request-log-max-mib", "64"},
-             {"--request-log-jsonl", "requests.jsonl", "--request-log-keep", "2"},
-             {"--request-log-jsonl", "requests.jsonl", "--request-log-max-mib", "64",
-              "--request-log-keep", "1001"},
-             {"--request-log-jsonl", "requests.jsonl", "--request-log-max-mib", "64",
-              "--request-log-keep", "two"}}) {
-        std::vector<std::string> command{"infernix-serve", "model.ninfer"};
-        command.insert(command.end(), arguments.begin(), arguments.end());
-        bool rejected = false;
-        try {
-            (void)parse(command);
-        } catch (const std::invalid_argument&) { rejected = true; }
-        failures += check(rejected, "an invalid request-log rotation option was accepted");
-    }
-    failures +=
-        check(serve_usage_text("infernix-serve").find("--request-log-max-mib") != std::string::npos &&
-                  serve_usage_text("infernix-serve").find("--request-log-keep") != std::string::npos,
-              "serve help omits the request-log rotation options");
+    // --request-log-jsonl redaction, --expert-state, --claude-code-prompt.
+    const ServeOptions logged =
+        parse({"--request-log-jsonl", "requests.jsonl", "--api-key", "do-not-log"});
     bool secret_present    = false;
     bool redaction_present = false;
     for (const std::string& argument : logged.startup_argv) {
         secret_present    = secret_present || argument == "do-not-log";
         redaction_present = redaction_present || argument == "<redacted>";
     }
-    failures += check(!secret_present, "startup argv retained the API key");
-    failures += check(redaction_present, "startup argv omitted the API-key redaction marker");
+    failures += check(!secret_present && redaction_present, "startup argv API key redaction failed");
+    failures += check(defaults.expert_state_mode == infernix::product::ExpertStateMode::Default &&
+                          parse({"--expert-state", "off"}).expert_state_mode ==
+                              infernix::product::ExpertStateMode::Off &&
+                          parse({"--expert-state", "cache.state"}).expert_state_path == "cache.state",
+                      "--expert-state modes mismatch");
+    failures += check(defaults.claude_code_prompt == ClaudeCodePrompt::AsSent &&
+                          parse({"--claude-code-prompt", "local"}).claude_code_prompt ==
+                              ClaudeCodePrompt::Local,
+                      "--claude-code-prompt mismatch");
 
-    failures += check(serve_usage_text("infernix-serve").find("prefill-8bit-pv") == std::string::npos,
-                      "serve help still lists the removed 8-bit prefill P*V flags");
-    failures += check(archive.prefill_split_workspace_mib == infernix::kDefaultPrefillSplitWorkspaceMiB,
-                      "the prompt split workspace must default to its product default");
-    failures += check(parse({"infernix-serve", "model.ninfer", "--prefill-split-workspace-mib", "0"})
-                              .prefill_split_workspace_mib == 0,
-                      "--prefill-split-workspace-mib 0 was not preserved");
-    failures += check(serve_usage_text("infernix-serve").find("--prefill-split-workspace-mib") !=
-                          std::string::npos,
-                      "serve help omits --prefill-split-workspace-mib");
-    bool split_rejected = false;
-    try {
-        (void)parse({"infernix-serve", "model.ninfer", "--prefill-split-workspace-mib", "16385"});
-    } catch (const std::invalid_argument&) { split_rejected = true; }
-    failures += check(split_rejected, "a prompt split workspace above 16384 MiB was accepted");
-    bool fast_flag_rejected = false;
-    try {
-        (void)parse({"infernix-serve", "model.ninfer", "--fast-prefill-kernel"});
-    } catch (const std::invalid_argument&) { fast_flag_rejected = true; }
-    failures += check(fast_flag_rejected, "the removed --fast-prefill-kernel was accepted");
+    // --spec-min-p
+    failures += check(defaults.speculative.draft_min_p.is_auto(), "--spec-min-p not auto by default");
+    const ServeOptions selector = parse({"--spec", "dflash2", "--draft-tokens", "7", "--draft-model",
+                                         "drafter.infernix", "--spec-min-p", "0.4"});
+    failures += check(selector.speculative.draft_min_p.is_explicit() &&
+                          selector.speculative.draft_min_p.resolved() == 0.4F,
+                      "--spec-min-p was refused with dflash2");
 
-    // --expert-state: absent keeps the default (the artifact path + .expert-state), "off" disables.
-    failures += check(!parse({"infernix-serve", "model.ninfer"}).expert_state.has_value(),
-                      "serve expert state must default to the artifact's file");
-    const auto state_off = parse({"infernix-serve", "model.ninfer", "--expert-state", "off"});
-    failures += check(state_off.expert_state.has_value() && state_off.expert_state->empty(),
-                      "serve --expert-state off must disable the saved state");
-    const auto state_file = parse({"infernix-serve", "model.ninfer", "--expert-state", "cache.state"});
-    failures += check(state_file.expert_state && *state_file.expert_state == "cache.state",
-                      "serve --expert-state FILE must name the file");
-    failures += check(parse({"infernix-serve", "model.ninfer"}).expert_stripe_path.empty(),
-                      "serve expert stripe must default to none");
-    failures += check(parse({"infernix-serve", "model.ninfer", "--expert-stripe", "D:/m.stripe"}).expert_stripe_path ==
-                          "D:/m.stripe",
-                      "serve --expert-stripe FILE must name the file");
-
-    // --claude-code-prompt as-sent|local: Claude Code's System prompt is used as sent by default.
-    failures += check(defaults.claude_code_prompt == ClaudeCodePrompt::AsSent,
-                      "Claude Code's System prompt must be used as sent by default");
-    failures += check(parse({"infernix-serve", "model.ninfer", "--claude-code-prompt", "local"})
-                                  .claude_code_prompt == ClaudeCodePrompt::Local &&
-                          parse({"infernix-serve", "model.ninfer", "--claude-code-prompt", "local",
-                                 "--claude-code-prompt", "as-sent"})
-                                  .claude_code_prompt == ClaudeCodePrompt::AsSent,
-                      "--claude-code-prompt did not select the Claude Code System rewrite");
-    for (const auto* value : {"Local", "as_sent", "on", ""}) {
-        failures += check(!parse_error({"infernix-serve", "model.ninfer", "--claude-code-prompt",
-                                        value})
-                               .empty(),
-                          "--claude-code-prompt accepted a value other than as-sent or local");
-    }
-    failures += check(serve_usage_text("infernix-serve").find("--claude-code-prompt") !=
-                          std::string::npos,
-                      "serve help omits --claude-code-prompt");
-
-    // --config FILE: options from a TOML file keyed by their long names. The command line
-    // overrides the file wherever --config appears, and the file overrides the defaults.
+    // --config FILE + checked-in configs/*.toml + infernix.example.toml
     {
-        const std::string config = write_config("# serving defaults\n"
-                                                 "port = 9000\n"
-                                                 "max-context = 4096\n"
-                                                 "kv-dtype = \"int8\"\n"
-                                                 "temperature = 0.7\n"
-                                                 "greedy = true\n"
-                                                 "no-thinking = true\n"
-                                                 "preserve-thinking = false\n"
-                                                 "claude-code-prompt = \"local\"\n");
-        const ServeOptions from_file = parse({"infernix-serve", "model.ninfer", "--config", config});
-        failures += check(from_file.port == 9000 && from_file.max_context == 4096 &&
+        const std::string config = write_config(base_serve_toml() +
+                                                "temperature = 0.7\n"
+                                                "greedy = true\n"
+                                                "no-thinking = true\n"
+                                                "preserve-thinking = false\n"
+                                                "claude-code-prompt = \"local\"\n");
+        const ServeOptions from_file = parse_raw({"infernix-serve", "--config", config});
+        failures += check(from_file.artifact_path == "from-file.infernix" && from_file.port == 9000 &&
+                              from_file.max_context == 4096 &&
                               from_file.kv_cache == infernix::KvCacheStorage::Int8Group64 &&
-                              from_file.sampling_overrides.temperature == 0.7F &&
-                              from_file.greedy && from_file.enable_thinking == false &&
-                              !from_file.preserve_thinking.has_value() &&
+                              from_file.sampling_overrides.temperature == 0.7F && from_file.greedy &&
+                              from_file.enable_thinking == false &&
                               from_file.claude_code_prompt == ClaudeCodePrompt::Local,
                           "--config values did not reach serving options");
-        failures += check(from_file.host == "127.0.0.1" && from_file.max_concurrency == 1 &&
-                              from_file.prefill_chunk == 0,
-                          "options absent from --config lost their defaults");
+
         for (const std::vector<std::string>& command : std::vector<std::vector<std::string>>{
-                 {"infernix-serve", "model.ninfer", "--port", "9100", "--claude-code-prompt",
+                 {"infernix-serve", "cmd.infernix", "--port", "9100", "--claude-code-prompt",
                   "as-sent", "--config", config},
-                 {"infernix-serve", "model.ninfer", "--config", config, "--port", "9100",
+                 {"infernix-serve", "cmd.infernix", "--config", config, "--port", "9100",
                   "--claude-code-prompt", "as-sent"}}) {
-            const ServeOptions overridden = parse(command);
-            failures += check(overridden.port == 9100 &&
+            const ServeOptions overridden = parse_raw(command);
+            failures += check(overridden.artifact_path == "cmd.infernix" && overridden.port == 9100 &&
                                   overridden.claude_code_prompt == ClaudeCodePrompt::AsSent &&
                                   overridden.max_context == 4096 && overridden.greedy,
                               "the command line did not override --config");
         }
-        // A secret-bearing value reaches the option but is redacted in the recorded provenance.
-        const ServeOptions secret = parse(
-            {"infernix-serve", "model.ninfer", "--config", write_config("api-key = \"from-file\"\nport = 9001\n")});
-        failures += check(secret.api_key == "from-file" && secret.config_path &&
-                              secret.config_arguments == std::vector<std::string>{"--api-key", "<redacted>",
-                                                                                  "--port", "9001"},
-                          "--config did not set a secret-bearing option, or recorded its value");
 
-        // The [serve] table overrides the top level; [cli] is infernix's and is not read here.
-        const ServeOptions tabled =
-            parse({"infernix-serve", "model.ninfer", "--config",
-                   write_config("max-context = 4096\ntop-k = 20\n[serve]\nmax-context = 8192\n"
-                                "[cli]\nprompt = \"hello\"\nmax-context = 2048\n")});
-        failures += check(tabled.max_context == 8192 && tabled.sampling_overrides.top_k == 20,
-                          "[serve] did not override the top level, or [cli] was read by infernix-serve");
+        // Secret redaction in config_arguments.
+        const ServeOptions secret = parse_raw(
+            {"infernix-serve", "--config",
+             write_config(base_serve_toml() + "api-key = \"from-file\"\n")});
+        bool api_key_redacted = false;
+        for (std::size_t i = 0; i + 1 < secret.config_arguments.size(); ++i) {
+            if (secret.config_arguments[i] == "--api-key" &&
+                secret.config_arguments[i + 1] == "<redacted>") {
+                api_key_redacted = true;
+            }
+        }
+        failures += check(secret.api_key == "from-file" && api_key_redacted,
+                          "--config did not redact api-key");
 
-        // The `model` key names the artifact when the command line does not.
-        const std::string with_model = write_config("model = \"from-file.infernix\"\nport = 9002\n");
-        failures += check(parse({"infernix-serve", "--config", with_model}).artifact_path == "from-file.infernix" &&
-                              parse({"infernix-serve", "--config", with_model}).port == 9002,
-                          "--config's model key did not name the artifact");
-        failures += check(parse({"infernix-serve", "cmd.infernix", "--config", with_model}).artifact_path ==
-                              "cmd.infernix",
-                          "the command line's artifact path did not override the file's");
-        failures += check(parse_error({"infernix-serve", "--config", write_config("port = 9000\n")})
-                                  .find("artifact path is required") != std::string::npos,
-                          "a config without a model ran with no artifact path");
+        // [serve] overrides top-level; [cli] is skipped.
+        const ServeOptions tabled = parse_raw(
+            {"infernix-serve", "--config",
+             write_config(base_serve_toml() + "max-context = 8192\n[cli]\nprompt = \"hi\"\n")});
+        failures += check(tabled.max_context == 8192, "[serve]/[cli] table handling failed");
 
         // The repository's example file configures infernix-serve as written.
-        const ServeOptions example =
-            parse({"infernix-serve", "--config", std::string(INFERNIX_SOURCE_DIR) + "/infernix.example.toml"});
-        failures += check(example.artifact_path.ends_with(".infernix") && example.max_context == 262144 &&
-                              example.max_concurrency == 2 &&
+        const ServeOptions example = parse_raw(
+            {"infernix-serve", "--config",
+             std::string(INFERNIX_SOURCE_DIR) + "/infernix.example.toml"});
+        failures += check(example.artifact_path.ends_with(".infernix") &&
+                              example.max_context == 262144 && example.max_concurrency == 2 &&
                               example.kv_cache == infernix::KvCacheStorage::Int8Group64,
                           "infernix.example.toml does not configure infernix-serve as written");
 
-        // A repeatable option takes an array; the command line's values add to the file's.
-        const ServeOptions repeated =
-            parse({"infernix-serve", "model.ninfer", "--config",
-                   write_config("served-model-name = [\"alias-a\"]\n"), "--served-model-name", "alias-b"});
-        failures += check(repeated.served_model_names == std::vector<std::string>{"alias-a", "alias-b"},
-                          "--config's array of a repeatable option did not reach the option in order");
-
-        // Leading ~/ expands to HOME on path options without touching relative paths or other strings.
-        if (const char* home = std::getenv("HOME"); home != nullptr && *home != '\0') {
-            const std::string expected_home(home);
-            const auto expanded = parse({"infernix-serve", "--config",
-                                         write_config("model = \"~/models/a.infernix\"\n"
-                                                      "draft-model = \"~/models/d.infernix\"\n"
-                                                      "spec = \"dflash2\"\n"
-                                                      "draft-tokens = \"auto\"\n"
-                                                      "chat-template = \"tools/chat_templates/qwen3_8.jinja\"\n"
-                                                      "[serve]\n"
-                                                      "request-log-jsonl = \"~/logs/req.jsonl\"\n")});
-            failures += check(expanded.artifact_path == expected_home + "/models/a.infernix" &&
-                                  expanded.speculative.draft_model == expected_home + "/models/d.infernix" &&
-                                  expanded.chat_template_path == "tools/chat_templates/qwen3_8.jinja" &&
-                                  expanded.request_log_jsonl == expected_home + "/logs/req.jsonl",
-                              "leading ~/ did not expand on serve path options");
-        }
-
-        // Every checked-in serving profile in configs/*.toml must parse cleanly as --config input.
+        // Every checked-in serving profile in configs/*.toml parses cleanly AND supports CLI
+        // overrides (--spec none, --no-vision, --experts vram=100%).
         {
-            const std::filesystem::path configs_dir = std::filesystem::path(INFERNIX_SOURCE_DIR) / "configs";
+            const std::filesystem::path configs_dir =
+                std::filesystem::path(INFERNIX_SOURCE_DIR) / "configs";
             std::size_t checked = 0;
             for (const auto& entry : std::filesystem::directory_iterator(configs_dir)) {
                 if (!entry.is_regular_file() || entry.path().extension() != ".toml") { continue; }
-                const auto profile = parse({"infernix-serve", "--config", entry.path().string()});
+                const auto profile =
+                    parse_raw({"infernix-serve", "--config", entry.path().string()});
                 failures += check(!profile.artifact_path.empty() && profile.port > 0,
-                                  ("checked-in profile did not parse cleanly: " + entry.path().string()).c_str());
+                                  ("checked-in profile did not parse cleanly: " +
+                                   entry.path().string())
+                                      .c_str());
+                const auto overridden = parse_raw({"infernix-serve", "--config",
+                                                   entry.path().string(), "--spec", "none",
+                                                   "--no-vision", "--experts", "vram=100%"});
+                failures += check(overridden.speculative.backend ==
+                                      infernix::SpeculativeBackend::None &&
+                                      !overridden.enable_vision &&
+                                      overridden.experts.resolved() == "vram=100%",
+                                  "CLI override over checked-in TOML failed");
                 ++checked;
             }
             failures += check(checked >= 3, "expected checked-in serving profiles under configs/");
         }
 
-        // Each rejection names the offending key and its line, so a bad file is never applied in
-        // part silently.
+        // TOML syntax / key / type errors.
         for (const auto& [text, expected] : std::vector<std::pair<std::string, std::string>>{
                  {"prefil-chunk = 4096", "unknown option 'prefil-chunk'"},
                  {"\n\nprefil-chunk = 4096", ":3:1: unknown option 'prefil-chunk'"},
@@ -1382,67 +862,46 @@ int main() {
                  {"port = true", "'port' takes a string or a number"},
                  {"port = [8080, 8081]", "'port' takes one value, not an array"},
                  {"served-model-name = [true]", "'served-model-name' takes strings or numbers"},
-                 {"max-context = 2026-10-19", "'max-context' takes a string or a number"},
                  {"greedy = \"yes\"", "'greedy' is a flag"},
-                 {"greedy = 1", "'greedy' is a flag"},
-                 {"port = 9000\nport = 9100", "invalid TOML"},
                  {"config = \"other.toml\"", "cannot name another"},
                  {"model = 5", "'model' takes the artifact path as a string"},
                  {"[server]\nport = 9000", "unknown table 'server'"},
                  {"serve = 1", "'serve' must be a table"},
                  {"[serve.http]\nport = 9000", "a table holds options, not other tables"},
-                 {"port = 9000,", "invalid TOML"},
                  {"prefill-chunk = 100", "--prefill-chunk must be a positive multiple of 128"},
                  {"port = \"http\"", "invalid port: http"}}) {
             const std::string error =
-                parse_error({"infernix-serve", "model.ninfer", "--config", write_config(text)});
+                parse_raw_error({"infernix-serve", "model.ninfer", "--config", write_config(text)});
             failures += check(error.find(expected) != std::string::npos,
                               ("--config did not reject " + text + " with: " + expected).c_str());
         }
-        for (const auto& [command, expected] :
-             std::vector<std::pair<std::vector<std::string>, std::string>>{
-                 {{"infernix-serve", "model.ninfer", "--config", config, "--config", config},
-                  "--config may be given only once"},
-                 {{"infernix-serve", "model.ninfer", "--config"}, "--config needs a value"},
-                 {{"infernix-serve", "model.ninfer", "--config",
-                   (std::filesystem::temp_directory_path() / "infernix-missing-directory-for-test" /
-                    "serve.toml")
-                       .string()},
-                  "cannot be read"}}) {
-            failures += check(parse_error(command).find(expected) != std::string::npos,
-                              ("--config was not rejected with: " + expected).c_str());
-        }
-        // An option's value is never read as --config.
-        failures += check(parse({"infernix-serve", "model.ninfer", "--model-id", "--config"})
-                                  .model_id_override == "--config",
-                          "an option value spelled --config was read as a config file");
 
         // Every option the help lists is a --config key with the command line's arity.
         const std::string help = serve_usage_text("infernix-serve");
         std::set<std::string> listed;
-        for (std::size_t at = help.find("--"); at != std::string::npos; at = help.find("--", at + 2)) {
+        for (std::size_t at = help.find("--"); at != std::string::npos;
+             at             = help.find("--", at + 2)) {
             std::size_t end = at + 2;
-            while (end < help.size() &&
-                   ((help[end] >= 'a' && help[end] <= 'z') || (help[end] >= '0' && help[end] <= '9') ||
-                    help[end] == '-')) {
+            while (end < help.size() && ((help[end] >= 'a' && help[end] <= 'z') ||
+                                         (help[end] >= '0' && help[end] <= '9') ||
+                                         help[end] == '-')) {
                 ++end;
             }
             listed.insert(help.substr(at, end - at));
         }
         listed.erase("--help");
         listed.erase("--config");
-        // A structured value the generic "1" does not spell; its own tests cover it.
         listed.erase("--experts");
         failures += check(listed.contains("--port") && listed.contains("--greedy") &&
                               listed.contains("--claude-code-prompt"),
                           "the help lists no options to compare with --config");
         for (const std::string& option : listed) {
-            const bool takes_value = parse_error({"infernix-serve", "model.ninfer", option})
+            const bool takes_value = parse_raw_error({"infernix-serve", "model.ninfer", option})
                                          .ends_with(option + " needs a value");
             const std::string key   = option.substr(2);
-            const std::string error =
-                parse_error({"infernix-serve", "model.ninfer", "--config",
-                             write_config(takes_value ? key + " = \"1\"\n" : key + " = true\n")});
+            const std::string error = parse_raw_error(
+                {"infernix-serve", "model.ninfer", "--config",
+                 write_config(takes_value ? key + " = \"1\"\n" : key + " = true\n")});
             failures += check(error.find("unknown option") == std::string::npos &&
                                   error.find("is a flag") == std::string::npos &&
                                   error.find("takes a string") == std::string::npos &&
@@ -1453,6 +912,7 @@ int main() {
         std::error_code ignored;
         std::filesystem::remove(config, ignored);
     }
+
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;
 }

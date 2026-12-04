@@ -1172,35 +1172,36 @@ struct HybridPrefixCacheOptions {
     std::string persistent_identity;                        // set by the product binary
     PrefixCacheSaveControl persistent_save;                 // abandons the save (§5.5)
     std::filesystem::path disk_directory;                   // --prefix-cache-disk, Qwen4Exp (§17.1)
-    std::optional<std::uint64_t> disk_capacity_bytes;       // --prefix-cache-disk-gib, Qwen4Exp (§17.1)
+    PolicyValue<std::uint64_t> disk_capacity_bytes;         // --prefix-cache-disk-gib, offloaded MoE (§17.1)
     std::chrono::seconds persistent_save_interval{0};       // --prefix-cache-save-mins (§5.5)
     bool queue_holds = true;                                // --no-queue-holds turns off (§9.6)
-    std::optional<std::chrono::milliseconds> tool_call_hold; // --cache-tool-hold-secs (§9.7)
+    PolicyValue<std::chrono::milliseconds> tool_call_hold;  // --cache-tool-hold-secs (§9.7)
     HybridHostStatePrecision host_state_precision = Fp32;   // --cache-host-state (§5.6)
 };
 
 struct ContextCacheOptions {
     bool enabled;                                           // --no-prefix-reuse disables
     HybridPrefixCacheOptions hybrid;
-    std::optional<std::size_t> host_capacity_bytes;         // --host-context-mib: Host slab pool
+    PolicyValue<std::size_t> host_capacity;                 // --host-context-mib: Host slab pool (auto or explicit)
 };
 ```
 
-Engine construction (`normalize_engine_options`) resolves every unset value, and
-`Engine::options()` reports the effective ones. With `C = max_concurrency`, `chunk =
-prefill_chunk` and a Host tier present when the budget is nonzero:
+Engine construction (`normalize_engine_options`) rejects `PolicyMode::Unset` and resolves every
+`PolicyMode::Automatic` value into `.value`, so `Engine::options()` reports the effective values
+while keeping `is_auto()` observable. With `C = max_concurrency`, `chunk = prefill_chunk` and a
+Host tier present when the budget is nonzero:
 
-| value | default | reason |
+| value | automatic resolution | reason |
 |---|---|---|
-| `host_capacity_bytes` | 8 GiB (`kDefaultHybridHostCacheBytes`); 0 disables the Host tier | the original cache's Host KV default |
+| `host_capacity` | Qwen3.5: 8 GiB (`kDefaultHybridHostCacheBytes`); Qwen3.8-Flash-Next / GLM-5.3-Flash: scales with `max-context`, KV format, and KV pool oversubscription, clamped to half of spare Host RAM (floor 2 GiB); `0` disables Host tier | adapts Host tier to context/oversubscription without spilling experts to SSD |
 | `device_snapshot_slots` | `C + 1` with a Host tier, `C + 2` without | one resident snapshot per live conversation, plus staging; without Host the slots are the only snapshot storage |
 | `max_new_taps` | 8 with a Host tier, 2 without | without Host, taps would evict other conversations' snapshots |
 | `tap_ladder_tokens` | `max(4096, 2·chunk)` | ladder taps land on chunk boundaries; a finer ladder only duplicates them |
 | `tap_min_gap_tokens` | `max(1024, chunk)` | the same |
-| KV capacity (`infernix-serve`) | `--kv-capacity auto` unless given | free VRAM becomes Device block cache |
+| KV capacity (`infernix-serve`) | explicit `--kv-capacity N\|auto` required | free VRAM becomes Device block cache (`auto`) or explicit token pool |
 
-With the cache disabled, `host_capacity_bytes` and `device_snapshot_slots` resolve to 0 and a
-nonzero value is rejected.
+With the cache disabled, `host_capacity` and `device_snapshot_slots` resolve to 0 and a nonzero
+explicit value is rejected.
 
 ---
 
@@ -1325,5 +1326,5 @@ rules and measurements live in the family's design doc:
 | Family | Tiers & Host default | Snapshot & tap rules | Preemption & special rules | Authority |
 |---|---|---|---|---|
 | **Qwen3.5 (`qwen3_5`)** | Device + Host (`8192 MiB`, `0` = Device-only); optional `--prefix-cache-file`; Device snapshot slots, tool-call holds (30 s), packed Host state (`fp32\|fp24\|bf16`) | Exact + flexible ladder taps + finish endpoints; shared `runtime/prefix_cache` index | Replay recovery (no pause snapshots) | §4–§15 above, [Qwen3.5 model](qwen3_5-model.md) |
-| **Qwen3.8-Flash-Next (`qwen4_exp`)** | Centralized 3-tier (`common/prefix/tiered_cache`): VRAM KV + idle-lane GPU slots → Host (`8192 MiB`; `0` allowed with Disk) and/or Linux cuFile Disk (`--prefix-cache-disk`); no dedicated Device snapshot slots, file save, packed state, or tool-call holds | Shared `runtime/prefix_cache` index + `call_plan` (§17.1); branch taps (`>= 1024`), fresh one-call tail tap, prompt-end zero-token resume (§17.2), finish endpoints; captures do not supersede earlier taps of the same prompt | Pause snapshots (§17.1 rule 7); MTP cell rules MR1–MR9 | [Qwen3.8-Flash-Next §15](qwen3_8-flash-next-design.md#15-prefix-cache-preemption-and-scheduling) |
-| **GLM-5.3-Flash (`glm5_next`)** | Centralized 3-tier (`common/prefix/tiered_cache`): VRAM KV + idle-lane GPU slots → Host (omitted `--host-context-mib` auto-sizes to 1–3 `max-context` lines, floor 2 GiB, clamped to spare Host RAM; `0` allowed with Disk) and/or Linux cuFile Disk (`--prefix-cache-disk`); no dedicated Device snapshot slots, file save, packed state, or tool-call holds | Shared `runtime/prefix_cache` index + `call_plan`; chunk-grid taps only (projection routes are width-keyed); no finish endpoints; off-grid prompt-end captures are `exact_only` (§17.2); mixed rounds refused when publishing | Incremental KV reservation with pause/Replay recovery (reuses snapshots up to paused frontier) | [GLM-5.3-Flash §12](glm5_3-flash-design.md#12-prefix-cache) |
+| **Qwen3.8-Flash-Next (`qwen4_exp`)** | Centralized 3-tier (`common/prefix/tiered_cache`): VRAM KV + idle-lane GPU slots → Host (`--host-context-mib auto` scales with context/KV oversubscription, floor 2 GiB, clamped to half of spare Host RAM; `0` allowed with Disk) and/or Linux cuFile Disk (`--prefix-cache-disk`); no dedicated Device snapshot slots, file save, packed state, or tool-call holds | Shared `runtime/prefix_cache` index + `call_plan` (§17.1); branch taps (`>= 1024`), fresh one-call tail tap, prompt-end zero-token resume (§17.2), finish endpoints; captures do not supersede earlier taps of the same prompt | Pause snapshots (§17.1 rule 7); MTP cell rules MR1–MR9 | [Qwen3.8-Flash-Next §15](qwen3_8-flash-next-design.md#15-prefix-cache-preemption-and-scheduling) |
+| **GLM-5.3-Flash (`glm5_next`)** | Centralized 3-tier (`common/prefix/tiered_cache`): VRAM KV + idle-lane GPU slots → Host (`--host-context-mib auto` sizes to 1–3 `max-context` lines, floor 2 GiB, clamped to half of spare Host RAM; `0` allowed with Disk) and/or Linux cuFile Disk (`--prefix-cache-disk`); no dedicated Device snapshot slots, file save, packed state, or tool-call holds | Shared `runtime/prefix_cache` index + `call_plan`; chunk-grid taps only (projection routes are width-keyed); no finish endpoints; off-grid prompt-end captures are `exact_only` (§17.2); mixed rounds refused when publishing | Incremental KV reservation with pause/Replay recovery (reuses snapshots up to paused frontier) | [GLM-5.3-Flash §12](glm5_3-flash-design.md#12-prefix-cache) |

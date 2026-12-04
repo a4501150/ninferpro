@@ -72,7 +72,7 @@ int main(int argc, char** argv) {
         options.artifact_path               = artifact;
         options.max_context                 = kContext;
         options.kv_capacity                 = infernix::KvCapacityPolicy::explicit_capacity(kContext);
-        options.prefill_chunk               = kContext;
+        options.prefill_chunk = infernix::PolicyValue<std::uint32_t>::explicit_value(kContext);
         options.max_concurrency             = 1;
         options.kv_cache                    = kv;
         options.speculative.backend         = infernix::SpeculativeBackend::DFlash2;

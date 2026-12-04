@@ -79,12 +79,13 @@ engine_options(const char* artifact, std::uint32_t chunk,
     options.max_context                       = 8192;
     options.max_concurrency                   = 2;
     options.max_pending_requests              = 4;
-    options.prefill_chunk                     = chunk;
-    options.enable_vision                     = true;
-    options.vision_offload                    = offload;
-    options.kv_capacity                       = infernix::KvCapacityPolicy::automatic();
-    options.experts_spec                      = "vram=40%,ram=60%"; // production's split
-    options.context_cache.host_capacity_bytes = 512ULL << 20;
+    options.prefill_chunk  = infernix::PolicyValue<std::uint32_t>::explicit_value(chunk);
+    options.enable_vision  = true;
+    options.vision_offload = offload;
+    options.kv_capacity    = infernix::KvCapacityPolicy::automatic();
+    options.experts        = infernix::PolicyValue<std::string>::explicit_value("vram=40%,ram=60%"); // production's split
+    options.context_cache.host_capacity =
+        infernix::PolicyValue<std::size_t>::explicit_value(512ULL << 20);
     return options;
 }
 

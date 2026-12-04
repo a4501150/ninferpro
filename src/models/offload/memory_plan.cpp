@@ -61,6 +61,31 @@ HostMemoryLedger plan_host_memory(const HostMemorySnapshot& snapshot, const Host
     return out;
 }
 
+std::uint64_t clamp_auto_prefix_host_bytes(const HostMemorySnapshot& snapshot,
+                                           const HostMemoryDemand& demand,
+                                           std::uint64_t desired,
+                                           std::uint64_t floor) {
+    if (desired <= floor) { return desired; }
+    const std::uint64_t expert_target =
+        demand.expert_cap ? std::min(*demand.expert_cap, demand.expert_banks) : demand.expert_banks;
+    const std::uint64_t non_cache_need =
+        demand.reserve +
+        with_lock_overhead(demand.other_pinned + demand.later_pinned + expert_target, demand.lock_overhead) +
+        demand.pageable + demand.load_staging + demand.process_growth + demand.full_margin;
+    const std::uint64_t avail = std::min(snapshot.available_physical, snapshot.available_commit);
+    std::uint64_t spare       = saturating_sub(avail, non_cache_need);
+    if (demand.pin_room) {
+        const std::uint64_t non_cache_pins =
+            with_lock_overhead(demand.other_pinned + demand.later_pinned + expert_target, demand.lock_overhead);
+        spare = std::min(spare, saturating_sub(*demand.pin_room, non_cache_pins));
+    }
+    const std::uint64_t max_auto_prefix =
+        static_cast<std::uint64_t>(static_cast<double>(spare / 2U) / (1.0 + demand.lock_overhead));
+    constexpr std::uint64_t kAutoStep = 64ULL << 20;
+    const std::uint64_t cap           = std::max(floor, max_auto_prefix / kAutoStep * kAutoStep);
+    return std::min(desired, cap);
+}
+
 std::optional<std::uint64_t> pin_room(const VramSnapshot& snapshot) {
     if (snapshot.shared_system == 0) { return std::nullopt; }
     return saturating_sub(snapshot.shared_system, snapshot.nonlocal_usage + kPinRoomMarginBytes);

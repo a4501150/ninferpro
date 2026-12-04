@@ -103,7 +103,7 @@ infernix::EngineOptions engine_options(const char* artifact, const char* ngram_v
     if (ngram_volume != nullptr) { options.ngram_volume_path = ngram_volume; }
     options.max_context     = config.max_context;
     options.kv_capacity     = infernix::KvCapacityPolicy::explicit_capacity(config.max_context);
-    options.prefill_chunk   = 1024;
+    options.prefill_chunk   = infernix::PolicyValue<std::uint32_t>::explicit_value(1024);
     options.kv_cache        = infernix::KvCacheStorage::Int8Group64;
     options.max_concurrency = config.concurrency;
     // Every prompt is queued at once at C > 1: none may be refused or time out while it waits.

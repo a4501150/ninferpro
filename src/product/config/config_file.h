@@ -15,9 +15,10 @@ namespace infernix::product {
 
 // One command-line option of a program.
 struct ConfigOption {
-    std::string_view name;    // with the dashes: "--max-context"
-    bool takes_value = true;  // false: a flag, true or false in a file
-    bool repeatable  = false; // may be given more than once; a file gives each value of an array
+    std::string_view name;          // with the dashes: "--max-context"
+    bool takes_value = true;        // false: a flag, true or false in a file
+    bool repeatable  = false;       // may be given more than once; a file gives each value of an array
+    std::string_view false_name{};  // optional CLI flag emitted when a boolean key is `false` in TOML
 };
 
 // How a program reads a config file. Top-level keys and the keys of the program's own table

@@ -17,10 +17,11 @@ int main() {
         }
     };
     EngineOptions options;
-    options.max_concurrency                  = 2;
-    options.context_cache.hybrid.device_snapshot_slots = 1;
-    options.speculative.backend             = SpeculativeBackend::DFlash2;
-    options.speculative.draft_tokens         = 4;
+    options.max_concurrency = 2;
+    options.context_cache.hybrid.device_snapshot_slots =
+        PolicyValue<std::uint32_t>::explicit_value(1);
+    options.speculative.backend      = SpeculativeBackend::DFlash2;
+    options.speculative.draft_tokens = 4;
     MemorySummary memory;
     memory.kv_capacity_page_groups = 256;
     RuntimeStats baseline;

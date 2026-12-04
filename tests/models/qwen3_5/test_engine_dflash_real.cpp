@@ -19,7 +19,7 @@ infernix::EngineOptions base_engine_options(const char* artifact) {
     options.artifact_path  = artifact;
     options.max_context    = 128;
     options.kv_capacity    = infernix::KvCapacityPolicy::explicit_capacity(128);
-    options.prefill_chunk  = 128;
+    options.prefill_chunk  = infernix::PolicyValue<std::uint32_t>::explicit_value(128);
     options.kv_cache       = infernix::KvCacheStorage::BFloat16;
     options.use_cuda_graph = false;
     options.enable_vision  = false;
@@ -35,14 +35,15 @@ infernix::EngineOptions dflash_engine_options(const char* artifact, infernix::Pr
     options.speculative.draft_tokens  = 3;
     options.speculative.proposal_head = proposal;
     options.use_cuda_graph            = true;
-    options.context_cache.hybrid.device_snapshot_slots = 2;
+    options.context_cache.hybrid.device_snapshot_slots =
+        infernix::PolicyValue<std::uint32_t>::explicit_value(2);
     return options;
 }
 
 infernix::EngineOptions dflash_vision_engine_options(const char* artifact) {
     infernix::EngineOptions options =
         dflash_engine_options(artifact, infernix::ProposalHead::Optimized, 4096);
-    options.prefill_chunk   = 1024;
+    options.prefill_chunk   = infernix::PolicyValue<std::uint32_t>::explicit_value(1024);
     options.max_concurrency = 2;
     options.enable_vision   = true;
     return options;

@@ -38,7 +38,7 @@ std::size_t SequencePlan::workspace_capacity_bytes() const noexcept {
 }
 
 std::size_t SequencePlan::host_capacity_bytes() const noexcept {
-    return impl_ ? impl_->context_cache.host_capacity_bytes.value_or(0) : 0;
+    return impl_ ? impl_->context_cache.host_capacity_bytes() : 0;
 }
 
 bool SequencePlan::draft_tree_auto() const noexcept {

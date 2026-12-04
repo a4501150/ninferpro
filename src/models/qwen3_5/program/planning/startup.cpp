@@ -205,12 +205,12 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
     const auto& config     = parameters.model.config().text;
 
     // One StateImage per lane, plus the prefix cache's Device snapshot slots.
-    if (!plan.context_cache.hybrid.device_snapshot_slots) {
+    if (plan.context_cache.hybrid.device_snapshot_slots.is_unset()) {
         throw std::logic_error("Qwen3.5 context cache options are not normalized");
     }
     const std::int32_t state_image_slots = checked_i32(
         static_cast<std::uint64_t>(plan.max_concurrency) +
-            *plan.context_cache.hybrid.device_snapshot_slots,
+            plan.context_cache.hybrid.device_snapshot_slots.resolved(),
         "Qwen3.5 StateImage slot count exceeds int32");
     // Prefill buffers hold the widest step: the idle-wide-prefill width, else the chunk.
     const auto effective_prefill_chunk =
@@ -938,7 +938,8 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
             parameters.model.config().text.max_position_embeddings, options.rope_yarn_factor)) {
         throw std::invalid_argument("max_context exceeds the configured position capacity");
     }
-    if (options.prefill_chunk == 0 || options.prefill_chunk % kPrefillChunkAlignment != 0) {
+    const std::uint32_t prefill_chunk = options.prefill_chunk.resolved();
+    if (prefill_chunk == 0 || prefill_chunk % kPrefillChunkAlignment != 0) {
         throw std::invalid_argument("prefill_chunk must be a nonzero multiple of 128");
     }
     if (options.max_concurrency == 0 || options.max_concurrency > kMaximumConcurrency) {
@@ -1080,12 +1081,13 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
         const HybridHostLayout host =
             plan_hybrid_host_layout(impl->persistent.decoder.text_kv.pages.spec.geometry, backend,
                                     impl->persistent.state_images.host.image_bytes);
-        if (!impl->context_cache.host_capacity_bytes) {
-            impl->context_cache.host_capacity_bytes = kDefaultHybridHostCacheBytes;
+        if (impl->context_cache.host_capacity.is_auto() &&
+            impl->context_cache.host_capacity.resolved() == 0U) {
+            impl->context_cache.host_capacity.resolve(kDefaultHybridHostCacheBytes);
         }
-        (void)hybrid_host_slabs(host, *impl->context_cache.host_capacity_bytes);
+        (void)hybrid_host_slabs(host, impl->context_cache.host_capacity_bytes());
     } else {
-        impl->context_cache.host_capacity_bytes = 0U;
+        impl->context_cache.host_capacity = PolicyValue<std::size_t>::explicit_value(0U);
     }
     impl->workspace = build_workspace_plan(*impl);
     if (impl->use_cuda_graph) {
@@ -1194,7 +1196,7 @@ std::uint32_t prefill_step_width(const execution::Parameters& parameters,
 
 std::uint32_t effective_prefill_chunk(const execution::Parameters& parameters,
                                       const EngineOptions& options) {
-    return prefill_step_width(parameters, options, options.prefill_chunk);
+    return prefill_step_width(parameters, options, options.prefill_chunk.resolved());
 }
 
 std::vector<std::uint32_t> idle_prefill_widths_impl(const execution::Parameters& parameters,

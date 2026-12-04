@@ -46,10 +46,18 @@ infernix::EngineOptions production_options(const char* artifact, const char* ngr
     options.max_context                   = 262144;
     options.max_concurrency               = lanes;
     options.max_pending_requests          = 2 * lanes;
-    if (!experts.empty()) { options.experts_spec = experts; }
-    options.cpu_expert_workers            = cpu_workers;
-    options.cpu_expert_jobs               = cpu_jobs;
-    options.cpu_pcie_share_spec           = cpu_pcie_share;
+    if (!experts.empty()) {
+        options.experts = infernix::PolicyValue<std::string>::explicit_value(experts);
+    }
+    if (cpu_workers) {
+        options.cpu_expert_workers = infernix::PolicyValue<std::uint32_t>::explicit_value(*cpu_workers);
+    }
+    if (cpu_jobs) {
+        options.cpu_expert_jobs = infernix::PolicyValue<std::uint32_t>::explicit_value(*cpu_jobs);
+    }
+    if (!cpu_pcie_share.empty()) {
+        options.cpu_pcie_share = infernix::PolicyValue<std::string>::explicit_value(cpu_pcie_share);
+    }
     options.speculative.backend           = infernix::SpeculativeBackend::DFlash2;
     options.speculative.draft_model       = drafter;
     options.speculative.draft_tokens_auto = true;

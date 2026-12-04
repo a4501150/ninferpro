@@ -161,7 +161,7 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device) 
             sequence.kv_capacity() != resolution.resolved_tokens) {
             throw std::logic_error("resolved KV capacity does not match the finalized Program plan");
         }
-        options.context_cache.host_capacity_bytes = sequence.host_capacity_bytes();
+        options.context_cache.host_capacity.resolve(sequence.host_capacity_bytes());
         // Automatic tree widths on a target that cannot verify trees resolve to chain verification.
         options.speculative.draft_tree_auto = sequence.draft_tree_auto();
         instance->kv_capacity_resolution    = resolution;

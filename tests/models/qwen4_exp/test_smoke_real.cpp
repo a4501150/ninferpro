@@ -142,7 +142,10 @@ infernix::EngineOptions production_options(const Setup& setup, bool with_drafter
         options.context_cache.hybrid.disk_directory      = setup.disk;
         options.context_cache.hybrid.persistent_identity = "smoke";
     }
-    if (setup.host_bytes) { options.context_cache.host_capacity_bytes = *setup.host_bytes; }
+    if (setup.host_bytes) {
+        options.context_cache.host_capacity =
+            infernix::PolicyValue<std::size_t>::explicit_value(*setup.host_bytes);
+    }
     return options;
 }
 

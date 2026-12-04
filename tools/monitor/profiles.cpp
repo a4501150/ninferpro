@@ -53,13 +53,6 @@ std::optional<std::int64_t> get_int(const toml::table& root, std::string_view ke
     return std::nullopt;
 }
 
-std::optional<bool> get_bool(const toml::table& root, std::string_view key) {
-    const toml::node* node = lookup_serve_key(root, key);
-    if (node == nullptr) { return std::nullopt; }
-    if (const auto* b = node->as_boolean()) { return b->get(); }
-    return std::nullopt;
-}
-
 // Parses `kv-capacity` matching infernix-serve: positive integer (or numeric string) => explicit
 // token budget; "auto" or absent => nullopt.
 std::optional<std::uint64_t> get_kv_capacity(const toml::table& root) {
@@ -75,6 +68,25 @@ std::optional<std::uint64_t> get_kv_capacity(const toml::table& root) {
         std::uint64_t parsed = 0;
         const auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), parsed);
         if (ec == std::errc{} && ptr == text.data() + text.size() && parsed > 0) { return parsed; }
+    }
+    return std::nullopt;
+}
+
+// Parses `host-context-mib` matching infernix-serve: nonnegative integer (or numeric string) =>
+// explicit MiB cap; "auto" or absent => nullopt.
+std::optional<std::uint64_t> get_host_context_mib(const toml::table& root) {
+    const toml::node* node = lookup_serve_key(root, "host-context-mib");
+    if (node == nullptr) { return std::nullopt; }
+    if (const auto* n = node->as_integer()) {
+        if (n->get() >= 0) { return static_cast<std::uint64_t>(n->get()); }
+        return std::nullopt;
+    }
+    if (const auto* s = node->as_string()) {
+        const std::string text = trim(s->get());
+        if (text.empty() || text == "auto") { return std::nullopt; }
+        std::uint64_t parsed = 0;
+        const auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), parsed);
+        if (ec == std::errc{} && ptr == text.data() + text.size()) { return parsed; }
     }
     return std::nullopt;
 }
@@ -123,16 +135,8 @@ ModelProfile parse_profile_file(const std::filesystem::path& path) {
     if (const auto conc = get_int(root, "max-concurrency"); conc && *conc > 0) {
         p.max_concurrency = static_cast<std::uint64_t>(*conc);
     }
-    if (const auto cap = get_kv_capacity(root)) {
-        p.kv_capacity = *cap;
-    } else if (lookup_serve_key(root, "kv-capacity") == nullptr &&
-               get_bool(root, "no-prefix-reuse").value_or(false) && p.max_context) {
-        // Without prefix reuse, omitted --kv-capacity defaults to --max-context (serve_options.cpp).
-        p.kv_capacity = *p.max_context;
-    }
-    if (const auto host_mib = get_int(root, "host-context-mib"); host_mib && *host_mib >= 0) {
-        p.host_context_mib = static_cast<std::uint64_t>(*host_mib);
-    }
+    if (const auto cap = get_kv_capacity(root)) { p.kv_capacity = *cap; }
+    if (const auto host_mib = get_host_context_mib(root)) { p.host_context_mib = *host_mib; }
     if (const auto rlog = get_string(root, "request-log-jsonl"); rlog && !rlog->empty()) {
         p.request_log_jsonl = product::expand_user_path(*rlog);
     }

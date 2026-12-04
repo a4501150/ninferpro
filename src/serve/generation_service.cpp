@@ -314,53 +314,20 @@ GenerationService::GenerationService(ServeOptions options, StartupObserver start
                                      DiagnosticObserver diagnostic_observer)
     : options_(std::move(options)) {
     infernix::EngineOptions engine_options;
-    engine_options.artifact_path            = options_.artifact_path;
-    engine_options.chat_template_path       = options_.chat_template_path;
-    engine_options.ngram_volume_path        = options_.ngram_volume_path;
-    engine_options.ngram_residency          = options_.ngram_residency;
-    engine_options.expert_stripe_path       = options_.expert_stripe_path;
-    engine_options.expert_state_path        = options_.expert_state ? *options_.expert_state
-                                                                    : std::filesystem::path(options_.artifact_path +
-                                                                                            ".expert-state");
-    engine_options.thinking_budget_message  = options_.thinking_budget_message;
-    engine_options.route_trace_path        = options_.route_trace;
-    engine_options.device                   = options_.device;
-    engine_options.max_context              = options_.max_context;
-    engine_options.rope_yarn_factor          = options_.rope_yarn_factor;
-    engine_options.kv_capacity              = options_.kv_capacity;
-    engine_options.vram_headroom_bytes      = options_.vram_headroom_bytes;
-    engine_options.vram_past_budget         = options_.vram_past_budget;
-    engine_options.expert_tail_skip         = options_.expert_tail_skip;
-    engine_options.expert_swap              = options_.expert_swap;
-    engine_options.prefill_expert_stream         = options_.prefill_expert_stream;
-    engine_options.max_concurrency          = options_.max_concurrency;
-    engine_options.max_pending_requests     = options_.max_pending_requests;
-    engine_options.pending_timeout_ms       = options_.pending_timeout_ms;
-    engine_options.prefill_chunk               = options_.prefill_chunk;
+    product::apply_engine_config(engine_options, options_);
+    engine_options.thinking_budget_message     = options_.thinking_budget_message;
+    engine_options.route_trace_path            = options_.route_trace;
+    engine_options.max_concurrency             = options_.max_concurrency;
+    engine_options.max_pending_requests        = options_.max_pending_requests;
+    engine_options.pending_timeout_ms          = options_.pending_timeout_ms;
     engine_options.prefill_chunk_beside_decode = options_.prefill_chunk_beside_decode;
-    engine_options.prefill_split_workspace_mib = options_.prefill_split_workspace_mib;
-    engine_options.kv_cache                    = options_.kv_cache;
-    engine_options.logits_dtype              = options_.logits_dtype;
-    engine_options.enable_vision             = options_.enable_vision;
-    engine_options.vision_offload            = options_.vision_offload;
-    engine_options.vision_max_merged_tokens  = options_.vision_max_merged_tokens;
-    engine_options.use_cuda_graph            = options_.use_cuda_graph;
-    engine_options.speculative              = options_.speculative;
-    engine_options.context_cache            = options_.context_cache;
-    engine_options.context_cost.preset_path = options_.context_cost_presets;
-    engine_options.media_cache_bytes        = options_.media_cache_bytes;
-    engine_options.media_live_bytes         = options_.media_live_bytes;
-    engine_options.ram_headroom_bytes       = options_.ram_headroom_bytes;
-    engine_options.expert_ram_bytes         = options_.expert_ram_bytes;
-    engine_options.expert_pin_bytes         = options_.expert_pin_bytes;
-    engine_options.experts_spec             = options_.experts;
-    engine_options.expert_placement_path    = options_.expert_placement;
-    engine_options.cpu_expert_workers       = options_.cpu_expert_workers;
-    engine_options.cpu_expert_jobs          = options_.cpu_expert_jobs;
-    engine_options.cpu_pcie_share_spec      = options_.cpu_pcie_share;
-    engine_options.media_preprocess_threads = options_.media_preprocess_threads;
-    engine_options.startup_observer         = std::move(startup_observer);
-    engine_options.diagnostic_observer      = std::move(diagnostic_observer);
+    engine_options.context_cache               = options_.context_cache;
+    engine_options.context_cost.preset_path    = options_.context_cost_presets;
+    engine_options.media_cache_bytes           = options_.media_cache_bytes;
+    engine_options.media_live_bytes            = options_.media_live_bytes;
+    engine_options.media_preprocess_threads    = options_.media_preprocess_threads;
+    engine_options.startup_observer            = std::move(startup_observer);
+    engine_options.diagnostic_observer         = std::move(diagnostic_observer);
     engine_           = std::make_unique<infernix::Engine>(std::move(engine_options));
     request_capacity_ = std::make_shared<RequestCapacity>(
         static_cast<std::size_t>(options_.max_concurrency) + options_.max_pending_requests);

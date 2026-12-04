@@ -148,7 +148,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     demand.later_pinned = kProgramPinnedAllowance;
     // The prefix cache pins its whole Host tier at startup, beside the experts.
     if (options.context_cache.enabled) {
-        demand.prefix_cache = options.context_cache.host_capacity_bytes.value();
+        demand.prefix_cache = options.context_cache.host_capacity_bytes();
     }
     // The n-gram table its volume holds: the artifact's, or another volume's (any format) in its place.
     const std::filesystem::path volume = options.ngram_volume_path.empty()
@@ -169,12 +169,14 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     }
     demand.pageable     = models::qwen4_exp::NgramVolume::cache_bytes(table);
     demand.load_staging = kLoadStagingBytes;
-    demand.expert_cap   = options.expert_ram_bytes;
+    demand.expert_cap =
+        options.expert_ram_bytes.is_explicit() ? std::optional(options.expert_ram_bytes.resolved()) : std::nullopt;
     // Windows page-locks memory for the GPU only up to the adapter's shared system memory; the
     // experts past that stay in RAM unpinned (the SSD tier's unpinned records).
     auto vram             = open_vram_budget_source(device.device, options.vram_past_budget);
     demand.pin_room       = models::qwen4_exp::pin_room(vram->query());
-    demand.expert_pin_cap = options.expert_pin_bytes;
+    demand.expert_pin_cap =
+        options.expert_pin_bytes.is_explicit() ? std::optional(options.expert_pin_bytes.resolved()) : std::nullopt;
 
     // The ProgramOptions are assembled before the RAM ledger: the lean-tier decision below probes
     // the device plan, and the ledger only fills the SSD-tier fields afterwards.
@@ -182,8 +184,8 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     program_options.max_context     = options.max_context;
     program_options.max_concurrency = options.max_concurrency;
     program_options.causal_scoring  = options.purpose == EnginePurpose::CausalScoring;
-    program_options.prefill_chunk   = options.prefill_chunk;
-    program_options.prefill_chunk_beside_decode = options.prefill_chunk_beside_decode;
+    program_options.prefill_chunk   = options.prefill_chunk.resolved();
+    program_options.prefill_chunk_beside_decode = options.prefill_chunk_beside_decode.resolved();
     program_options.kv_cache        = options.kv_cache;
     program_options.bf16_logits     = options.logits_dtype == LogitsDtype::BF16;
     program_options.diagnostics     = options.diagnostic_observer;
@@ -212,14 +214,14 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     // the cost model ranks resume sources by the measured prefill coefficients.
     const ContextCacheOptions& cache = options.context_cache;
     if (cache.enabled) {
-        const std::uint32_t chunk         = options.prefill_chunk;
+        const std::uint32_t chunk         = options.prefill_chunk.resolved();
         program_options.prefix_cache      = true;
         // normalize_engine_options resolved every value for this architecture.
-        program_options.prefix_host_bytes          = cache.host_capacity_bytes.value();
-        program_options.prefix_disk_bytes          = cache.hybrid.disk_capacity_bytes.value_or(0U);
-        program_options.prefix_taps.max_new_taps   = cache.hybrid.max_new_taps.value();
-        program_options.prefix_taps.ladder_tokens  = cache.hybrid.tap_ladder_tokens.value();
-        program_options.prefix_taps.min_gap_tokens = cache.hybrid.tap_min_gap_tokens.value();
+        program_options.prefix_host_bytes          = cache.host_capacity_bytes();
+        program_options.prefix_disk_bytes          = cache.hybrid.disk_capacity_bytes.resolved();
+        program_options.prefix_taps.max_new_taps   = cache.hybrid.max_new_taps.resolved();
+        program_options.prefix_taps.ladder_tokens  = cache.hybrid.tap_ladder_tokens.resolved();
+        program_options.prefix_taps.min_gap_tokens = cache.hybrid.tap_min_gap_tokens.resolved();
         // Fitted on the RTX 5090 at PCIe 5.0 x8, INT8 KV (the fit and its bounds are design §15.3).
         // The span is one pass of the experts over the link: the Program rescales
         // it, and the restore rate, to the link it measures at startup.
@@ -239,14 +241,18 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     program_options.route_trace   = options.route_trace_path.empty()
                                         ? models::offload::testing::route_trace()
                                         : options.route_trace_path;
-    program_options.vram_headroom = options.vram_headroom_bytes;
-    program_options.ram_headroom_bytes = options.ram_headroom_bytes;
-    program_options.vram_past_budget = options.vram_past_budget;
+    const std::optional<std::uint64_t> vram_headroom =
+        options.vram_headroom_bytes.is_explicit()
+            ? std::optional<std::uint64_t>(options.vram_headroom_bytes.resolved())
+            : std::nullopt;
+    program_options.vram_headroom               = vram_headroom;
+    program_options.ram_headroom_bytes          = options.ram_headroom_bytes;
+    program_options.vram_past_budget            = options.vram_past_budget;
     program_options.expert_tail_skip            = options.expert_tail_skip;
     program_options.expert_swap                 = options.expert_swap;
     program_options.cpu_offload.workers         = options.cpu_expert_workers;
     program_options.cpu_offload.jobs            = options.cpu_expert_jobs;
-    program_options.cpu_offload.pcie_share_spec = options.cpu_pcie_share_spec;
+    program_options.cpu_offload.pcie_share      = options.cpu_pcie_share;
     if (!options.expert_swap) {
         report(options, DiagnosticLevel::Info,
                "--expert-swap off: the expert pools' content stays what the seeds and switches "
@@ -290,9 +296,11 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         .experts        = placement_experts,
         .stride         = stride,
         .expert_banks   = demand.expert_banks,
-        .experts_spec   = options.experts_spec,
+        .experts_spec     = options.experts.is_explicit() ? options.experts.resolved() : std::string{},
         .expert_placement = options.expert_placement_path,
-        .expert_ram_bytes = options.expert_ram_bytes,
+        .expert_ram_bytes = options.expert_ram_bytes.is_explicit()
+                                ? std::optional<std::uint64_t>(options.expert_ram_bytes.resolved())
+                                : std::nullopt,
         .lock_overhead  = demand.lock_overhead,
         // The ranking the spec's shares resolve by: the saved session's counts (the same state
         // the warm start reads), else the calibrated order, else spread across the layers.
@@ -327,7 +335,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
             const auto probe = models::qwen4_exp::Program::plan_device(probe_options, plan.config(),
                                                                       plan.public_token_count());
             models::qwen4_exp::VramDemand probe_demand;
-            probe_demand.headroom    = options.vram_headroom_bytes;
+            probe_demand.headroom    = vram_headroom;
             probe_demand.graphs      = probe.graph_bound;
             probe_demand.fixed       = plan.device_bytes() + probe.fixed_bytes(); // includes the full KV pool
             probe_demand.frame_bytes = probe.expert_frame_bytes;
@@ -346,6 +354,22 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     if (placement.tier_expert_cap) { demand.expert_cap = *placement.tier_expert_cap; }
     if (placement.clear_lean_auto_cap) { demand.lean_auto_cap = false; }
     program_options.resident_experts = placement.resident;
+    EngineOptions resolved_options = options;
+    if (resolved_options.context_cache.enabled && resolved_options.context_cache.host_capacity.is_auto()) {
+        const std::uint64_t desired = resolved_options.context_cache.host_capacity_bytes();
+        const std::uint64_t clamped = models::offload::clamp_auto_prefix_host_bytes(
+            snapshot, demand, desired, models::qwen4_exp::kMinAutoPrefixHostBytes);
+        resolved_options.context_cache.host_capacity.resolve(static_cast<std::size_t>(clamped));
+        demand.prefix_cache               = clamped;
+        program_options.prefix_host_bytes = clamped;
+        char note[256];
+        std::snprintf(note, sizeof(note),
+                      "prefix cache Host tier: auto %.2f GiB%s (max_context=%u, lanes=%u)",
+                      static_cast<double>(clamped) / static_cast<double>(1ULL << 30),
+                      clamped < desired ? " (clamped by spare Host RAM)" : "",
+                      options.max_context, options.max_concurrency);
+        report(options, DiagnosticLevel::Info, note);
+    }
     bool ngram_in_ram   = false;
     if (options.ngram_residency != NgramResidency::Volume) {
         auto with_table         = demand;
@@ -370,7 +394,8 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     report(options, DiagnosticLevel::Info, ledger.summary());
     report(options, DiagnosticLevel::Debug, ledger.describe());
     if (ledger.cap_too_large) {
-        throw std::runtime_error("--expert-ram-mib " + std::to_string(*options.expert_ram_bytes >> 20) +
+        throw std::runtime_error("--expert-ram-mib " +
+                                 std::to_string(options.expert_ram_bytes.resolved() >> 20) +
                                  " asks for more Host RAM than is free or pinnable now (" + ledger.describe() +
                                  "); lower it, use auto, or free Host memory");
     }
@@ -416,7 +441,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     const std::uint64_t dense = plan.device_bytes();
     const VramSnapshot before = vram->query();
     models::qwen4_exp::VramDemand vram_demand;
-    vram_demand.headroom    = options.vram_headroom_bytes;
+    vram_demand.headroom    = vram_headroom;
     vram_demand.graphs      = device_plan.graph_bound;
     vram_demand.fixed       = dense + device_plan.fixed_bytes();
     vram_demand.frame_bytes = device_plan.expert_frame_bytes; // an average frame of the per-size pools
@@ -474,7 +499,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
                       "headroom %llu (%s); expert frames %u (%.2f GiB); %llu free after startup",
                       mib(before.device_total), display, mib(before.device_total - before.device_free), past.c_str(),
                       device_contributors(dense, device_plan).c_str(), mib(sizing.reserve), device_plan.graph_bound,
-                      mib(sizing.headroom), options.vram_headroom_bytes ? "set" : "auto", sizing.frames,
+                      mib(sizing.headroom), options.vram_headroom_bytes.is_explicit() ? "set" : "auto", sizing.frames,
                       static_cast<double>(frames_bytes) / static_cast<double>(1ULL << 30), mib(after_startup));
         report(options, DiagnosticLevel::Debug, line);
         const double gib = static_cast<double>(1ULL << 30);
@@ -532,7 +557,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
             .mode              = opened.mode,
             .reset_reason      = opened.reset_reason,
             .damaged           = opened.damaged,
-            .capacity_bytes    = options.context_cache.hybrid.disk_capacity_bytes.value_or(0U),
+            .capacity_bytes    = resolved_options.context_cache.hybrid.disk_capacity_bytes.resolved(),
             .blocks            = opened.blocks,
             .snapshots         = opened.snapshots,
             .dropped_blocks    = opened.dropped_blocks,
@@ -567,8 +592,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     metadata.weights_id     = "nvfp4_mul";
     metadata.weight_bytes   = stats.device_capacity_bytes + stats.pinned_bytes;
 
-    EngineOptions resolved = options;
-    return {std::move(instance), std::move(summary), std::move(metadata), std::move(resolved)};
+    return {std::move(instance), std::move(summary), std::move(metadata), std::move(resolved_options)};
 }
 
 const models::qwen4_exp::TextConfig& Qwen4ExpInstance::text_config_() const {
@@ -625,7 +649,7 @@ Qwen4ExpInstance::preview_expert_placement(const std::string& experts_spec,
 std::string Qwen4ExpInstance::prefix_cache_save_notice(const EngineOptions& options) const {
     const HybridPrefixCacheOptions& hybrid = options.context_cache.hybrid;
     if (!options.context_cache.enabled || hybrid.disk_directory.empty()) { return {}; }
-    return (options.context_cache.host_capacity_bytes.value_or(1U) == 0
+    return (options.context_cache.host_capacity_bytes() == 0
                 ? "finishing the prefix cache's writes to its Disk tier in "
                 : "spilling the prefix cache to its Disk tier in ") +
            hybrid.disk_directory.string();

@@ -93,7 +93,8 @@ def load_profile_config(config_path=None):
         candidate = os.path.join(REPO_ROOT, "configs", path if path.endswith(".toml") else path + ".toml")
         if os.path.exists(candidate):
             path = candidate
-    with open(os.path.expanduser(path), "rb") as f:
+    resolved = os.path.abspath(os.path.expanduser(path))
+    with open(resolved, "rb") as f:
         raw = tomllib.load(f)
     cfg = {k: v for k, v in raw.items() if not isinstance(v, dict)}
     serve = raw.get("serve")
@@ -103,6 +104,7 @@ def load_profile_config(config_path=None):
         val = cfg.get(key)
         if isinstance(val, str) and val:
             cfg[key] = os.path.expanduser(val)
+    cfg["_config_path"] = resolved
     return cfg
 
 
@@ -630,42 +632,32 @@ def write_outputs(out, rows, mode):
 
 
 def server_flags(args, cfg, experts_spec):
-    artifact = os.path.expanduser(args.artifact) if args.artifact else cfg["model"]
-    ngram = os.path.expanduser(args.ngram_volume) if args.ngram_volume else cfg.get("ngram-volume")
-    spec = getattr(args, "spec", None)
-    if spec is None:
-        spec = cfg.get("spec")
-    draft_model = os.path.expanduser(args.draft_model) if args.draft_model else cfg.get("draft-model")
-    experts = experts_spec if experts_spec is not None else cfg.get("experts")
+    flags = []
+    if args.artifact:
+        flags.append(os.path.expanduser(args.artifact))
+    flags += ["--config", cfg["_config_path"]]
+    flags += ["--host", args.host, "--port", str(args.port)]
+    flags += ["--ram-headroom-mib", str(args.ram_headroom_mib)]
+    if args.kv_dtype:
+        flags += ["--kv-dtype", args.kv_dtype]
+    if args.max_context:
+        flags += ["--max-context", str(args.max_context)]
     kv_capacity = getattr(args, "kv_capacity", None)
-    if kv_capacity is None:
-        kv_capacity = cfg.get("kv-capacity")
-    chat_template = cfg.get("chat-template")
-    flags = [
-        artifact,
-        "--kv-dtype", args.kv_dtype or cfg.get("kv-dtype", "fp8"),
-        "--max-context", str(args.max_context or cfg.get("max-context", 262144)),
-        "--max-concurrency", str(args.max_concurrency or cfg.get("max-concurrency", 6)),
-        "--tolerant-tool-calls",
-        "--ram-headroom-mib", str(args.ram_headroom_mib),
-        "--host", args.host, "--port", str(args.port),
-    ]
     if kv_capacity is not None:
         flags += ["--kv-capacity", str(kv_capacity)]
-    if spec:
-        flags += ["--spec", str(spec), "--draft-tokens", str(cfg.get("draft-tokens", "auto"))]
-        if draft_model:
-            flags += ["--draft-model", draft_model]
-    if ngram:
-        flags += ["--ngram-volume", ngram]
-    if cfg.get("lm-head-draft"):
-        flags += ["--lm-head-draft"]
-    if cfg.get("vision"):
-        flags += ["--vision"]
-    if chat_template:
-        flags += ["--chat-template", os.path.expanduser(str(chat_template))]
-    if experts:
-        flags += ["--experts", str(experts)]
+    if args.max_concurrency:
+        flags += ["--max-concurrency", str(args.max_concurrency)]
+    spec = getattr(args, "spec", None)
+    if spec is not None:
+        flags += ["--spec", str(spec)]
+        if spec != "none":
+            flags += ["--draft-tokens", str(cfg.get("draft-tokens", "auto"))]
+    if args.draft_model:
+        flags += ["--draft-model", os.path.expanduser(args.draft_model)]
+    if args.ngram_volume:
+        flags += ["--ngram-volume", os.path.expanduser(args.ngram_volume)]
+    if experts_spec is not None:
+        flags += ["--experts", str(experts_spec)]
     if args.server_args:
         flags += shlex.split(args.server_args)
     return flags

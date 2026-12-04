@@ -155,10 +155,12 @@ int main(int argc, char** argv) {
         options.kv_capacity     = infernix::KvCapacityPolicy::explicit_capacity(2048);
         options.max_concurrency = argc > 3 ? static_cast<unsigned>(std::stoul(argv[3])) : 2;
         options.enable_vision   = argc > 4 && std::string_view(argv[4]) == "vision";
-        options.prefill_chunk   = 128;
-        options.kv_cache        = infernix::KvCacheStorage::Fp8E4M3Row256;
-        options.context_cache.hybrid.device_snapshot_slots = 8;
-        options.context_cache.host_capacity_bytes          = 512ULL << 20;
+        options.prefill_chunk = infernix::PolicyValue<std::uint32_t>::explicit_value(128);
+        options.kv_cache      = infernix::KvCacheStorage::Fp8E4M3Row256;
+        options.context_cache.hybrid.device_snapshot_slots =
+            infernix::PolicyValue<std::uint32_t>::explicit_value(8);
+        options.context_cache.host_capacity =
+            infernix::PolicyValue<std::size_t>::explicit_value(512ULL << 20);
         // The prefix cache keeps whole 64-token blocks and snapshots inside the prompt, so the
         // prompts carry a fixed preamble long enough for it to keep.
         for (int line = 1; line <= 12; ++line) {
@@ -172,9 +174,10 @@ int main(int argc, char** argv) {
         const char* volume = std::getenv("INFERNIX_TEST_NGRAM_VOLUME");
         const bool qwen4   = volume != nullptr && *volume != '\0';
         if (qwen4) {
-            options.ngram_volume_path                 = volume;
-            options.context_cache.hybrid.device_snapshot_slots = {};
-            options.context_cache.host_capacity_bytes          = {};
+            options.ngram_volume_path = volume;
+            options.context_cache.hybrid.device_snapshot_slots =
+                infernix::PolicyValue<std::uint32_t>::automatic();
+            options.context_cache.host_capacity = infernix::PolicyValue<std::size_t>::automatic();
         }
         options.use_cuda_graph = argc < 3 || std::string_view(argv[2]) != "eager";
         if (backend == "mtp")

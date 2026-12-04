@@ -40,15 +40,15 @@ EngineOptions program_options(SpeculativeBackend backend) {
     EngineOptions options;
     options.max_context                                = kCapacity;
     options.kv_capacity                                = KvCapacityPolicy::explicit_capacity(2 * kCapacity);
-    options.prefill_chunk                              = kChunk;
+    options.prefill_chunk = PolicyValue<std::uint32_t>::explicit_value(kChunk);
     options.max_concurrency                            = 2;
     options.kv_cache                                   = KvCacheStorage::Fp8E4M3Row256;
     options.use_cuda_graph                             = false;
     options.speculative.backend                        = backend;
     options.speculative.draft_tokens                   = backend == SpeculativeBackend::None ? 0U : 3U;
     options.context_cache.enabled                      = false;
-    options.context_cache.hybrid.device_snapshot_slots = 0;
-    options.context_cache.host_capacity_bytes          = 0;
+    options.context_cache.hybrid.device_snapshot_slots = PolicyValue<std::uint32_t>::explicit_value(0);
+    options.context_cache.host_capacity                = PolicyValue<std::size_t>::explicit_value(0);
     return options;
 }
 

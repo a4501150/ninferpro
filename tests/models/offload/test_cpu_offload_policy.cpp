@@ -144,7 +144,11 @@ void test_resolve_policy() {
     }
     // Manual single share applies to every width (clears wide_share_from).
     {
-        offload::CpuOffloadConfig cfg{.workers = 12, .jobs = 24, .pcie_share_spec = "96"};
+        offload::CpuOffloadConfig cfg{
+            .workers    = infernix::PolicyValue<std::uint32_t>::explicit_value(12),
+            .jobs       = infernix::PolicyValue<std::uint32_t>::explicit_value(24),
+            .pcie_share = infernix::PolicyValue<std::string>::explicit_value("96"),
+        };
         const auto r = offload::resolve_cpu_offload(cfg, profile, offload::CpuExpertFormat::Ggml, 57.9e9, 32);
         check(r.workers == 12 && r.jobs == 24 && r.pcie_share == 96 && r.wide_share == 0 && r.wide_share_from == 0 &&
                   r.manual_workers && r.manual_jobs && r.manual_share,
@@ -152,28 +156,48 @@ void test_resolve_policy() {
     }
     // Manual narrow,wide without @cols inherits profile.default_wide_from.
     {
-        offload::CpuOffloadConfig cfg{.pcie_share_spec = "128,96"};
+        offload::CpuOffloadConfig cfg{
+            .pcie_share = infernix::PolicyValue<std::string>::explicit_value("128,96"),
+        };
         const auto r = offload::resolve_cpu_offload(cfg, profile, offload::CpuExpertFormat::Nvfp4W4A16, 57.9e9, 32);
         check(r.pcie_share == 128 && r.wide_share == 96 && r.wide_share_from == 4 && r.manual_share,
               "manual narrow,wide inherits default_wide_from");
     }
     // Manual narrow,wide@8 overrides threshold; manual 0 wide share preserves wide_share_from.
     {
-        offload::CpuOffloadConfig cfg{.pcie_share_spec = "128,0@8"};
+        offload::CpuOffloadConfig cfg{
+            .pcie_share = infernix::PolicyValue<std::string>::explicit_value("128,0@8"),
+        };
         const auto r = offload::resolve_cpu_offload(cfg, profile, offload::CpuExpertFormat::Nvfp4W4A16, 57.9e9, 32);
         check(r.pcie_share == 128 && r.wide_share == 0 && r.wide_share_from == 8,
               "manual 128,0@8 preserves zero wide share from 8 cols");
     }
     // Manual 0 workers or 0 jobs disables CPU offload cleanly.
     {
-        offload::CpuOffloadConfig off_w{.workers = 0};
+        offload::CpuOffloadConfig off_w{
+            .workers = infernix::PolicyValue<std::uint32_t>::explicit_value(0),
+        };
         const auto rw = offload::resolve_cpu_offload(off_w, profile, offload::CpuExpertFormat::Nvfp4W4A16, 57.9e9, 32);
         check(!rw.enabled() && rw.workers == 0 && rw.describe().find("disabled (manual)") != std::string::npos,
               "workers=0 disables CPU offload");
 
-        offload::CpuOffloadConfig off_j{.jobs = 0};
+        offload::CpuOffloadConfig off_j{
+            .jobs = infernix::PolicyValue<std::uint32_t>::explicit_value(0),
+        };
         const auto rj = offload::resolve_cpu_offload(off_j, profile, offload::CpuExpertFormat::Nvfp4W4A16, 57.9e9, 32);
         check(!rj.enabled() && rj.jobs == 0, "jobs=0 disables CPU offload");
+    }
+    // Unset fields fail fast.
+    for (int which = 0; which < 3; ++which) {
+        offload::CpuOffloadConfig cfg;
+        if (which == 0) { cfg.workers = infernix::PolicyValue<std::uint32_t>::unset(); }
+        if (which == 1) { cfg.jobs = infernix::PolicyValue<std::uint32_t>::unset(); }
+        if (which == 2) { cfg.pcie_share = infernix::PolicyValue<std::string>::unset(); }
+        bool rejected = false;
+        try {
+            (void)offload::resolve_cpu_offload(cfg, profile, offload::CpuExpertFormat::Nvfp4W4A16, 57.9e9, 32);
+        } catch (const std::invalid_argument&) { rejected = true; }
+        check(rejected, "resolve_cpu_offload must reject Unset fields");
     }
 }
 

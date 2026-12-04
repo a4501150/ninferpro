@@ -36,6 +36,14 @@ void validate_draft_backend(const EngineOptions& options);
 // The draft-confidence gate applies to this model's one-row MTP rounds with --spec mtp or dflash2.
 void validate_draft_min_p(const EngineOptions& options);
 
+// Minimum Host prefix-cache floor when --host-context-mib auto clamps to spare Host RAM.
+inline constexpr std::uint64_t kMinAutoPrefixHostBytes = 2ULL << 30;
+
+// Desired Host prefix-cache bytes for --host-context-mib auto: scales with max_context, KV format,
+// and KV pool oversubscription (floor kDefaultHybridHostCacheBytes = 8 GiB, clamped at startup to
+// spare Host RAM down to kMinAutoPrefixHostBytes so it never spills experts to SSD).
+[[nodiscard]] std::uint64_t default_host_cache_bytes(const EngineOptions& options);
+
 // The family's prefix-cache tier rules and defaults: its snapshots are born in the Host tier, or
 // without one written through to the Disk tier (design §15.6); it has no Device snapshot slots,
 // no tool-call holds, and the Disk tier's default capacity (the shared normalize filled nothing

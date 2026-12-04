@@ -22,6 +22,8 @@ void validate_engine_options(const EngineOptions& options, const FamilyOptionRul
         throw std::invalid_argument("Engine max_context must be nonzero");
     }
     switch (options.kv_capacity.mode) {
+    case KvCapacityMode::Unset:
+        throw std::invalid_argument("Engine kv_capacity policy must not be Unset");
     case KvCapacityMode::Explicit:
         if (options.kv_capacity.explicit_tokens == 0) {
             throw std::invalid_argument("Engine explicit kv_capacity must be nonzero");
@@ -45,6 +47,55 @@ void validate_engine_options(const EngineOptions& options, const FamilyOptionRul
     if (options.max_pending_requests == 0 || options.pending_timeout_ms == 0) {
         throw std::invalid_argument("Engine pending request capacity and timeout must be nonzero");
     }
+    if (options.vram_headroom_bytes.is_unset()) {
+        throw std::invalid_argument("Engine vram_headroom_bytes policy must not be Unset");
+    }
+    if (options.prefill_chunk.is_unset()) {
+        throw std::invalid_argument("Engine prefill_chunk policy must not be Unset");
+    }
+    if (options.prefill_chunk.is_explicit() &&
+        (options.prefill_chunk.resolved() == 0 || options.prefill_chunk.resolved() % 128 != 0)) {
+        throw std::invalid_argument("Engine prefill_chunk must be a positive multiple of 128");
+    }
+    if (options.prefill_chunk_beside_decode.is_unset()) {
+        throw std::invalid_argument("Engine prefill_chunk_beside_decode policy must not be Unset");
+    }
+    if (options.prefill_chunk_beside_decode.is_explicit() &&
+        (options.prefill_chunk_beside_decode.resolved() == 0 ||
+         options.prefill_chunk_beside_decode.resolved() % 128 != 0)) {
+        throw std::invalid_argument(
+            "Engine prefill_chunk_beside_decode must be a positive multiple of 128");
+    }
+    if (options.expert_ram_bytes.is_unset()) {
+        throw std::invalid_argument("Engine expert_ram_bytes policy must not be Unset");
+    }
+    if (options.expert_pin_bytes.is_unset()) {
+        throw std::invalid_argument("Engine expert_pin_bytes policy must not be Unset");
+    }
+    if (options.experts.is_unset()) {
+        throw std::invalid_argument("Engine experts policy must not be Unset");
+    }
+    if (options.cpu_expert_workers.is_unset()) {
+        throw std::invalid_argument("Engine cpu_expert_workers policy must not be Unset");
+    }
+    if (options.cpu_expert_jobs.is_unset()) {
+        throw std::invalid_argument("Engine cpu_expert_jobs policy must not be Unset");
+    }
+    if (options.cpu_pcie_share.is_unset()) {
+        throw std::invalid_argument("Engine cpu_pcie_share policy must not be Unset");
+    }
+    if (options.ngram_residency == NgramResidency::Unset) {
+        throw std::invalid_argument("Engine ngram_residency must not be Unset");
+    }
+    if (options.enable_vision && options.vision_offload == VisionOffload::Unset) {
+        throw std::invalid_argument("Engine vision_offload must not be Unset when Vision is enabled");
+    }
+    if (options.context_cache.enabled && options.context_cache.host_capacity.is_unset()) {
+        throw std::invalid_argument("Engine context_cache.host_capacity policy must not be Unset");
+    }
+    if (options.speculative.draft_min_p.is_unset()) {
+        throw std::invalid_argument("Engine speculative.draft_min_p policy must not be Unset");
+    }
     if (const auto interval = options.context_cache.hybrid.persistent_save_interval; interval.count() != 0) {
         if (interval.count() < 0) { throw std::invalid_argument("prefix cache save interval must not be negative"); }
         if (options.context_cache.hybrid.persistent_file.empty()) {
@@ -63,17 +114,19 @@ void validate_engine_options(const EngineOptions& options, const FamilyOptionRul
     }
     if (family.validate_logits_dtype != nullptr) { family.validate_logits_dtype(options); }
     // Every model refuses malformed offload specs, whether or not it has an expert cache.
-    if (!options.experts_spec.empty()) {
-        static_cast<void>(parse_experts_spec(options.experts_spec));
+    if (options.experts.is_explicit()) {
+        static_cast<void>(parse_experts_spec(options.experts.resolved()));
     }
-    if (options.cpu_expert_workers && *options.cpu_expert_workers > kMaxCpuExpertWorkers) {
+    if (options.cpu_expert_workers.is_explicit() &&
+        options.cpu_expert_workers.resolved() > kMaxCpuExpertWorkers) {
         throw std::invalid_argument("Engine cpu_expert_workers must be in [0,256]");
     }
-    if (options.cpu_expert_jobs && *options.cpu_expert_jobs > kMaxCpuExpertJobs) {
+    if (options.cpu_expert_jobs.is_explicit() &&
+        options.cpu_expert_jobs.resolved() > kMaxCpuExpertJobs) {
         throw std::invalid_argument("Engine cpu_expert_jobs must be in [0,512]");
     }
-    if (!options.cpu_pcie_share_spec.empty()) {
-        static_cast<void>(parse_cpu_pcie_share_spec(options.cpu_pcie_share_spec));
+    if (options.cpu_pcie_share.is_explicit()) {
+        static_cast<void>(parse_cpu_pcie_share_spec(options.cpu_pcie_share.resolved()));
     }
 }
 
@@ -93,7 +146,7 @@ std::string hybrid_cache_fingerprint(const EngineOptions& options, const std::st
     out += ";yarn=" + std::to_string(options.rope_yarn_factor);
     // A family's exact-route prefill bits may follow the chunk grid, so a state prefilled at
     // another chunk would not be the one this engine computes.
-    out += ";chunk=" + std::to_string(options.prefill_chunk);
+    out += ";chunk=" + std::to_string(options.prefill_chunk.resolved());
     out += ";host_state=" +
            std::to_string(static_cast<int>(options.context_cache.hybrid.host_state_precision));
     out += ";build=" + options.context_cache.hybrid.persistent_identity;
@@ -134,12 +187,18 @@ EngineOptions normalize_engine_options(EngineOptions options, const FamilyOption
     }
     const std::uint32_t concurrency = options.max_concurrency;
 
-    // The model's default prefill chunk (each family's tuning notes live with its constant).
-    if (options.prefill_chunk == 0) { options.prefill_chunk = family.prefill_chunk; }
-    if (options.prefill_chunk_beside_decode == 0) {
-        options.prefill_chunk_beside_decode = family.prefill_chunk_beside_decode != 0
-                                                  ? family.prefill_chunk_beside_decode
-                                                  : options.prefill_chunk;
+    // The model's automatic prefill chunk (each family's tuning notes live with its constant).
+    if (options.prefill_chunk.is_unset()) {
+        throw std::invalid_argument("Engine prefill_chunk policy must not be Unset");
+    }
+    if (options.prefill_chunk.is_auto()) { options.prefill_chunk.resolve(family.prefill_chunk); }
+    if (options.prefill_chunk_beside_decode.is_unset()) {
+        throw std::invalid_argument("Engine prefill_chunk_beside_decode policy must not be Unset");
+    }
+    if (options.prefill_chunk_beside_decode.is_auto()) {
+        options.prefill_chunk_beside_decode.resolve(family.prefill_chunk_beside_decode != 0
+                                                        ? family.prefill_chunk_beside_decode
+                                                        : options.prefill_chunk.resolved());
     }
     if (family.validate_expert_tail_skip != nullptr) { family.validate_expert_tail_skip(options); }
     if (options.speculative.draft_tokens_auto) {
@@ -149,8 +208,12 @@ EngineOptions normalize_engine_options(EngineOptions options, const FamilyOption
         }
     }
     // A family without the draft-confidence gate refuses it rather than ignoring a tuning value.
-    if (const auto& p = options.speculative.draft_min_p) {
-        if (!(*p >= 0.0F && *p <= 1.0F)) {
+    if (options.speculative.draft_min_p.is_unset()) {
+        throw std::invalid_argument("speculative draft_min_p policy must not be Unset");
+    }
+    if (options.speculative.draft_min_p.is_explicit()) {
+        const float p = options.speculative.draft_min_p.resolved();
+        if (!(p >= 0.0F && p <= 1.0F)) {
             throw std::invalid_argument("speculative draft_min_p (--spec-min-p) must be in [0,1]");
         }
         if (family.validate_draft_min_p != nullptr) { family.validate_draft_min_p(options); }
@@ -158,18 +221,19 @@ EngineOptions normalize_engine_options(EngineOptions options, const FamilyOption
     if (cache.enabled) {
         // One pinned Host slab pool serves blocks and snapshots alike; its size is the only
         // capacity a deployment has to choose (docs/maintainer/hybrid-prefix-cache-spec.md §5.4).
-        // A family may derive the default from max_context, KV format, and KV pool capacity.
-        const bool host_explicit = cache.host_capacity_bytes.has_value();
-        if (!host_explicit) {
+        // Explicit "auto" derives the capacity from max_context, KV format, and KV pool capacity.
+        if (cache.host_capacity.is_unset()) {
+            throw std::invalid_argument("prefix cache host_capacity policy must not be Unset");
+        }
+        if (cache.host_capacity.is_auto()) {
             const std::uint64_t fallback =
                 family.default_host_cache_bytes != nullptr
                     ? family.default_host_cache_bytes(options)
                     : (family.host_cache_default != 0 ? family.host_cache_default
                                                       : kDefaultHybridHostCacheBytes);
-            cache.host_capacity_bytes = static_cast<std::size_t>(fallback);
+            cache.host_capacity.resolve(static_cast<std::size_t>(fallback));
         }
-        cache.host_capacity_auto         = !host_explicit;
-        const bool host_tier             = *cache.host_capacity_bytes != 0;
+        const bool host_tier             = cache.host_capacity.resolved() != 0;
         HybridPrefixCacheOptions& hybrid = cache.hybrid;
         if (!hybrid.disk_directory.empty()) {
 #ifdef _WIN32
@@ -177,10 +241,11 @@ EngineOptions normalize_engine_options(EngineOptions options, const FamilyOption
                                         "Windows build");
 #endif
             if (family.validate_disk_tier != nullptr) { family.validate_disk_tier(options); }
-        } else if (hybrid.disk_capacity_bytes.value_or(0U) != 0U) {
+        } else if (hybrid.disk_capacity_bytes.is_explicit() &&
+                   hybrid.disk_capacity_bytes.resolved() != 0U) {
             throw std::invalid_argument("--prefix-cache-disk-gib needs --prefix-cache-disk");
         } else {
-            hybrid.disk_capacity_bytes = 0U;
+            hybrid.disk_capacity_bytes.resolve(0U);
         }
         // The family's own tier rules and defaults.
         if (family.resolve_cache != nullptr) {
@@ -188,48 +253,55 @@ EngineOptions normalize_engine_options(EngineOptions options, const FamilyOption
         }
         // Taps without a Host or Disk backing tier would evict other conversations' Device slots.
         const bool backing_tier = host_tier || !hybrid.disk_directory.empty();
-        hybrid.max_new_taps     = hybrid.max_new_taps.value_or(backing_tier ? 8U : 2U);
+        if (hybrid.max_new_taps.is_auto()) { hybrid.max_new_taps.resolve(backing_tier ? 8U : 2U); }
         // Ladder taps are realized on prefill chunk boundaries, so the ladder never refines below
         // the chunk: coarser ladders only waste snapshots on taps that share one boundary.
-        const std::uint32_t chunk = std::max<std::uint32_t>(
-            family.tap_ladder_chunk != nullptr ? family.tap_ladder_chunk(options.prefill_chunk)
-                                               : options.prefill_chunk,
+        const std::uint32_t prefill_chunk = options.prefill_chunk.resolved();
+        const std::uint32_t chunk         = std::max<std::uint32_t>(
+            family.tap_ladder_chunk != nullptr ? family.tap_ladder_chunk(prefill_chunk)
+                                               : prefill_chunk,
             64U);
-        hybrid.tap_ladder_tokens =
-            hybrid.tap_ladder_tokens.value_or(std::max<std::uint32_t>(4096U, 2U * chunk));
-        hybrid.tap_min_gap_tokens =
-            hybrid.tap_min_gap_tokens.value_or(std::max<std::uint32_t>(1024U, chunk));
-        if (*hybrid.device_snapshot_slots > 64) {
+        if (hybrid.tap_ladder_tokens.is_auto()) {
+            hybrid.tap_ladder_tokens.resolve(std::max<std::uint32_t>(4096U, 2U * chunk));
+        }
+        if (hybrid.tap_min_gap_tokens.is_auto()) {
+            hybrid.tap_min_gap_tokens.resolve(std::max<std::uint32_t>(1024U, chunk));
+        }
+        if (hybrid.device_snapshot_slots.resolved() > 64) {
             throw std::invalid_argument("hybrid device snapshot slots must be in [1,64]");
         }
-        if (hybrid.tool_call_hold->count() < 0) {
+        if (hybrid.tool_call_hold.resolved().count() < 0) {
             throw std::invalid_argument("hybrid tool-call hold must not be negative");
         }
-        if (*hybrid.max_new_taps > 64) {
+        if (hybrid.max_new_taps.resolved() > 64) {
             throw std::invalid_argument("hybrid taps per request must be at most 64");
         }
-        if (*hybrid.tap_ladder_tokens < 64 || *hybrid.tap_min_gap_tokens < 64) {
+        if (hybrid.tap_ladder_tokens.resolved() < 64 || hybrid.tap_min_gap_tokens.resolved() < 64) {
             throw std::invalid_argument(
                 "hybrid tap ladder and minimum gap must be at least 64 tokens");
         }
     } else {
         // Without a prefix cache every request starts from the root and nothing is retained:
         // the lanes' StateImages are the only Device state and there is no Host tier.
-        if (cache.host_capacity_bytes.value_or(0U) != 0 ||
-            cache.hybrid.device_snapshot_slots.value_or(0U) != 0 || !cache.hybrid.disk_directory.empty() ||
-            cache.hybrid.disk_capacity_bytes.value_or(0U) != 0) {
+        if ((cache.host_capacity.is_explicit() && cache.host_capacity.resolved() != 0) ||
+            (cache.hybrid.device_snapshot_slots.is_explicit() &&
+             cache.hybrid.device_snapshot_slots.resolved() != 0) ||
+            !cache.hybrid.disk_directory.empty() ||
+            (cache.hybrid.disk_capacity_bytes.is_explicit() &&
+             cache.hybrid.disk_capacity_bytes.resolved() != 0)) {
             throw std::invalid_argument(
                 "prefix cache capacities require the context cache to be enabled");
         }
-        if (cache.hybrid.tool_call_hold.value_or(std::chrono::milliseconds{0}).count() != 0 ||
+        if ((cache.hybrid.tool_call_hold.is_explicit() &&
+             cache.hybrid.tool_call_hold.resolved().count() != 0) ||
             cache.hybrid.host_state_precision != HybridHostStatePrecision::Fp32) {
             throw std::invalid_argument("prefix cache policies require the context cache to be enabled");
         }
-        cache.host_capacity_bytes          = 0U;
-        cache.host_capacity_auto           = false;
-        cache.hybrid.disk_capacity_bytes   = 0U;
-        cache.hybrid.device_snapshot_slots = 0U;
-        cache.hybrid.tool_call_hold        = std::chrono::milliseconds{0};
+        cache.host_capacity                = PolicyValue<std::size_t>::explicit_value(0U);
+        cache.hybrid.disk_capacity_bytes   = PolicyValue<std::uint64_t>::explicit_value(0U);
+        cache.hybrid.device_snapshot_slots = PolicyValue<std::uint32_t>::explicit_value(0U);
+        cache.hybrid.tool_call_hold =
+            PolicyValue<std::chrono::milliseconds>::explicit_value(std::chrono::milliseconds{0});
     }
     return options;
 }

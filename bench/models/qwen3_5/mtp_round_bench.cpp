@@ -138,7 +138,7 @@ int run(const Options& options) {
                                                                 (options.draft_tokens + 1ULL) +
                                                             2ULL * options.draft_tokens);
     engine.kv_capacity         = infernix::KvCapacityPolicy::explicit_capacity(engine.max_context);
-    engine.prefill_chunk       = 128;
+    engine.prefill_chunk = infernix::PolicyValue<std::uint32_t>::explicit_value(128);
     engine.kv_cache            = infernix::KvCacheStorage::BFloat16;
     engine.speculative.backend = infernix::SpeculativeBackend::Mtp;
     engine.speculative.draft_tokens  = options.draft_tokens;

@@ -208,11 +208,13 @@ void test_profiles() {
                "max-context = 524288\n"
                "kv-capacity = 1048576\n"
                "max-concurrency = 6\n"
+               "host-context-mib = \"auto\"\n"
                "port = 8123\n");
     write_file(dir / "Alpha.toml",
                "model = \"" + (dir / "missing.infernix").string() + "\"\n"
                "[serve]\n"
                "max-context = 262144\n"
+               "kv-capacity = \"auto\"\n"
                "max-concurrency = 6\n"
                "host-context-mib = 8192\n"
                "port = 8000\n");
@@ -220,6 +222,7 @@ void test_profiles() {
                "model = \"" + dummy_model.string() + "\"\n"
                "[serve]\n"
                "max-context = 131072\n"
+               "kv-capacity = 131072\n"
                "max-concurrency = 2\n"
                "no-prefix-reuse = true\n"
                "host-context-mib = 0\n"

@@ -90,10 +90,13 @@ int main() {
         options.kv_capacity     = infernix::KvCapacityPolicy::explicit_capacity(4U * kMaxContext);
         options.kv_cache        = kKvStorage;
         options.max_concurrency = 2;
-        options.prefill_chunk   = configuration.prefill_chunk;
+        options.prefill_chunk =
+            infernix::PolicyValue<std::uint32_t>::explicit_value(configuration.prefill_chunk);
         if (configuration.ladder) {
-            options.context_cache.hybrid.tap_ladder_tokens  = 256;
-            options.context_cache.hybrid.tap_min_gap_tokens = 256;
+            options.context_cache.hybrid.tap_ladder_tokens =
+                infernix::PolicyValue<std::uint32_t>::explicit_value(256);
+            options.context_cache.hybrid.tap_min_gap_tokens =
+                infernix::PolicyValue<std::uint32_t>::explicit_value(256);
         }
         infernix::Engine engine(options);
 

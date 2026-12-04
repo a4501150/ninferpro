@@ -81,7 +81,9 @@ int main(int argc, char** argv) {
         options.max_concurrency       = 1;
         options.max_context           = max_context;
         options.kv_capacity           = KvCapacityPolicy::automatic();
-        options.experts_spec          = experts;
+        if (!experts.empty()) {
+            options.experts = PolicyValue<std::string>::explicit_value(experts);
+        }
         options.context_cache.enabled = false;
         const runtime::FamilyOptionRules& family = models::family_option_rules(models::Architecture::Glm5Next);
         runtime::validate_engine_options(options, family);

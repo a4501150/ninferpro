@@ -68,7 +68,7 @@ int main() {
     options.request_log_jsonl              = "requests.jsonl";
     options.max_context                    = 262144;
     options.kv_capacity                    = infernix::KvCapacityPolicy::explicit_capacity(524288);
-    options.prefill_chunk                  = 1024;
+    options.prefill_chunk = infernix::PolicyValue<std::uint32_t>::explicit_value(1024);
     options.log_stats_interval_ms          = 2500;
     options.kv_cache                       = infernix::KvCacheStorage::Fp8E4M3Row256;
     options.speculative.backend            = infernix::SpeculativeBackend::Mtp;
@@ -82,19 +82,21 @@ int main() {
     options.startup_argv = {"infernix-serve", options.artifact_path, "--api-key", "<redacted>"};
 
     infernix::EngineOptions engine_options;
-    engine_options.artifact_path                     = options.artifact_path;
-    engine_options.device                            = options.device;
-    engine_options.max_context                       = options.max_context;
-    engine_options.max_concurrency                   = 2;
-    engine_options.max_pending_requests              = options.max_pending_requests;
-    engine_options.pending_timeout_ms                = options.pending_timeout_ms;
-    engine_options.prefill_chunk                     = options.prefill_chunk;
-    engine_options.kv_cache                          = options.kv_cache;
-    engine_options.speculative                       = options.speculative;
-    engine_options.enable_vision                     = options.enable_vision;
-    engine_options.use_cuda_graph                    = options.use_cuda_graph;
-    engine_options.context_cache.hybrid.device_snapshot_slots  = 2;
-    engine_options.context_cache.host_capacity_bytes = 64ULL << 20;
+    engine_options.artifact_path        = options.artifact_path;
+    engine_options.device               = options.device;
+    engine_options.max_context          = options.max_context;
+    engine_options.max_concurrency      = 2;
+    engine_options.max_pending_requests = options.max_pending_requests;
+    engine_options.pending_timeout_ms   = options.pending_timeout_ms;
+    engine_options.prefill_chunk        = options.prefill_chunk;
+    engine_options.kv_cache             = options.kv_cache;
+    engine_options.speculative          = options.speculative;
+    engine_options.enable_vision        = options.enable_vision;
+    engine_options.use_cuda_graph       = options.use_cuda_graph;
+    engine_options.context_cache.hybrid.device_snapshot_slots =
+        infernix::PolicyValue<std::uint32_t>::explicit_value(2);
+    engine_options.context_cache.host_capacity =
+        infernix::PolicyValue<std::size_t>::explicit_value(64ULL << 20);
 
     const infernix::ModelSamplingDefaults sampling_defaults{
         .thinking     = {.temperature = 1.0F, .top_k = 20, .top_p = 0.95F},

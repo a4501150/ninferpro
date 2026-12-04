@@ -338,7 +338,7 @@ int main(int argc, char** argv) {
                                      ? infernix::OutputConstraint::json_schema(std::move(source))
                                      : infernix::OutputConstraint::grammar(std::move(source));
         }
-        request.execution.sampling                = cli.sampling;
+        request.execution.sampling                = cli.sampling_overrides;
         request.execution.requested_output_tokens = cli.max_new;
         request.execution.thinking.budget         = cli.thinking_budget;
         request.execution.thinking.loop           = cli.reasoning_loop;
@@ -347,39 +347,12 @@ int main(int argc, char** argv) {
         request.output.raw                        = cli.raw_output;
 
         infernix::EngineOptions engine_options;
-        engine_options.artifact_path            = cli.artifact_path;
-        engine_options.chat_template_path       = cli.chat_template_path;
-        engine_options.ngram_volume_path        = cli.ngram_volume_path;
-        engine_options.expert_stripe_path       = cli.expert_stripe_path;
-        engine_options.ngram_residency          = cli.ngram_residency;
-        engine_options.expert_state_path        = cli.expert_state ? *cli.expert_state
-                                                                   : std::filesystem::path(cli.artifact_path.string() + ".expert-state");
-        engine_options.ram_headroom_bytes       = cli.ram_headroom_bytes;
-        engine_options.expert_ram_bytes         = cli.expert_ram_bytes;
-        engine_options.expert_pin_bytes         = cli.expert_pin_bytes;
-        engine_options.cpu_expert_workers       = cli.cpu_expert_workers;
-        engine_options.cpu_expert_jobs          = cli.cpu_expert_jobs;
-        engine_options.cpu_pcie_share_spec      = cli.cpu_pcie_share;
-        engine_options.device                   = cli.device;
-        engine_options.max_context              = cli.max_context;
-        engine_options.rope_yarn_factor         = cli.rope_yarn_factor;
-        engine_options.kv_capacity              = cli.kv_capacity;
-        engine_options.vram_headroom_bytes      = cli.vram_headroom_bytes;
-        engine_options.vram_past_budget         = cli.vram_past_budget;
-        engine_options.expert_tail_skip         = cli.expert_tail_skip;
-        engine_options.prefill_chunk            = cli.prefill_chunk;
-        engine_options.kv_cache                    = cli.kv_cache;
-        engine_options.logits_dtype                = cli.logits_dtype;
-        engine_options.prefill_split_workspace_mib = cli.prefill_split_workspace_mib;
-        engine_options.speculative                 = cli.speculative;
-        engine_options.enable_vision            = cli.enable_vision;
-        engine_options.vision_offload           = cli.vision_offload;
-        engine_options.vision_max_merged_tokens = cli.vision_max_merged_tokens;
-        engine_options.use_cuda_graph           = cli.use_cuda_graph;
+        infernix::product::apply_engine_config(engine_options, cli);
         // One CLI invocation owns exactly one request and needs no prefix cache.
-        engine_options.context_cache.enabled             = false;
-        engine_options.context_cache.host_capacity_bytes = 0;
-        engine_options.startup_observer                  = startup_log.observer();
+        engine_options.context_cache.enabled = false;
+        engine_options.context_cache.host_capacity =
+            infernix::PolicyValue<std::size_t>::explicit_value(0);
+        engine_options.startup_observer    = startup_log.observer();
         engine_options.diagnostic_observer = infernix::product::engine_diagnostic_observer(logger);
 
         infernix::Engine engine(std::move(engine_options));

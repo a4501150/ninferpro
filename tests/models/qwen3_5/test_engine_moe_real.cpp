@@ -16,7 +16,7 @@ infernix::EngineOptions engine_options(const char* artifact) {
     options.artifact_path             = artifact;
     options.max_context               = 4096;
     options.kv_capacity               = infernix::KvCapacityPolicy::explicit_capacity(4096);
-    options.prefill_chunk             = 1024;
+    options.prefill_chunk = infernix::PolicyValue<std::uint32_t>::explicit_value(1024);
     options.kv_cache                  = infernix::KvCacheStorage::Int8Group64;
     options.speculative.backend       = infernix::SpeculativeBackend::Mtp;
     options.speculative.draft_tokens  = 3;

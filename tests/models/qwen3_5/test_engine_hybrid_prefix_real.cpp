@@ -54,7 +54,7 @@ infernix::EngineOptions hybrid_options(const char* artifact, infernix::Speculati
     options.artifact_path        = artifact;
     options.max_context          = 4096;
     options.kv_capacity          = infernix::KvCapacityPolicy::explicit_capacity(kv_tokens);
-    options.prefill_chunk        = kPrefillChunk;
+    options.prefill_chunk        = infernix::PolicyValue<std::uint32_t>::explicit_value(kPrefillChunk);
     options.kv_cache             = kv_storage;
     options.speculative.backend  = backend;
     options.max_concurrency      = 1;
@@ -65,8 +65,10 @@ infernix::EngineOptions hybrid_options(const char* artifact, infernix::Speculati
     } else if (backend == infernix::SpeculativeBackend::DFlash2) {
         options.speculative.draft_tokens = 7;
     }
-    options.context_cache.host_capacity_bytes          = host_bytes;
-    options.context_cache.hybrid.device_snapshot_slots = device_slots;
+    options.context_cache.host_capacity =
+        infernix::PolicyValue<std::size_t>::explicit_value(host_bytes);
+    options.context_cache.hybrid.device_snapshot_slots =
+        infernix::PolicyValue<std::uint32_t>::explicit_value(device_slots);
     return options;
 }
 
@@ -112,7 +114,7 @@ int exercise_issue29(const char* artifact) {
                                                      512ULL << 20, 2);
     options.kv_capacity   = infernix::KvCapacityPolicy::automatic();
     options.max_context   = 65536;
-    options.prefill_chunk = 4096;
+    options.prefill_chunk = infernix::PolicyValue<std::uint32_t>::explicit_value(4096);
     infernix::Engine engine(std::move(options));
     int failures = 0;
     const std::array<std::pair<std::size_t, std::uint32_t>, 3> ladder{{{37000, 11}, {15000, 12}, {25000, 13}}};
@@ -665,7 +667,8 @@ infernix::PromptInput conversation(std::vector<infernix::ChatMessage> messages) 
 int exercise_turns(const char* artifact, std::size_t host_bytes) {
     infernix::EngineOptions options =
         hybrid_options(artifact, infernix::SpeculativeBackend::None, 8192, host_bytes, 0);
-    options.context_cache.hybrid.device_snapshot_slots.reset();
+    options.context_cache.hybrid.device_snapshot_slots =
+        infernix::PolicyValue<std::uint32_t>::automatic();
     infernix::Engine engine(std::move(options));
 
     std::string system = "You are a careful assistant for a small engineering team.";
@@ -739,7 +742,8 @@ std::vector<std::uint8_t> gradient_ppm(int size, int phase) {
 int exercise_vision(const char* artifact) {
     infernix::EngineOptions options =
         hybrid_options(artifact, infernix::SpeculativeBackend::None, 8192, 1ULL << 30, 0);
-    options.context_cache.hybrid.device_snapshot_slots.reset();
+    options.context_cache.hybrid.device_snapshot_slots =
+        infernix::PolicyValue<std::uint32_t>::automatic();
     options.enable_vision = true;
     infernix::Engine engine(std::move(options));
 

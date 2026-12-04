@@ -194,7 +194,10 @@ int main(int argc, char** argv) {
         }
         engine_options.kv_capacity =
             infernix::KvCapacityPolicy::explicit_capacity(static_cast<std::uint32_t>(kv_capacity));
-        engine_options.prefill_chunk               = options.prefill_chunk;
+        engine_options.prefill_chunk =
+            options.prefill_chunk != 0
+                ? infernix::PolicyValue<std::uint32_t>::explicit_value(options.prefill_chunk)
+                : infernix::PolicyValue<std::uint32_t>::automatic();
         engine_options.kv_cache                    = options.kv_cache;
         engine_options.logits_dtype                = options.logits_dtype;
         engine_options.rope_yarn_factor            = options.rope_yarn_factor;
@@ -203,13 +206,23 @@ int main(int argc, char** argv) {
         engine_options.ngram_residency   = options.ngram_residency;
         engine_options.expert_stripe_path = options.expert_stripe_path;
         engine_options.ram_headroom_bytes = options.ram_headroom_bytes;
-        engine_options.expert_ram_bytes   = options.expert_ram_bytes;
-        engine_options.expert_pin_bytes   = options.expert_pin_bytes;
-        engine_options.vram_headroom_bytes = options.vram_headroom_bytes;
+        engine_options.expert_ram_bytes =
+            options.expert_ram_bytes
+                ? infernix::PolicyValue<std::uint64_t>::explicit_value(*options.expert_ram_bytes)
+                : infernix::PolicyValue<std::uint64_t>::automatic();
+        engine_options.expert_pin_bytes =
+            options.expert_pin_bytes
+                ? infernix::PolicyValue<std::uint64_t>::explicit_value(*options.expert_pin_bytes)
+                : infernix::PolicyValue<std::uint64_t>::automatic();
+        engine_options.vram_headroom_bytes =
+            options.vram_headroom_bytes
+                ? infernix::PolicyValue<std::size_t>::explicit_value(*options.vram_headroom_bytes)
+                : infernix::PolicyValue<std::size_t>::automatic();
         engine_options.vram_past_budget    = options.vram_past_budget;
         engine_options.expert_tail_skip    = options.expert_tail_skip;
-        engine_options.context_cache.enabled             = false;
-        engine_options.context_cache.host_capacity_bytes = 0;
+        engine_options.context_cache.enabled = false;
+        engine_options.context_cache.host_capacity =
+            infernix::PolicyValue<std::size_t>::explicit_value(0);
         engine_options.speculative                       = options.speculative;
         engine_options.use_cuda_graph                    = options.use_cuda_graph;
 
@@ -255,7 +268,7 @@ int main(int argc, char** argv) {
                   << " (max_context=" << max_context
                   << ", kv_cache=" << infernix::bench::kv_cache_name(options.kv_cache) << ")\n";
         infernix::Engine engine(std::move(engine_options));
-        env.prefill_chunk = engine.options().prefill_chunk; // the model's default when unset
+        env.prefill_chunk = engine.options().prefill_chunk.resolved(); // the model's default when automatic
         // auto resolves to a ceiling, or on Qwen3.5/3.6 without adaptive-mtp to a fixed length.
         env.speculative.draft_tokens      = engine.options().speculative.draft_tokens;
         env.speculative.draft_tokens_auto = engine.options().speculative.draft_tokens_auto;
