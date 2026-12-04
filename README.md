@@ -123,6 +123,8 @@ Run `infernix-serve` with a checked-in profile under `configs/` (`GLM-5.3-Flash.
 (web UI on `http://127.0.0.1:8090`, model switching, full unload to 0 VRAM, reserve presets):
 
 ```bash
+build/apps/infernix probe ~/models/infernix/GLM-5.3-Flash-Uncensored-NVFP4-Infernix.infernix \
+  --draft-model ~/models/infernix/GLM-5.3-Flash-DFlash2-Infernix.infernix --out my-profile.toml
 build/apps/infernix-serve --config configs/GLM-5.3-Flash.toml
 
 build/apps/infernix-monitor --daemon          # starts idle (0 VRAM)

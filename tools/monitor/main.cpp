@@ -5,12 +5,15 @@
 
 #include "monitor.h"
 #include "monitor_web.h"
+#include "probe/probe.h"
 #include "product/config/config_file.h"
 
 #include <fcntl.h>
 #include <httplib.h>
+#include <poll.h>
 #include <signal.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -113,6 +116,8 @@ void usage(std::ostream& out) {
            "  infernix-monitor placement [--status | --shares SPEC | --reserve-vram-gb N --reserve-ram-gb M |\n"
            "                              --gaming | --full] [--port N]\n"
            "                                          inspect or apply runtime expert placement\n"
+           "  infernix-monitor probe [MODEL.infernix] [probe options]\n"
+           "                                          probe hardware and recommend a static TOML profile\n"
            "  infernix-monitor stop [--with-server] [--port N]\n"
            "                                          stop a background --daemon manager\n"
            "\n"
@@ -713,6 +718,104 @@ int cmd_stop(int argc, char** argv) {
     return 0;
 }
 
+struct SubprocessOutput {
+    int exit_code = -1;
+    std::string stdout_text;
+    std::string stderr_text;
+};
+
+// Runs `<self_exe> probe --json ...` in a short-lived child process so the monitor daemon itself
+// never initializes CUDA and stays at 0 VRAM.
+SubprocessOutput run_probe_subprocess(const std::filesystem::path& self_exe,
+                                      const std::vector<std::string>& args) {
+    SubprocessOutput out;
+    int out_pipe[2] = {-1, -1};
+    int err_pipe[2] = {-1, -1};
+    if (::pipe(out_pipe) != 0) {
+        out.stderr_text = "failed to create stdout pipe";
+        return out;
+    }
+    if (::pipe(err_pipe) != 0) {
+        ::close(out_pipe[0]);
+        ::close(out_pipe[1]);
+        out.stderr_text = "failed to create stderr pipe";
+        return out;
+    }
+
+    const std::string exe_str = self_exe.string();
+    std::vector<char*> argv_ptrs;
+    argv_ptrs.reserve(args.size() + 2);
+    argv_ptrs.push_back(const_cast<char*>(exe_str.c_str()));
+    for (const auto& a : args) { argv_ptrs.push_back(const_cast<char*>(a.c_str())); }
+    argv_ptrs.push_back(nullptr);
+
+    const pid_t pid = ::fork();
+    if (pid < 0) {
+        ::close(out_pipe[0]);
+        ::close(out_pipe[1]);
+        ::close(err_pipe[0]);
+        ::close(err_pipe[1]);
+        out.stderr_text = "fork() failed";
+        return out;
+    }
+    if (pid == 0) {
+        ::dup2(out_pipe[1], STDOUT_FILENO);
+        ::dup2(err_pipe[1], STDERR_FILENO);
+        ::close(out_pipe[0]);
+        ::close(out_pipe[1]);
+        ::close(err_pipe[0]);
+        ::close(err_pipe[1]);
+        const int devnull = ::open("/dev/null", O_RDONLY);
+        if (devnull >= 0) {
+            ::dup2(devnull, STDIN_FILENO);
+            ::close(devnull);
+        }
+        ::execv(exe_str.c_str(), argv_ptrs.data());
+        ::_exit(127);
+    }
+
+    ::close(out_pipe[1]);
+    ::close(err_pipe[1]);
+
+    pollfd fds[2]{};
+    fds[0].fd     = out_pipe[0];
+    fds[0].events = POLLIN;
+    fds[1].fd     = err_pipe[0];
+    fds[1].events = POLLIN;
+
+    int open_count = 2;
+    char buf[4096];
+    while (open_count > 0) {
+        const int ready = ::poll(fds, 2, -1);
+        if (ready < 0) {
+            if (errno == EINTR) { continue; }
+            break;
+        }
+        for (int idx = 0; idx < 2; ++idx) {
+            if (fds[idx].fd < 0 || (fds[idx].revents & (POLLIN | POLLHUP | POLLERR)) == 0) { continue; }
+            const ssize_t n = ::read(fds[idx].fd, buf, sizeof(buf));
+            if (n > 0) {
+                (idx == 0 ? out.stdout_text : out.stderr_text).append(buf, static_cast<std::size_t>(n));
+            } else {
+                ::close(fds[idx].fd);
+                fds[idx].fd = -1;
+                --open_count;
+            }
+        }
+    }
+    if (fds[0].fd >= 0) { ::close(fds[0].fd); }
+    if (fds[1].fd >= 0) { ::close(fds[1].fd); }
+
+    int status = 0;
+    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    if (WIFEXITED(status)) {
+        out.exit_code = WEXITSTATUS(status);
+    } else if (WIFSIGNALED(status)) {
+        out.exit_code = 128 + WTERMSIG(status);
+    }
+    return out;
+}
+
 int run_server(const ServerCliOptions& options, int ready_write_fd) {
     const auto report_ready = [&](const std::string& msg) {
         if (ready_write_fd >= 0) {
@@ -837,6 +940,75 @@ int run_server(const ServerCliOptions& options, int ready_write_fd) {
             return;
         }
         reply(res, 202, controller->state());
+    });
+
+    // Triggered hardware + dry-run artifact probe via short-lived child process (keeps daemon at 0 VRAM).
+    post("/api/probe", [&](const Json& body, httplib::Response& res) {
+        const auto self_exe = executable_path();
+        if (self_exe.empty()) {
+            reply(res, 500, {{"error", "could not resolve infernix-monitor executable path"}});
+            return;
+        }
+        std::vector<std::string> args = {"probe", "--json"};
+        if (body.contains("model") && body["model"].is_string() && !body["model"].get<std::string>().empty()) {
+            args.push_back(body["model"].get<std::string>());
+        }
+        const auto add_str = [&](const char* key, const char* flag) {
+            if (body.contains(key) && body[key].is_string() && !body[key].get<std::string>().empty()) {
+                args.push_back(flag);
+                args.push_back(body[key].get<std::string>());
+            }
+        };
+        const auto add_u64 = [&](const char* key, const char* flag) {
+            if (body.contains(key) && body[key].is_number_integer()) {
+                args.push_back(flag);
+                args.push_back(std::to_string(body[key].get<std::int64_t>()));
+            }
+        };
+        const auto add_dbl = [&](const char* key, const char* flag) {
+            if (body.contains(key) && body[key].is_number()) {
+                args.push_back(flag);
+                args.push_back(std::to_string(body[key].get<double>()));
+            }
+        };
+        add_u64("device", "--device");
+        add_str("draft_model", "--draft-model");
+        add_str("ngram_volume", "--ngram-volume");
+        add_str("ngram_residency", "--ngram-residency");
+        add_str("spec", "--spec");
+        add_str("kv_dtype", "--kv-dtype");
+        add_u64("max_context", "--max-context");
+        add_u64("kv_capacity", "--kv-capacity");
+        add_u64("max_concurrency", "--max-concurrency");
+        add_u64("prefill_chunk", "--prefill-chunk");
+        add_u64("prefill_chunk_beside_decode", "--prefill-chunk-beside-decode");
+        add_u64("host_context_mib", "--host-context-mib");
+        add_u64("vram_headroom_mib", "--vram-headroom-mib");
+        add_u64("ram_headroom_mib", "--ram-headroom-mib");
+        if (body.contains("vision") && body["vision"].is_boolean()) {
+            args.push_back(body["vision"].get<bool>() ? "--vision" : "--no-vision");
+        }
+        add_str("vision_offload", "--vision-offload");
+        add_dbl("reserve_vram_gb", "--reserve-vram-gb");
+        add_dbl("reserve_ram_gb", "--reserve-ram-gb");
+        add_str("host", "--host");
+        add_u64("port", "--port");
+        add_str("served_model_name", "--served-model-name");
+        if (body.contains("measure_pcie") && body["measure_pcie"].is_boolean() &&
+            !body["measure_pcie"].get<bool>()) {
+            args.push_back("--no-pcie-bench");
+        }
+
+        const SubprocessOutput sub = run_probe_subprocess(self_exe, args);
+        const Json parsed          = Json::parse(sub.stdout_text, nullptr, false);
+        if (parsed.is_object() && (sub.exit_code == 0 || sub.exit_code == 2)) {
+            reply(res, 200, parsed);
+            return;
+        }
+        std::string err = sub.stderr_text;
+        while (!err.empty() && (err.back() == '\n' || err.back() == '\r')) { err.pop_back(); }
+        if (err.empty()) { err = "probe exited with status " + std::to_string(sub.exit_code); }
+        reply(res, sub.exit_code == 2 ? 400 : 500, {{"error", err}});
     });
 
     server.Get("/api/logs", [&](const httplib::Request& req, httplib::Response& res) {
@@ -971,6 +1143,9 @@ int main(int argc, char** argv) {
         if (cmd == "load") { return cmd_load(argc, argv); }
         if (cmd == "unload") { return cmd_unload(argc, argv); }
         if (cmd == "placement") { return cmd_placement(argc, argv); }
+        if (cmd == "probe") {
+            return infernix::probe::run_probe_cli(argc - 2, argv + 2, "infernix-monitor probe");
+        }
         if (cmd == "stop") { return cmd_stop(argc, argv); }
         if (cmd == "serve") {
             const ServerCliOptions options = parse_server_options(argc, argv, 2);

@@ -35,4 +35,4 @@ target_link_libraries(infernix_monitor_core
 
 add_executable(infernix-monitor "${INFERNIX_MONITOR_DIR}/main.cpp" "${INFERNIX_MONITOR_WEB_HEADER}")
 target_include_directories(infernix-monitor PRIVATE "${PROJECT_SOURCE_DIR}/src" ${CMAKE_BINARY_DIR}/generated)
-target_link_libraries(infernix-monitor PRIVATE infernix_monitor_core)
+target_link_libraries(infernix-monitor PRIVATE infernix_monitor_core infernix_probe)

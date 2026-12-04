@@ -9,5 +9,6 @@ add_subdirectory(runtime)
 
 if(INFERNIX_BUILD_PRODUCT_SUPPORT)
   add_subdirectory(product)
+  add_subdirectory(probe)
   add_subdirectory(serve)
 endif()

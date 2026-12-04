@@ -23,7 +23,8 @@ system while keeping the web UI alive across unloads, GPU faults, and server reb
 
 ## Build and run
 
-`infernix-monitor` is built with the apps (Linux only; needs no CUDA at run time):
+`infernix-monitor` is built with the apps (Linux only; the daemon never initializes CUDA and holds
+0 VRAM, running CUDA probes only inside short-lived `probe` subprocesses):
 
 ```bash
 cmake --build build --target infernix-monitor infernix-serve
@@ -71,6 +72,8 @@ build/apps/infernix-monitor placement --gaming                # reserve 32 GiB V
 build/apps/infernix-monitor placement --reserve-vram-gb 40 --reserve-ram-gb 24
 build/apps/infernix-monitor placement --shares vram=50%,ram=50%
 build/apps/infernix-monitor placement --full                  # vram=all
+build/apps/infernix-monitor probe [MODEL.infernix] [--out FILE]
+                                                              # probe hardware & recommend TOML
 build/apps/infernix-monitor unload                            # clean SIGTERM, 0 VRAM
 build/apps/infernix-monitor stop [--with-server]              # stop --daemon manager
 ```
@@ -103,3 +106,4 @@ literal, `localhost`, or this machine's hostname, and an `Origin` (when sent) eq
 - `GET /api/logs?after=N`: log entries after sequence number `N`.
 - `POST /api/placement`: accepts `{"vram": V, "ram": R, "dry_run": bool}`, `{"reserve_vram_gb": V, "reserve_ram_gb": R, "dry_run": bool}`, or `{"shares": SPEC, "dry_run": bool}`.
 - `POST /api/control`: accepts `{"action": "load", "profile": NAME, "vram": V, "ram": R | "experts": SPEC}` or `{"action": "unload"}` (202 queued, 409 busy).
+- `POST /api/probe`: runs `infernix-monitor probe --json` in a short-lived child process so the daemon itself stays at 0 VRAM; accepts `{}` (hardware-only) or `{"model": PATH, "draft_model": PATH, "ngram_volume": PATH, "reserve_vram_gb": N, "reserve_ram_gb": M, "measure_pcie": bool, ...}` and returns structured hardware metrics, projected memory ledger, and recommended TOML.

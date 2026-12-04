@@ -1691,8 +1691,12 @@ The startup log has a line listing the options the file gave
 
 ### Sizing a new profile
 
-Every required option is static and explicit so runs are reproducible and easy to reason about. Use
-these formulas when writing a new TOML profile for another GPU, host RAM size, or artifact:
+Every required option is static and explicit so runs are reproducible and easy to reason about.
+Run `build/apps/infernix probe <model.infernix> [--draft-model FILE] [--out FILE]` (or
+`infernix-monitor probe`, backed by `libinfernix_probe.so`) to measure the local GPU, host RAM,
+display state, and pinned H2D PCIe bandwidth, run exact dry-run engine planning, and generate a
+ready-to-use static TOML profile automatically. Use these formulas when adjusting or authoring a
+profile by hand for another GPU, host RAM size, or artifact:
 
 | Key | Sizing rule |
 |---|---|

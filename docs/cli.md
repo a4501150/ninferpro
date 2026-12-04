@@ -9,8 +9,28 @@ The examples use Qwen3.8-27B NVFP4 with INT8 KV storage.
 
 `infernix` shares the same engine configuration core and `--config FILE` TOML format as
 `infernix-serve` (serving keys under `[serve]` are ignored by the CLI). Every engine parameter is
-explicit: either pass a checked-in profile with `--config` or supply all required flags on the
-command line (missing required options fail startup immediately).
+explicit: either pass a checked-in profile with `--config`, generate one for the current machine
+with `infernix probe`, or supply all required flags on the command line (missing required options
+fail startup immediately).
+
+## Hardware probe and profile sizing
+
+`infernix probe` (shared with `infernix-monitor probe` via `libinfernix_probe.so`) measures live
+CUDA VRAM, display state, host RAM, CPU threads, and pinned H2D PCIe bandwidth (64 MiB temporary
+probe buffers freed on exit), then runs exact dry-run artifact planning to recommend a static TOML
+profile:
+
+```bash
+./build/apps/infernix probe                                    # hardware-only probe
+./build/apps/infernix probe ~/models/infernix/GLM-5.3-Flash-Uncensored-NVFP4-Infernix.infernix \
+  --draft-model ~/models/infernix/GLM-5.3-Flash-DFlash2-Infernix.infernix \
+  --out configs/my-profile.toml
+```
+
+Use `--toml-only` to pipe clean TOML to stdout, `--json` for structured machine output, `--force`
+to allow `--out FILE` to overwrite an existing file, `--reserve-vram-gb` / `--reserve-ram-gb` to
+keep headroom free for other applications, and `--no-pcie-bench` to skip the H2D PCIe measurement.
+Run `./build/apps/infernix probe --help` for the full flag list.
 
 ```bash
 ./build/apps/infernix --config configs/GLM-5.3-Flash.toml \

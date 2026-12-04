@@ -20,6 +20,7 @@ add_executable(infernix
 infernix_internal_includes(infernix)
 target_link_libraries(infernix PRIVATE
   infernix_engine
+  infernix_probe
   infernix_product_config
   infernix_product_logging
   infernix_product_prompt_input)

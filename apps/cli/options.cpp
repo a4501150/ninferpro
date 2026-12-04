@@ -74,6 +74,9 @@ std::string usage_text(const char* argv0) {
            "       " +
            argv0 +
            " --config FILE (--prompt <text>|--messages <messages.json>) [options]\n"
+           "       " +
+           argv0 +
+           " probe [MODEL.infernix] [probe options]   probe hardware and recommend a static TOML profile\n"
            "\n"
           "Runs one generation: answer content streams to stdout, reasoning and\n"
           "diagnostics to stderr. Core engine, memory, and offload parameters are required\n"

@@ -1,5 +1,6 @@
 #include "infernix_build_id.h"
 #include "options.h"
+#include "probe/probe.h"
 #include "product/config/config_file.h"
 #include "product/logging/logging.h"
 #include "product/logging/pretty_format.h"
@@ -281,6 +282,9 @@ void print_generation_summary(const infernix::GenerationResult& result,
 } // namespace
 
 int main(int argc, char** argv) {
+    if (argc > 1 && std::string_view(argv[1]) == "probe") {
+        return infernix::probe::run_probe_cli(argc - 2, argv + 2, "infernix probe");
+    }
     infernix::cli::Options cli;
     try {
         cli = infernix::cli::parse_options(argc, argv);

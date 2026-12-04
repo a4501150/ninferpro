@@ -69,6 +69,11 @@ if(TARGET infernix_monitor_core)
     SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_monitor.cpp"
     LIBRARIES infernix_monitor_core)
 endif()
+if(TARGET infernix_probe)
+  infernix_add_test(infernix_probe_test
+    SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_probe.cpp"
+    LIBRARIES infernix_probe infernix_serve)
+endif()
 infernix_add_test(infernix_console_stats_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_console_stats.cpp"
   LIBRARIES infernix_serve infernix_product_logging)
