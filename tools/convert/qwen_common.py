@@ -4,7 +4,7 @@ HF-checkpoint builder's shared source axes and validation (``_Builder``), the Qw
 invariants the runtime frontend hard-requires, and the Qwen3-VL vision tower's GGUF name map
 (``qwen35_vision_name_map``, shared by both families' vision components).
 
-The family modules (tools/convert/qwen3_5*.py, tools/convert/qwen4_exp*.py) import these; this
+The family modules (tools/convert/qwen3_5*.py, tools/convert/qwen4*.py) import these; this
 module imports neither family.
 """
 

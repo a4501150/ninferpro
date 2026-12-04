@@ -189,7 +189,7 @@ def test_mmproj_vision_tower_is_exact(tmp_path):
     """The mmproj's tensors under the checkpoint's names: the Conv3d patch kernel reassembled from
     its two temporal slices, BF16 and F32 values exact, the metadata checked against vision_config."""
 
-    from tools.convert.qwen4_exp_gguf import _mmproj_checks, vision_source
+    from tools.convert.qwen4_gguf import _mmproj_checks, vision_source
     from tools.convert.sources.gguf import GGUFSource
 
     rng = np.random.default_rng(5)

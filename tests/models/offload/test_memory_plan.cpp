@@ -12,7 +12,7 @@
 
 #include "models/offload/memory_plan.h"
 
-#include "models/qwen4_exp/memory_plan.h" // graph_bound stays family-specific
+#include "models/qwen4/memory_plan.h" // graph_bound stays family-specific
 
 #include <cstdio>
 #include <deque>
@@ -196,7 +196,7 @@ VramDemand demand(std::uint64_t fixed, std::uint32_t graphs) {
 }
 
 void test_graph_bound() {
-    using infernix::models::qwen4_exp::graph_bound;
+    using infernix::models::qwen4::graph_bound;
     require(graph_bound(1, 1, 0) == 1, "plain C = 1: one decode graph");
     require(graph_bound(1, 8, 3) == 1 + 8 + 8 + 3, "C = 1, W = 8 with MTP 3");
     require(graph_bound(2, 16, 0) == 2 + 32, "n-gram only: decode and verification graphs");

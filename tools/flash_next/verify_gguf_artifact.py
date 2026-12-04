@@ -36,7 +36,7 @@ import torch
 from tools.artifact.codecs.row_split import decode_row_split_codes
 from tools.artifact.layouts import ggml_expert_geometry, ggml_rows_geometry, ggml_tiles16_geometry
 from tools.artifact.reader import Artifact
-from tools.convert import qwen4_exp_gguf
+from tools.convert import qwen4_gguf
 from tools.convert.sources.ggml_sources import GgmlExpertBank
 from tools.convert.sources.gguf_raw import GgufStore
 from tools.convert.sources.safetensors import SafetensorsSource
@@ -136,7 +136,7 @@ def main() -> int:
 
             mmproj = stack.enter_context(GGUFSource(args.mmproj))
         text = artifact.directory.components["text"]["config"]
-        model = qwen4_exp_gguf.build_model(base, store, components=tuple(artifact.directory.components), mmproj=mmproj)
+        model = qwen4_gguf.build_model(base, store, components=tuple(artifact.directory.components), mmproj=mmproj)
         bindings = {k: v for k, v in artifact.directory.bindings.items() if not k.startswith("proposal/")}
         report["proposal_bindings"] = len(artifact.directory.bindings) - len(bindings)
         if set(bindings) != set(model.parameters):
@@ -170,7 +170,7 @@ def main() -> int:
                 report["tensor_mismatches"].append(name)
         if args.ngram is not None:
             table = text["ngram_table"]
-            checked, bad = verify_ngram(qwen4_exp_gguf.Iq4NlTable(store, table["rows"]), args.ngram, table,
+            checked, bad = verify_ngram(qwen4_gguf.Iq4NlTable(store, table["rows"]), args.ngram, table,
                                         args.ngram_rows)
             report["ngram_rows_checked"], report["ngram_row_mismatches"] = checked, bad
         if args.vision_reference is not None:

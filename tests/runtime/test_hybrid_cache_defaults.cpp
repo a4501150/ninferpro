@@ -171,7 +171,7 @@ int main() {
         EngineOptions options;
         options.max_concurrency = 2;
         const EngineOptions qwen4_options =
-            normalize_engine_options(options, infernix::models::Architecture::Qwen4Exp);
+            normalize_engine_options(options, infernix::models::Architecture::Qwen4);
         const infernix::ContextCacheOptions& qwen4 = qwen4_options.context_cache;
         // At default 4096 context, C=2, BF16: 1 line (~110 MiB KV) + 8 * 110 MiB = ~990 MiB -> 1024 MiB.
         failures += check(qwen4.host_capacity.is_auto() &&
@@ -200,7 +200,7 @@ int main() {
         qwen4_fit.kv_capacity     = infernix::KvCapacityPolicy::automatic();
         qwen4_fit.kv_cache        = infernix::KvCacheStorage::Int8Group64;
         const EngineOptions qwen4_fit_out =
-            normalize_engine_options(qwen4_fit, Architecture::Qwen4Exp);
+            normalize_engine_options(qwen4_fit, Architecture::Qwen4);
         // 1 line (3.65 GiB) + 24 * 110 MiB (2.58 GiB) -> 6.25 GiB (6400 MiB).
         failures += check(qwen4_fit_out.context_cache.host_capacity.is_auto() &&
                               qwen4_fit_out.context_cache.host_capacity_bytes() >= (6144ULL << 20) &&
@@ -213,7 +213,7 @@ int main() {
         qwen4_over.kv_capacity     = infernix::KvCapacityPolicy::explicit_capacity(524288);
         qwen4_over.kv_cache        = infernix::KvCacheStorage::Int8Group64;
         const EngineOptions qwen4_over_out =
-            normalize_engine_options(qwen4_over, Architecture::Qwen4Exp);
+            normalize_engine_options(qwen4_over, Architecture::Qwen4);
         // 3 lines (10.95 GiB) + 24 * 110 MiB (2.58 GiB) -> ~13.56 GiB.
         failures += check(qwen4_over_out.context_cache.host_capacity.is_auto() &&
                               qwen4_over_out.context_cache.host_capacity_bytes() >= (13ULL << 30) &&
@@ -228,7 +228,7 @@ int main() {
         EngineOptions options;
         options.speculative.backend           = infernix::SpeculativeBackend::Mtp;
         options.speculative.draft_tokens_auto = true;
-        failures += check(normalize_engine_options(options, infernix::models::Architecture::Qwen4Exp)
+        failures += check(normalize_engine_options(options, infernix::models::Architecture::Qwen4)
                                       .speculative.draft_tokens == 7U &&
                               normalize_engine_options(options).speculative.draft_tokens == 5U,
                           "--draft-tokens auto did not resolve to the model's most drafts");
@@ -253,7 +253,7 @@ int main() {
             (void)normalize_engine_options(options);
         } catch (const std::invalid_argument&) { rejected = true; }
         failures += check(rejected, "--expert-tail-skip was accepted on Qwen3.5");
-        failures += check(normalize_engine_options(options, infernix::models::Architecture::Qwen4Exp)
+        failures += check(normalize_engine_options(options, infernix::models::Architecture::Qwen4)
                                   .expert_tail_skip == 7U,
                           "--expert-tail-skip did not reach Qwen3.8-Flash-Next");
     }
@@ -264,7 +264,7 @@ int main() {
         options.context_cache.host_capacity = PolicyValue<std::size_t>::explicit_value(0);
         bool rejected                       = false;
         try {
-            (void)normalize_engine_options(options, infernix::models::Architecture::Qwen4Exp);
+            (void)normalize_engine_options(options, infernix::models::Architecture::Qwen4);
         } catch (const std::invalid_argument&) { rejected = true; }
         failures += check(rejected, "Qwen3.8-Flash-Next normalization accepted an unservable cache");
     }
@@ -276,7 +276,7 @@ int main() {
         options.context_cache.host_capacity         = PolicyValue<std::size_t>::explicit_value(0);
         options.context_cache.hybrid.disk_directory = "disk-tier";
         const infernix::ContextCacheOptions out =
-            normalize_engine_options(options, infernix::models::Architecture::Qwen4Exp).context_cache;
+            normalize_engine_options(options, infernix::models::Architecture::Qwen4).context_cache;
         failures += check(out.host_capacity_bytes() == 0U &&
                               out.hybrid.disk_capacity_bytes.resolved() ==
                                   infernix::kDefaultPrefixDiskCacheBytes,
@@ -284,7 +284,7 @@ int main() {
     }
     for (int variant = 0; variant < 3; ++variant) {
         EngineOptions options;
-        auto architecture = infernix::models::Architecture::Qwen4Exp;
+        auto architecture = infernix::models::Architecture::Qwen4;
         if (variant == 0) {
             options.context_cache.hybrid.disk_directory = "disk-tier";
             architecture                                = infernix::models::Architecture::Qwen3_5;
@@ -309,7 +309,7 @@ int main() {
         options.context_cache.enabled = false;
         bool accepted                 = true;
         try {
-            (void)normalize_engine_options(options, infernix::models::Architecture::Qwen4Exp);
+            (void)normalize_engine_options(options, infernix::models::Architecture::Qwen4);
         } catch (const std::invalid_argument&) { accepted = false; }
         failures += check(accepted, "Qwen3.8-Flash-Next refused a disabled context cache");
     }
@@ -321,7 +321,7 @@ int main() {
         options.speculative.draft_tokens = 3;
         options.speculative.draft_min_p =
             PolicyValue<float>::explicit_value(variant == 3 ? 1.5F : 0.25F);
-        auto architecture = infernix::models::Architecture::Qwen4Exp;
+        auto architecture = infernix::models::Architecture::Qwen4;
         if (variant == 1) { architecture = infernix::models::Architecture::Qwen3_5; }
         if (variant == 2) { options.speculative.backend = infernix::SpeculativeBackend::DFlash; }
         if (variant == 4) {
@@ -338,7 +338,7 @@ int main() {
     }
 
     // --experts: every model refuses a malformed spec before the artifact is opened.
-    for (const Architecture architecture : {Architecture::Qwen3_5, Architecture::Qwen4Exp}) {
+    for (const Architecture architecture : {Architecture::Qwen3_5, Architecture::Qwen4}) {
         const auto& rules = infernix::models::family_option_rules(architecture);
         for (const auto* bad :
              {"vram", "ram=50%", "vram=0", "vram=all,ram=5", "vram=50,ram=25%", "disk=1"}) {

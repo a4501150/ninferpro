@@ -1,6 +1,6 @@
 #pragma once
 
-// Internal route trace of the Qwen4Exp Program (ProgramOptions::route_trace; design §18.1, the
+// Internal route trace of the Qwen4 Program (ProgramOptions::route_trace; design §18.1, the
 // route trace): every round's routed experts per layer, with its kind, columns, rows,
 // live mask and the promotion budget the expert cache applied, appended to a binary file for the
 // two-level replay tools/expert_cache_replay/host_tier.py; and every CUDA graph executable the
@@ -98,7 +98,7 @@ template <class Range, class T>
 
 namespace testing {
 
-// The process-wide route-trace path that construct_qwen4_exp passes to ProgramOptions::route_trace
+// The process-wide route-trace path that construct_qwen4 passes to ProgramOptions::route_trace
 // (empty: no trace). For engine-level capture tools and tests only.
 void set_route_trace(std::filesystem::path path);
 [[nodiscard]] std::filesystem::path route_trace();

@@ -92,9 +92,9 @@ int main() {
         try {
             infernix::runtime::validate_engine_options(
                 logits,
-                infernix::models::family_option_rules(infernix::models::Architecture::Qwen4Exp));
+                infernix::models::family_option_rules(infernix::models::Architecture::Qwen4));
         } catch (const std::exception& error) {
-            failures += check(false, (std::string("Qwen4Exp rejected the default FP32 logits: ") +
+            failures += check(false, (std::string("Qwen4 rejected the default FP32 logits: ") +
                                       error.what())
                                          .c_str());
         }

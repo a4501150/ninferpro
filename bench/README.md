@@ -9,7 +9,7 @@ in the test suites; Op qualification rules live in
 
 | Suite | Entry point | Scope |
 |---|---|---|
-| **T1 round bench** | `make t1 [FAMILY=glm5_next\|qwen4_exp]` (`infernix_<family>_round_bench`) | One production Forward + CUDA Graph per shape, device/commit time, speed of light, `--sections`, `--determinism`, Nsight Compute `--profile` ([contract](../docs/maintainer/round-bench.md)) |
+| **T1 round bench** | `make t1 [FAMILY=glm5_next\|qwen4]` (`infernix_<family>_round_bench`) | One production Forward + CUDA Graph per shape, device/commit time, speed of light, `--sections`, `--determinism`, Nsight Compute `--profile` ([contract](../docs/maintainer/round-bench.md)) |
 | **T2 engine bench** | `make t2-bench [FAMILY=...]` (`infernix_<family>_engine_bench`) | Aggregate tok/s of concurrent requests through the in-process `Engine` (drafter policy + host + Forward); `PROFILE=1` splits decode phases via `tools/tiers/step.py` |
 | **T3 serving matrix** | `make t3 [FAMILY=...]` (`bench/t3/bench_infernix.py`) | Live HTTP server across runtime-switched expert placements, speeds read from `req#N done` logs ([Performance](../docs/performance.md)) |
 | **T3 frontier** | `make t3-frontier` (`bench/t3/bench_infernix_frontier.py`) | Concurrency sweep of production-shaped agentic traffic (`bench/agentic_ab/`), aggregate tok/s vs. per-user speed |
@@ -76,4 +76,4 @@ shapes. Pure Linear tuning methodology and report format live in
 | **MoE & hyper-connections** | `infernix_offloaded_moe_wide_bench`, `infernix_resident_moe_bench`, `infernix_sparse_moe_bench`, `infernix_mhc_bench`, `infernix_hyper_connection_bench` |
 | **Speculation & sampling** | `infernix_candidate_selector_bench`, `infernix_dynamic_grouped_conv_prepare_bench`, `infernix_linear_dynamic_grouped_conv_add_bench`, `infernix_mtp_pack_bench`, `infernix_proposal_remap_bench`, `infernix_prepare_masked_block_bench`, `infernix_prepare_ragged_prefix_bench`, `infernix_sampling_select_bench`, `infernix_argmax_bench` |
 | **Norms, RoPE, vision & pointwise** | `infernix_rmsnorm_bench`, `infernix_rmsnorm_pack_tail_bench`, `infernix_rmsnorm_rope_bench`, `infernix_l2norm_bench`, `infernix_layer_norm_bench`, `infernix_rope_bench`, `infernix_position_bench`, `infernix_embedding_bench`, `infernix_vision_pos_embed_bench`, `infernix_scatter_bench`, `infernix_scatter_bf16_batch_bench`, `infernix_silu_mul_bench`, `infernix_sigmoid_mul_bench`, `infernix_residual_add_bench`, `infernix_gelu_bench`, `infernix_add_bias_bench`, `infernix_cast_bench` |
-| **Model-specific benches** | `infernix_glm5_next_{round,engine}_bench`, `infernix_glm5_next_drafter_{generate,capture}`, `infernix_qwen4_exp_{round,engine}_bench`, `infernix_qwen3_5_{mtp,dflash}_round_bench` |
+| **Model-specific benches** | `infernix_glm5_next_{round,engine}_bench`, `infernix_glm5_next_drafter_{generate,capture}`, `infernix_qwen4_{round,engine}_bench`, `infernix_qwen3_5_{mtp,dflash}_round_bench` |

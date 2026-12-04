@@ -29,7 +29,7 @@ include(offload/sources.cmake)
 include(qwen_common/sources.cmake)
 
 # Active canonical model families.
-infernix_add_model_family(qwen4_exp)
+infernix_add_model_family(qwen4)
 infernix_add_model_family(glm5_next)
 
 # Legacy qwen3_5 family (scheduled for removal after Qwen4-35B-A3B lands).

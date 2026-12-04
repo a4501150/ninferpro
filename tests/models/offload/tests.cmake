@@ -1,5 +1,5 @@
 # The shared offload tier's host-only tests. The residency, tier and placement tests on the real
-# artifacts stay with the family that exercises them (tests/models/qwen4_exp).
+# artifacts stay with the family that exercises them (tests/models/qwen4).
 
 # The startup RAM ledger and VRAM sizing (models/offload/memory_plan.h), host only. It also
 # checks the families' graph_bound (the family-specific part that stayed behind), so it links

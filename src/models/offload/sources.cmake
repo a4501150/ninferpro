@@ -1,5 +1,5 @@
 # The shared expert-offload tier (docs/maintainer/moe-offload-design.md), extracted from
-# Qwen4Exp: the expert placement and store, the host expert cache (LFRU policy,
+# Qwen4: the expert placement and store, the host expert cache (LFRU policy,
 # frames, controller, saved state, RAM-level HostTier), the VRAM residency
 # controller, the SSD tier's HostExpertTier, the route trace and the VRAM monitor. Host-only
 # components each Program composes; the offloaded families' loading and runtime link it. The

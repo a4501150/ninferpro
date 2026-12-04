@@ -12,7 +12,7 @@
 // Every candidate is first screened against the fallback at T = 77 and 1000 (partial token tiles,
 // and the 4304 row/K tails); a candidate that fails the screen is never selected.
 // It then proposes, per problem, a selector body for the problem's family shape file (for example
-// src/models/qwen4_exp/shapes/bf16/n<N>_k<K>.cu): the
+// src/models/qwen4/shapes/bf16/n<N>_k<K>.cu): the
 // fastest candidate at each measured T, merged into intervals while the kept candidate stays
 // within --tolerance-pct of the fastest. A boundary sits on the last measured T of its interval;
 // refine a seam with --t-list. T <= 8 stays on the fallback's skinny GEMV and is not swept.

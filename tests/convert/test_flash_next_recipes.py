@@ -16,7 +16,7 @@ from tools.convert.official_recipes import (
     qwen3_8_flash_next_nvfp4_dense8,
     qwen3_8_flash_next_nvfp4_orcarouter,
 )
-from tools.convert.qwen4_exp import Fp8ExpertBankSource, import_fp8_expert_bank
+from tools.convert.qwen4 import Fp8ExpertBankSource, import_fp8_expert_bank
 from tools.convert.sources.nvfp4_banks import ExpertBankSource, import_expert_bank
 from tools.convert.recipe import Recipe
 from tools.convert.sources.logical import array_source
@@ -50,7 +50,7 @@ BANK = f"{LAYER}/moe/experts"
 
 
 def _model() -> Model:
-    model = Model({"text": {"config": {"architectures": ["Qwen4ExpForCausalLM"]}}})
+    model = Model({"text": {"config": {"architectures": ["Qwen4ForCausalLM"]}}})
     for name in (*DENSE8, *KEPT, *DRAFTER_Q8, *DRAFTER_KEPT, *DRAFTER_EXPERTS):
         inputs = () if name == "text/token_embedding" else ("input",)
         source = array_source(torch.ones((4, 64), dtype=torch.bfloat16), name)
@@ -173,7 +173,7 @@ def test_iq3s_recipe_tiles_the_tiled_formats_and_takes_a_q2_drafter() -> None:
                f"{LAYER}/attention/query": "ggml_q5_k", f"{LAYER}/attention/output": "ggml_iq4_nl",
                "text/token_embedding": "ggml_q6_k"}
     tiled = {"ggml_q4_k", "ggml_q5_k", "ggml_q6_k", "ggml_iq4_xs"}
-    m = Model({"text": {"config": {"architectures": ["Qwen4ExpForCausalLM"], "gdn_a": "direct"}}})
+    m = Model({"text": {"config": {"architectures": ["Qwen4ForCausalLM"], "gdn_a": "direct"}}})
     for name, fmt in encoded.items():
         source = SimpleNamespace(shape=(32, 256), read_encoded=lambda start, count, fmt=fmt: SimpleNamespace(format=fmt))
         m.add(Parameter(name, (32, 256), source, inputs=() if name == "text/token_embedding" else ("input",)))
@@ -267,7 +267,7 @@ TARGET_HEADS = (("text/output_head", "dflash2/final_hidden"), ("proposal/head", 
 def _companion(external_uses=TARGET_HEADS) -> Model:
     model = Model(
         {"dflash2": {"config": {"num_hidden_layers": 1}, "target": "text"}},
-        target={"architectures": ["Qwen4ExpForCausalLM"]},
+        target={"architectures": ["Qwen4ForCausalLM"]},
         external_uses=external_uses,
     )
     for name in (*D2_Q8, *D2_BF16_PROJECTIONS, f"{D2}/attention/context_key", f"{D2}/attention/context_value"):

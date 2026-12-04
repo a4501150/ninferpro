@@ -29,7 +29,7 @@ commit from Infernix commit `accbd1e3` ([Wallawalla47/Infernix](https://github.c
     centralized 3-tier prefix cache (`src/models/common/prefix/`: idle-lane GPU + auto-sized Host
     RAM + optional cuFile Disk), decode-beside-prefill pacing with 1-chunk walk & stepped vision,
     and `--vision` (`--vision-offload` via `src/models/common/vision/`).
-  - **Qwen3.8-Flash-Next (`qwen4_exp`)** (`docs/maintainer/qwen3_8-flash-next-design.md`):
+  - **Qwen3.8-Flash-Next (`qwen4`)** (`docs/maintainer/qwen3_8-flash-next-design.md`):
     single production route across recipe C / NVFP4 / IQ3_S / FP8 with `int8` KV default,
     batched DFlash2 with online cost fit, mixed rounds (`--prefill-chunk-beside-decode`),
     fresh one-call tail tap, value-gated zero-token prompt-end resume, and optional cuFile Disk
@@ -87,8 +87,8 @@ approval requirements beyond the user's instructions and the actual execution en
 The engine (ninferpro's, built here as `infernix-*` binaries) is a from-scratch C++/CUDA inference
 engine for maximum single-GPU performance. It implements
 `Qwen3_5ForCausalLM` and `Qwen3_5MoeForCausalLM`; official Qwen3.6/3.8 artifacts and user recipes
-use the same architecture, binding and execution path. It also implements `Qwen4ExpForCausalLM`
-(Qwen3.8-Flash-Next, model family `qwen4_exp`), whose routed experts are offloaded to host memory or
+use the same architecture, binding and execution path. It also implements `Qwen4ForCausalLM`
+(Qwen3.8-Flash-Next and Qwen4 MoE, model family `qwen4`), whose routed experts are offloaded to host memory or
 the SSD, and GLM-5.3-Flash (model family `glm5_next`, status in its design document's §1)
 on the same offload tier. The implementation targets Linux and `sm_120a` exclusively. This
 repository runs and tunes on one RTX PRO 6000 Blackwell (96 GB, PCIe Gen5 x16) under Linux, where every
@@ -234,17 +234,17 @@ not run and their implications.
 
 Iterate at the lowest tier that can answer the question; a full server boot is for promotion only.
 Each tier is one command from the repository root (`Makefile`); every target takes the build lock,
-the memory cap and the GPU lock itself. `FAMILY=<family>` (default `qwen4_exp`) selects a model
+the memory cap and the GPU lock itself. `FAMILY=<family>` (default `qwen4`) selects a model
 family; what a family provides for the tiers, the speed-of-light model and the order of work for a
 family's decode are in [Decode profiling tiers](docs/maintainer/round-bench.md).
 
 | Tier | Command | What it establishes | Time |
 |---|---|---|---|
 | T0 | `make t0 [R=regex] [T0_JOBS=14] [T0_THREADS=6]` | unit, Op and contract tests: CTest without the `real` label (`T0_JOBS`/`T0_THREADS` separate test concurrency and per-test host oracle threads from compile `JOBS`) | ~7 min |
-| T1 | `make t1 [SHAPE=1x1,6x1,1x4,6x2,6x3,6x2+1024]`, `make t1 PROFILE=1 [SHAPE=6x2] [METRICS=1]` | one generation round of each shape on the real artifact through the production Forward and its CUDA Graph (`bench/models/qwen4_exp/round_bench.cpp`), and a mixed shape (`6x2+1024`: the round and a prefill chunk in one call): device time, commit time, the speed of light (bytes the round must move over the measured read rate), `--sections` per layer half, per-kernel table (with `METRICS=1` also the DRAM bandwidth each kernel leaves unused), and the logits and lane-state hashes against `bench/models/qwen4_exp/round_hashes.txt`; every shape also replays 2 or more times from one state and fails on differing bits (`--determinism N`) | about 10 s |
+| T1 | `make t1 [SHAPE=1x1,6x1,1x4,6x2,6x3,6x2+1024]`, `make t1 PROFILE=1 [SHAPE=6x2] [METRICS=1]` | one generation round of each shape on the real artifact through the production Forward and its CUDA Graph (`bench/models/qwen4/round_bench.cpp`), and a mixed shape (`6x2+1024`: the round and a prefill chunk in one call): device time, commit time, the speed of light (bytes the round must move over the measured read rate), `--sections` per layer half, per-kernel table (with `METRICS=1` also the DRAM bandwidth each kernel leaves unused), and the logits and lane-state hashes against `bench/models/qwen4/round_hashes.txt`; every shape also replays 2 or more times from one state and fails on differing bits (`--determinism N`) | about 10 s |
 | T1 sweep | `make t1 SWEEP=1 [CONTEXTS="1024 131072,1024"]` | the T1 round and its speed of light against context length, uniform and skewed (one long lane beside short ones); no hash check | a few minutes |
-| T2 | `make t2`, `make t2-record` | start-up and correctness smoke test (`tests/models/qwen4_exp/test_smoke_real.cpp`): the public Engine in process with production's options on the real artifacts (six concurrent requests, DFlash2 drafting, mixed rounds, prefix-cache resume, vision, and an expert-placement switch and back), then deterministic greedy tokens on the production route without the drafter against `tests/models/qwen4_exp/smoke_golden.txt`, including prefix-cache resume and bit-exact placement-switch invariance | about a minute |
-| T2 bench | `make t2-bench [ARGS="--repeat 5"]` | aggregate tok/s of six concurrent 256-token requests through the Engine in process (`bench/models/qwen4_exp/engine_bench.cpp`): the DFlash2 policy, host work and the Forward together, without a server boot | about a minute |
+| T2 | `make t2`, `make t2-record` | start-up and correctness smoke test (`tests/models/qwen4/test_smoke_real.cpp`): the public Engine in process with production's options on the real artifacts (six concurrent requests, DFlash2 drafting, mixed rounds, prefix-cache resume, vision, and an expert-placement switch and back), then deterministic greedy tokens on the production route without the drafter against `tests/models/qwen4/smoke_golden.txt`, including prefix-cache resume and bit-exact placement-switch invariance | about a minute |
+| T2 bench | `make t2-bench [ARGS="--repeat 5"]` | aggregate tok/s of six concurrent 256-token requests through the Engine in process (`bench/models/qwen4/engine_bench.cpp`): the DFlash2 policy, host work and the Forward together, without a server boot | about a minute |
 | T2 step | `make t2-bench PROFILE=1` | one T2 bench set under Nsight Systems: each decode round split into the Engine thread's phases (the drafter's proposal and wait, the target's launch and wait), GPU idle time by what the host was doing, and GPU work by launch site | a few minutes |
 | T3 | `make t3 ARGS=...` | promotion: `bench/t3/bench_infernix.py` against the server build; the only tier for policy behaviour that depends on live timing (the DFlash2 cost fit, placement swaps, scheduling) | many minutes |
 | T3 frontier | `make t3-frontier [ARGS="--concurrency 1,4,8"]` | one boot, a concurrency sweep of production-shaped agentic traffic (`bench/agentic_ab`): total output tok/s against per-user decode speed, and the best point at an SLA (`bench/t3/bench_infernix_frontier.py`) | about 30 minutes at the defaults (five levels of 300 s) |

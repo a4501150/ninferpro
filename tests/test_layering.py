@@ -17,7 +17,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 CPP_SUFFIXES = {".h", ".hpp", ".cpp", ".cu", ".cuh", ".inl"}
-ACTIVE_FAMILIES = ("qwen4_exp", "glm5_next")
+ACTIVE_FAMILIES = ("qwen4", "glm5_next")
 LEGACY_FAMILIES = ("qwen3_5",)
 FAMILIES = (*LEGACY_FAMILIES, *ACTIVE_FAMILIES)
 MODEL_INFRA_DIRS = frozenset({"common", "offload", "qwen_common"})

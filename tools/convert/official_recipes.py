@@ -294,17 +294,21 @@ def _flash_next_drafter(model, recipe, experts=Q4):
             _assign(recipe, name, Q8)
 
 
+def _is_qwen4_model(model) -> bool:
+    return model.config.get("architectures") in (["Qwen4ForCausalLM"], ["Qwen4ExpForCausalLM"])
+
+
 def qwen3_8_flash_next_nvfp4(model, recipe, sources):
     """Recipe A of Qwen3.8-Flash-Next (design §6.2): the main model and the vision tower bit-exact to
     NVIDIA's checkpoint. Every NVIDIA-quantized tensor keeps its codes and scales (the routed
     experts become exact ``nvfp4_mul`` banks in ``nvfp4_expert_rg16_v1`` with each matrix's own
     ModelOpt input scale; the FP8 n-gram table is written to its own volume) and every BF16 or FP32
     tensor keeps its dtype. Only the MTP drafter is re-quantized (``_flash_next_drafter``)."""
-    from .qwen4_exp import Fp8ExpertBankSource
+    from .qwen4 import Fp8ExpertBankSource
     from .sources.nvfp4_banks import import_expert_bank, weight_only_bank
 
-    if model.config.get("architectures") != ["Qwen4ExpForCausalLM"]:
-        raise ValueError("this official recipe requires Qwen4Exp mathematics")
+    if not _is_qwen4_model(model):
+        raise ValueError("this official recipe requires Qwen4 mathematics")
     for name, parameter in model.parameters.items():
         if name.startswith("text/layers/") and name.endswith("/moe/experts"):
             if weight_only_bank(parameter.source):
@@ -361,10 +365,10 @@ def qwen3_8_flash_next_fp8(model, recipe, sources):
     drafter is re-quantized (``_flash_next_drafter``), its routed experts in ``q2_g64_fp16``: the
     0.63 GB saved against ``q4_g64_fp16`` goes to expert-cache frames."""
 
-    from .qwen4_exp import Fp8ExpertBankSource, import_fp8_expert_bank
+    from .qwen4 import Fp8ExpertBankSource, import_fp8_expert_bank
 
-    if model.config.get("architectures") != ["Qwen4ExpForCausalLM"]:
-        raise ValueError("this official recipe requires Qwen4Exp mathematics")
+    if not _is_qwen4_model(model):
+        raise ValueError("this official recipe requires Qwen4 mathematics")
     banks = [name for name in model.parameters if name.startswith("text/layers/") and name.endswith("/moe/experts")]
     if not banks or not all(isinstance(model.parameters[name].source, Fp8ExpertBankSource) for name in banks):
         raise ValueError("the FP8 recipe imports Qwen's block-FP8 experts (Qwen/Qwen3.8-Flash-Next-FP8)")
@@ -384,7 +388,7 @@ def qwen3_8_flash_next_nvfp4_orcarouter(model, recipe, sources):
     and the row-scaled FP8 GDN, QSA and shared-expert projections (W8A16). Its BF16 classes follow
     recipe B: the hyper-connection mixers, the PLE projections and ``lm_head`` in ``q8_g32_fp16``;
     the router, shared-expert gate, GDN a/b, QSA indexer, embedding and vision tower stay BF16. The
-    n-gram table is quantized per tensor (qwen4_exp.NgramTable), which reproduces NVIDIA's FP8 table
+    n-gram table is quantized per tensor (qwen4.NgramTable), which reproduces NVIDIA's FP8 table
     of the same base model word for word. The drafter is recipe A's, from the checkpoint's BF16 MTP.
 
     The QSA query/gate/key/value projections (FP8) and the indexer (BF16) form two parents, which the
@@ -392,8 +396,8 @@ def qwen3_8_flash_next_nvfp4_orcarouter(model, recipe, sources):
 
     from .sources.nvfp4_banks import import_expert_bank, weight_only_bank
 
-    if model.config.get("architectures") != ["Qwen4ExpForCausalLM"]:
-        raise ValueError("this official recipe requires Qwen4Exp mathematics")
+    if not _is_qwen4_model(model):
+        raise ValueError("this official recipe requires Qwen4 mathematics")
     banks = [name for name in model.parameters if name.startswith("text/layers/") and name.endswith("/moe/experts")]
     if not banks or not all(weight_only_bank(model.parameters[name].source) for name in banks):
         raise ValueError("recipe C imports weight-only compressed-tensors experts (W4A16 banks)")
@@ -449,7 +453,7 @@ def qwen3_8_flash_next_gsq_rco_iq3s(model, recipe, sources):
     ggml format; the routed experts as ``ggml_expert_*_v1`` banks (gate/up format, the layout naming
     the down format), the one Q8_0 tensor as the identical ``q8_g32_fp16`` words, BF16 and FP32
     tensors in their dtype, and the zero-centred norms as the BF16 values llama.cpp shifted by one
-    (qwen4_exp_gguf checks every one is exact). The arithmetic is A16 everywhere. Only the MTP
+    (qwen4_gguf checks every one is exact). The arithmetic is A16 everywhere. Only the MTP
     drafter, which the GGUF lacks, is built from Qwen's checkpoint and re-quantized as recipes A-C
     build it (``_flash_next_drafter``), its routed experts in ``q2_g64_fp16`` (Strata's 2.25-bit
     drafter precision): the drafter only proposes tokens, and against ``q4_g64_fp16`` experts MTP 4
@@ -462,8 +466,8 @@ def qwen3_8_flash_next_gsq_rco_iq3s(model, recipe, sources):
     from .sources.ggml_sources import GgmlExpertBank, import_ggml_expert_bank
     from .methods import import_ggml_rows
 
-    if model.config.get("architectures") != ["Qwen4ExpForCausalLM"] or model.config.get("gdn_a") != "direct":
-        raise ValueError("this recipe requires a Qwen4Exp model built from a GGUF (tools.convert --gguf)")
+    if not _is_qwen4_model(model) or model.config.get("gdn_a") != "direct":
+        raise ValueError("this recipe requires a Qwen4 model built from a GGUF (tools.convert --gguf)")
     for name, parameter in model.parameters.items():
         if not name.startswith("text/"):
             continue
@@ -491,8 +495,8 @@ def qwen3_8_flash_next_dflash2(model, recipe, sources):
     projection, which stay BF16 with the norms, base kernels and codebooks. The drafter only
     proposes tokens the main model verifies, so its precision changes acceptance, never output."""
 
-    if set(model.components) != {"dflash2"} or model.config.get("architectures") != ["Qwen4ExpForCausalLM"]:
-        raise ValueError("this recipe converts a Qwen4Exp DFlash2 companion (--components dflash2)")
+    if set(model.components) != {"dflash2"} or not _is_qwen4_model(model):
+        raise ValueError("this recipe converts a Qwen4 DFlash2 companion (--components dflash2)")
     _optional(model, recipe)
 
 

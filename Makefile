@@ -1,5 +1,5 @@
 # Iteration tiers (AGENTS.md "Iteration tiers"). Each target builds only what it runs, under the
-# shared build lock and memory cap, and holds the GPU lock while it runs. FAMILY (default qwen4_exp)
+# shared build lock and memory cap, and holds the GPU lock while it runs. FAMILY (default qwen4)
 # selects the model family: its benches and bench/models/$(FAMILY)/tiers.mk (artifacts, golden
 # shapes; docs/maintainer/round-bench.md).
 #
@@ -43,7 +43,7 @@ CUDA_INC  := /usr/local/cuda-13.4/include
 BUILD_CMD  = mkdir -p $(LOCKS) && env CPATH=$(CUDA_INC) flock $(LOCKS)/build.lock systemd-run --user --scope -q -p MemoryMax=$(MEM) \
              cmake --build $(BUILD) -j$(JOBS)
 GPU       := flock $(LOCKS)/gpu.lock
-FAMILY    ?= qwen4_exp
+FAMILY    ?= qwen4
 MODELS    ?= $(HOME)/models/infernix
 include bench/models/$(FAMILY)/tiers.mk
 ROUND_TARGET  := infernix_$(FAMILY)_round_bench

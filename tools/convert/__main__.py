@@ -13,7 +13,7 @@ from collections.abc import Mapping
 from .official_recipes import RECIPES
 from .pipeline import convert
 from .proposal import DEFAULT_RANKING, add_official_proposal
-from . import glm5_next, qwen4_exp
+from . import glm5_next, qwen4
 from .qwen3_5 import build_model
 from .recipe import Recipe
 from .sources.safetensors import SafetensorsSource
@@ -129,7 +129,7 @@ def main(argv=None):
         "--components",
         default=None,
         help="comma-separated text,vision,mtp,dflash,dflash2 (default: text,vision for a Glm5Next "
-        "checkpoint with a vision tower, text otherwise); dflash2 alone writes a Qwen4Exp or "
+        "checkpoint with a vision tower, text otherwise); dflash2 alone writes a Qwen4 or "
         "Glm5Next DFlash2 companion artifact (--model: the target checkpoint)",
     )
     parser.add_argument(
@@ -161,12 +161,12 @@ def main(argv=None):
     parser.add_argument(
         "--ngram-out",
         type=Path,
-        help="Qwen4Exp n-gram volume (default: OUT + '.ngram'); it may live on another drive",
+        help="Qwen4 n-gram volume (default: OUT + '.ngram'); it may live on another drive",
     )
     parser.add_argument(
         "--ngram-reuse",
         type=Path,
-        help="Qwen4Exp: bind the artifact to this existing volume of the same checkpoint instead of writing one; "
+        help="Qwen4: bind the artifact to this existing volume of the same checkpoint instead of writing one; "
         "a BF16 volume (tools.flash_next.ngram_bf16) binds the unquantized table, checked against the checkpoint's",
     )
     parser.add_argument(
@@ -175,9 +175,9 @@ def main(argv=None):
         action="append",
         default=[],
         metavar="SHARD",
-        help="Qwen4Exp or Glm5Next: import the weights bit-exactly from these GGUF shards (all of one split "
+        help="Qwen4 or Glm5Next: import the weights bit-exactly from these GGUF shards (all of one split "
         "model); --model then supplies the config, frontend resources and the tensors the GGUF lacks "
-        "(Qwen4Exp's MTP head, Glm5Next's vision tower)",
+        "(Qwen4's MTP head, Glm5Next's vision tower)",
     )
     parser.add_argument(
         "--gguf-experts",
@@ -191,7 +191,7 @@ def main(argv=None):
     parser.add_argument(
         "--mmproj",
         type=Path,
-        help="Qwen4Exp with --gguf and the vision component: the vision tower from this BF16 mmproj GGUF",
+        help="Qwen4 with --gguf and the vision component: the vision tower from this BF16 mmproj GGUF",
     )
     args = parser.parse_args(argv)
     paths = _pairs(args.source, "source")
@@ -201,7 +201,7 @@ def main(argv=None):
     with ExitStack() as stack:
         base = stack.enter_context(SafetensorsSource(args.model))
         sources = SourceInputs(base, paths, stack)
-        qwen4 = qwen4_exp.is_qwen4_exp(base.config)
+        is_qwen4 = qwen4.is_qwen4(base.config)
         glm = glm5_next.is_glm5_next(base.config)
         if args.components is None:
             # A Glm5Next checkpoint keeps its vision tower in the artifact by default; the other
@@ -214,7 +214,7 @@ def main(argv=None):
         companion = "text" not in components
         if companion and (
             components != ("dflash2",)
-            or not (qwen4 or glm)
+            or not (is_qwen4 or glm)
             or args.gguf
             or args.mmproj
             or args.proposal
@@ -223,14 +223,14 @@ def main(argv=None):
             or overrides
         ):
             raise ValueError(
-                "without text, --components dflash2 writes a Qwen4Exp or Glm5Next DFlash2 companion: --model is "
+                "without text, --components dflash2 writes a Qwen4 or Glm5Next DFlash2 companion: --model is "
                 "the target checkpoint and --source dflash2=PATH the drafter; no GGUF, proposal, "
                 "n-gram or resource options apply"
             )
         gguf_store = None
         if args.gguf:
-            if not (qwen4 or glm):
-                raise ValueError("--gguf imports Qwen4Exp or Glm5Next GGUFs; --model must be its checkpoint")
+            if not (is_qwen4 or glm):
+                raise ValueError("--gguf imports Qwen4 or Glm5Next GGUFs; --model must be its checkpoint")
             from .sources.gguf_raw import GgufStore
 
             gguf_store = stack.enter_context(GgufStore(args.gguf))
@@ -250,7 +250,7 @@ def main(argv=None):
             mmproj = stack.enter_context(GGUFSource(args.mmproj))
         ngram_out = None
         if companion:
-            family = glm5_next if glm else qwen4_exp
+            family = glm5_next if glm else qwen4
             model = family.build_dflash2_companion(base, sources["dflash2"])
         elif glm:
             if mmproj is not None or args.ngram_out is not None or args.ngram_reuse is not None:
@@ -262,31 +262,31 @@ def main(argv=None):
                                                    resource_overrides=overrides, experts=experts_store)
             else:
                 model = glm5_next.build_model(base, components=components, resource_overrides=overrides)
-        elif qwen4:
+        elif is_qwen4:
             # A BF16 volume (tools/flash_next/ngram_bf16.py) binds the table as its unquantized rows.
             ngram_format = "fp8_e4m3fn"
             if args.ngram_reuse is not None:
-                ngram_format = qwen4_exp.ngram_volume_format(base, args.ngram_reuse)
+                ngram_format = qwen4.ngram_volume_format(base, args.ngram_reuse)
             if gguf_store is not None:
-                from . import qwen4_exp_gguf
+                from . import qwen4_gguf
 
                 if ngram_format == "bf16":
                     raise ValueError("a GGUF import binds its own IQ4_NL volume; give it a BF16 volume at run "
                                      "time with --ngram-volume")
-                model = qwen4_exp_gguf.build_model(
+                model = qwen4_gguf.build_model(
                     base, gguf_store, components=components, resource_overrides=overrides, mmproj=mmproj
                 )
-                table_of = lambda: qwen4_exp_gguf.Iq4NlTable(gguf_store, model.config["ngram_table"]["rows"])
+                table_of = lambda: qwen4_gguf.Iq4NlTable(gguf_store, model.config["ngram_table"]["rows"])
             else:
-                model = qwen4_exp.build_model(
+                model = qwen4.build_model(
                     base, components=components, resource_overrides=overrides, ngram_format=ngram_format
                 )
-                table_of = lambda: qwen4_exp.ngram_table(base, model.config)
+                table_of = lambda: qwen4.ngram_table(base, model.config)
             # The volume id ties the separately placed n-gram volume to this artifact.
             if args.ngram_reuse is not None:
                 if args.ngram_out is not None:
                     raise ValueError("--ngram-reuse and --ngram-out are exclusive")
-                volume_id = qwen4_exp.read_ngram_volume_id(table_of(), args.ngram_reuse, bf16=ngram_format == "bf16")
+                volume_id = qwen4.read_ngram_volume_id(table_of(), args.ngram_reuse, bf16=ngram_format == "bf16")
                 model.config["ngram_table"]["volume_id"] = volume_id.hex()
                 ngram_out = None
             else:
@@ -296,7 +296,7 @@ def main(argv=None):
                 model.config["ngram_table"]["volume_id"] = os.urandom(16).hex()
         else:
             if args.ngram_out is not None:
-                raise ValueError("--ngram-out applies only to Qwen4Exp sources")
+                raise ValueError("--ngram-out applies only to Qwen4 sources")
             companions = {
                 key: sources[key] for key in ("dflash", "dflash2") if key in components
             }
@@ -353,13 +353,13 @@ def main(argv=None):
             f"wrote {args.out}: {report['objects']} objects, {len(report['files'])} files, {report['seconds']:.1f}s",
             flush=True,
         )
-        if qwen4 and ngram_out is not None:
+        if is_qwen4 and ngram_out is not None:
             table = model.config["ngram_table"]
 
             def ngram_progress(index, total):
                 print(f"[ngram {index+1}/{total}]", flush=True)
 
-            qwen4_exp.write_ngram_volume(
+            qwen4.write_ngram_volume(
                 table_of(),
                 ngram_out,
                 bytes.fromhex(table["volume_id"]),

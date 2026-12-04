@@ -11,7 +11,7 @@ ownership contracts are defined in [Engine architecture](../docs/maintainer/engi
   materialization and Python-writer/C++-reader interoperability;
 - `convert/` — source interpretation, Qwen logical mapping, recipe overrides/sharing, optional
   components, resources, proposals and numerical conversion methods;
-- `models/qwen3_5/`, `models/qwen4_exp/`, `models/glm5_next/` — per-family config/binding, frontend,
+- `models/qwen3_5/`, `models/qwen4/`, `models/glm5_next/` — per-family config/binding, frontend,
   state/context stores, offload tier, prefix cache, workspace, speculative alignment and opt-in real
   Engine integration;
 - `ops/` — semantic Op qualification with independent mathematical or state-transition oracles;
@@ -25,7 +25,7 @@ ownership contracts are defined in [Engine architecture](../docs/maintainer/engi
 
 Tests are grouped by observable risk, not by mirroring every source file or class.
 `CMakeLists.txt` includes explicit registrations from `cmake/`, `artifact/`, `models/qwen3_5/`,
-`models/qwen4_exp/`, `models/glm5_next/`, and `ops/`. Registration helpers live in `cmake/InfernixTests.cmake`; included manifests keep
+`models/qwen4/`, `models/glm5_next/`, and `ops/`. Registration helpers live in `cmake/InfernixTests.cmake`; included manifests keep
 executables and CTest working directories under `build/tests/`.
 `ops/op_tester.h` and `ops/op_check.h` own only reusable device/guard and comparison mechanics.
 Concrete numerical criteria remain named by the semantic Op suite; there are no cross-Op tolerance
@@ -231,20 +231,20 @@ INFERNIX_TEST_ARTIFACT=$PWD/out/qwen3_6_35b_a3b.ninfer \
   ctest --test-dir build -R infernix_qwen3_5_moe_real_test --output-on-failure
 ```
 
-The Qwen3.8-Flash-Next (`qwen4_exp`) artifact tests read `INFERNIX_QWEN4_ARTIFACT` instead (the first
+The Qwen3.8-Flash-Next (`qwen4`) artifact tests read `INFERNIX_QWEN4_ARTIFACT` instead (the first
 shard of a `.infernix` artifact) and, when the n-gram volume is not beside it,
 `INFERNIX_QWEN4_NGRAM`:
 
 ```bash
 INFERNIX_QWEN4_ARTIFACT=D:/out/qwen3_8_flash_next-00001-of-00003.infernix \
 INFERNIX_QWEN4_NGRAM=G:/out/qwen3_8_flash_next.ninfer.ngram \
-  ctest --test-dir build -R "infernix_qwen4_exp_.*real" --output-on-failure
+  ctest --test-dir build -R "infernix_qwen4_.*real" --output-on-failure
 ```
 
 They cover the forward pass against the FP64 reference, the SSD tier's records, the route trace, VRAM
 pressure, the prefix cache, preemption, `/v1/decide` and recovery from a failed expert read.
 
-The multimodal wiring oracle (`infernix_qwen4_exp_vision_oracle_real_test`) runs in two steps. The
+The multimodal wiring oracle (`infernix_qwen4_vision_oracle_real_test`) runs in two steps. The
 CTest entry dumps the prepared media prompt's token ids, M-RoPE positions, Vision patches and patch
 grid, plus the production route's first greedy tokens, into
 `build/tests/vision_oracle_dump` (which it creates), checking only its own
@@ -255,7 +255,7 @@ which replays the same prompt through the independent FP64 reference; run it aft
 ```bash
 INFERNIX_QWEN4_ARTIFACT=<path/to/modelopt-nvfp4.infernix> \
 INFERNIX_QWEN4_NGRAM=$HOME/models/infernix/Qwen3.8-Flash-Next-BF16.ngram \
-  ctest --test-dir build -R infernix_qwen4_exp_vision_oracle_real_test --output-on-failure
+  ctest --test-dir build -R infernix_qwen4_vision_oracle_real_test --output-on-failure
 .venv-convert/bin/python -m tools.flash_next.vision_oracle \
   --model <path/to/modelopt-checkpoint-with-bf16-ple> \
   --dump build/tests/vision_oracle_dump
@@ -380,10 +380,10 @@ The shared messages are in
 
 ## Start-up and correctness smoke test (T2)
 
-`infernix_qwen4_exp_smoke_real_test` starts the public Engine in process with production's options
+`infernix_qwen4_smoke_real_test` starts the public Engine in process with production's options
 on the real artifacts (`INFERNIX_QWEN4_ARTIFACT`, `INFERNIX_QWEN4_DFLASH2`, `INFERNIX_QWEN4_NGRAM`)
 and checks start-up, concurrent DFlash2 generation, a prefix-cache resume and an expert-placement
-switch, then deterministic greedy tokens (without the drafter) against `models/qwen4_exp/smoke_golden.txt`
+switch, then deterministic greedy tokens (without the drafter) against `models/qwen4/smoke_golden.txt`
 plus placement-switch bit-exactness. `make t2` runs it with production's artifact paths, `make t2-record`
 rewrites the golden tokens.
 

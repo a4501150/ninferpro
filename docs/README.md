@@ -68,7 +68,7 @@ top-level authority.
 | Document | Responsibility |
 |---|---|
 | [GLM-5.3-Flash design](maintainer/glm5_3-flash-design.md) | `glm5_next` (`configs/GLM-5.3-Flash*.toml`): KDA, sparse MLA + 1M pooled DSA indexer, mHC, NVFP4/GGUF K-quant experts, online multi-row DFlash2 `auto`, incremental KV + pause/Replay, centralized 3-tier prefix cache (idle-lane GPU + auto Host + optional Disk), stepped vision/prefill, and T3/frontier results |
-| [Qwen3.8-Flash-Next design](maintainer/qwen3_8-flash-next-design.md) | `qwen4_exp` (`configs/Qwen3.8-Flash-Next.toml`): NVFP4 W4A4/W4A16, IQ3_S GGUF, FP8 experts, PLE n-gram volume, QSA + YaRN, unified production route with INT8 KV, MTP/DFlash2, mixed rounds, Disk prefix tier, and vision |
+| [Qwen3.8-Flash-Next design](maintainer/qwen3_8-flash-next-design.md) | `qwen4` (`configs/Qwen3.8-Flash-Next.toml`): NVFP4 W4A4/W4A16, IQ3_S GGUF, FP8 experts, PLE n-gram volume, QSA + YaRN, unified production route with INT8 KV, MTP/DFlash2, mixed rounds, Disk prefix tier, and vision |
 | [Qwen3.5 model](maintainer/qwen3_5-model.md) | `qwen3_5`: Dense/MoE mathematics, instance config, logical parameters, MTP, Vision, and state semantics |
 
 [`model-cards/`](../model-cards/) holds versioned Hugging Face model card sources.

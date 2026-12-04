@@ -9,7 +9,7 @@ include(cmake/BenchSupportTests.cmake)
 include(models/offload/tests.cmake)
 include(models/common/tests.cmake)
 include(models/qwen3_5/tests.cmake)
-include(models/qwen4_exp/tests.cmake)
+include(models/qwen4/tests.cmake)
 include(models/glm5_next/tests.cmake)
 include(ops/tests.cmake)
 

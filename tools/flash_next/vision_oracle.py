@@ -2,7 +2,7 @@
 
     .venv-convert/bin/python tools/flash_next/vision_oracle.py --model SNAPSHOT --dump OUT_DIR
 
-``infernix_qwen4_exp_vision_oracle_real_test OUT_DIR`` writes the prepared prompt's token ids,
+``infernix_qwen4_vision_oracle_real_test OUT_DIR`` writes the prepared prompt's token ids,
 M-RoPE positions, Vision patches and patch grid, and the public Engine's first greedy tokens, on a
 ~2,130-token media prompt (past the 2,051-token QSA threshold, so selection runs over M-RoPE pooled
 keys). This script replays the same prompt through the independent FP64 reference
