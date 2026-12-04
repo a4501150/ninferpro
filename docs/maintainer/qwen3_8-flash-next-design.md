@@ -1,7 +1,10 @@
-# Qwen3.8-Flash-Next (`qwen4_exp`): current design
+# Qwen4 family (`qwen4`): current design
 
-Design authority for the `qwen4_exp` model family (`Qwen4ExpForCausalLM`, Qwen3.8-Flash-Next) as
-built. Shared mechanisms live in their own authorities and are not repeated here:
+Design authority for the `qwen4` model family — covering **Qwen3.8-Flash-Next**
+(`Qwen4ExpForCausalLM`, `H=2560`, 48 layers, 512 experts) and **Qwen4-35B-A3B**
+(`Qwen4MoeForConditionalGeneration` / `Qwen4ForCausalLM`, `H=2048`, 40 layers, 256 experts,
+weight-only Q8 + causal DFlash2) — as built. Shared mechanisms live in their own authorities and
+are not repeated here:
 
 - **Offload tier & vision streaming:** [MoE offload design](moe-offload-design.md) (**MoE §N**).
 - **DFlash2 math & calibrated auto length:** [DFlash and DFlash2](dflash.md).
@@ -39,7 +42,9 @@ Four-placement live-switch T3 results live in [README.md](../../README.md#measur
 
 ## 2. Model facts
 
-Parsed and checked in `src/models/qwen4_exp/config.cpp`:
+Parsed and checked in `src/models/qwen4/config.cpp` (table shows Qwen3.8-Flash-Next; Qwen4-35B-A3B
+uses the same family with 40 layers = 30 GDN + 10 QSA, H=2048, GDN 16×128 K / 32×128 V, QSA
+16Q/2KV×256, 256 routed experts top-8 width 512, and BF16 PLE at layer 2):
 
 | Quantity | Value |
 |---|---|
@@ -86,7 +91,8 @@ tier), `.ngram` volume, and optional cuFile Disk prefix tier. Decode runs inside
 ## 6. Artifact and conversion
 
 Conversion commands live in [Qwen3.8-Flash-Next guide](../qwen3_8-flash-next.md#convert); recipes
-live in `tools/convert/official_recipes.py` and `tools/convert/qwen4_exp_gguf.py`.
+live in `tools/convert/official_recipes.py` (`qwen4_35b_a3b_q8` / `qwen4_35b_a3b_dflash2` for
+Qwen4-35B-A3B) and `tools/convert/qwen4_gguf.py`.
 
 ### 6.2 Recipes
 
@@ -121,7 +127,7 @@ live in `tools/convert/official_recipes.py` and `tools/convert/qwen4_exp_gguf.py
 
 ## 7. Ownership
 
-`src/models/qwen4_exp/` owns config, loader, `Forward`, `Program`, physical prefix storage, vision
+`src/models/qwen4/` owns config, loader, `Forward`, `Program`, physical prefix storage, vision
 window, and linear shape tables. Shared offload runtime (including `ExpertStream`) lives in
 `src/models/offload/`; shared model-independent pieces (BPE tokenizer, chat template driver, media
 cache, output session, tool grammar/decoder, prefix block keys, constrained-generation table,
@@ -343,7 +349,7 @@ through 1M+).
 Shared index, multi-tier residency rules 1–7, and prompt-end zero-token resume live in
 [Hybrid prefix cache](hybrid-prefix-cache-spec.md) (**HPC §17**); permits and preemption live in
 [Resource scheduling](resource-scheduling-and-context-cache.md). Code:
-`src/models/qwen4_exp/program/prefix/`.
+`src/models/qwen4/program/prefix/`.
 
 - **Index & binding (§15.1):** composes shared `runtime/prefix_cache` (`PrefixCacheIndex` and
   `call_plan`) and the centralized 3-tier `common::prefix::TieredPrefixCache` (VRAM KV + idle-lane
@@ -393,14 +399,15 @@ flush). Skipped within 64 tokens of the deepest published frontier.
 
 ## 16. Vision
 
-Shares `src/models/qwen_common/` (tower/frontend) with Qwen3.5 and `src/models/common/vision/`
+Uses `src/models/qwen_common/` (tower/frontend) and shares `src/models/common/vision/`
 (pinned overlay layout + 2-slot `VisionWeightStream` over lent expert frames; **MoE §4.5**) with
 GLM-5.3-Flash:
 
 - **Tower geometry:** depth 27, hidden 1,152, intermediate 4,304, 16 heads (dim 72), patch 16,
-  temporal patch 2, merge 2, 2,304 pos embeds (48×48), merger output 2,560; 856 MiB BF16 weights
-  (135.9 MiB staging: prelude + merger + 2 layer slots); caps 32,768 merged tokens/prompt, 16,384/
-  item, video 2 fps (4–768 frames). Uses Qwen3.5's registered BF16 TMA tower shapes.
+  temporal patch 2, merge 2, 2,304 pos embeds (48×48), merger output 2,560 (2,048 on Qwen4-35B-A3B);
+  856 MiB BF16 weights (135.9 MiB staging: prelude + merger + 2 layer slots); caps 32,768 merged
+  tokens/prompt, 16,384/item, video 2 fps (4–768 frames). Uses `qwen4`'s registered BF16 TMA tower
+  shapes.
 - **M-RoPE (§16.3):** interleaved sections `[11, 11, 10]`, rotary 64/256, theta `1e7`. Every text
   call stages axis-major `rope I32 [columns, 3]` and `block_rope [batch, 3]` (12 B/col) so CUDA
   Graph topology is media-independent.
@@ -445,7 +452,7 @@ explicit `_rn` intrinsics). For `c2(c) = 2*e2m1(c)` and `Ŝ(w) = e4m3fn(w) * 2^9
 
 ### 17.4 Production routes
 
-`qwen4_exp` runs a single production route across all KV formats (including preferred `int8` KV):
+`qwen4` runs a single production route across all KV formats (including preferred `int8` KV):
 
 - **Dense projections (`Forward::production_dense_routes`):** `Q8SlicedK | Fp8A8Pair |
   GgmlBf16Wide | Q8HcSlicedK | Bf16IndexMma` (with `GgmlBf16Wide` active on wide prefill chunks).
@@ -463,8 +470,8 @@ explicit `_rn` intrinsics). For `c2(c) = 2*e2m1(c)` and `Ŝ(w) = e4m3fn(w) * 2^9
 ### 17.5 Tests
 
 `make t1` (determinism + golden hashes on `int8` KV), `make t2` (production smoke + deterministic
-golden tokens + placement-switch bit-exactness), `infernix_qwen4_exp_forward_real_test`,
-`infernix_qwen4_exp_expert_fault_real_test`, prefix-cache and preemption real tests across KV
+golden tokens + placement-switch bit-exactness), `infernix_qwen4_forward_real_test`,
+`infernix_qwen4_expert_fault_real_test`, prefix-cache and preemption real tests across KV
 profiles.
 
 ### 17.6 Precision boundaries and measured quality

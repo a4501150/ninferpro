@@ -1269,7 +1269,8 @@ __device__ __forceinline__ void hc_up_tma_q8_mma(
 // exact int8 codes with FP32 per-group scales), overlays kpart on w_codes (0 extra SMEM), and
 // collapses all T tokens in one pass.
 template <int kHidden, int FixedCols>
-__global__ __launch_bounds__(kUpV4Threads, 2) void hc_up_tma_q8_kernel(
+// FixedCols == 0 requests up to 98 KB dynamic SMEM (1 CTA/SM max); min-blocks=1 avoids an 8 B spill.
+__global__ __launch_bounds__(kUpV4Threads, FixedCols == 0 ? 1 : 2) void hc_up_tma_q8_kernel(
     const float* __restrict__ m_in, const float* __restrict__ inv_in, bf16* __restrict__ residual,
     const bf16* __restrict__ norm_weight, Q8Codec::Params up, int rank, int dyn_columns, float* __restrict__ inject,
     bf16* __restrict__ x, PendingInject pending) {

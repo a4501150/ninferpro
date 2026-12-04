@@ -84,50 +84,23 @@ int main() {
     failures += check(split_invalid && split_text.find("prefill_split_workspace_mib") !=
                                            std::string::npos,
                       "a prompt split workspace above 16384 MiB was accepted");
-    // --logits-dtype: Qwen3.8-Flash-Next takes either; the Qwen3.5 family's head writes BF16 only
-    // and refuses FP32 logits (as upstream refuses a head format that cannot produce them).
+    // --logits-dtype: both active families accept FP32 and BF16 logits.
     {
-        infernix::EngineOptions logits;
-        logits.artifact_path = "model.ninfer";
-        try {
-            infernix::runtime::validate_engine_options(
-                logits,
-                infernix::models::family_option_rules(infernix::models::Architecture::Qwen4));
-        } catch (const std::exception& error) {
-            failures += check(false, (std::string("Qwen4 rejected the default FP32 logits: ") +
-                                      error.what())
-                                         .c_str());
-        }
-        logits.logits_dtype = infernix::LogitsDtype::BF16;
-        try {
-            infernix::runtime::validate_engine_options(
-                logits,
-                infernix::models::family_option_rules(infernix::models::Architecture::Qwen3_5));
-        } catch (const std::exception& error) {
-            failures += check(false, (std::string("Qwen3.5 rejected BF16 logits: ") + error.what())
-                                         .c_str());
-        }
-        logits.logits_dtype = infernix::LogitsDtype::FP32;
-        bool refused        = false;
-        std::string message;
-        try {
-            infernix::runtime::validate_engine_options(
-                logits,
-                infernix::models::family_option_rules(infernix::models::Architecture::Qwen3_5));
-        } catch (const std::invalid_argument& error) {
-            refused = true;
-            message = error.what();
-        }
-        failures += check(refused && message.find("logits") != std::string::npos,
-                          "Qwen3.5 accepted FP32 head logits");
-        for (const auto architecture : {infernix::models::Architecture::Qwen3_5,
-                                        infernix::models::Architecture::Qwen3_5Moe}) {
-            bool moe_refused = false;
-            try {
-                infernix::runtime::validate_engine_options(
-                    logits, infernix::models::family_option_rules(architecture));
-            } catch (const std::invalid_argument&) { moe_refused = true; }
-            failures += check(moe_refused, "a Qwen3.5-family architecture accepted FP32 head logits");
+        for (const auto architecture : {infernix::models::Architecture::Qwen4,
+                                        infernix::models::Architecture::Glm5Next}) {
+            for (const auto dtype : {infernix::LogitsDtype::FP32, infernix::LogitsDtype::BF16}) {
+                infernix::EngineOptions logits;
+                logits.artifact_path = "model.ninfer";
+                logits.logits_dtype  = dtype;
+                try {
+                    infernix::runtime::validate_engine_options(
+                        logits, infernix::models::family_option_rules(architecture));
+                } catch (const std::exception& error) {
+                    failures += check(false, (std::string("active family rejected logits dtype: ") +
+                                              error.what())
+                                                 .c_str());
+                }
+            }
         }
     }
     std::cout << (failures == 0 ? "PASS" : "FAIL") << " Engine option validation\n";

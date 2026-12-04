@@ -1,7 +1,7 @@
 // The Glm5Next (GLM-5.3-Flash) family's tuned Q8 linear shapes: one row per shape file in this
 // directory. src/models/shapes.cpp registers this table with the dispatch, which forces the linker
 // to extract this translation unit and, through its rows, every shape file below. The MLA query rank
-// and latent parent [2048,4096] is not listed: Qwen3.5's table already registers that problem.
+// and latent parent [2048,4096] is not listed: Qwen4's table already registers that problem.
 #include "models/glm5_next/shapes/shapes.h"
 
 namespace infernix::models::glm5_next {

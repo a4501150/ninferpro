@@ -14,7 +14,6 @@ from .official_recipes import RECIPES
 from .pipeline import convert
 from .proposal import DEFAULT_RANKING, add_official_proposal
 from . import glm5_next, qwen4
-from .qwen3_5 import build_model
 from .recipe import Recipe
 from .sources.safetensors import SafetensorsSource
 
@@ -309,16 +308,9 @@ def main(argv=None):
                     raise FileExistsError(f"n-gram volume already exists: {ngram_out}")
                 model.config["ngram_table"]["volume_id"] = os.urandom(16).hex()
         else:
-            if args.ngram_out is not None:
-                raise ValueError("--ngram-out applies only to Qwen4 sources")
-            companions = {
-                key: sources[key] for key in ("dflash", "dflash2") if key in components
-            }
-            model = build_model(
-                base,
-                components=components,
-                companions=companions,
-                resource_overrides=overrides,
+            raise ValueError(
+                f"unsupported model architecture {base.config.get('architectures')!r}; "
+                "expected a Qwen4 or Glm5Next checkpoint"
             )
         recipe = Recipe(model)
         _function(args.recipe)(model, recipe, sources)

@@ -770,17 +770,13 @@ a replay is in flight.
 |---|---|
 | Device page pools, reservations and execution tables | `src/core/paged_kv_cache.*` |
 | Closed K/V data/scale plane schema | `src/core/paged_kv_storage.h` |
-| Logical pages and references | `src/models/qwen3_5/program/storage/logical_kv_store.h` |
-| Address spaces, directories and the cached-prefix fork | `src/models/qwen3_5/program/storage/kv_address_space.h` |
-| History lifecycle | `src/models/qwen3_5/program/storage/sequence.cpp` |
-| Prefix cache pages, Host slabs and transfers | `src/models/qwen3_5/program/prefix/` |
-| Unit permits and context transactions | `src/models/qwen3_5/program/planning/request_plan.cpp`, `transactions/` |
-| Model pool layout and capacity curve | `src/models/qwen3_5/program/planning/startup.cpp` |
-| Qwen3.8-Flash-Next program side: its own logical pages, address spaces, history, unit permits, pool layout and prefix cache (with the Disk tier and state image) | `src/models/qwen4_exp/program/` (prefix cache under `program/prefix/`; see [Qwen3.8-Flash-Next design](qwen3_8-flash-next-design.md) §15) |
+| Qwen4 program side: logical pages, address spaces, history, unit permits, pool layout and prefix cache (with the Disk tier and state image) | `src/models/qwen4/program/` (prefix cache under `program/prefix/`; see [Qwen4 design](qwen3_8-flash-next-design.md) §15) |
+| GLM-5.3-Flash program side: unified incremental KV pool, reservations, pause/Replay and prefix cache | `src/models/glm5_next/program/` (see [GLM-5.3-Flash design](glm5_3-flash-design.md) §7, §12) |
 | Public paged consumer views | `src/core/paged_kv_cache.h` |
 | Growing-cache Ops | `include/infernix/ops/`, `src/ops/` |
 
-Exact model state and backend mathematics are in [Qwen3.5 model](qwen3_5-model.md) and
-[DFlash](dflash.md); the persistent KV codec and the causal consumer numerical contract are defined by
-the growing-cache Ops in the table above. The paths locate the current implementation and do not promote
-the files or class names themselves to external interfaces.
+Exact model state and backend mathematics are in [Qwen4 design](qwen3_8-flash-next-design.md),
+[GLM-5.3-Flash design](glm5_3-flash-design.md), and [DFlash](dflash.md); the persistent KV codec and
+the causal consumer numerical contract are defined by the growing-cache Ops in the table above. The
+paths locate the current implementation and do not promote the files or class names themselves to
+external interfaces.

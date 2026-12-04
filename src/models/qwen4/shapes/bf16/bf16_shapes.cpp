@@ -25,6 +25,13 @@ const Bf16ShapeEntry bf16_shapes[] = {
     {1280, 2560, select_bf16_n1280_k2560},
     {2560, 640, select_bf16_n2560_k640},
     {2560, 4608, select_bf16_n2560_k4608},
+    // Vision tower shapes shared across Qwen4-VL checkpoints.
+    {1152, 1536, select_bf16_n1152_k1536},
+    {3456, 1152, select_bf16_n3456_k1152},
+    {1152, 1152, select_bf16_n1152_k1152},
+    {4304, 1152, select_bf16_n4304_k1152},
+    {1152, 4304, select_bf16_n1152_k4304},
+    {4608, 4608, select_bf16_n4608_k4608},
 };
 const std::size_t bf16_shapes_count = sizeof(bf16_shapes) / sizeof(bf16_shapes[0]);
 

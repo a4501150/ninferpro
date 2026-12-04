@@ -154,13 +154,9 @@ the MTP drafter excluded since the GGUF files hold neither):
   --kl-reference ref.top
 ```
 
-On `qwen3_5`, INT8, NVFP4, FP8 and K8V4 KV round the chunk down to whole 896-token prompt-attention
-waves, so use a window that is a multiple of 896 (14,336 is 16 waves) to keep the reference one
-pass.
-
 ## 6. Verification and correctness model
 
-Every model family (`glm5_next`, `qwen4_exp`, `qwen3_5`, and future families) runs a **single
+Every model family (`glm5_next`, `qwen4`, and future families) runs a **single
 production route** without an exact-route/fast-path split or per-configuration gate registry
 ([Engine architecture §1.2](engine-architecture.md#12-shared-design-cores)). Correctness rests on
 four centralized verification tiers:
@@ -195,7 +191,7 @@ Choices established empirically across families and preserved by default:
 - **Preferred `int8` (`INT8-G64`) KV cache.** Higher numerical accuracy than `fp8` at modest extra
   VRAM; used by default across production serving profiles, `infernix-perplexity`, and T1/T2
   harnesses.
-- **FP32 vocabulary-head and router logits.** `glm5_next` and `qwen4_exp` keep router logits FP32
+- **FP32 vocabulary-head and router logits.** `glm5_next` and `qwen4` keep router logits FP32
   and read FP32 LM-head logits by default (`--logits-dtype fp32`), eliminating BF16 near-tie
   collapses at zero speed cost.
 - **BF16 residual stream.** Kept BF16 across layers (an FP32 residual stream worsened real-text

@@ -32,11 +32,4 @@ include(qwen_common/sources.cmake)
 infernix_add_model_family(qwen4)
 infernix_add_model_family(glm5_next)
 
-# Legacy qwen3_5 family (scheduled for removal after Qwen4-35B-A3B lands).
-include(qwen3_5/shapes/sources.cmake)
-include(qwen3_5/loading_sources.cmake)
-include(qwen3_5/execution_sources.cmake)
-include(qwen3_5/program_sources.cmake)
-include(qwen3_5/instance_sources.cmake)
-
 target_sources(infernix_ops PRIVATE "${CMAKE_CURRENT_LIST_DIR}/shapes.cpp")

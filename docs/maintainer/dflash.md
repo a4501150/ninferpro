@@ -2,10 +2,9 @@
 
 DFlash backends propose several tokens with one masked-block forward, conditioned on committed
 target hidden features. The target verifies the proposal causally and remains the output authority.
-The engine implements DFlash and DFlash2 as bundled components of
-[Qwen3.5](qwen3_5-model.md) and DFlash2 as a companion artifact for both
+The engine implements DFlash2 as a companion artifact for both
 [GLM-5.3-Flash](glm5_3-flash-design.md#10-speculative-decoding) and
-[Qwen3.8-Flash-Next](qwen3_8-flash-next-design.md#11-speculative-decoding). Private family
+[Qwen4 (`qwen4`)](qwen3_8-flash-next-design.md#11-speculative-decoding). Private family
 configs and bindings select the stored weights; startup chooses one backend, draft width, and
 proposal head.
 
@@ -14,26 +13,28 @@ publication and common transactions are defined by [Engine architecture](engine-
 
 ## Configuration and current geometries
 
-Both draft configs use `model_type=qwen3` and identify `DFlashDraftModel` or `DFlash2DraftModel`.
+Both draft configs use `model_type=qwen3` (or `dflash2`) and identify `DFlash2DraftModel`.
 They supply draft layer count, attention/FFN dimensions, norm epsilon, one-dimensional RoPE theta,
-layer attention types, sliding window, target block IDs and mask token ID. DFlash2 also supplies
-convolution tap/group dimensions and selector rank/top-k. The hidden width and embedding/output
-semantics come from the target. Exact fields are parsed in
-[`config.cpp`](../../src/models/qwen3_5/config.cpp).
+layer attention types, sliding window, causal-mask flag (`is_causal`), target block IDs and mask
+token ID. DFlash2 also supplies convolution tap/group dimensions and selector rank/top-k. The
+hidden width and embedding/output semantics come from the target. Exact fields are parsed in
+[`src/models/qwen4/config.cpp`](../../src/models/qwen4/config.cpp) and
+[`src/models/glm5_next/config.cpp`](../../src/models/glm5_next/config.cpp).
 
-| Quantity | 35B-A3B DFlash | 27B DFlash2 | Flash-Next DFlash2 | GLM-5.3-Flash DFlash2 |
-|---|---:|---:|---:|---:|
-| Hidden width H | 2048 | 5120 | 2560 | 4096 |
-| Draft layers | 6 | 5 | 5 | 5 |
-| Intermediate width | 6144 | 17408 | 7680 | 12288 |
-| Q heads / KV heads / head dim | 32 / 8 / 128 | 32 / 8 / 128 | 32 / 8 / 128 | 32 / 8 / 128 |
-| Target block IDs | `[1,6,11,16,22,27,32,37]` | `[5,19,33,47,61]` | `[5,15,25,35,45]` | `[5,14,24,33,42]` |
-| Attention pattern | 5 local + 1 full | 5 local | 5 local | 5 local |
-| Sliding-window scalar S | 4096 | 2048 | 2048 | 2048 |
-| Norm epsilon / RoPE theta | `1e-6` / `1e7` | `1e-6` / `1e7` | `1e-6` / `1e4` | `1e-6` / `1e4` |
-| Dynamic convolution | — | 2 taps, group 16 | 2 taps, group 16 | 2 taps, group 16 |
-| Candidate selector | Per-pos argmax | Top-16, rank 256 | Top-16, rank 256 | Top-16, rank 256 |
-| Training block (anchor + masks) | — | — | 8 | 8 |
+| Quantity | Qwen4-35B-A3B DFlash2 | Flash-Next DFlash2 | GLM-5.3-Flash DFlash2 |
+|---|---:|---:|---:|
+| Hidden width H | 2048 | 2560 | 4096 |
+| Draft layers | 5 | 5 | 5 |
+| Intermediate width | 6144 | 7680 | 12288 |
+| Q heads / KV heads / head dim | 16 / 2 / 128 | 32 / 8 / 128 | 32 / 8 / 128 |
+| Causal query mask (`is_causal`) | `true` | `false` | `false` |
+| Target block IDs | `[19,23,27,31,35]` | `[5,15,25,35,45]` | `[5,14,24,33,42]` |
+| Attention pattern | 5 local | 5 local | 5 local |
+| Sliding-window scalar S | 2048 | 2048 | 2048 |
+| Norm epsilon / RoPE theta | `1e-6` / `1e4` | `1e-6` / `1e4` | `1e-6` / `1e4` |
+| Dynamic convolution | 2 taps, group 16 | 2 taps, group 16 | 2 taps, group 16 |
+| Candidate selector | Top-16, rank 256 | Top-16, rank 256 | Top-16, rank 256 |
+| Training block (anchor + masks) | 8 | 8 | 8 |
 
 The current Engine accepts startup draft count K in `1..15` and concurrency B in `1..8`. The
 physical block width is `W=K+1`, containing one anchor and K masks. K is a runtime choice, not a
@@ -301,7 +302,7 @@ shared with the [hybrid prefix cache](hybrid-prefix-cache-spec.md),
 
 ## Companion artifacts and calibrated auto draft length
 
-Offloaded MoE families (`glm5_next`, `qwen4_exp`) load DFlash2 as a standalone companion artifact
+Offloaded MoE families (`glm5_next`, `qwen4`) load DFlash2 as a standalone companion artifact
 (`--spec dflash2 --draft-model FILE`, `tools.convert --components dflash2`;
 [container §4.3](artifact-container.md#43-companion-artifacts)) checked against the main
 artifact's `target_config`:
@@ -325,8 +326,7 @@ artifact's `target_config`:
 
 | Family | Artifact & head | Concurrency & verify mode | Authority |
 |---|---|---|---|
-| **Qwen3.5 (`qwen3_5`)** | Bundled DFlash / DFlash2 | Chain or lattice tree (`--draft-tree-nodes`), `K <= 15` | `src/models/qwen3_5/execution/draft.cpp`, [tree verification](tree-verification.md) |
-| **Qwen3.8-Flash-Next (`qwen4_exp`)** | Companion DFlash2 (Q8 projections, text or `--lm-head-draft` Q4 proposal head) | Chain (`K <= 7`), batched drafting at any concurrency under `adaptive-speculation` | [Qwen3.8-Flash-Next §11](qwen3_8-flash-next-design.md#11-speculative-decoding) |
+| **Qwen4 (`qwen4`)** | Companion DFlash2 (Q8 projections, text or `--lm-head-draft` Q4 proposal head; bidirectional `32Q/8KV` or causal `16Q/2KV`) | Chain (`K <= 7`), batched drafting at any concurrency under `adaptive-speculation` | [Qwen4 design §11](qwen3_8-flash-next-design.md#11-speculative-decoding) |
 | **GLM-5.3-Flash (`glm5_next`)** | Companion DFlash2 (resident Q8 projections with BF16 conv/selector/norms, full text head) | Chain (`K <= 7`, `auto` `0..5` on 1-row; online per-batch `RoundCostModel` on 2..4 rows where `batch * (k + 1) <= 8`, plain decode above) | [GLM-5.3-Flash §10](glm5_3-flash-design.md#10-speculative-decoding) |
 
 ## Execution flow

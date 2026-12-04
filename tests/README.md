@@ -11,9 +11,9 @@ ownership contracts are defined in [Engine architecture](../docs/maintainer/engi
   materialization and Python-writer/C++-reader interoperability;
 - `convert/` — source interpretation, Qwen logical mapping, recipe overrides/sharing, optional
   components, resources, proposals and numerical conversion methods;
-- `models/qwen3_5/`, `models/qwen4/`, `models/glm5_next/` — per-family config/binding, frontend,
-  state/context stores, offload tier, prefix cache, workspace, speculative alignment and opt-in real
-  Engine integration;
+- `models/qwen_common/`, `models/qwen4/`, `models/glm5_next/` — shared Qwen frontend/n-gram/tool
+  suites and per-family config/binding, state/context stores, offload tier, prefix cache,
+  workspace, speculative alignment and opt-in real Engine integration;
 - `ops/` — semantic Op qualification with independent mathematical or state-transition oracles;
   Linear and fused Linear suites are separated by their supported weight/activation paths;
 - `runtime/` — scheduler fairness, cache resource policy, capacity and context-cost calculations;
@@ -24,7 +24,7 @@ ownership contracts are defined in [Engine architecture](../docs/maintainer/engi
   consumer.
 
 Tests are grouped by observable risk, not by mirroring every source file or class.
-`CMakeLists.txt` includes explicit registrations from `cmake/`, `artifact/`, `models/qwen3_5/`,
+`CMakeLists.txt` includes explicit registrations from `cmake/`, `artifact/`, `models/qwen_common/`,
 `models/qwen4/`, `models/glm5_next/`, and `ops/`. Registration helpers live in `cmake/InfernixTests.cmake`; included manifests keep
 executables and CTest working directories under `build/tests/`.
 `ops/op_tester.h` and `ops/op_check.h` own only reusable device/guard and comparison mechanics.
@@ -319,7 +319,7 @@ call/result prefix reuse, and required-tool → JSON continuation with committed
 streaming and mixed strict/basic/free rows. The `replay` mode forces resource pressure and
 validates the completed argument value after recovery; `cancel` interrupts the paused request.
 `INFERNIX_TEST_TOOL_REPORT` appends schema/output/timing JSONL.
-`python3 tests/models/qwen3_5/test_tool_schema.py` checks the native Qwen grammar and decoder against
+`python3 tests/models/qwen_common/test_tool_schema.py` checks the native Qwen grammar and decoder against
 `jsonschema` (dependencies in `tests/text/requirements.txt`), including string pattern/Unicode-length
 intersections. The JSON Schema oracle also covers finite-value filtering, reference/union siblings,
 closed-object and positional-array intersections, draft-07 tuples, recursive conjunctions,

@@ -24,7 +24,7 @@ section of docs/weight-conversion.md).
 The family-specific name maps and transforms (which encode each model family's
 export quirks, each checked against real checkpoint/GGUF pairs by comparing
 every mapped tensor's dequantized values back to the HF original) live in the
-family modules: tools/convert/qwen3_5_gguf.py and tools/convert/qwen_common.py.
+family modules (such as tools/convert/qwen_common.py).
 This module is the generic reader; it knows no family. Inspect a file with
 GGUFSource.list_tensors() (or `python -m tools.convert.sources.gguf FILE`) to
 see exactly what tensor names it has, and verify any new map addition against
@@ -178,7 +178,7 @@ class HFAliasSource:
 
     `transforms` is an optional {hf_name: fn(flat_values, shape) -> (flat_values,
     shape)} map for tensors GGUF stores in a different element order or scale
-    than HF (see the family name maps, e.g. tools/convert/qwen3_5_gguf.py).
+    than HF (see the family name maps, e.g. tools/convert/qwen_common.py).
     Most tensors need no transform: GGUF's ne[] is simply HF's shape reversed,
     with the same flat element order and value.
 

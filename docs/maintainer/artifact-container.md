@@ -16,7 +16,7 @@ relationships.
 | Content | Authority |
 |---|---|
 | File header, JSON, objects and references, file sharding, v3 persistent-name convention | This document |
-| Fixed mathematics, compact config, logical parameter shapes, component inputs | The corresponding architecture's [config](../../src/models/qwen3_5/config.h) and [binding](../../src/models/qwen3_5/load/) |
+| Fixed mathematics, compact config, logical parameter shapes, component inputs | The corresponding family's `src/models/<family>/config.h` and `load*` (e.g. [`qwen4`](../../src/models/qwen4/config.h), [`glm5_next`](../../src/models/glm5_next/config.h)) |
 | Numerical decoding of a format, valid codes/scales, and the registry of persistent format names | [Numeric formats](tensor-formats.md) section 1 |
 | A layout's planes, packing, internal padding, encoded size, and the registry of persistent layout names | [Storage layouts](storage-layouts.md) section 1 |
 | Native Op parameters, supported range, numerics and scratch | The corresponding Op contract |

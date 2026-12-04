@@ -5,6 +5,11 @@
 
 namespace infernix::ops::detail {
 namespace {
+const Nvfp4LinearShape* const kBuiltinShapes[] = {
+    &kNvfp4N14336K5120, &kNvfp4N16384K5120, &kNvfp4N34816K5120,
+    &kNvfp4N5120K6144,  &kNvfp4N5120K17408,
+};
+
 const Nvfp4LinearShape& resolve_shape(std::int32_t n, std::int32_t k, LinearPolicy policy) {
     if (!valid_linear_policy(policy))
         throw std::invalid_argument("nvfp4 linear: unsupported policy");
@@ -14,6 +19,9 @@ const Nvfp4LinearShape& resolve_shape(std::int32_t n, std::int32_t k, LinearPoli
             const Nvfp4LinearShape* shape = set.rows[i];
             if (shape->n == n && shape->k == k) return *shape;
         }
+    }
+    for (const Nvfp4LinearShape* shape : kBuiltinShapes) {
+        if (shape->n == n && shape->k == k) return *shape;
     }
     throw std::invalid_argument("nvfp4 linear: unsupported shape");
 }

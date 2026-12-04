@@ -37,7 +37,7 @@ One tier, owned by no family. What it is:
 | Centralized CPU offload policy (`CpuOffloadConfig`, `CpuOffloadProfile`, `resolve_cpu_offload`) | `src/models/offload/cpu_offload_policy.*` |
 | In-place expert records and the expert stripe (`ExpertStore`, `ExpertStripe`) | `src/models/offload/expert_store.*` |
 | RAM level: decayed-LFU ranking, pinned slots, pins, landings (`HostTier`); the read agent, tickets, stream slots (`HostExpertTier`) | `src/models/offload/host_tier.*`, `host_expert_tier.*` |
-| Saved cache state (a family may ship a calibrated order that seeds it, e.g. `src/models/qwen4_exp/calibrated_order.*`) | `src/models/offload/expert_state.*` |
+| Saved cache state (a family may ship a calibrated order that seeds it, e.g. `src/models/qwen4/calibrated_order.*`) | `src/models/offload/expert_state.*` |
 | The orchestration a family composes (`ExpertPlacementRuntime`: the residency, the RAM tier and its fetch channel and stripe, the VRAM monitor, the warm start, the tier fills, the placement switches and their refill, the status and export; family hooks for diagnostics, the fallback seed order, the tier's consumers, the round-cost reset and the elastic KV interplay) | `src/models/offload/expert_placement_runtime.*` |
 | The startup placement resolution (`resolve_startup_placement`: the `--experts` spec or `--expert-placement` file to the frame target and ceiling, pinned keys, tier order and tier cap, over the family's ranking and device-plan probe hooks) | `src/models/offload/expert_placement_startup.*` |
 | The host RAM ledger and the VRAM sizing (`HostMemoryDemand`, `HostMemoryLedger`, `plan_host_memory`, `pin_room`, `size_expert_frames`, `frame_target`, `display_headroom`) | `src/models/offload/memory_plan.*` |

@@ -18,10 +18,10 @@ def test_schema_v20_report_is_flattened_for_matrix_summary(tmp_path, ngram_enabl
                 "artifact": {"path": "model.ninfer"},
                 "environment": {"gpu_name": "RTX 5090"},
                 "load": {
-                    "architecture": "Qwen3_5ForCausalLM",
-                    "name": "Qwen3.8-27B",
+                    "architecture": "Qwen4ForCausalLM",
+                    "name": "Qwen4-35B-A3B",
                     "formats": "nvfp4",
-                    "prefill_signature": "qwen3_5-nvfp4",
+                    "prefill_signature": "qwen4-nvfp4",
                     "load_seconds": 2.5,
                     "upload_seconds": 2.0,
                     "artifact_bytes_read": 17_500_000_000,
@@ -99,7 +99,7 @@ def test_schema_v20_report_is_flattened_for_matrix_summary(tmp_path, ngram_enabl
         "tg",
     )
     assert (row["architecture"], row["weight_formats"], row["artifact_path"], row["gpu_name"]) == (
-        "Qwen3_5ForCausalLM",
+        "Qwen4ForCausalLM",
         "nvfp4",
         "model.ninfer",
         "RTX 5090",

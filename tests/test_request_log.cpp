@@ -50,7 +50,7 @@ int main() {
                       "request log accepted the model artifact as its output path");
 
     ServeOptions options;
-    options.artifact_path                  = "/models/qwen3_6_27b.ninfer";
+    options.artifact_path                  = "/models/qwen4_35b_a3b.infernix";
     options.host                           = "127.0.0.1";
     options.port                           = 8123;
     options.api_key                        = "must-not-appear";
@@ -92,8 +92,8 @@ int main() {
     };
 
     infernix::LoadSummary load;
-    load.architecture         = "Qwen3_5ForCausalLM";
-    load.model_name           = "qwen3.6-27b";
+    load.architecture         = "Qwen4ForCausalLM";
+    load.model_name           = "qwen4-35b-a3b";
     load.weight_formats       = {"q4_g64_fp16", "q8_g32_fp16"};
     load.load_seconds         = 1.234567890123;
     load.upload_seconds       = 0.345678901234;
@@ -161,7 +161,7 @@ int main() {
     failures += check(server.at("event") == "server_start", "server event mismatch");
     failures += check(server.at("server").at("public_model_id") == "deployment-alias",
                       "resolved public model id missing");
-    failures += check(server.at("artifact").at("architecture") == "Qwen3_5ForCausalLM",
+    failures += check(server.at("artifact").at("architecture") == "Qwen4ForCausalLM",
                       "server target missing");
     failures +=
         check(server.at("artifact").at("formats") == Json::array({"q4_g64_fp16", "q8_g32_fp16"}),

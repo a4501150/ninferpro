@@ -29,14 +29,17 @@ commit from Infernix commit `accbd1e3` ([Wallawalla47/Infernix](https://github.c
     centralized 3-tier prefix cache (`src/models/common/prefix/`: idle-lane GPU + auto-sized Host
     RAM + optional cuFile Disk), decode-beside-prefill pacing with 1-chunk walk & stepped vision,
     and `--vision` (`--vision-offload` via `src/models/common/vision/`).
-  - **Qwen3.8-Flash-Next (`qwen4`)** (`docs/maintainer/qwen3_8-flash-next-design.md`):
-    single production route across recipe C / NVFP4 / IQ3_S / FP8 with `int8` KV default,
-    batched DFlash2 with online cost fit, mixed rounds (`--prefill-chunk-beside-decode`),
-    fresh one-call tail tap, value-gated zero-token prompt-end resume, and optional cuFile Disk
-    prefix tier (`--prefix-cache-disk`).
+  - **Qwen4 family (`qwen4`)** (`docs/maintainer/qwen3_8-flash-next-design.md`): covers
+    Qwen3.8-Flash-Next (`Qwen4ExpForCausalLM`, recipe C / NVFP4 / IQ3_S / FP8) and Qwen4-35B-A3B
+    (`Qwen4MoeForConditionalGeneration` / `Qwen4ForCausalLM`, weight-only Q8 + causal DFlash2),
+    with a single production route and `int8` KV default, batched DFlash2 with online cost fit,
+    mixed rounds (`--prefill-chunk-beside-decode`), fresh one-call tail tap, value-gated
+    zero-token prompt-end resume, and optional cuFile Disk prefix tier (`--prefix-cache-disk`).
   - **Serving & platform fixes**: `--served-model-name` aliases, tool-call grammar preventing
-    unquoted openers in reasoning/Markdown code, standalone Linux-only platform architecture
-    (no Windows/WDDM/DXGI/unpinned host tiers or legacy `qwen3_5`-only prefix-cache persistence flags).
+    unquoted openers in reasoning/Markdown code, compile-time and test-enforced model-family
+    structure (`src/models/family_contract.h`, `tests/test_layering.py`), and standalone
+    Linux-only platform architecture (no Windows/WDDM/DXGI/unpinned host tiers or legacy
+    `qwen3_5` family).
 
 ### Mechanism and policy
 
@@ -85,15 +88,14 @@ approval requirements beyond the user's instructions and the actual execution en
 ## Product and architecture
 
 The engine (ninferpro's, built here as `infernix-*` binaries) is a from-scratch C++/CUDA inference
-engine for maximum single-GPU performance. It implements
-`Qwen3_5ForCausalLM` and `Qwen3_5MoeForCausalLM`; official Qwen3.6/3.8 artifacts and user recipes
-use the same architecture, binding and execution path. It also implements `Qwen4ForCausalLM`
-(Qwen3.8-Flash-Next and Qwen4 MoE, model family `qwen4`), whose routed experts are offloaded to host memory or
-the SSD, and GLM-5.3-Flash (model family `glm5_next`, status in its design document's §1)
-on the same offload tier. The implementation targets Linux and `sm_120a` exclusively. This
-repository runs and tunes on one RTX PRO 6000 Blackwell (96 GB, PCIe Gen5 x16) under Linux, where every
-expert fits in VRAM and placement decides how much to give back to other programs. Smaller-card
-offload paths (e.g. 32 GB Blackwell on Linux) must stay working even though they are not measured here.
+engine for maximum single-GPU performance. It implements the `qwen4` family (`Qwen4ExpForCausalLM`
+for Qwen3.8-Flash-Next and `Qwen4ForCausalLM` / `Qwen4MoeForConditionalGeneration` for
+Qwen4-35B-A3B), whose routed experts are offloaded to host memory or the SSD, and GLM-5.3-Flash
+(model family `glm5_next`, status in its design document's §1) on the same offload tier. The
+implementation targets Linux and `sm_120a` exclusively. This repository runs and tunes on one RTX
+PRO 6000 Blackwell (96 GB, PCIe Gen5 x16) under Linux, where every expert fits in VRAM and
+placement decides how much to give back to other programs. Smaller-card offload paths (e.g. 32 GB
+Blackwell on Linux) must stay working even though they are not measured here.
 
 Generation uses one GPU, one resident model, one to eight resident execution lanes fixed at startup,
 bounded FIFO ingress with finite bypass, resource-pressure preemption with Replay recovery,
@@ -125,7 +127,11 @@ Keep these ownership boundaries visible when selecting a design:
   queries and execution enforce actual Op support; there is no whole-artifact capability registry.
 - Runtime owns common execution contracts and Engine publication policy; product/serving own input
   acquisition and protocol translation. Model code does not acquire media or own transport.
-- Placement is strict (no exceptions; `tests/test_layering.py` checks it). Family code lives only in
+- Placement and family structure are strict (no exceptions; `src/models/family_contract.h` and
+  `tests/test_layering.py` enforce both). Every family under `src/models/<family>/` exposes
+  `options.{h,cpp}`, `instance.{h,cpp}`, `config.{h,cpp}`, `model.h`, `weights.h`, `program/`,
+  `execution/`, and `shapes/`, satisfies `infernix::models::ModelFamilyContract`, and registers
+  through `src/models/registry.*` and `src/models/shapes.cpp`. Family code lives only in
   `src/models/<family>/` and `tools/convert/<family>*.py`. Shared code (runtime, serve, product,
   core, artifact, text, media, ops, `include/`, `apps/`) never includes, names or branches on a
   family; it reaches one through `src/models/registry.*` (the artifact probe, `FamilyOptionRules`,

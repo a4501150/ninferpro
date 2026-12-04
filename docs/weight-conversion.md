@@ -393,21 +393,17 @@ some architectures reorder tensors on export, `HFAliasSource` wraps a `GGUFSourc
 with an explicit `{hf_name: gguf_name}` map (plus optional per-tensor transforms)
 so it satisfies the same interface a recipe already expects from `sources["..."]`.
 
-`use_gguf_source.py`:
+`use_gguf_source.py` (using a family's GGUF name map, such as `qwen35_vision_name_map` in
+`tools/convert/qwen_common.py` or a custom `{hf_name: gguf_name}` dictionary):
 
 ```python
-from tools.convert.qwen3_5_gguf import standard_dense_name_map
 from tools.convert.sources.gguf import HFAliasSource
 
 
 def configure(model, recipe, sources):
     gguf_source = sources["quantized"]  # opened as a GGUFSource because the path ends in .gguf
-    name_map, transforms, shapes = standard_dense_name_map(
-        model.config["num_hidden_layers"],
-        tie_word_embeddings=model.config["tie_word_embeddings"],
-        text_prefix="model.language_model.",  # "model." for a text-only (non-vision) checkpoint
-    )
-    quantized = HFAliasSource(gguf_source, name_map, transforms=transforms, shapes=shapes)
+    name_map = { ... }  # explicit {hf_tensor_name: gguf_tensor_name} mapping
+    quantized = HFAliasSource(gguf_source, name_map)
     for name, parameter in model.parameters.items():
         if parameter.source_factory is None:
             continue
@@ -426,16 +422,8 @@ source by only looping over the names you've actually mapped.
 normal multi-component conversion, though each component needs its own wiring:
 
 - **MTP** is usually exported as a *separate* GGUF file (llama.cpp names these
-  `mtp-*.gguf`), not fused into the main model's file. It appears as one more
-  transformer layer appended after the base model's real layers (layer 64 for a
-  64-layer model), reusing the same attention/MLP/norm tensor roles
-  `standard_dense_name_map` already covers, plus four MTP-specific tensors.
-  `qwen35_mtp_name_map(gguf_layer_index, hf_prefix=...)` in
-  `tools/convert/qwen3_5_gguf.py` builds that map --
-  `hf_prefix="mtp."` when the MTP tensors are fused into the main checkpoint's
-  state dict, or `hf_prefix=""` for a standalone MTP-only checkpoint whose
-  tensors have no prefix. Pass it its own `--source mtp_quantized=mtp-*.gguf`
-  and wrap that in its own `HFAliasSource`.
+  `mtp-*.gguf`), not fused into the main model's file. Pass it its own
+  `--source mtp_quantized=mtp-*.gguf` and wrap that in its own `HFAliasSource`.
 
 - **Vision** is exported as a separate `mmproj-*.gguf` file (GGUF architecture
   `clip`, not the text model's `qwen35`/`qwen35moe`) covering the ViT tower and
@@ -475,13 +463,9 @@ compounds two rounds of quantization error. Prefer the highest-fidelity GGUF you
 have (F16 or `Q8_0`/`Q6_K`) as the source when the target format is more precise
 than the GGUF's own quant level.
 
-`standard_dense_name_map` only covers ordinary attention/MLP/norm tensors. Run
-`python3 -m tools.convert.sources.gguf /path/to/model.gguf` to list every tensor
-name, shape and ggml type in your file, and extend the map for anything it doesn't
-cover -- mixture-of-experts routing/shared-expert tensors, MTP/nextn tensors, or
-(for Qwen3.5's hybrid linear-attention layers) the GDN tensors handled by
-`qwen35_linear_attention_name_map` and `reorder_linear_attention_v_heads` in
-`tools/convert/qwen3_5_gguf.py`. Verify a full conversion's outputs (`tools.artifact.inspect`, then the
+Run `python3 -m tools.convert.sources.gguf /path/to/model.gguf` to list every tensor
+name, shape and ggml type in your file, and see `tools/convert/qwen4_gguf.py` and
+`tools/convert/glm5_next_gguf.py` for complete MoE GGUF importers. Verify a full conversion's outputs (`tools.artifact.inspect`, then the
 normal CLI/serving smoke test) before relying on it -- name-mapping mistakes for a
 component this map doesn't cover fail as a missing-tensor error, but a wrong
 element ordering for a component it does claim to cover would not.

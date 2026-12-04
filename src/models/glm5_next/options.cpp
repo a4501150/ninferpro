@@ -56,12 +56,20 @@ void resolve_cache(ContextCacheOptions& cache, const EngineOptions& options,
     }
 }
 
+void validate_expert_tail_skip(const EngineOptions& options) {
+    if (options.expert_tail_skip != 0) {
+        throw std::invalid_argument(
+            "GLM-5.3-Flash computes every routed expert: --expert-tail-skip does not apply");
+    }
+}
+
 const runtime::FamilyOptionRules& option_rules() {
     static const runtime::FamilyOptionRules rules{
         .prefill_chunk               = kPrefillChunk,
         .prefill_chunk_beside_decode = kPrefillChunkBesideDecode,
         .draft_tokens_auto           = kDraftTokensAuto,
         .default_host_cache_bytes    = default_host_cache_bytes,
+        .validate_expert_tail_skip   = validate_expert_tail_skip,
         .resolve_cache               = resolve_cache,
     };
     return rules;

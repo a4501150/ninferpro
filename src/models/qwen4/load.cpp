@@ -221,8 +221,8 @@ MtpWeights bind_mtp(Bindings& b, const TextConfig& c) {
     return out;
 }
 
-// The DFlash2 drafter of a companion artifact (tools/convert/qwen3_5.py _Builder.draft names); the
-// context K/V roles share the query block's K/V words.
+// The DFlash2 drafter of a companion artifact (tools/convert/qwen_common.py dflash2_component
+// names); the context K/V roles share the query block's K/V words.
 DFlash2Weights bind_dflash2(Bindings& b, const DFlash2Config& d, const TextConfig& c) {
     const std::uint64_t h = c.hidden_size, q = d.attention.query_width(), k = d.attention.key_width(),
                         i = d.intermediate, rows = 2ULL * d.conv_kernel * (h / d.conv_group);
@@ -261,8 +261,8 @@ DFlash2Weights bind_dflash2(Bindings& b, const DFlash2Config& d, const TextConfi
     return out;
 }
 
-// Qwen3.5's tower binding (qwen3_5/load/vision.cpp) with the same parameter names; the merger's
-// output width is the text hidden size.
+// Qwen vision tower binding (shared parameter names); the merger's output width is the text hidden
+// size.
 VisionWeights bind_vision(Bindings& b, const qwen_common::VisionConfig& config, const TextConfig& target,
                           Residency residency) {
     const std::uint64_t h = config.hidden_size, intermediate = config.intermediate_size;

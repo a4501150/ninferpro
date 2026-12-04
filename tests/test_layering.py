@@ -18,8 +18,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 CPP_SUFFIXES = {".h", ".hpp", ".cpp", ".cu", ".cuh", ".inl"}
 ACTIVE_FAMILIES = ("qwen4", "glm5_next")
-LEGACY_FAMILIES = ("qwen3_5",)
-FAMILIES = (*LEGACY_FAMILIES, *ACTIVE_FAMILIES)
+FAMILIES = ACTIVE_FAMILIES
 MODEL_INFRA_DIRS = frozenset({"common", "offload", "qwen_common"})
 SHARED_DIRS = ("src/runtime", "src/serve", "src/product", "src/core", "src/artifact", "src/text",
                "src/media", "src/ops", "include", "apps")
@@ -220,7 +219,6 @@ def test_model_directories_are_registered():
     assert actual == expected, (
         f"src/models/ directories {sorted(actual)} differ from registered {sorted(expected)}"
     )
-    assert set(FAMILIES) == set(ACTIVE_FAMILIES) | set(LEGACY_FAMILIES)
 
 
 def test_model_families_follow_canonical_layout():

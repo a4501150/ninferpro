@@ -440,8 +440,8 @@ qb::BenchEnvironment sample_environment() {
     env.device_id                = 0;
     env.artifact_path            = "model.ninfer";
     env.artifact_file_size_bytes = 17500000000ULL;
-    env.load                     = {.architecture         = "Qwen3_5ForCausalLM",
-                                    .model_name           = "qwen3.6-27b",
+    env.load                     = {.architecture         = "Qwen4ForCausalLM",
+                                    .model_name           = "qwen4-35b-a3b",
                                     .prefill_signature    = "groupwise-int",
                                     .load_seconds         = 2.5,
                                     .upload_seconds       = 2.0,
@@ -521,7 +521,7 @@ int test_report_contract() {
     failures += expect(report.at("artifact_type") == "infernix_bench_report", "report identity");
     failures += expect(report.at("artifact").at("path") == "model.ninfer", "artifact path");
     failures +=
-        expect(report.at("load").at("architecture") == "Qwen3_5ForCausalLM", "load architecture");
+        expect(report.at("load").at("architecture") == "Qwen4ForCausalLM", "load architecture");
     failures +=
         expect(report.at("load").at("prefill_signature") == "groupwise-int", "load weights id");
     failures +=
@@ -591,8 +591,8 @@ int test_human_and_csv_reports() {
     const qb::BenchEnvironment env = sample_environment();
     const auto results             = sample_results();
     const std::string table        = qb::format_table(env, results);
-    failures += expect(table.find("Qwen3_5ForCausalLM") != std::string::npos, "table target");
-    failures += expect(table.find("qwen3.6-27b") != std::string::npos, "table model name");
+    failures += expect(table.find("Qwen4ForCausalLM") != std::string::npos, "table target");
+    failures += expect(table.find("qwen4-35b-a3b") != std::string::npos, "table model name");
     failures += expect(table.find("model.ninfer") != std::string::npos, "table artifact");
     failures +=
         expect(table.find("proposal_head=optimized") != std::string::npos, "table proposal head");

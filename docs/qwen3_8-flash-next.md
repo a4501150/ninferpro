@@ -89,6 +89,25 @@ python -m tools.convert --model <checkpoint dir> \
   --out <dir>/Qwen3.8-Flash-Next-DFlash2-Infernix.infernix
 ```
 
+### Qwen4-35B-A3B (weight-only Q8 + causal DFlash2)
+
+Weight-only Q8 quantization (`q8_g32_fp16` dense + `GGML_Q8_0` routed experts, no calibration data
+needed) and companion causal DFlash2 conversion:
+
+```bash
+python -m tools.convert --model <Qwen4-35B-A3B checkpoint dir> \
+  --recipe qwen4_35b_a3b_q8 --components text,vision,mtp --proposal --device cpu \
+  --name Qwen4-35B-A3B-Q8-Infernix \
+  --out <dir>/Qwen4-35B-A3B-Q8-Infernix.infernix \
+  --ngram-out <nvme>/Qwen4-35B-A3B-BF16.ngram
+
+python -m tools.convert --model <Qwen4-35B-A3B checkpoint dir> \
+  --source dflash2=<RadixArk/Qwen4-35B-A3B-Dflash2 dir> \
+  --components dflash2 --recipe qwen4_35b_a3b_dflash2 --device cpu \
+  --name Qwen4-35B-A3B-DFlash2-Infernix \
+  --out <dir>/Qwen4-35B-A3B-DFlash2-Infernix.infernix
+```
+
 ## Run
 
 Production uses `configs/Qwen3.8-Flash-Next.toml` (`vram=100%` by default on a 96 GB card):

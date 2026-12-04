@@ -300,7 +300,7 @@ def test_dflash2_companion_recipe_refuses_other_models() -> None:
     with pytest.raises(ValueError, match="companion"):
         qwen3_8_flash_next_dflash2(model, Recipe(model), {})
     other = _companion()
-    other.target = {"architectures": ["Qwen3_5ForCausalLM"]}
+    other.target = {"architectures": ["Glm5NextForCausalLM"]}
     with pytest.raises(ValueError, match="companion"):
         qwen3_8_flash_next_dflash2(other, Recipe(other), {})
     # An external Use names a parameter of the target, never one of the companion's own.

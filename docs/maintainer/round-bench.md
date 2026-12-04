@@ -17,9 +17,7 @@ order to use the tiers in when bringing up or tuning a family's decode.
 | Smoke test | `infernix_<family>_smoke_real_test`, golden tokens in `tests/models/<family>/smoke_golden.txt` | `t2`, `t2-record` |
 | Engine bench | `infernix_<family>_engine_bench` | `t2-bench` (and its `PROFILE=1` mode) |
 
-`qwen4_exp` meets the whole contract. `qwen3_5`'s MTP and DFlash round benches predate it: they
-drive the Program rather than the Forward and implement none of the options below, so the tier
-targets do not run for `qwen3_5`.
+`qwen4` meets the whole contract.
 
 `glm5_next` provides every piece with these differences. Its routed experts (159.5 GiB NVFP4,
 118.1 GiB GSQ-Q4 GGUF) do not fit in VRAM, so its round bench builds the family's instance with production's placement
@@ -98,7 +96,7 @@ busy time by launch site (the NVTX path open where each kernel, copy or graph wa
 split is only as fine as the ranges the Program opens around its graph launches and device waits:
 ranges inside the Forward or a drafter are live only while a graph is captured, so a replayed
 graph's kernels go to the path around its launch. A family's Program names its phases with
-`nvtx::ScopedRange`; `qwen4_exp` opens `dflash.proposal`, `dflash.context_append`,
+`nvtx::ScopedRange`; `qwen4` opens `dflash.proposal`, `dflash.context_append`,
 `decode.dflash.target` and `decode.ordinary.submit` around its launches and
 `decode.dflash.wait` and `decode.ordinary.wait` around its waits.
 

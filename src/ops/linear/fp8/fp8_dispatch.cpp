@@ -6,6 +6,11 @@
 
 namespace infernix::ops::detail {
 namespace {
+const Fp8LinearShape* const kBuiltinShapes[] = {
+    &kFp8N14336K5120, &kFp8N16384K5120, &kFp8N34816K5120,
+    &kFp8N5120K6144,  &kFp8N5120K17408, &kFp8N248320K5120,
+};
+
 // Scans each registered table in turn; the first (n, k) row wins.
 const Fp8LinearShape* find_shape(std::int32_t n, std::int32_t k) {
     for (std::size_t s = 0; s < fp8_linear_shape_set_count; ++s) {
@@ -14,6 +19,9 @@ const Fp8LinearShape* find_shape(std::int32_t n, std::int32_t k) {
             const Fp8LinearShape* shape = set.rows[i];
             if (shape->n == n && shape->k == k) return shape;
         }
+    }
+    for (const Fp8LinearShape* shape : kBuiltinShapes) {
+        if (shape->n == n && shape->k == k) return shape;
     }
     return nullptr;
 }

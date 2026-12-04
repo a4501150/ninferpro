@@ -17,18 +17,16 @@ struct ConstructedBackend;
 // option rules, and its Engine backend. Startup only.
 namespace infernix::models {
 
-enum class Architecture { Qwen3_5, Qwen3_5Moe, Qwen4, Glm5Next };
+enum class Architecture { Qwen4, Glm5Next };
 
-// The family whose config parser refines and refuses an artifact no probe claims.
-inline constexpr Architecture kDefaultArchitecture = Architecture::Qwen3_5;
+inline constexpr Architecture kDefaultArchitecture = Architecture::Glm5Next;
 
 [[nodiscard]] Architecture resolve_architecture(std::string_view architecture,
                                                 std::string_view model_type);
 [[nodiscard]] std::string_view architecture_name(Architecture architecture) noexcept;
 
-// The artifact's family: the Qwen4 and Glm5Next probes, with the Qwen3.5 family as the default its config
-// parser refines (Qwen3_5 vs Qwen3_5Moe) and where unknown architectures are refused. An
-// unreadable artifact throws; the Engine reports it from the model construction.
+// Probes the artifact's text component and returns its model family; throws on unreadable or
+// unsupported artifacts.
 [[nodiscard]] Architecture detect_artifact_architecture(const std::filesystem::path& artifact);
 
 [[nodiscard]] const runtime::FamilyOptionRules& family_option_rules(Architecture architecture);

@@ -45,7 +45,9 @@ struct SlidingWindowAttentionPolicy {
 
 template <int QHeads, int KVHeads, bool Causal, int Tokens, int WarpsPerCta, int KeyBlock,
           bool DirectOutput>
-__launch_bounds__(WarpsPerCta * 32, 2) __global__
+// 7-8 warp CTAs (e.g. GQA group=8, T=13..16) already match 2x4-warp occupancy at 1 block/SM;
+// demanding 2 blocks/SM caps registers at 128 and forces stack spills inside the QK/PV loop.
+__launch_bounds__(WarpsPerCta * 32, WarpsPerCta <= 6 ? 2 : 1) __global__
     void sliding_window_attention_split_partial_kernel(
         const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ query_k,
         const __nv_bfloat16* __restrict__ query_v, const std::int32_t* __restrict__ positions,

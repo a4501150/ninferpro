@@ -4,8 +4,7 @@ HF-checkpoint builder's shared source axes and validation (``_Builder``), the Qw
 invariants the runtime frontend hard-requires, and the Qwen3-VL vision tower's GGUF name map
 (``qwen35_vision_name_map``, shared by both families' vision components).
 
-The family modules (tools/convert/qwen3_5*.py, tools/convert/qwen4*.py) import these; this
-module imports neither family.
+The Qwen4 family modules (tools/convert/qwen4*.py) import these; this module imports no family.
 """
 
 from __future__ import annotations
@@ -184,11 +183,7 @@ def vision_config(source: dict, text: dict) -> dict:
     _fixed(raw, "hidden_act", "gelu_pytorch_tanh", "vision")
     _fixed(raw, "deepstack_visual_indexes", [], "vision")
     _fixed(raw, "out_hidden_size", text["hidden_size"], "vision")
-    result = {
-        "model_type": (
-            "qwen3_5_moe_vision" if "num_experts" in text else "qwen3_5_vision"
-        )
-    }
+    result = {"model_type": "qwen4_vision"}
     for key in (
         "depth",
         "hidden_size",

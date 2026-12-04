@@ -22,6 +22,11 @@ const Q8ShapeEntry q8_shapes[] = {
     // The DFlash2 drafter's feature projection: the exact selector keeps the runtime-shape
     // routes; the fast one carries the q8-sliced-k flag's tuned sliced-K tiles.
     {2560, 12800, select_q8_n2560_k12800, select_q8_n2560_k12800_fast},
+    // Qwen4-35B-A3B (H=2048) and Vision tower Q8 shapes.
+    {1024, 2048, select_q8_n1024_k2048},
+    {2048, 4096, select_q8_n2048_k4096},
+    {2048, 4608, select_q8_n2048_k4608},
+    {4608, 4608, select_q8_n4608_k4608},
     // NInfer's tunings for its own 2560-wide groupings.
     {6144, 2560, select_q8_n6144_k2560},
     {10240, 2560, select_q8_n10240_k2560},

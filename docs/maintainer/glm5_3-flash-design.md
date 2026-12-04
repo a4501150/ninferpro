@@ -449,8 +449,8 @@ keys count the MoE layers only: key `b * experts + e` is expert e of model layer
 Additions to the shared tier and Ops, each costing Qwen3.8-Flash-Next nothing:
 
 - **Expert geometry as a compile-time parameter** (`src/ops/offloaded_sparse_moe/expert_layout.h`:
-  `Geometry`, `Nvfp4Geometry<H, I>`), with instances 2560 × 640 (`qwen4_exp`, compiled code and
-  bits unchanged) and 4096 × 2048 (this family) of the CPU and GPU routes.
+  `Geometry`, `Nvfp4Geometry<H, I>`), with instances 2560 × 640 and 2048 × 512 (`qwen4`) and
+  4096 × 2048 (this family) of the CPU and GPU routes.
 - **`noaux_tc` routing** (`moe_route_dispatch_plan_noaux_tc`): FP32 sigmoid, bias in selection only,
   the unbiased scores normalized and × 2.5, the lower id on exact ties; a separate variant beside
   the softmax route, whose kernels are untouched.
@@ -821,7 +821,7 @@ no-promotions rule are the shared prefill design (MoE §7).
 ### 11.1 Walk spans
 
 Consecutive streamed calls (at least 256 columns each) of one prompt form a span of up to 65,536
-tokens (`kWalkMaxTokens = 65536`, matching `qwen4_exp`, dynamically bounded by `can_lend()` on
+tokens (`kWalkMaxTokens = 65536`, matching `qwen4`, dynamically bounded by `can_lend()` on
 smaller GPUs; `program/prefill_walk.cpp`); chunk c's layer l runs what the chunk-major call c runs
 there, so the bits equal the chunk-major prefill's (the Program test compares a 1,100-token prompt's
 greedy tokens both ways). `--prefill-chunk` stays at `4096` (a 4096/8192/16384 sweep on 2026-11-30

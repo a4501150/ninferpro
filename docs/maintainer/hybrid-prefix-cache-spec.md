@@ -12,7 +12,7 @@ bindings and model-specific policies live in each family's design doc, summarize
 Configuration rules:
 
 - `--host-context-mib` sizes the pinned Host slab pool (`0` disables it where allowed; offloaded
-  MoE families `glm5_next` and `qwen4_exp` require `--prefix-cache-disk` when `0`).
+  MoE families `glm5_next` and `qwen4` require `--prefix-cache-disk` when `0`).
   auto-sizes when omitted). `--no-prefix-reuse` disables the cache: every request starts from the
   root on the same Engine core, with no snapshot retention, and is rejected with cache options.
 - The cache plugs into `EngineCore`, `HybridResourceManager`, incremental unit reservation,
@@ -156,7 +156,7 @@ Consequences:
 │  │    snapshots attached to nodes (+ optional tail)                                    │
 │  │    device LRU (tail-first)           host eviction (superseded, GDSF, dead KV)      │
 │  │    TapPlanner                         CacheCostModel (prefill and H2D costs)        │
-│  ├─ Qwen3.5 binding (src/models/qwen3_5/program/prefix/)                               │
+│  ├─ Family binding (src/models/<family>/program/prefix/, common/prefix/tiered_cache)   │
 │  │    HybridPrefixCache: Host slab pool, residency, restore and write-through copies   │
 │  │    admission, taps, block commit, finish; StateImage parts; persistence             │
 │  ├─ Device typed KV pools (unchanged layout) + active block tables (unchanged)         │
@@ -1143,7 +1143,7 @@ Every model family composes the single shared `runtime::prefix_cache::PrefixCach
 (`src/runtime/prefix_cache/prefix_index.{h,cpp}`), `call_plan`
 (`src/runtime/prefix_cache/call_plan.{h,cpp}`), and prompt block-key / media-prefix helpers
 (`src/models/common/prefix/block_keys.{h,cpp}`). Both offloaded MoE families (`glm5_next` and
-`qwen4_exp`) share one centralized model-neutral 3-tier implementation
+`qwen4`) share one centralized model-neutral 3-tier implementation
 (`src/models/common/prefix/tiered_cache.{h,cpp}`, `tiered_disk.cpp`, `disk_store.{h,cpp}`,
 `state_image_adapter.h`, `program_helpers.h`): each family implements only its `StateImageAdapter`
 and admission/tap hooks over the shared tree, matching, GDSF, and queue-hold rules of §5–§9.
@@ -1176,7 +1176,7 @@ and admission/tap hooks over the shared tree, matching, GDSF, and queue-hold rul
    up to 5 s). Shutdown and `clear()` drain Disk.
 6. **Idle progress.** `TieredPrefixCache::poll` runs via `Program::background_poll` every worker
    step and every 2 ms while idle when transfers or Disk work are pending.
-7. **Pause snapshots.** Where enabled (`qwen4_exp`), a pause publishes the lane's blocks and an
+7. **Pause snapshots.** Where enabled (`qwen4`), a pause publishes the lane's blocks and an
    Endpoint at its frontier, ranked first in queue holds and Disk writes, so resumption binds
    without replay.
 
@@ -1188,7 +1188,7 @@ decisions.
 At the prefill→decode transition of a fresh span, offloaded MoE families capture a snapshot at
 prompt frontier `n` carrying the pre-LM-head residual (`head_residual`). An exact repeat matches it
 (`computed_prefill_tokens = 0`) and regenerates its first token directly from the stored residual.
-On free-resume models (`qwen4_exp`), this snapshot is a `Boundary` usable by continuations as well.
+On free-resume models (`qwen4`), this snapshot is a `Boundary` usable by continuations as well.
 On chunk-grid models (`glm5_next`), an off-grid prompt end (`n % chunk != 0`) cannot resume a
 follow-up turn and is marked `exact_only` `Endpoint`: `match()` exposes it only on exact repeats
 (or paused-request Replay), GDSF skips it as a continuation ancestor, it never supersedes the
@@ -1206,6 +1206,5 @@ rules and measurements live in the family's design doc:
 
 | Family | Tiers & Host default | Snapshot & tap rules | Preemption & special rules | Authority |
 |---|---|---|---|---|
-| **Qwen3.5 (`qwen3_5`)** | Device + Host (`--host-context-mib auto` computes `lines * KV_bytes + 4 * C * snapshot_bytes` from loaded checkpoint geometry, clamped to half of spare Host RAM with fail-fast below one snapshot; `0` = Device-only); internal Device snapshot slots (`C + 1` with Host, `C + 2` without), exact FP32 Host state | Exact + flexible ladder taps + finish endpoints; shared `runtime/prefix_cache` index | Replay recovery (no pause snapshots) | §4–§15 above, [Qwen3.5 model](qwen3_5-model.md) |
-| **Qwen3.8-Flash-Next (`qwen4_exp`)** | Centralized 3-tier (`common/prefix/tiered_cache`): VRAM KV + idle-lane GPU slots → Host (`--host-context-mib auto` computes `lines * KV_bytes + 4 * C * snapshot_bytes` from exact slab/snapshot sizes, no hardcoded GiB floor, clamped to half of spare Host RAM with fail-fast below one snapshot; `0` allowed with Disk) and/or cuFile Disk (`--prefix-cache-disk`) | Shared `runtime/prefix_cache` index + `call_plan` (§17.1); branch taps (`>= 1024`), fresh one-call tail tap, prompt-end zero-token resume (§17.2), finish endpoints; captures do not supersede earlier taps of the same prompt | Pause snapshots (§17.1 rule 7); MTP cell rules MR1–MR9 | [Qwen3.8-Flash-Next §15](qwen3_8-flash-next-design.md#15-prefix-cache-preemption-and-scheduling) |
+| **Qwen4 (`qwen4`)** | Centralized 3-tier (`common/prefix/tiered_cache`): VRAM KV + idle-lane GPU slots → Host (`--host-context-mib auto` computes `lines * KV_bytes + 4 * C * snapshot_bytes` from exact slab/snapshot sizes, no hardcoded GiB floor, clamped to half of spare Host RAM with fail-fast below one snapshot; `0` allowed with Disk) and/or cuFile Disk (`--prefix-cache-disk`) | Shared `runtime/prefix_cache` index + `call_plan` (§17.1); branch taps (`>= 1024`), fresh one-call tail tap, prompt-end zero-token resume (§17.2), finish endpoints; captures do not supersede earlier taps of the same prompt | Pause snapshots (§17.1 rule 7); MTP cell rules MR1–MR9 | [Qwen4 §15](qwen3_8-flash-next-design.md#15-prefix-cache-preemption-and-scheduling) |
 | **GLM-5.3-Flash (`glm5_next`)** | Centralized 3-tier (`common/prefix/tiered_cache`): VRAM KV + idle-lane GPU slots → Host (`--host-context-mib auto` computes `lines * KV_bytes + 4 * C * snapshot_bytes` from exact slab/snapshot sizes, no hardcoded GiB floor, clamped to half of spare Host RAM with fail-fast below one snapshot; `0` allowed with Disk) and/or cuFile Disk (`--prefix-cache-disk`) | Shared `runtime/prefix_cache` index + `call_plan`; chunk-grid taps only (projection routes are width-keyed); no finish endpoints; off-grid prompt-end captures are `exact_only` (§17.2); mixed rounds refused when publishing | Incremental KV reservation with pause/Replay recovery (reuses snapshots up to paused frontier) | [GLM-5.3-Flash §12](glm5_3-flash-design.md#12-prefix-cache) |

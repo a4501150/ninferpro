@@ -19,19 +19,20 @@ working. Binaries keep their Infernix names (`infernix-serve`, `infernix-monitor
   pool (`6 × 524K` sharing a 1M-token INT8 pool), centralized 3-tier prefix cache (idle-lane GPU +
   auto-sized Host RAM + optional cuFile Disk), stepped beside-decode prefill/vision, and `--vision`
   image/video input.
-- **Qwen3.8-Flash-Next (`qwen4_exp`)** ([guide](docs/qwen3_8-flash-next.md),
-  [design](docs/maintainer/qwen3_8-flash-next-design.md)): NVFP4 (recipes A–C), IQ3_S GGUF, and
-  FP8 checkpoints; PLE n-gram volumes; QSA with YaRN up to 1M; unified production route with
-  preferred INT8 KV; batched DFlash2 drafting with online cost fit; prefill beside decode (mixed
-  rounds); shared centralized 3-tier prefix cache with optional cuFile Disk tier
-  (`--prefix-cache-disk`); and `--vision`.
+- **Qwen4 family (`qwen4`) — Qwen3.8-Flash-Next and Qwen4-35B-A3B** ([guide](docs/qwen3_8-flash-next.md),
+  [design](docs/maintainer/qwen3_8-flash-next-design.md)): Qwen3.8-Flash-Next (`Qwen4ExpForCausalLM`:
+  NVFP4 recipes A–C, IQ3_S GGUF, FP8) and Qwen4-35B-A3B (`Qwen4MoeForConditionalGeneration` /
+  `Qwen4ForCausalLM`: weight-only Q8 + causal DFlash2); PLE n-gram volumes; QSA with YaRN up to 1M;
+  unified production route with preferred INT8 KV; batched DFlash2 drafting with online cost fit;
+  prefill beside decode (mixed rounds); shared centralized 3-tier prefix cache with optional cuFile
+  Disk tier (`--prefix-cache-disk`); and `--vision`.
 - **Shared three-tier expert placement** ([guide](docs/expert-placement.md),
   [design](docs/maintainer/moe-offload-design.md)): `--experts vram=...,ram=...[,ssd=...]` or
   `--expert-placement FILE`, live switching via `POST /admin/expert-placement` while requests keep
   running, adaptive LFRU-Blend swapping inside the requested counts, and client-side reserve
   policies in `infernix-monitor`.
 - **Centralized 3-tier prefix cache & zero-token resume** ([spec](docs/maintainer/hybrid-prefix-cache-spec.md)):
-  shared across `glm5_next` and `qwen4_exp` (`src/models/common/prefix/`), combining Tier 1 VRAM
+  shared across `glm5_next` and `qwen4` (`src/models/common/prefix/`), combining Tier 1 VRAM
   KV pages plus zero-extra-VRAM idle-lane GPU snapshot residency (preserving shared `Boundary`
   system prompts) with Tier 2 independently toggleable pinned Host RAM and persistent Linux cuFile
   SSD backing under GDSF eviction, chunk/ladder taps, tail snapshots, and value-gated prompt-end

@@ -26,7 +26,7 @@ def _small(path: Path) -> dict:
     ]
     components = {
         "text": {
-            "config": {"architectures": ["Qwen3_5ForCausalLM"], "hidden_size": 2},
+            "config": {"architectures": ["Qwen4ForCausalLM"], "hidden_size": 2},
             "resources": {"chat_template.jinja": "template"},
         }
     }
