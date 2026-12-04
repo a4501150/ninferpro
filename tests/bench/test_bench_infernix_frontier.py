@@ -38,12 +38,12 @@ class ProfileConfigTest(unittest.TestCase):
         glm = BI.load_profile_config(str(REPO_ROOT / "configs" / "GLM-5.3-Flash.toml"))
         self.assertEqual(glm["kv-dtype"], "int8")
         self.assertEqual(glm["spec"], "dflash2")
-        self.assertEqual(glm["max-concurrency"], 4)
-        self.assertEqual(glm["experts"], "vram=40%,ram=60%")
+        self.assertEqual(glm["max-concurrency"], 6)
+        self.assertEqual(glm["experts"], "vram=39%,ram=61%")
         self.assertFalse(glm["model"].startswith("~"))
 
         qwen = BI.load_profile_config("Qwen3.8-Flash-Next")
-        self.assertEqual(qwen["kv-dtype"], "fp8")
+        self.assertEqual(qwen["kv-dtype"], "int8")
         self.assertTrue(qwen["lm-head-draft"])
         self.assertEqual(qwen["max-concurrency"], 6)
         self.assertFalse(qwen["ngram-volume"].startswith("~"))
@@ -54,16 +54,28 @@ class ProfileConfigTest(unittest.TestCase):
             kv_dtype=None, max_context=None, max_concurrency=None,
             ram_headroom_mib=16384, host="127.0.0.1", port=8410, server_args="",
         )
-        glm_flags = BI.server_flags(args, BI.load_profile_config("GLM-5.3-Flash"), None)
-        self.assertIn("--spec", glm_flags)
-        self.assertIn("--experts", glm_flags)
-        self.assertNotIn("--lm-head-draft", glm_flags)
-        self.assertNotIn("--ngram-volume", glm_flags)
+        glm_cfg = BI.load_profile_config("GLM-5.3-Flash")
+        glm_flags = BI.server_flags(args, glm_cfg, None)
+        self.assertIn("--config", glm_flags)
+        self.assertIn(glm_cfg["_config_path"], glm_flags)
+        self.assertNotIn("--experts", glm_flags)
+        self.assertNotIn("--spec", glm_flags)
 
-        qwen_flags = BI.server_flags(args, BI.load_profile_config("Qwen3.8-Flash-Next"), "vram=all")
-        self.assertIn("--lm-head-draft", qwen_flags)
+        qwen_cfg = BI.load_profile_config("Qwen3.8-Flash-Next")
+        override_args = argparse.Namespace(
+            artifact=None, ngram_volume="test.ngram", draft_model=None, spec="dflash2",
+            kv_dtype="bf16", max_context=None, max_concurrency=4,
+            ram_headroom_mib=16384, host="127.0.0.1", port=8410, server_args="--greedy",
+        )
+        qwen_flags = BI.server_flags(override_args, qwen_cfg, "vram=all")
+        self.assertIn("--config", qwen_flags)
+        self.assertIn(qwen_cfg["_config_path"], qwen_flags)
         self.assertIn("--ngram-volume", qwen_flags)
+        self.assertIn("--spec", qwen_flags)
+        self.assertIn("--kv-dtype", qwen_flags)
+        self.assertIn("--experts", qwen_flags)
         self.assertIn("vram=all", qwen_flags)
+        self.assertIn("--greedy", qwen_flags)
 
 
 class AcceptanceParsingTest(unittest.TestCase):
