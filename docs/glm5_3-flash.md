@@ -76,7 +76,7 @@ Key options specific to GLM-5.3-Flash:
   pausing/Replaying a younger lane if active tokens exceed the pool.
 - **Prefix cache (`--host-context-mib`, `--prefix-cache-disk`, `--prefix-cache-disk-gib`).**
   Uses the centralized 3-tier cache: VRAM KV pages and idle-lane GPU snapshot mirrors backed by
-  pinned Host RAM (`--host-context-mib 13312` in the checked-in profiles) and/or a persistent
+  pinned Host RAM (`--host-context-mib 14144` in the checked-in profiles) and/or a persistent
   cuFile Disk tier (`--host-context-mib 0` is allowed with `--prefix-cache-disk`).
   Taps land on the prefill chunk grid plus value-gated prompt-end zero-token resume.
 - **Speculative decoding (`--spec dflash2 --draft-model FILE --draft-tokens auto`).** Uses a

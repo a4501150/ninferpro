@@ -92,14 +92,27 @@ std::string format_experts_string(std::uint32_t vram_pct, std::uint32_t ram_pct,
            std::to_string(ssd_pct) + "%";
 }
 
-std::uint64_t effective_vram_cap(const HardwareProbe& hw, std::uint64_t user_reserve_vram,
-                                 std::uint64_t headroom) noexcept {
+std::pair<std::uint64_t, std::string> effective_vram_cap_info(const HardwareProbe& hw,
+                                                              std::uint64_t user_reserve_vram,
+                                                              std::uint64_t headroom) {
     const std::uint64_t by_free = sat_sub(hw.vram_free, user_reserve_vram + headroom);
-    if (hw.vram_total == 0) { return by_free; }
+    if (hw.vram_total == 0) {
+        return {by_free,
+                user_reserve_vram > 0 ? "free VRAM - reserve - headroom" : "free VRAM - headroom"};
+    }
     const auto cap_95 =
         static_cast<std::uint64_t>(std::floor(static_cast<double>(hw.vram_total) * kVramCapFraction));
     const std::uint64_t by_95 = sat_sub(cap_95, hw.vram_used + user_reserve_vram);
-    return std::min(by_free, by_95);
+    if (by_95 <= by_free) {
+        return {by_95, user_reserve_vram > 0 ? "95% card cap - reserve" : "95% card cap"};
+    }
+    return {by_free,
+            user_reserve_vram > 0 ? "free VRAM - reserve - headroom" : "free VRAM - headroom"};
+}
+
+std::uint64_t effective_vram_cap(const HardwareProbe& hw, std::uint64_t user_reserve_vram,
+                                 std::uint64_t headroom) {
+    return effective_vram_cap_info(hw, user_reserve_vram, headroom).first;
 }
 
 std::string resolve_spec_choice(const ProbeRequest& request, bool has_mtp, bool allow_mtp) {
@@ -338,7 +351,26 @@ ProbeResult recommend_from_sizing(const HardwareProbe& hardware, const ProbeRequ
     const std::uint64_t vram_headroom  = default_headroom(elastic_kv);
     const std::uint64_t graph_reserve  = models::offload::internal_reserve(
         final_plan.graph_bound, models::offload::kGraphExecutableBytes, elastic_kv);
-    const std::uint64_t vram_cap = effective_vram_cap(hardware, user_reserve_vram, vram_headroom);
+    const auto [vram_cap, vram_cap_reason] =
+        effective_vram_cap_info(hardware, user_reserve_vram, vram_headroom);
+
+    std::uint32_t kv_capacity_uncapped = kv_capacity;
+    std::string kv_capacity_cap_reason;
+    if (!request.kv_capacity && all_resident) {
+        const std::uint64_t uncontested64 =
+            static_cast<std::uint64_t>(max_concurrency) * static_cast<std::uint64_t>(max_context);
+        const auto uncontested = static_cast<std::uint32_t>(
+            std::min<std::uint64_t>(uncontested64, std::numeric_limits<std::uint32_t>::max()));
+        if (kv_capacity < uncontested) {
+            kv_capacity_uncapped   = uncontested;
+            kv_capacity_cap_reason = "keep 100% of experts resident within " + vram_cap_reason;
+            const std::uint32_t k_chosen = max_context > 0 ? (kv_capacity / max_context) : 1U;
+            result.notes.push_back("kv-capacity stepped down from " + std::to_string(uncontested) +
+                                   " (" + std::to_string(max_concurrency) + "x ctx) to " +
+                                   std::to_string(kv_capacity) + " (" + std::to_string(k_chosen) +
+                                   "x ctx) to " + kv_capacity_cap_reason + ".");
+        }
+    }
 
     // Peak fixed device need accounts for the full KV extent so elastic pools stay within budget.
     const std::uint64_t fixed_peak_bytes = info.dense_weights_bytes + final_plan.fixed_full_kv_bytes();
@@ -475,6 +507,7 @@ ProbeResult recommend_from_sizing(const HardwareProbe& hardware, const ProbeRequ
         std::max<std::uint64_t>(256ULL * kMiB, align_up(raw_desired_prefix, 64ULL * kMiB));
 
     std::uint64_t host_context_bytes = 0;
+    std::string host_prefix_cap_reason;
     std::uint32_t ram_percent        = 0;
     std::uint32_t ssd_percent        = 0;
     std::uint32_t ram_experts        = 0;
@@ -494,6 +527,9 @@ ProbeResult recommend_from_sizing(const HardwareProbe& hardware, const ProbeRequ
             host_context_bytes             = std::min(desired_prefix_bytes, half_spare);
             if (host_context_bytes == 0 && room_total >= 128ULL * kMiB) {
                 host_context_bytes = 64ULL * kMiB;
+            }
+            if (host_context_bytes < desired_prefix_bytes) {
+                host_prefix_cap_reason = "<= 50% of " + format_gib(room_total) + " spare host RAM";
             }
         }
     } else {
@@ -523,12 +559,22 @@ ProbeResult recommend_from_sizing(const HardwareProbe& hardware, const ProbeRequ
                 host_context_bytes =
                     std::min(desired_prefix_bytes, align_down(spare_after_ram / 2ULL, 64ULL * kMiB));
                 host_context_bytes = std::max<std::uint64_t>(host_context_bytes, 512ULL * kMiB);
+                if (host_context_bytes < desired_prefix_bytes) {
+                    host_prefix_cap_reason = "<= 50% of " + format_gib(spare_after_ram) +
+                                             " spare host RAM after RAM experts";
+                }
             } else if (room_total >= 2ULL * kGiB) {
                 const std::uint64_t lean =
                     align_down(std::max<std::uint64_t>(512ULL * kMiB, room_total / 10ULL), 64ULL * kMiB);
                 host_context_bytes = std::min(desired_prefix_bytes, lean);
+                if (host_context_bytes < desired_prefix_bytes) {
+                    host_prefix_cap_reason = "lean 10% budget (RAM experts spill to SSD)";
+                }
             } else {
                 host_context_bytes = align_down(room_total / 4ULL, 64ULL * kMiB);
+                if (host_context_bytes < desired_prefix_bytes) {
+                    host_prefix_cap_reason = "tight host RAM (" + format_gib(room_total) + " room)";
+                }
             }
         }
 
@@ -592,6 +638,14 @@ ProbeResult recommend_from_sizing(const HardwareProbe& hardware, const ProbeRequ
             ") does not fit in available host RAM; switch to --ngram-residency volume.");
     }
 
+    if (!host_prefix_cap_reason.empty()) {
+        result.notes.push_back(
+            "host-context-mib capped from " + std::to_string(desired_prefix_bytes / kMiB) +
+            " MiB (uncapped: " + std::to_string(prefix_lines) + "x ctx KV + " +
+            std::to_string(4U * max_concurrency) + " snapshots) to " +
+            std::to_string(host_context_bytes / kMiB) + " MiB (" + host_prefix_cap_reason + ").");
+    }
+
     // Final host demand with resolved prefix cache.
     host_demand.prefix_cache = host_context_bytes;
     const auto final_host_ledger = models::offload::plan_host_memory(host_snapshot, host_demand);
@@ -653,10 +707,16 @@ ProbeResult recommend_from_sizing(const HardwareProbe& hardware, const ProbeRequ
         final_host_ledger.planned +
         with_lock_overhead(mem.expert_ram_bytes, host_demand.lock_overhead);
 
-    mem.prefix_slab_bytes        = final_plan.prefix_slab_bytes;
-    mem.prefix_image_bytes       = final_plan.prefix_image_bytes;
-    mem.kv_bytes_per_context     = kv_one_context;
-    mem.elastic_kv               = elastic_kv;
+    mem.prefix_slab_bytes          = final_plan.prefix_slab_bytes;
+    mem.prefix_image_bytes         = final_plan.prefix_image_bytes;
+    mem.kv_bytes_per_context       = kv_one_context;
+    mem.elastic_kv                 = elastic_kv;
+    mem.vram_cap_reason            = vram_cap_reason;
+    mem.kv_capacity_uncapped       = kv_capacity_uncapped;
+    mem.kv_capacity_cap_reason     = kv_capacity_cap_reason;
+    mem.host_prefix_uncapped_bytes = request.host_context_mib ? host_context_bytes : desired_prefix_bytes;
+    mem.host_prefix_lines          = static_cast<std::uint32_t>(prefix_lines);
+    mem.host_prefix_cap_reason     = host_prefix_cap_reason;
 
     // 7. Populate recommended profile.
     auto& prof                       = result.profile;

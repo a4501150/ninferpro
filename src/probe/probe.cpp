@@ -112,6 +112,10 @@ std::string format_toml(const ProbeResult& result) {
     }
     out << "kv-dtype = " << toml_quote(prof.kv_dtype) << "\n";
     out << "max-context = " << prof.max_context << "\n";
+    if (!mem.kv_capacity_cap_reason.empty() && mem.kv_capacity_uncapped > prof.kv_capacity) {
+        out << "# Stepped down from " << mem.kv_capacity_uncapped << " to " << prof.kv_capacity
+            << " (" << mem.kv_capacity_cap_reason << ").\n";
+    }
     out << "kv-capacity = " << prof.kv_capacity << "\n";
     out << "vram-headroom-mib = " << prof.vram_headroom_mib << "\n";
     if (prof.ram_headroom_mib != (kDefaultRamHeadroomBytes >> 20)) {
@@ -141,6 +145,13 @@ std::string format_toml(const ProbeResult& result) {
     }
     out << "max-concurrency = " << prof.max_concurrency << "\n";
     out << "prefill-chunk-beside-decode = " << prof.prefill_chunk_beside_decode << "\n";
+    if (!mem.host_prefix_cap_reason.empty() &&
+        mem.host_prefix_uncapped_bytes > mem.host_prefix_bytes) {
+        out << "# Capped from " << (mem.host_prefix_uncapped_bytes / (1ULL << 20)) << " MiB ("
+            << mem.host_prefix_lines << "x ctx KV + " << (4U * prof.max_concurrency)
+            << " snapshots) to " << prof.host_context_mib << " MiB (" << mem.host_prefix_cap_reason
+            << ").\n";
+    }
     out << "host-context-mib = " << prof.host_context_mib << "\n";
     out << "tolerant-tool-calls = " << (prof.tolerant_tool_calls ? "true" : "false") << "\n";
     out << "host = " << toml_quote(prof.host) << "\n";
@@ -194,16 +205,25 @@ std::string format_human_report(const ProbeResult& result) {
                                             : "")
         << "\n";
     out << "  VRAM engine total:    " << fmt_gib(mem.projected_vram_bytes) << " (cap "
-        << fmt_gib(mem.vram_cap_bytes) << ")\n";
+        << fmt_gib(mem.vram_cap_bytes)
+        << (!mem.vram_cap_reason.empty() ? ": " + mem.vram_cap_reason : "") << ")\n";
     out << "  RAM expert tier:      " << fmt_gib(mem.expert_ram_bytes) << " (" << mem.ram_experts
         << " experts, " << mem.ram_percent << "%";
     if (mem.ssd_experts > 0) {
         out << "; SSD " << mem.ssd_experts << " experts, " << mem.ssd_percent << "%";
     }
     out << ")\n";
-    out << "  RAM host prefix:      " << fmt_gib(mem.host_prefix_bytes) << " (snapshot "
-        << fmt_mib(mem.prefix_image_bytes) << ", 1x ctx KV " << fmt_gib(mem.kv_bytes_per_context)
-        << ")\n";
+    out << "  RAM host prefix:      " << fmt_gib(mem.host_prefix_bytes) << " (";
+    if (!mem.host_prefix_cap_reason.empty() &&
+        mem.host_prefix_uncapped_bytes > mem.host_prefix_bytes) {
+        out << "capped from " << fmt_gib(mem.host_prefix_uncapped_bytes) << ": "
+            << mem.host_prefix_cap_reason << "; ";
+    } else if (mem.host_prefix_lines > 0) {
+        out << mem.host_prefix_lines << "x ctx KV + " << (4U * result.profile.max_concurrency)
+            << " snapshots; ";
+    }
+    out << "snapshot " << fmt_mib(mem.prefix_image_bytes) << ", 1x ctx KV "
+        << fmt_gib(mem.kv_bytes_per_context) << ")\n";
     out << "  RAM engine total:     " << fmt_gib(mem.projected_ram_bytes) << "\n";
 
     if (!result.warnings.empty()) {
@@ -301,6 +321,12 @@ nlohmann::json to_json(const ProbeResult& result) {
         {"prefix_image_bytes", mem.prefix_image_bytes},
         {"kv_bytes_per_context", mem.kv_bytes_per_context},
         {"elastic_kv", mem.elastic_kv},
+        {"vram_cap_reason", mem.vram_cap_reason},
+        {"kv_capacity_uncapped", mem.kv_capacity_uncapped},
+        {"kv_capacity_cap_reason", mem.kv_capacity_cap_reason},
+        {"host_prefix_uncapped_bytes", mem.host_prefix_uncapped_bytes},
+        {"host_prefix_lines", mem.host_prefix_lines},
+        {"host_prefix_cap_reason", mem.host_prefix_cap_reason},
     };
 
     out["profile"] = Json{

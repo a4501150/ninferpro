@@ -59,7 +59,7 @@ infernix::EngineOptions production_options(const char* artifact, const char* dra
     if (cpu_workers) { options.cpu_expert_workers = *cpu_workers; }
     if (cpu_jobs) { options.cpu_expert_jobs = *cpu_jobs; }
     options.cpu_pcie_share = !cpu_pcie_share.empty() ? cpu_pcie_share : "128,120@4";
-    options.context_cache.host_capacity_bytes = 13312ULL << 20;
+    options.context_cache.host_capacity_bytes = 14144ULL << 20;
     if (draft_tokens != 0 || draft_auto) {
         options.speculative.backend           = infernix::SpeculativeBackend::DFlash2;
         options.speculative.draft_model       = drafter;

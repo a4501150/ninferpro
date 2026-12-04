@@ -28,7 +28,7 @@ must be supplied explicitly via `--config` or CLI; missing options fail fast):
   --cpu-expert-workers 14 \
   --cpu-expert-jobs 16 \
   --cpu-pcie-share 128,120@4 \
-  --host-context-mib 13312 \
+  --host-context-mib 14144 \
   --spec dflash2 \
   --draft-model models/GLM-5.3-Flash-DFlash2-Infernix.infernix \
   --draft-tokens auto \
@@ -40,7 +40,7 @@ Each request has a 524,288-token logical ceiling, sharing one fixed 1,048,576-to
 (`--kv-capacity`). Requests acquire KV pages as execution advances, and pages no active request
 holds are the Device block cache: content-addressed 64-token KV blocks shared across requests. If
 concurrent growth exhausts the pool, cached blocks are evicted first, then the scheduler can pause
-a request and restore it later. `--host-context-mib 13312` sizes the pinned Host pool that blocks
+a request and restore it later. `--host-context-mib 14144` sizes the pinned Host pool that blocks
 and sparse state snapshots share.
 
 Other artifacts use the same command shape with their own path and profile values. Qwen3.8-Flash-Next
@@ -1653,7 +1653,7 @@ vision = false
 [serve]
 max-concurrency = 6
 prefill-chunk-beside-decode = 1024
-host-context-mib = 13312
+host-context-mib = 14144
 host = "127.0.0.1"
 port = 8080
 api-key = "local-secret"

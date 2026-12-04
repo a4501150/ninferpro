@@ -60,7 +60,7 @@ Measurements ran on the production machine — one RTX PRO 6000 Blackwell (96 GB
   7,379 RAM / 0 SSD), INT8 latents, `--max-context 524288`, unified `--kv-capacity 1048576`
   (6.36 GiB) shared across six concurrent lanes via incremental KV reservation and pause/Replay,
   online per-batch DFlash2 `--draft-tokens auto` (§10.2), the centralized 3-tier prefix cache with
-  idle-lane GPU residency, pinned Host tier (`--host-context-mib 13312` in the checked-in profiles) and
+  idle-lane GPU residency, pinned Host tier (`--host-context-mib 14144` in the checked-in profiles) and
   optional cuFile Disk tier (§12), and `--vision` with the tower streamed from pinned RAM.
 - **GSQ-Q4 GGUF (optional)** (`configs/GLM-5.3-Flash-GSQ.toml`): `GCSA-AiLab` RCO-GSQ Q4
   GGUF (Q8 dense 9.25 GiB, Q4_K/Q3_K/Q2_K experts 118.1 GiB, §3.3), `--experts vram=59%,ram=41%`
@@ -917,7 +917,7 @@ the family's specifics (`src/models/glm5_next/program/prefix/`):
   idle-lane GPU snapshot mirrors (zero extra VRAM; `EngineCore` binds non-`Boundary` hits in place,
   D2D-copies shared `Boundary` snapshots while keeping them hot, and steers unrelated queries to
   empty lanes) backed by pinned Host RAM (`--host-context-mib`, explicitly sized in MiB;
-  `13312` MiB in the checked-in profiles, where each GiB trades ≈ 78 RAM expert slots when
+  `14144` MiB in the checked-in profiles, where each GiB trades ≈ 78 RAM expert slots when
   RAM-constrained) and/or a persistent Linux cuFile Disk tier (`--prefix-cache-disk DIR`,
   `--prefix-cache-disk-gib 64`). `--host-context-mib 0` is allowed with `--prefix-cache-disk`
   (Disk-only write-through via VRAM staging).

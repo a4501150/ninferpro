@@ -1,7 +1,7 @@
 # GLM-5.3-Flash (orcarouter NVFP4, BF16 dense weights, DFlash2 auto, vision).
 # Sized for one RTX PRO 6000 Blackwell (96 GB) within 95% VRAM: unified 1,048,576-token INT8 KV
 # pool (6.36 GiB) shared across 6 concurrent lanes up to 524,288 tokens each via incremental KV
-# reservation and pause/Replay, with a 13,312 MiB (13 GiB) Host prefix cache.
+# reservation and pause/Replay, with a 14,144 MiB (13.8 GiB) Host prefix cache.
 
 model = "~/models/infernix/GLM-5.3-Flash-Uncensored-NVFP4-Infernix.infernix"
 kv-dtype = "int8"
@@ -23,7 +23,7 @@ vision-offload = "on"
 served-model-name = ["glm-5.3-flash"]
 max-concurrency = 6
 prefill-chunk-beside-decode = 1024
-host-context-mib = 13312
+host-context-mib = 14144
 tolerant-tool-calls = true
 host = "0.0.0.0"
 port = 8000

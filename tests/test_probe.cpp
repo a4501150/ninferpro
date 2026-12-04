@@ -361,6 +361,52 @@ void test_cli_out_refuses_overwrite_without_force() {
     std::filesystem::remove(existing, ec);
 }
 
+void test_cap_explanations_and_uncapped_values() {
+    // 1. Tighter spare host RAM triggers the 50% host-context-mib cap with explicit uncapped target.
+    auto hw_glm          = make_rtx_pro_6000();
+    hw_glm.ram_available = 148ULL * kGiB;
+    hw_glm.ram_commit    = 156ULL * kGiB;
+    ProbeRequest glm_req;
+    glm_req.artifact_path    = "/models/glm.infernix";
+    glm_req.draft_model_path = "/models/glm-dflash2.infernix";
+
+    const ProbeResult glm_res =
+        recommend_from_sizing(hw_glm, glm_req, make_glm_nvfp4_info(), make_glm_planner());
+    require(glm_res.fits, "GLM with tighter RAM fits");
+    require(!glm_res.memory.vram_cap_reason.empty(), "VRAM cap reason populated");
+    require(glm_res.memory.host_prefix_uncapped_bytes > glm_res.memory.host_prefix_bytes,
+            "uncapped host prefix exceeds capped value");
+    require(!glm_res.memory.host_prefix_cap_reason.empty(), "host prefix cap reason populated");
+    require(glm_res.toml.find("# Capped from ") != std::string::npos,
+            "TOML comments explain host-context-mib cap");
+    const std::string human = format_human_report(glm_res);
+    require(human.find("capped from ") != std::string::npos,
+            "human report displays uncapped host prefix target and reason");
+    const auto j = to_json(glm_res);
+    require(j["memory"]["host_prefix_uncapped_bytes"].get<std::uint64_t>() ==
+                glm_res.memory.host_prefix_uncapped_bytes,
+            "JSON exposes host_prefix_uncapped_bytes");
+    require(!j["memory"]["host_prefix_cap_reason"].get<std::string>().empty(),
+            "JSON exposes host_prefix_cap_reason");
+    (void)parse_generated_toml(glm_res.toml, "glm_capped_note");
+
+    // 2. Resident Qwen4 stepping down from 6x to 5x explains the uncapped uncontested KV target.
+    const auto hw_q4 = make_rtx_pro_6000();
+    ProbeRequest q4_req;
+    q4_req.artifact_path     = "/models/qwen4.infernix";
+    q4_req.draft_model_path  = "/models/qwen4-dflash2.infernix";
+    q4_req.ngram_volume_path = "/models/qwen4.ngram";
+    const ProbeResult q4_res =
+        recommend_from_sizing(hw_q4, q4_req, make_qwen4_nvfp4_info(), make_qwen4_planner());
+    require(q4_res.profile.kv_capacity == 5U * 262144U, "Qwen4 stepped down to 5x under 95% cap");
+    require(q4_res.memory.kv_capacity_uncapped == 6U * 262144U,
+            "Qwen4 records uncapped 6x uncontested KV target");
+    require(!q4_res.memory.kv_capacity_cap_reason.empty(), "Qwen4 records KV step-down reason");
+    require(q4_res.toml.find("# Stepped down from 1572864 to 1310720") != std::string::npos,
+            "TOML comments explain KV step-down");
+    (void)parse_generated_toml(q4_res.toml, "q4_stepped_note");
+}
+
 } // namespace
 
 int main() {
@@ -370,6 +416,7 @@ int main() {
     test_reserve_gaming_and_headless();
     test_unfit_impossible_vram();
     test_cli_out_refuses_overwrite_without_force();
+    test_cap_explanations_and_uncapped_values();
     std::cout << "all probe tests passed\n";
     return 0;
 }

@@ -118,10 +118,18 @@ struct MemoryLedger {
     std::uint64_t projected_ram_bytes     = 0;
 
     // Prefix cache unit metrics
-    std::uint64_t prefix_slab_bytes       = 0;
-    std::uint64_t prefix_image_bytes      = 0;
-    std::uint64_t kv_bytes_per_context    = 0;
-    bool elastic_kv                       = false;
+    std::uint64_t prefix_slab_bytes          = 0;
+    std::uint64_t prefix_image_bytes         = 0;
+    std::uint64_t kv_bytes_per_context       = 0;
+    bool elastic_kv                          = false;
+
+    // Sizing caps and uncapped targets (empty reason when uncapped or user-specified)
+    std::string vram_cap_reason;
+    std::uint32_t kv_capacity_uncapped       = 0;
+    std::string kv_capacity_cap_reason;
+    std::uint64_t host_prefix_uncapped_bytes = 0;
+    std::uint32_t host_prefix_lines          = 0;
+    std::string host_prefix_cap_reason;
 };
 
 struct RecommendedProfile {
