@@ -14,26 +14,41 @@
 # Full rules: docs/serving.md#configuration-file.
 
 # Qwen3.8-Flash-Next, NVIDIA's NVFP4 checkpoint in the Dense8 conversion (README "Models").
+# Sizing formulas for new hardware or artifacts: docs/serving.md#sizing-a-new-profile.
 model = "Qwen3.8-Flash-Next-NVIDIA-NVFP4-Dense8-Infernix-00001-of-00003.infernix"
 ngram-volume = "Qwen3.8-Flash-Next-NVIDIA-NVFP4-Infernix.ngram"
+# "volume" streams via a 170 MB host cache (required for 109 GB BF16); "ram" pins the whole table.
 ngram-residency = "volume"
 kv-dtype = "int8"
+# 1024 MiB with a display + fixed KV pool, 512 MiB with display + elastic KV, 256 MiB headless.
 vram-headroom-mib = 1024
+# Use "vram=100%" when all experts fit in (vram_free - dense - kv - work - staging - reserve - headroom);
+# else "vram=P%,ram=Q%[,ssd=R%]" keeping process VRAM under ~95% and RAM inside spare host RAM.
 experts = "vram=100%"
+# Positive multiple of 128: 16384 for Qwen3.8-Flash-Next (4096-8192 on 32 GB cards), 4096 for GLM-5.3-Flash.
 prefill-chunk = 16384
+# min(14, hw_threads) workers (16 for Qwen3.8 GGUF), 16 jobs/layer; 0 disables CPU-served misses.
 cpu-expert-workers = 14
 cpu-expert-jobs = 16
+# 256ths kept on PCIe (x16 >= 40 GB/s: "104" Qwen NVFP4, "104,85@8" Qwen GGUF, "128,120@4" GLM NVFP4,
+# "128,104@4" GLM GGUF; narrow links < 40 GB/s: "85,51@8" Qwen NVFP4, "85,64@8" Qwen GGUF, "128,64@4" GLM).
 cpu-pcie-share = "104"
 spec = "mtp"
 draft-tokens = "auto"
 lm-head-draft = true
+# Set vision = true with vision-offload = "on" to stream the vision tower from pinned RAM (0 idle VRAM).
 vision = false
 
 [serve]
 max-context = 262144
+# >= max-context. Uncontested pool: max-concurrency * max-context. Oversubscribed shared pool:
+# k * max-context (1 <= k < max-concurrency) with incremental KV reservation and pause/Replay.
 kv-capacity = 524288
 max-concurrency = 2
+# Prefill chunk cap while another lane decodes (1024 keeps decode latency smooth).
 prefill-chunk-beside-decode = 1024
+# lines * KV_bytes(max-context) + 4 * max-concurrency * snapshot_bytes (rounded to 64 MiB,
+# <= 50% of spare host RAM after RAM experts); lines = 1 uncontested, 2-3 when KV is oversubscribed.
 host-context-mib = 8192
 host = "127.0.0.1"
 port = 8080

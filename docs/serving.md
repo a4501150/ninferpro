@@ -1689,6 +1689,24 @@ The startup log has a line listing the options the file gave
 (`config FILE: --max-context 240000 ...`). The `server_start` record's `config` holds the file's path and the same arguments
 (`null` without `--config`), with the `api-key` value redacted as in `argv`.
 
+### Sizing a new profile
+
+Every required option is static and explicit so runs are reproducible and easy to reason about. Use
+these formulas when writing a new TOML profile for another GPU, host RAM size, or artifact:
+
+| Key | Sizing rule |
+|---|---|
+| `kv-capacity` | Must be `>= max-context`. Use `max-concurrency * max-context` for an uncontested pool, or `k * max-context` (`1 <= k < max-concurrency`) for an oversubscribed unified pool with incremental reservation and pause/Replay (INT8-G64 KV costs ~3.82 GiB per 262K tokens on Qwen3.8-Flash-Next and ~6.36 GiB per 1M tokens on GLM-5.3-Flash). |
+| `vram-headroom-mib` | `1024` with a display and fixed/resident KV pool, `512` with a display and elastic KV pool, or `256` on a headless GPU. |
+| `experts` | Available expert VRAM is `vram_free - dense_weights - kv_pool - workspace - staging - graph_reserve - vram_headroom`, where `graph_reserve = max(256 MiB, 128 MiB + 4 MiB * min(graphs, 32))`. Use `vram=100%` when every routed expert fits; otherwise size `vram=P%` to stay under ~95% VRAM, place the remainder in `ram=Q%` inside spare host RAM (`ram_free - ram_headroom - host_context - pinned_embeddings - vision_tower - 1.3 GiB`), and spill any excess to `ssd=R%` ([Expert placement](expert-placement.md#vram-and-host-ram-budgets)). |
+| `host-context-mib` | `lines * KV_bytes(max-context) + 4 * max-concurrency * snapshot_bytes`, rounded to 64 MiB and kept at or below half of spare host RAM after RAM-tier experts. Use `lines = 1` when `kv-capacity >= max-concurrency * max-context` and `lines = 2..3` when KV is oversubscribed (snapshots are ~110 MiB on Qwen3.8-Flash-Next and ~141 MiB plain / ~181 MiB with DFlash2 on GLM-5.3-Flash). Set `0` only alongside `prefix-cache-disk`. |
+| `prefill-chunk` | Positive multiple of 128: `16384` for Qwen3.8-Flash-Next (~4.5 GiB peak workspace; use `4096` or `8192` on 32 GB GPUs) and `4096` for GLM-5.3-Flash. |
+| `prefill-chunk-beside-decode` | `1024` (positive multiple of 128) to bound decode jitter while another lane prefills. |
+| `cpu-expert-workers`, `cpu-expert-jobs` | `min(14, hw_threads)` workers (`16` for Qwen3.8 GGUF) and `16` jobs per layer call (`0` disables CPU-served misses). |
+| `cpu-pcie-share` | Fraction in 256ths kept on PCIe (rest to CPU). On x16 links (`>= 40 GB/s`): `"128,120@4"` (GLM NVFP4), `"128,104@4"` (GLM GSQ-Q4), `"104"` (Qwen3.8 NVFP4), `"104,85@8"` (Qwen3.8 GGUF). On narrower links (`< 40 GB/s`, e.g. x8): `"128,64@4"` (GLM), `"85,51@8"` (Qwen3.8 NVFP4), `"85,64@8"` (Qwen3.8 GGUF). Keep narrow share `>= 128` on partially resident GLM splits so two-miss layers keep warming VRAM landing frames. |
+| `ngram-residency` | Qwen3.8-Flash-Next: `volume` (170 MB row cache, recommended for the 109 GB BF16 table); `ram` only when the full table fits pinned beside RAM experts and prefix cache. |
+| `vision-offload` | `on` streams the vision tower from pinned RAM (~856 MiB Qwen3.8, ~1.13 GB GLM) through lent frames with zero idle VRAM (~2.5 ms upload overhead); `off` keeps it resident in VRAM. |
+
 ## Live metrics
 
 `GET /metrics` serves Prometheus text format 0.0.4 on the same port. It follows the server's
