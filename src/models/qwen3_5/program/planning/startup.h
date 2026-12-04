@@ -161,6 +161,7 @@ struct SequencePlanningInputs {
     bool causal_scoring               = false;
     int device                        = 0;
     std::int32_t multiprocessor_count = 0;
+    std::uint64_t ram_headroom_bytes  = kDefaultRamHeadroomBytes;
     ContextCacheOptions context_cache;
 };
 

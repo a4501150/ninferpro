@@ -225,15 +225,11 @@ EngineOptions normalize_engine_options(EngineOptions options, const FamilyOption
         if (cache.host_capacity.is_unset()) {
             throw std::invalid_argument("prefix cache host_capacity policy must not be Unset");
         }
-        if (cache.host_capacity.is_auto()) {
-            const std::uint64_t fallback =
-                family.default_host_cache_bytes != nullptr
-                    ? family.default_host_cache_bytes(options)
-                    : (family.host_cache_default != 0 ? family.host_cache_default
-                                                      : kDefaultHybridHostCacheBytes);
-            cache.host_capacity.resolve(static_cast<std::size_t>(fallback));
+        if (cache.host_capacity.is_auto() && family.default_host_cache_bytes != nullptr) {
+            cache.host_capacity.resolve(
+                static_cast<std::size_t>(family.default_host_cache_bytes(options)));
         }
-        const bool host_tier             = cache.host_capacity.resolved() != 0;
+        const bool host_tier             = cache.host_capacity.is_auto() || cache.host_capacity.resolved() != 0;
         HybridPrefixCacheOptions& hybrid = cache.hybrid;
         if (!hybrid.disk_directory.empty()) {
 #ifdef _WIN32

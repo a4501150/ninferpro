@@ -30,9 +30,6 @@ inline constexpr std::uint64_t kDefaultRamHeadroomBytes = 2ULL << 30;
 // Prompt-attention split workspace when --prefill-split-workspace-mib is not given.
 inline constexpr std::uint32_t kDefaultPrefillSplitWorkspaceMiB = 256;
 inline constexpr std::uint32_t kMaximumPrefillSplitWorkspaceMiB = 16384;
-// Pinned Host slab pool of the hybrid prefix cache when --host-context-mib is not given, for every
-// architecture.
-inline constexpr std::size_t kDefaultHybridHostCacheBytes = 8ULL << 30;
 // The Disk tier's size when HybridPrefixCacheOptions::disk_directory is set without one.
 inline constexpr std::uint64_t kDefaultPrefixDiskCacheBytes = 64ULL << 30;
 // How long the prefix cache holds a conversation's state after a reply ending in a tool call,

@@ -12,6 +12,8 @@
 #include "models/qwen3_5/execution/workspace.h"
 #include "models/qwen3_5/options.h"
 #include "core/device.h"
+#include "core/host_memory.h"
+#include "models/common/prefix/auto_host_budget.h"
 #include "infernix/ops/gated_delta_net.h"
 #include "infernix/ops/candidate_selector.h"
 #include "infernix/ops/context_kv_materialize.h"
@@ -1081,9 +1083,38 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
         const HybridHostLayout host =
             plan_hybrid_host_layout(impl->persistent.decoder.text_kv.pages.spec.geometry, backend,
                                     impl->persistent.state_images.host.image_bytes);
-        if (impl->context_cache.host_capacity.is_auto() &&
-            impl->context_cache.host_capacity.resolved() == 0U) {
-            impl->context_cache.host_capacity.resolve(kDefaultHybridHostCacheBytes);
+        if (impl->context_cache.host_capacity.is_auto()) {
+            const std::uint64_t context_pages =
+                (static_cast<std::uint64_t>(impl->capacity) + static_cast<std::uint32_t>(kPagedKVPageSize) - 1U) /
+                static_cast<std::uint32_t>(kPagedKVPageSize);
+            const std::uint64_t desired = common::prefix::compute_auto_host_cache_bytes({
+                .kv_bytes_per_context = context_pages * host.slab_bytes,
+                .snapshot_bytes       = host.image_bytes,
+                .max_context          = impl->capacity,
+                .max_concurrency      = impl->max_concurrency,
+                .kv_pool_tokens       = impl->kv_capacity,
+            });
+            const std::uint64_t min_required =
+                common::prefix::min_host_cache_bytes(host.slab_bytes, host.image_bytes);
+            const HostMemorySnapshot mem = host_memory_snapshot();
+            const std::uint64_t avail    = std::min(mem.available_physical, mem.available_commit);
+            const std::uint64_t spare =
+                avail > inputs.ram_headroom_bytes ? avail - inputs.ram_headroom_bytes : 0ULL;
+            const std::uint64_t max_auto = spare / 2U;
+            if (max_auto < min_required) {
+                const std::uint64_t need_mib = (min_required + (1ULL << 20) - 1U) >> 20;
+                throw std::runtime_error(
+                    "--host-context-mib auto: spare Host RAM leaves " +
+                    std::to_string(max_auto >> 20) +
+                    " MiB for the automatic Host prefix cache, below the " +
+                    std::to_string(need_mib) +
+                    " MiB minimum for one snapshot; pass an explicit --host-context-mib N (or 0 "
+                    "for Device-only) or --no-prefix-reuse");
+            }
+            constexpr std::uint64_t kAutoStep = 64ULL << 20;
+            const std::uint64_t cap = std::max(min_required, max_auto / kAutoStep * kAutoStep);
+            impl->context_cache.host_capacity.resolve(
+                static_cast<std::size_t>(std::min(std::max(desired, min_required), cap)));
         }
         (void)hybrid_host_slabs(host, impl->context_cache.host_capacity_bytes());
     } else {
@@ -1252,6 +1283,7 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
         .causal_scoring       = options.purpose == EnginePurpose::CausalScoring,
         .device               = options.device,
         .multiprocessor_count = device.multiprocessor_count(),
+        .ram_headroom_bytes   = options.ram_headroom_bytes,
         .context_cache        = options.context_cache,
     };
     const std::uint32_t logical_pages = page_count(inputs.capacity);

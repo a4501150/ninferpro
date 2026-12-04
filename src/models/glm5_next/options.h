@@ -27,12 +27,10 @@ constexpr bool kVisionOffloadAuto = true;
 // costs eight staging slots (§6.4).
 constexpr std::uint32_t kDraftTokensAuto = 5U;
 
-// The prefix cache Host tier's floor (glm5_3-flash-design.md §12). When --host-context-mib is not
-// given, default_host_cache_bytes() scales the default to 1 full max_context line when every lane
-// fits in the VRAM KV pool, or 2-3 lines when the KV pool is oversubscribed, clamped to spare Host
-// RAM at startup so it never spills experts to SSD.
-inline constexpr std::uint64_t kDefaultPrefixHostBytes = 2ULL << 30;
-
+// Desired Host prefix-cache bytes for --host-context-mib auto (glm5_3-flash-design.md §12):
+// scales directly from physical KV page size (1–3 full max_context lines based on KV pool
+// oversubscription) plus 4 recurrent snapshots per concurrent lane, clamped at startup to half of
+// spare Host RAM after RAM experts (fail-fast if below one snapshot).
 [[nodiscard]] std::uint64_t default_host_cache_bytes(const EngineOptions& options);
 
 // The family's prefix-cache tier rules: snapshots are born in the Host tier (its default scales

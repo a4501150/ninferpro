@@ -3,8 +3,10 @@
 #include "artifact/reader.h"
 #include "core/device.h"
 #include "core/host_memory.h"
+#include "core/paged_kv_cache.h"
 #include "core/startup.h"
 #include "core/vram_budget.h"
+#include "models/common/prefix/auto_host_budget.h"
 #include "models/load_options.h"
 #include "models/offload/expert_placement.h"
 #include "models/offload/expert_placement_report.h"
@@ -356,9 +358,41 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     program_options.resident_experts = placement.resident;
     EngineOptions resolved_options = options;
     if (resolved_options.context_cache.enabled && resolved_options.context_cache.host_capacity.is_auto()) {
-        const std::uint64_t desired = resolved_options.context_cache.host_capacity_bytes();
+        const auto device_plan =
+            models::qwen4_exp::Program::plan_device(program_options, plan.config(), plan.public_token_count());
+        const std::uint64_t context_pages =
+            (static_cast<std::uint64_t>(options.max_context) + kPagedKVPageSize - 1U) / kPagedKVPageSize;
+        const std::uint64_t kv_pool_tokens =
+            options.kv_capacity.mode == KvCapacityMode::Explicit
+                ? static_cast<std::uint64_t>(options.kv_capacity.explicit_tokens)
+                : 0ULL;
+        const std::uint64_t desired =
+            device_plan.prefix_slab_bytes != 0 && device_plan.prefix_image_bytes != 0
+                ? models::common::prefix::compute_auto_host_cache_bytes({
+                      .kv_bytes_per_context = context_pages * device_plan.prefix_slab_bytes,
+                      .snapshot_bytes       = device_plan.prefix_image_bytes,
+                      .max_context          = options.max_context,
+                      .max_concurrency      = options.max_concurrency,
+                      .kv_pool_tokens       = kv_pool_tokens,
+                  })
+                : resolved_options.context_cache.host_capacity_bytes();
+        const std::uint64_t min_required = models::common::prefix::min_host_cache_bytes(
+            device_plan.prefix_slab_bytes, device_plan.prefix_image_bytes);
+        // When --experts auto falls back to the unplaced RAM tier, only non-VRAM experts need RAM.
+        std::optional<std::uint64_t> ram_expert_target;
+        if (!demand.expert_cap && !placement.resident) {
+            models::qwen4_exp::VramDemand vram_demand;
+            vram_demand.headroom    = vram_headroom;
+            vram_demand.graphs      = device_plan.graph_bound;
+            vram_demand.fixed       = plan.device_bytes() + device_plan.fixed_bytes();
+            vram_demand.frame_bytes = device_plan.expert_frame_bytes;
+            vram_demand.max_frames  = device_plan.max_frames;
+            const auto fit          = models::qwen4_exp::size_expert_frames(vram->query(), vram_demand);
+            const std::uint64_t vram_experts = std::min<std::uint64_t>(placement_keys, fit.frames);
+            ram_expert_target                = (placement_keys - vram_experts) * stride;
+        }
         const std::uint64_t clamped = models::offload::clamp_auto_prefix_host_bytes(
-            snapshot, demand, desired, models::qwen4_exp::kMinAutoPrefixHostBytes);
+            snapshot, demand, desired, min_required, ram_expert_target);
         resolved_options.context_cache.host_capacity.resolve(static_cast<std::size_t>(clamped));
         demand.prefix_cache               = clamped;
         program_options.prefix_host_bytes = clamped;

@@ -32,9 +32,9 @@ int main() {
     int failures = 0;
 
     // The prefix cache derives every automatic tuning value from the rest of the configuration.
-    // With automatic Host tier (8 GiB on Qwen3.5) at concurrency 2 and a 2048-token chunk: one
-    // resident snapshot per lane plus one staging slot = 3, 8 taps, ladder max(4096, 2 * 2048) =
-    // 4096 and minimum gap max(1024, 2048) = 2048.
+    // With automatic Host tier (resolved at startup from the loaded checkpoint geometry on Qwen3.5)
+    // at concurrency 2 and a 2048-token chunk: one resident snapshot per lane plus one staging slot
+    // = 3, 8 taps, ladder max(4096, 2 * 2048) = 4096 and minimum gap max(1024, 2048) = 2048.
     {
         EngineOptions options;
         options.max_concurrency                  = 2;
@@ -43,7 +43,7 @@ int main() {
         const infernix::ContextCacheOptions& out = normalized.context_cache;
         failures +=
             check(out.host_capacity.is_auto() &&
-                      out.host_capacity_bytes() == infernix::kDefaultHybridHostCacheBytes &&
+                      out.host_capacity_bytes() == 0U &&
                       out.hybrid.device_snapshot_slots.resolved() == 3U &&
                       out.hybrid.max_new_taps.resolved() == 8U &&
                       out.hybrid.tap_ladder_tokens.resolved() == 4096U &&
@@ -180,22 +180,26 @@ int main() {
         failures += check(rejected, "a Host budget below one snapshot was accepted");
     }
 
-    // Qwen3.8-Flash-Next resolves its own automatic policies: auto Host tier (at least 8 GiB,
-    // scaling with context & KV oversubscription), no Device snapshot slots, common tap budget.
+    // Qwen3.8-Flash-Next resolves its own automatic policies: auto Host tier computed from KV +
+    // 4 recurrent snapshots per lane (no hardcoded GiB floor), no Device snapshot slots, common
+    // tap budget. Qwen3.5 defers auto Host sizing to startup after loading checkpoint geometry.
     {
         EngineOptions options;
         options.max_concurrency = 2;
         const EngineOptions qwen4_options =
             normalize_engine_options(options, infernix::models::Architecture::Qwen4Exp);
         const infernix::ContextCacheOptions& qwen4 = qwen4_options.context_cache;
+        // At default 4096 context, C=2, BF16: 1 line (~110 MiB KV) + 8 * 110 MiB = ~990 MiB -> 1024 MiB.
         failures += check(qwen4.host_capacity.is_auto() &&
-                              qwen4.host_capacity_bytes() == infernix::kDefaultHybridHostCacheBytes &&
+                              qwen4.host_capacity_bytes() >= (960ULL << 20) &&
+                              qwen4.host_capacity_bytes() <= (1152ULL << 20) &&
                               qwen4.hybrid.device_snapshot_slots.resolved() == 0U &&
                               qwen4.hybrid.max_new_taps.resolved() == 8U,
                           "Qwen3.8-Flash-Next prefix cache defaults are wrong");
         const EngineOptions qwen35_options = normalize_engine_options(options);
         const infernix::ContextCacheOptions& qwen35 = qwen35_options.context_cache;
-        failures += check(qwen35.host_capacity_bytes() == infernix::kDefaultHybridHostCacheBytes &&
+        failures += check(qwen35.host_capacity.is_auto() &&
+                              qwen35.host_capacity_bytes() == 0U &&
                               qwen35.hybrid.device_snapshot_slots.resolved() == 3U,
                           "Qwen3.5 prefix cache defaults changed");
         failures += check(qwen4_options.prefill_chunk.resolved() == 16384U &&
@@ -207,7 +211,20 @@ int main() {
                               qwen35.hybrid.tap_min_gap_tokens.resolved() == 1024U,
                           "Qwen3.5 prefill chunk or ladder defaults changed");
 
-        // Qwen3.8-Flash-Next auto Host tier scales above 8 GiB when oversubscribed at 262K.
+        // Qwen3.8-Flash-Next auto Host tier scales with concurrency and KV oversubscription.
+        EngineOptions qwen4_fit;
+        qwen4_fit.max_context     = 262144;
+        qwen4_fit.max_concurrency = 6;
+        qwen4_fit.kv_capacity     = infernix::KvCapacityPolicy::automatic();
+        qwen4_fit.kv_cache        = infernix::KvCacheStorage::Int8Group64;
+        const EngineOptions qwen4_fit_out =
+            normalize_engine_options(qwen4_fit, Architecture::Qwen4Exp);
+        // 1 line (3.65 GiB) + 24 * 110 MiB (2.58 GiB) -> 6.25 GiB (6400 MiB).
+        failures += check(qwen4_fit_out.context_cache.host_capacity.is_auto() &&
+                              qwen4_fit_out.context_cache.host_capacity_bytes() >= (6144ULL << 20) &&
+                              qwen4_fit_out.context_cache.host_capacity_bytes() <= (6656ULL << 20),
+                          "Qwen3.8-Flash-Next auto Host tier sizes 1 line + 4 snaps/lane without 8 GiB floor");
+
         EngineOptions qwen4_over;
         qwen4_over.max_context     = 262144;
         qwen4_over.max_concurrency = 6;
@@ -215,9 +232,11 @@ int main() {
         qwen4_over.kv_cache        = infernix::KvCacheStorage::Int8Group64;
         const EngineOptions qwen4_over_out =
             normalize_engine_options(qwen4_over, Architecture::Qwen4Exp);
+        // 3 lines (10.95 GiB) + 24 * 110 MiB (2.58 GiB) -> ~13.56 GiB.
         failures += check(qwen4_over_out.context_cache.host_capacity.is_auto() &&
+                              qwen4_over_out.context_cache.host_capacity_bytes() >= (13ULL << 30) &&
                               qwen4_over_out.context_cache.host_capacity_bytes() >
-                                  infernix::kDefaultHybridHostCacheBytes,
+                                  qwen4_fit_out.context_cache.host_capacity_bytes(),
                           "Qwen3.8-Flash-Next auto Host tier scales with KV oversubscription");
 
         // Tool-call holds: on by default for Qwen3.5, absent for Qwen3.8-Flash-Next, explicit
@@ -482,23 +501,35 @@ int main() {
         const EngineOptions bf16_524k =
             glm_default(524288, 4, infernix::KvCapacityPolicy::automatic(),
                         infernix::KvCacheStorage::BFloat16);
+        // Small single-lane context: 1 line (~26 MiB KV) + 4 * 144 MiB = ~602 MiB -> 640 MiB (no 2 GiB floor).
+        const EngineOptions small_c1 =
+            glm_default(4096, 1, infernix::KvCapacityPolicy::automatic());
+        failures += check(small_c1.context_cache.host_capacity.is_auto() &&
+                              small_c1.context_cache.host_capacity_bytes() >= (576ULL << 20) &&
+                              small_c1.context_cache.host_capacity_bytes() <= (704ULL << 20),
+                          "Glm5Next auto Host tier uses physical KV + 4 snaps/lane without 2 GiB floor");
+        // 262K C=4 fit: 1 line (1.59 GiB) + 16 * 144 MiB (2.25 GiB) = 3.84 GiB -> 3.875 GiB.
         failures += check(fit_262k.context_cache.host_capacity.is_auto() &&
-                              fit_262k.context_cache.host_capacity_bytes() >= (2ULL << 30) &&
-                              fit_262k.context_cache.host_capacity_bytes() <= (3ULL << 30),
-                          "Glm5Next auto Host tier holds >= 1 full 262K INT8 line");
-        failures += check(fit_524k.context_cache.host_capacity_bytes() >= (3584ULL << 20) &&
-                              fit_524k.context_cache.host_capacity_bytes() <= (4096ULL << 20),
-                          "Glm5Next auto Host tier scales to ~1 full 524K INT8 line when VRAM fits");
+                              fit_262k.context_cache.host_capacity_bytes() >= (3584ULL << 20) &&
+                              fit_262k.context_cache.host_capacity_bytes() <= (4352ULL << 20),
+                          "Glm5Next auto Host tier holds 1 full 262K INT8 line + 4 snaps/lane");
+        // 524K C=4 fit: 1 line (3.19 GiB) + 16 * 144 MiB (2.25 GiB) = 5.44 GiB -> 5.50 GiB.
+        failures += check(fit_524k.context_cache.host_capacity_bytes() >= (5120ULL << 20) &&
+                              fit_524k.context_cache.host_capacity_bytes() <= (6144ULL << 20),
+                          "Glm5Next auto Host tier scales to 1 full 524K INT8 line + 4 snaps/lane");
+        // 524K C=4 2x oversubscribed: 2 lines (6.375 GiB) + 2.25 GiB = 8.625 GiB.
         failures += check(over2_524k.context_cache.host_capacity_bytes() >
                               fit_524k.context_cache.host_capacity_bytes() &&
-                              over2_524k.context_cache.host_capacity_bytes() >= (7ULL << 30),
-                          "Glm5Next auto Host tier scales to ~2 lines at 2x KV oversubscription");
+                              over2_524k.context_cache.host_capacity_bytes() >= (8ULL << 30),
+                          "Glm5Next auto Host tier scales to 2 lines + 4 snaps/lane at 2x oversubscription");
+        // 524K C=6 3x oversubscribed: 3 lines (9.56 GiB) + 24 * 144 MiB (3.375 GiB) = 12.94 GiB -> 13.00 GiB.
         failures += check(over3_524k.context_cache.host_capacity_bytes() >
                               over2_524k.context_cache.host_capacity_bytes() &&
-                              over3_524k.context_cache.host_capacity_bytes() >= (11ULL << 30),
-                          "Glm5Next auto Host tier scales to ~3 lines at >2x KV oversubscription");
-        failures += check(over3_1m.context_cache.host_capacity_bytes() >= (20ULL << 30),
-                          "Glm5Next auto Host tier scales to ~3 lines at 1M oversubscribed context");
+                              over3_524k.context_cache.host_capacity_bytes() >= (12ULL << 30) &&
+                              over3_524k.context_cache.host_capacity_bytes() <= (14ULL << 30),
+                          "Glm5Next auto Host tier scales to 3 lines + 4 snaps/lane at >2x oversubscription");
+        failures += check(over3_1m.context_cache.host_capacity_bytes() >= (22ULL << 30),
+                          "Glm5Next auto Host tier scales to 3 lines + 4 snaps/lane at 1M oversubscribed context");
         failures += check(bf16_524k.context_cache.host_capacity_bytes() >
                               fit_524k.context_cache.host_capacity_bytes(),
                           "Glm5Next auto Host tier accounts for larger BF16 KV pages");

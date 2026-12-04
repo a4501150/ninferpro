@@ -268,6 +268,21 @@ DeviceLayout ProgramImpl::plan_device(const ProgramOptions& o, const Config& con
     b.residency            = offload::ExpertResidency::table_bytes(bank_geometry(c), d.columns);
     b.expert_record_stride = d.record_stride;
     b.expert_frame_bytes   = d.frame_bytes;
+    if (o.prefix_cache) {
+        prefix::DraftRingGeometry ring;
+        if (d.dflash2) {
+            const auto lanes32 = static_cast<std::uint32_t>(lanes);
+            ring.layers        = static_cast<std::uint32_t>(d.dflash_ring_layout.k.size());
+            ring.k_bytes       = d.dflash_ring_layout.k.at(0).region.bytes / lanes32;
+            ring.v_bytes       = d.dflash_ring_layout.v.at(0).region.bytes / lanes32;
+        }
+        const prefix::StateImageLayout image =
+            prefix::plan_state_image(prefix::state_image_spec(c, d.mtp, o.kv_cache, ring));
+        const common::prefix::TieredHostLayout host_layout =
+            common::prefix::plan_tiered_host_layout(kv_geometry.geometry, image.image_bytes, 0);
+        b.prefix_slab_bytes  = host_layout.slab_bytes;
+        b.prefix_image_bytes = image.image_bytes;
+    }
     b.max_frames           = offload::ExpertResidency::max_frames(bank_geometry(c));
     b.graph_bound          = graph_bound(o.max_concurrency, static_cast<std::uint32_t>(W),
                                          static_cast<std::uint32_t>(d.mtp_k), d.mtp,

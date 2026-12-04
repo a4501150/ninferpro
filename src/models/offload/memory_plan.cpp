@@ -4,6 +4,8 @@
 #include <cmath>
 #include <cstdio>
 #include <limits>
+#include <stdexcept>
+#include <string>
 
 namespace infernix::models::offload {
 namespace {
@@ -64,10 +66,15 @@ HostMemoryLedger plan_host_memory(const HostMemorySnapshot& snapshot, const Host
 std::uint64_t clamp_auto_prefix_host_bytes(const HostMemorySnapshot& snapshot,
                                            const HostMemoryDemand& demand,
                                            std::uint64_t desired,
-                                           std::uint64_t floor) {
-    if (desired <= floor) { return desired; }
+                                           std::uint64_t min_required_bytes,
+                                           std::optional<std::uint64_t> expert_ram_target) {
+    const std::uint64_t min_bytes = std::max<std::uint64_t>(min_required_bytes, 1ULL);
+    const std::uint64_t target    = std::max(desired, min_bytes);
     const std::uint64_t expert_target =
-        demand.expert_cap ? std::min(*demand.expert_cap, demand.expert_banks) : demand.expert_banks;
+        demand.expert_cap
+            ? std::min(*demand.expert_cap, demand.expert_banks)
+            : (expert_ram_target ? std::min(*expert_ram_target, demand.expert_banks)
+                                 : demand.expert_banks);
     const std::uint64_t non_cache_need =
         demand.reserve +
         with_lock_overhead(demand.other_pinned + demand.later_pinned + expert_target, demand.lock_overhead) +
@@ -81,9 +88,19 @@ std::uint64_t clamp_auto_prefix_host_bytes(const HostMemorySnapshot& snapshot,
     }
     const std::uint64_t max_auto_prefix =
         static_cast<std::uint64_t>(static_cast<double>(spare / 2U) / (1.0 + demand.lock_overhead));
+    if (max_auto_prefix < min_bytes) {
+        const std::uint64_t need_mib  = (min_bytes + (1ULL << 20) - 1U) >> 20;
+        const std::uint64_t avail_mib = max_auto_prefix >> 20;
+        throw std::runtime_error(
+            "--host-context-mib auto: spare Host RAM after RAM experts leaves " +
+            std::to_string(avail_mib) + " MiB for the automatic Host prefix cache, below the " +
+            std::to_string(need_mib) +
+            " MiB minimum for one snapshot; pass an explicit --host-context-mib N (or 0 with "
+            "--prefix-cache-disk), lower the RAM expert share, or pass --no-prefix-reuse");
+    }
     constexpr std::uint64_t kAutoStep = 64ULL << 20;
-    const std::uint64_t cap           = std::max(floor, max_auto_prefix / kAutoStep * kAutoStep);
-    return std::min(desired, cap);
+    const std::uint64_t cap           = std::max(min_bytes, max_auto_prefix / kAutoStep * kAutoStep);
+    return std::min(target, cap);
 }
 
 std::optional<std::uint64_t> pin_room(const VramSnapshot& snapshot) {

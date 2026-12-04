@@ -105,12 +105,19 @@ struct HostMemoryLedger {
 [[nodiscard]] HostMemoryLedger plan_host_memory(const HostMemorySnapshot& snapshot, const HostMemoryDemand& demand);
 
 // Clamps an automatic Host prefix-cache tier (`--host-context-mib auto`) against spare Host RAM
-// left after full RAM experts so it never spills experts to SSD on smaller-RAM hosts. Returns a
-// 64 MiB-aligned byte capacity in [min(desired, floor), desired].
-[[nodiscard]] std::uint64_t clamp_auto_prefix_host_bytes(const HostMemorySnapshot& snapshot,
-                                                         const HostMemoryDemand& demand,
-                                                         std::uint64_t desired,
-                                                         std::uint64_t floor);
+// left after RAM experts so it never spills experts to SSD on smaller-RAM hosts.
+// `min_required_bytes` is the structural minimum for one snapshot plus two slabs
+// ((image_slabs + 2) * slab_bytes). When `expert_ram_target` is set, it overrides the unplaced
+// `demand.expert_banks` fallback (used when `--experts auto` keeps part of the bank in VRAM).
+// Returns a byte capacity in [min_required_bytes, max(desired, min_required_bytes)] aligned down
+// to 64 MiB when clamped above `min_required_bytes`, or throws std::runtime_error if half of spare
+// Host RAM cannot fit `min_required_bytes`.
+[[nodiscard]] std::uint64_t clamp_auto_prefix_host_bytes(
+    const HostMemorySnapshot& snapshot,
+    const HostMemoryDemand& demand,
+    std::uint64_t desired,
+    std::uint64_t min_required_bytes,
+    std::optional<std::uint64_t> expert_ram_target = std::nullopt);
 
 // ---------------------------------------------------------------- device memory
 

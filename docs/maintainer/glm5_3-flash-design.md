@@ -60,8 +60,8 @@ Measurements ran on the production machine — one RTX PRO 6000 Blackwell (96 GB
   7,379 RAM / 0 SSD), INT8 latents, `--max-context 524288`, unified `--kv-capacity 1048576`
   (6.36 GiB) shared across six concurrent lanes via incremental KV reservation and pause/Replay,
   online per-batch DFlash2 `--draft-tokens auto` (§10.2), the centralized 3-tier prefix cache with
-  idle-lane GPU residency, auto-sized Host tier (11.25 GiB = 3 × 512K lines) and optional cuFile
-  Disk tier (§12), and `--vision` with the tower streamed from pinned RAM.
+  idle-lane GPU residency, auto-sized Host tier (13.81 GiB = 3 × 512K INT8 lines + 24 snapshots) and
+  optional cuFile Disk tier (§12), and `--vision` with the tower streamed from pinned RAM.
 - **GSQ-Q4 GGUF (optional)** (`configs/GLM-5.3-Flash-GSQ.toml`): `GCSA-AiLab` RCO-GSQ Q4
   GGUF (Q8 dense 9.25 GiB, Q4_K/Q3_K/Q2_K experts 118.1 GiB, §3.3), `--experts vram=59%,ram=41%`
   (7,098 VRAM / 4,998 RAM / 0 SSD), same serving flags (`--vision` imports the tower from the
@@ -916,12 +916,14 @@ the family's specifics (`src/models/glm5_next/program/prefix/`):
   idle-lane GPU snapshot mirrors (zero extra VRAM; `EngineCore` binds non-`Boundary` hits in place,
   D2D-copies shared `Boundary` snapshots while keeping them hot, and steers unrelated queries to
   empty lanes) backed by pinned Host RAM (`--host-context-mib`) and/or a persistent Linux cuFile
-  Disk tier (`--prefix-cache-disk DIR`, `--prefix-cache-disk-gib 64`). When `--host-context-mib` is
-  omitted, it auto-sizes from `max-context`, `--kv-dtype`, and KV pool oversubscription: at least
-  1 full `max-context` line plus 512 MiB snapshot headroom (floor 2 GiB) when all lanes fit in the
-  KV pool, or 2–3 lines when `max-concurrency × max-context` exceeds `--kv-capacity` (11.25 GiB for
-  6 × 524K on a 1M INT8 pool), clamped against spare Host RAM after RAM experts so smaller-RAM
-  hosts do not spill experts to SSD (each GiB costs ≈ 78 RAM expert slots when RAM-constrained).
+  Disk tier (`--prefix-cache-disk DIR`, `--prefix-cache-disk-gib 64`). Passing
+  `--host-context-mib auto` computes `lines * KV_bytes(max-context) + 4 * max-concurrency * snapshot_bytes`
+  from the loaded model's exact KV slab and StateImage sizes (64 MiB step, no hardcoded GiB floor):
+  1 full `max-context` line when all lanes fit in the KV pool, or 2–3 lines when
+  `max-concurrency × max-context` exceeds `--kv-capacity` (`13.81 GiB` for 6 × 524K on a 1M INT8
+  pool with DFlash2), clamped against half of spare Host RAM after RAM experts (failing fast if
+  below one snapshot so smaller-RAM hosts do not spill experts to SSD; each GiB costs ≈ 78 RAM
+  expert slots when RAM-constrained).
   `--host-context-mib 0` is allowed with `--prefix-cache-disk` (Disk-only write-through via VRAM
   staging). Save files (`--prefix-cache-file`), dedicated Device snapshot slots, packed Host state
   and tool-call holds are refused.
@@ -967,8 +969,8 @@ state (141 MB).
 
 The ledger's law and terms are the shared tier's (MoE §4.10). At the serving split the RAM tier
 holds every expert outside VRAM (7,379 NVFP4 records ≈ 97.5 GiB; 5,082 GGUF records ≈ 64.7 GiB).
-Beside it sit the pinned token embedding (1.18 GiB), the auto-sized prefix Host tier (11.25 GiB at
-6 × 524K / 1M pool), the streamed vision tower (1.13 GB pinned) and the process; the rest of the
+Beside it sit the pinned token embedding (1.18 GiB), the auto-sized prefix Host tier (13.81 GiB at
+6 × 524K / 1M pool with DFlash2), the streamed vision tower (1.13 GB pinned) and the process; the rest of the
 182 GiB stays with the OS, the page cache and other programs.
 
 ## 14. Numerics and qualification

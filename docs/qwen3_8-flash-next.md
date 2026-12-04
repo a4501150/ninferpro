@@ -171,9 +171,10 @@ uses RAM only when every routed expert also fits in RAM alongside it (BF16 stays
 `infernix-serve` enables the hybrid prefix cache unless `--no-prefix-reuse` is passed
 ([design §15](maintainer/qwen3_8-flash-next-design.md#15-prefix-cache-preemption-and-scheduling)).
 Pass `--host-context-mib N` (production profile uses `8192`, ~110 MiB per snapshot) or
-`--host-context-mib auto` (scales with `max-context`, KV dtype, and KV pool oversubscription,
-clamped to half of spare Host RAM with a 2 GiB floor). `--device-snapshot-slots` and
-`--prefix-cache-file` are not used by this model.
+`--host-context-mib auto` (computes `lines * KV_bytes(max-context) + 4 * max-concurrency * snapshot_bytes`
+from the loaded model's exact KV slab and snapshot sizes with no hardcoded GiB floor, clamped to
+half of spare Host RAM after RAM experts and failing fast if below one snapshot).
+`--device-snapshot-slots` and `--prefix-cache-file` are not used by this model.
 
 **Optional SSD tier (Linux only):** `--prefix-cache-disk DIR` (`--prefix-cache-disk-gib N`,
 default 64 GiB) adds a persistent cuFile-backed SSD tier (GPUDirect Storage with `nvidia_fs`,

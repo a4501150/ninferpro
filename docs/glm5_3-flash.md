@@ -14,8 +14,8 @@ Full architecture, mathematics, kernel details, and T3 benchmark tables live in
 
 | Profile / artifact | Weights | Serving split (96 GB card) | Measured GPU VRAM | Host RAM (experts + prefix) |
 |---|---|---|---|---|
-| **NVFP4 (default)** `configs/GLM-5.3-Flash.toml` | BF16 dense 15.44 GiB, NVFP4 experts 159.5 GiB | `vram=39%,ram=61%` (4,717 / 7,379 / 0) | 91,492 MiB | ~97.5 GiB experts + 11.25 GiB prefix |
-| **GSQ-Q4 GGUF** `configs/GLM-5.3-Flash-GSQ.toml` | Q8 dense 9.25 GiB, Q4_K/Q3_K/Q2_K experts 118.1 GiB | `vram=59%,ram=41%` (7,098 / 4,998 / 0) | 92,512 MiB | ~63.4 GiB experts + 11.25 GiB prefix |
+| **NVFP4 (default)** `configs/GLM-5.3-Flash.toml` | BF16 dense 15.44 GiB, NVFP4 experts 159.5 GiB | `vram=39%,ram=61%` (4,717 / 7,379 / 0) | 91,492 MiB | ~97.5 GiB experts + 13.81 GiB prefix |
+| **GSQ-Q4 GGUF** `configs/GLM-5.3-Flash-GSQ.toml` | Q8 dense 9.25 GiB, Q4_K/Q3_K/Q2_K experts 118.1 GiB | `vram=59%,ram=41%` (7,098 / 4,998 / 0) | 92,512 MiB | ~63.4 GiB experts + 13.81 GiB prefix |
 
 - **GPU.** One `sm_120a` card. Both serving profiles stay under the 95 % VRAM cap (92,993 MiB on
   an RTX PRO 6000 Blackwell) with 6 lanes up to 524,288 tokens sharing a 1,048,576-token INT8 KV
@@ -82,10 +82,11 @@ Key options specific to GLM-5.3-Flash:
   with `--prefix-cache-disk`; `--prefix-cache-file`, `--device-snapshot-slots`, and
   `--cache-tool-hold-secs` are refused).
   Taps land on the prefill chunk grid plus value-gated prompt-end zero-token resume. Passing
-  `--host-context-mib auto` sizes to 1 full `max-context` line plus 512 MiB headroom (floor 2 GiB)
-  when all lanes fit in the KV pool, 2 lines when `max-concurrency * max-context / kv-capacity <= 2`,
-  and 3 lines above 2× (11.25 GiB at 6 × 524K over a 1M INT8 pool), clamped against half of spare
-  Host RAM after RAM experts.
+  `--host-context-mib auto` computes `lines * KV_bytes(max-context) + 4 * max-concurrency * snapshot_bytes`
+  from the loaded model's exact KV slab and StateImage sizes (no hardcoded GiB floor): `1` line when
+  all lanes fit in the KV pool, `2` lines when `max-concurrency * max-context / kv-capacity <= 2`,
+  and `3` lines above 2× (`13.81 GiB` at 6 × 524K over a 1M INT8 pool with DFlash2), clamped against
+  half of spare Host RAM after RAM experts (failing fast if below one snapshot).
 - **Speculative decoding (`--spec dflash2 --draft-model FILE --draft-tokens auto`).** Uses a
   per-batch-size online `RoundCostModel` over calibrated draft probabilities: one-row rounds verify
   0..5 drafts (0 falls back to plain decode), and multi-row rounds (batch 2..4, capped at

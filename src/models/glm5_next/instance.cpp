@@ -3,8 +3,10 @@
 #include "artifact/reader.h"
 #include "core/device.h"
 #include "core/host_memory.h"
+#include "core/paged_kv_cache.h"
 #include "core/startup.h"
 #include "core/vram_budget.h"
+#include "models/common/prefix/auto_host_budget.h"
 #include "models/glm5_next/load.h"
 #include "models/glm5_next/options.h"
 #include "models/glm5_next/sampling_defaults.h"
@@ -275,12 +277,32 @@ ConstructedGlm5Next construct_glm5_next(EngineOptions& options, DeviceContext& d
     if (placement.clear_lean_auto_cap) { demand.lean_auto_cap = false; }
 
     const auto host_snapshot = host_memory_snapshot();
-    // Clamp an automatically sized Host prefix tier (`--host-context-mib auto`) against spare Host
-    // RAM left after full RAM experts so it never spills experts to SSD on smaller-RAM hosts.
+    // Size and clamp an automatically sized Host prefix tier (`--host-context-mib auto`) from the
+    // loaded model's exact KV slab and StateImage sizes against spare Host RAM left after RAM
+    // experts; fails fast if half of spare RAM cannot hold one snapshot.
     if (options.context_cache.enabled && options.context_cache.host_capacity.is_auto()) {
-        const std::uint64_t desired = options.context_cache.host_capacity_bytes();
+        const std::uint64_t context_pages =
+            (static_cast<std::uint64_t>(options.max_context) + kPagedKVPageSize - 1U) / kPagedKVPageSize;
+        const std::uint64_t desired =
+            device_plan.prefix_slab_bytes != 0 && device_plan.prefix_image_bytes != 0
+                ? models::common::prefix::compute_auto_host_cache_bytes({
+                      .kv_bytes_per_context = context_pages * device_plan.prefix_slab_bytes,
+                      .snapshot_bytes       = device_plan.prefix_image_bytes,
+                      .max_context          = options.max_context,
+                      .max_concurrency      = options.max_concurrency,
+                      .kv_pool_tokens       = program_options.kv_capacity_tokens,
+                  })
+                : options.context_cache.host_capacity_bytes();
+        const std::uint64_t min_required = models::common::prefix::min_host_cache_bytes(
+            device_plan.prefix_slab_bytes, device_plan.prefix_image_bytes);
+        // When --experts auto falls back to the unplaced RAM tier, only non-VRAM experts need RAM.
+        std::optional<std::uint64_t> ram_expert_target;
+        if (!demand.expert_cap && !placement.resident) {
+            const std::uint64_t vram_experts = std::min<std::uint64_t>(keys, probe.frames);
+            ram_expert_target                = (keys - vram_experts) * device_plan.expert_frame_bytes;
+        }
         const std::uint64_t resolved = offload::clamp_auto_prefix_host_bytes(
-            host_snapshot, demand, desired, glm::kDefaultPrefixHostBytes);
+            host_snapshot, demand, desired, min_required, ram_expert_target);
         options.context_cache.host_capacity.resolve(static_cast<std::size_t>(resolved));
         demand.prefix_cache               = resolved;
         program_options.prefix_host_bytes = resolved;

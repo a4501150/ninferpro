@@ -206,6 +206,8 @@ DeviceLayout ProgramImpl::plan_device(const ProgramOptions& o, const Config& con
         const common::prefix::TieredHostLayout host_layout =
             common::prefix::plan_tiered_host_layout(d.geometry, image.image_bytes,
                                                     o.prefix_host_bytes);
+        d.bytes.prefix_slab_bytes  = host_layout.slab_bytes;
+        d.bytes.prefix_image_bytes = image.image_bytes;
         d.prefix_disk_staging =
             common::prefix::plan_disk_staging_bytes(host_layout, o.prefix_disk_bytes);
         d.head_saved = align(dim(c.residual_width()) * 2U);

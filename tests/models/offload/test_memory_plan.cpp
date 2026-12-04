@@ -475,26 +475,36 @@ void test_frame_target() {
 }
 
 void test_clamp_auto_prefix_host_bytes() {
-    HostMemoryDemand d       = flash_next();
-    const std::uint64_t need = need_for_full(d);
-    const std::uint64_t desired = 12 * kGiB;
-    const std::uint64_t floor   = 2 * kGiB;
+    HostMemoryDemand d            = flash_next();
+    const std::uint64_t need      = need_for_full(d);
+    const std::uint64_t desired   = 12 * kGiB;
+    const std::uint64_t min_bytes = 160 * kMiB;
 
     // Plenty of spare RAM (half of 30 GiB > 12 GiB): keeps desired untouched.
     const auto plenty =
-        clamp_auto_prefix_host_bytes(snapshot(need + 30 * kGiB, 200 * kGiB), d, desired, floor);
+        clamp_auto_prefix_host_bytes(snapshot(need + 30 * kGiB, 200 * kGiB), d, desired, min_bytes);
     require(plenty == desired, "abundant RAM preserves auto prefix Host capacity");
 
-    // Moderate spare RAM (half of 10 GiB ~ 5 GiB): clamps below desired and >= floor on 64 MiB step.
+    // Moderate spare RAM (half of 10 GiB ~ 5 GiB): clamps below desired on 64 MiB step.
     const auto tight =
-        clamp_auto_prefix_host_bytes(snapshot(need + 10 * kGiB, 200 * kGiB), d, desired, floor);
-    require(tight >= floor && tight < desired && (tight % (64 * kMiB)) == 0,
+        clamp_auto_prefix_host_bytes(snapshot(need + 10 * kGiB, 200 * kGiB), d, desired, min_bytes);
+    require(tight >= min_bytes && tight < desired && (tight % (64 * kMiB)) == 0,
             "tight RAM clamps auto prefix Host capacity to half of spare RAM on 64 MiB boundary");
 
-    // Starved RAM (below full expert need): clamps down to floor, never below it.
-    const auto starved =
-        clamp_auto_prefix_host_bytes(snapshot(need - 4 * kGiB, 200 * kGiB), d, desired, floor);
-    require(starved == floor, "starved RAM clamps auto prefix Host capacity to floor");
+    // Starved RAM (spare/2 < min_bytes): fails fast instead of stealing RAM from experts.
+    bool threw = false;
+    try {
+        (void)clamp_auto_prefix_host_bytes(snapshot(need - 4 * kGiB, 200 * kGiB), d, desired, min_bytes);
+    } catch (const std::runtime_error&) { threw = true; }
+    require(threw, "starved RAM fails fast when half of spare RAM cannot hold one snapshot");
+
+    // Unplaced --experts auto override: subtracting only non-VRAM experts keeps spare RAM
+    // intact when full expert_banks exceeds available RAM.
+    const std::uint64_t non_vram = d.expert_banks / 2;
+    const auto unplaced_avail    = need - non_vram + 30 * kGiB;
+    require(clamp_auto_prefix_host_bytes(snapshot(unplaced_avail, 200 * kGiB), d, desired, min_bytes,
+                                         non_vram) == desired,
+            "unplaced expert_ram_target counts only non-VRAM experts");
 }
 
 } // namespace

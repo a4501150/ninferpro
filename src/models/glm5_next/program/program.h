@@ -321,6 +321,8 @@ struct ProgramDevicePlan {
     std::uint64_t residency = 0; // the expert frame tables and route log
     std::uint64_t expert_record_stride = 0; // the largest expert record (staging, stream-ring and RAM slots)
     std::uint64_t expert_frame_bytes   = 0; // one average expert frame (the cache's sizing unit)
+    std::uint64_t prefix_slab_bytes    = 0; // Host prefix-cache slab size (one 4 KiB-aligned 64-token KV page)
+    std::uint64_t prefix_image_bytes   = 0; // Host prefix-cache packed StateImage size
     std::uint32_t max_frames           = 0; // the most frames the expert cache uses
     std::uint32_t graph_bound          = 0; // CUDA graph executables the Program may instantiate
 

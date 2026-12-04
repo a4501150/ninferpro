@@ -19,10 +19,9 @@ struct FamilyOptionRules {
     std::uint32_t prefill_chunk_beside_decode = 0;
     // --draft-tokens auto's ceiling when none is given.
     std::uint32_t draft_tokens_auto = 0;
-    // The prefix cache Host tier's default when --host-context-mib is not given; 0: the common
-    // default (kDefaultHybridHostCacheBytes). When `default_host_cache_bytes` is set, it computes
-    // the default from the options (context length, KV format, and KV pool oversubscription).
-    std::uint64_t host_cache_default = 0;
+    // Computes the desired automatic Host prefix-cache bytes (--host-context-mib auto) from
+    // options for families with fixed model geometry; null leaves resolution to startup after
+    // loading the checkpoint's KV page and StateImage layout.
     std::uint64_t (*default_host_cache_bytes)(const EngineOptions&) = nullptr;
     // An explicit KV capacity.
     void (*validate_explicit_kv_capacity)(const EngineOptions&) = nullptr;
