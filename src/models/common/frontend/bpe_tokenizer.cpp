@@ -25,7 +25,7 @@ namespace uni = infernix::text::unicode_internal;
 
 constexpr std::int64_t kMaxTokenId = 1'000'000;
 
-void validate_pipeline(const Json& root, const Json& model, const BpeDialect& dialect) {
+void validate_pipeline(const Json& root, const Json& model, BpeDialect& dialect) {
     const auto require = [&](bool valid, const char* field) {
         if (!valid) {
             throw std::invalid_argument(std::string("tokenizer.json ") + field +
@@ -37,7 +37,13 @@ void validate_pipeline(const Json& root, const Json& model, const BpeDialect& di
         return value.is_object() && value.contains("type") && value["type"] == name;
     };
     if (dialect.normalize_nfc) {
-        if (root.contains("normalizer")) { require(type(root["normalizer"], "NFC"), "normalizer"); }
+        if (root.contains("normalizer")) {
+            if (dialect.allow_null_normalizer && root["normalizer"].is_null()) {
+                dialect.normalize_nfc = false;
+            } else {
+                require(type(root["normalizer"], "NFC"), "normalizer");
+            }
+        }
     } else {
         if (root.contains("normalizer") && !root["normalizer"].is_null()) {
             require(false, "normalizer");

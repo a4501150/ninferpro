@@ -35,16 +35,15 @@ struct ContextKVMaterializeExecutionEnvelope {
 /**
  * Materialize one normalized context block into five layer-local cyclic K/V caches.
  *
- * context is contiguous BF16 [H,W,B] with H=5120 (Qwen3.8-27B's DFlash2), H=4096
- * (GLM-5.3-Flash's) or H=2560 (Qwen3.8-Flash-Next's), positions is contiguous device I32 [W,B], and
+ * context is contiguous BF16 [H,W,B] with registered profiles (H=5120|4096|2560, Hkv=8, KV=1024)
+ * or (H=2048, Hkv=2, KV=256), positions is contiguous device I32 [W,B], and
  * counts and state_slots are contiguous device I32 [B]. The registered domains are context blocks
  * W=1..64,B=1..8 and single-request prefill B=1,W=1..2048. W is the physical context width,
  * independent of the draft width and the device-selected committed prefix. Each of the five layer
- * views contains independent RowSplit Q8_G32_FP16 key/value weights [1024,H], a BF16 key norm
- * weight [128], and a capacity-2048 D128/H8 cyclic cache with BF16 K and FP16 V. All five caches
- * share padded capacity and lane capacity. rope_theta is finite and above 1 (1e7 for Qwen3.8-27B's
- * drafter, 1e4 for Qwen3.8-Flash-Next's and GLM-5.3-Flash's), and key_norm_epsilon is finite and
- * positive (1e-6 for the Qwen drafters, 1e-5 for GLM-5.3-Flash's).
+ * views contains independent RowSplit Q8_G32_FP16 key/value weights [Hkv*128,H], a BF16 key norm
+ * weight [128], and a capacity-2048 D128/Hkv cyclic cache with BF16 K and FP16 V. All five caches
+ * share padded capacity and lane capacity. rope_theta is finite and above 1, and key_norm_epsilon
+ * is finite and positive.
  *
  * For every layer l, row b, and i in [0,counts[b]), the complete operation is
  *
@@ -82,6 +81,7 @@ void context_kv_materialize(
  */
 [[nodiscard]] std::size_t context_kv_materialize_workspace_capacity_bytes(std::int32_t batch_size,
                                                                           std::int32_t min_width,
-                                                                          std::int32_t max_width);
+                                                                          std::int32_t max_width,
+                                                                          std::int32_t kv_heads = 8);
 
 } // namespace infernix::ops

@@ -17,8 +17,8 @@ namespace infernix::ops::detail {
 inline constexpr std::int32_t kHcMixFusedMaxColumns = 28;
 
 // Whether the fused route serves this problem: both weights Q8_G32_FP16 RowSplit or both BF16
-// contiguous, the registered geometry (4 streams of 2560, rank a multiple of 8 up to 512) and 1..28
-// columns, above 16 only with 16-byte aligned norm weights.
+// contiguous, a registered geometry (4 streams of 2560 or 2048, rank a multiple of 8 up to 512)
+// and 1..28 columns, above 16 only with 16-byte aligned norm weights.
 [[nodiscard]] bool hc_mix_fused_supported(const Weight& down, const Weight& up, const void* norm_weight,
                                           std::int32_t hidden, std::int32_t streams, std::int32_t rank,
                                           std::int32_t columns) noexcept;

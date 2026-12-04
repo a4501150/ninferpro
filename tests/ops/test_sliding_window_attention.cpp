@@ -23,9 +23,8 @@ using namespace infernix;
 using namespace infernix::test;
 
 namespace {
-constexpr int D = 128, Hq = 32, Hkv = 8, Lanes = 8;
+constexpr int D = 128, Lanes = 8;
 constexpr float Scale = 0.08838834764831844055f;
-constexpr ops::AttentionHeadGeometry Geometry{D, Hq, Hkv};
 // BF16 output alone can round by 1/256 relative. Allow that final rounding plus
 // FP16 P/V arithmetic, while bounding aggregate error more tightly than the old BF16 partial route.
 constexpr ReductionCriterion Criterion{2.3e-3, 3e-4, 4.5e-3};
@@ -49,29 +48,29 @@ std::vector<std::uint16_t> fp16_bits(std::vector<float>& v) {
 }
 
 struct Cache {
-    int window, padded;
+    int window, padded, hkv;
     bool boundary;
     std::vector<float> k, v;
     std::vector<std::uint16_t> k_bits, v_bits;
     GuardedDeviceBuffer device_k, device_v;
 
     std::size_t index(int lane, int head, int position, int d) const {
-        return (((static_cast<std::size_t>(lane) * Hkv + head) * padded +
+        return (((static_cast<std::size_t>(lane) * hkv + head) * padded +
                  (position & (window - 1))) *
                 D) +
                d;
     }
 
-    Cache(int w, bool edge = false)
-        : window(w), padded(w + 8), boundary(edge),
-          k(static_cast<std::size_t>(D) * padded * Hkv * Lanes), v(k.size()),
+    Cache(int w, bool edge = false, int kv_heads = 8)
+        : window(w), padded(w + 8), hkv(kv_heads), boundary(edge),
+          k(static_cast<std::size_t>(D) * padded * hkv * Lanes), v(k.size()),
           device_k(k.size() * 2), device_v(v.size() * 2) {
         if (!edge) {
-            fill_uniform(k, 401U + w, -0.4f, 0.4f);
-            fill_uniform(v, 503U + w, -0.8f, 0.8f);
+            fill_uniform(k, 401U + w + kv_heads, -0.4f, 0.4f);
+            fill_uniform(v, 503U + w + kv_heads, -0.8f, 0.8f);
         } else {
             for (int lane = 0; lane < Lanes; ++lane)
-                for (int head = 0; head < Hkv; ++head)
+                for (int head = 0; head < hkv; ++head)
                     for (int d = 0; d < D; ++d) {
                         v[index(lane, head, 0, d)] = 512.0f;
                         v[index(lane, head, 1, d)] = 256.0f;
@@ -86,11 +85,11 @@ struct Cache {
     }
 
     CyclicKVCacheLayerView view() {
-        return {.k               = Tensor(device_k.data(), DType::BF16, {D, padded, Hkv, Lanes}),
-                .v               = Tensor(device_v.data(), DType::FP16, {D, padded, Hkv, Lanes}),
+        return {.k               = Tensor(device_k.data(), DType::BF16, {D, padded, hkv, Lanes}),
+                .v               = Tensor(device_v.data(), DType::FP16, {D, padded, hkv, Lanes}),
                 .capacity        = static_cast<std::uint32_t>(window),
                 .padded_capacity = static_cast<std::uint32_t>(padded),
-                .num_kv_heads    = Hkv,
+                .num_kv_heads    = hkv,
                 .head_dim        = D,
                 .lane_capacity   = Lanes};
     }
@@ -108,13 +107,16 @@ struct Cache {
     }
 };
 
-// One naive FP64 oracle for both cache windows, every route, and every execution mode. The
-// cached interval and |key_position-query_position| predicate come from the public formula.
-std::vector<double> oracle(const Cache& cache, int width, int batch, const std::vector<float>& q,
+// One naive FP64 oracle for both cache windows, both head profiles, causal and non-causal modes,
+// every route, and every execution mode.
+std::vector<double> oracle(const Cache& cache, ops::AttentionHeadGeometry geometry, bool causal,
+                           int width, int batch, const std::vector<float>& q,
                            const std::vector<float>& qk, const std::vector<float>& qv,
                            const std::vector<int>& positions, const std::vector<int>& valid,
                            const std::vector<int>& lanes) {
-    std::vector<double> out(static_cast<std::size_t>(D) * Hq * width * batch, 0.0);
+    const int hq  = geometry.query_heads;
+    const int hkv = geometry.kv_heads;
+    std::vector<double> out(static_cast<std::size_t>(D) * hq * width * batch, 0.0);
     parallel_ranges(batch, batch, [&](std::int64_t begin, std::int64_t end) {
         for (auto b = static_cast<int>(begin); b < end; ++b) {
             if (valid[b] == 0) continue;
@@ -124,10 +126,10 @@ std::vector<double> oracle(const Cache& cache, int width, int batch, const std::
             for (int token = 0; token < valid[b]; ++token) {
                 const int p = positions[b * width + token];
                 naive_dense_softmax_attention(
-                    Geometry, 1, context_count + valid[b], static_cast<double>(Scale),
+                    geometry, 1, context_count + valid[b], static_cast<double>(Scale),
                     [&](int d, int h, int) {
                         return static_cast<double>(
-                            q[((static_cast<std::size_t>(b) * width + token) * Hq + h) * D + d]);
+                            q[((static_cast<std::size_t>(b) * width + token) * hq + h) * D + d]);
                     },
                     [&](int d, int h, int key) {
                         return key < context_count
@@ -135,7 +137,7 @@ std::vector<double> oracle(const Cache& cache, int width, int batch, const std::
                                          cache.k[cache.index(lanes[b], h, start + key, d)])
                                    : static_cast<double>(qk[((static_cast<std::size_t>(b) * width +
                                                               key - context_count) *
-                                                                 Hkv +
+                                                                 hkv +
                                                              h) *
                                                                 D +
                                                             d]);
@@ -146,7 +148,7 @@ std::vector<double> oracle(const Cache& cache, int width, int batch, const std::
                                          cache.v[cache.index(lanes[b], h, start + key, d)])
                                    : static_cast<double>(qv[((static_cast<std::size_t>(b) * width +
                                                               key - context_count) *
-                                                                 Hkv +
+                                                                 hkv +
                                                              h) *
                                                                 D +
                                                             d]);
@@ -155,10 +157,11 @@ std::vector<double> oracle(const Cache& cache, int width, int batch, const std::
                         const int kp = key < context_count
                                            ? start + key
                                            : positions[b * width + key - context_count];
+                        if (causal && kp > p) return false;
                         return std::abs(static_cast<std::int64_t>(kp) - p) < cache.window;
                     },
                     [&](int d, int h, int, double value) {
-                        out[((static_cast<std::size_t>(b) * width + token) * Hq + h) * D + d] =
+                        out[((static_cast<std::size_t>(b) * width + token) * hq + h) * D + d] =
                             value;
                     });
             }
@@ -170,9 +173,12 @@ std::vector<double> oracle(const Cache& cache, int width, int batch, const std::
 enum class Prefix { Full, Mixed, Zero };
 
 int run_case(Cache& cache, int width, int batch, int base_context, int envelope_max, Prefix prefix,
-             bool replay, std::size_t* observed = nullptr) {
-    const std::size_t q_count  = static_cast<std::size_t>(D) * Hq * width * batch;
-    const std::size_t kv_count = static_cast<std::size_t>(D) * Hkv * width * batch;
+             bool replay, std::size_t* observed = nullptr,
+             ops::AttentionHeadGeometry geometry = {D, 32, 8}, bool causal = false) {
+    const int hq               = geometry.query_heads;
+    const int hkv              = geometry.kv_heads;
+    const std::size_t q_count  = static_cast<std::size_t>(D) * hq * width * batch;
+    const std::size_t kv_count = static_cast<std::size_t>(D) * hkv * width * batch;
     std::vector<float> q(q_count), qk(kv_count), qv(kv_count);
     if (!cache.boundary) {
         fill_uniform(q, 101U + width * 131 + batch, -0.35f, 0.35f);
@@ -180,9 +186,9 @@ int run_case(Cache& cache, int width, int batch, int base_context, int envelope_
         fill_uniform(qv, 307U + width * 139 + batch, -0.8f, 0.8f);
     } else {
         for (int b = 0; b < batch; ++b)
-            for (int h = 0; h < Hkv; ++h)
+            for (int h = 0; h < hkv; ++h)
                 for (int d = 0; d < D; ++d)
-                    qv[((static_cast<std::size_t>(b) * width + width - 1) * Hkv + h) * D + d] =
+                    qv[((static_cast<std::size_t>(b) * width + width - 1) * hkv + h) * D + d] =
                         64.0f;
     }
     round_to_bf16(q);
@@ -207,22 +213,22 @@ int run_case(Cache& cache, int width, int batch, int base_context, int envelope_
     const ops::SlidingWindowAttentionExecutionEnvelope envelope{
         0, static_cast<std::uint32_t>(envelope_max)};
     const auto capacity = ops::sliding_window_attention_workspace_capacity_bytes(
-        Geometry, cache.window, envelope, width, width, batch);
+        geometry, cache.window, envelope, width, width, batch);
     GuardedDeviceBuffer scratch(std::max<std::size_t>(capacity, 1));
     DeviceArena workspace(DeviceSpan{scratch.data(), std::max<std::size_t>(capacity, 1)});
     GuardedDeviceBuffer dq(q_count * 2), dk(kv_count * 2), dv(kv_count * 2),
         dp(positions.size() * 4), dvalid(batch * 4), dlane(batch * 4), output(q_count * 2);
-    Tensor tq(dq.data(), DType::BF16, {D, Hq, width, batch}),
-        tk(dk.data(), DType::BF16, {D, Hkv, width, batch}),
-        tv(dv.data(), DType::BF16, {D, Hkv, width, batch});
+    Tensor tq(dq.data(), DType::BF16, {D, hq, width, batch}),
+        tk(dk.data(), DType::BF16, {D, hkv, width, batch}),
+        tv(dv.data(), DType::BF16, {D, hkv, width, batch});
     Tensor tp(dp.data(), DType::I32, {width, batch}), tvalid(dvalid.data(), DType::I32, {batch}),
         tlane(dlane.data(), DType::I32, {batch}),
-        to(output.data(), DType::BF16, {D, Hq, width, batch});
+        to(output.data(), DType::BF16, {D, hq, width, batch});
     auto context = cache.view();
     DeviceContext device;
     const auto launch = [&] {
-        ops::sliding_window_attention(tq, tk, tv, tp, tvalid, tlane, Geometry, cache.window, Scale,
-                                      context, envelope, workspace, to, device.stream);
+        ops::sliding_window_attention(tq, tk, tv, tp, tvalid, tlane, geometry, cache.window, Scale,
+                                      context, envelope, workspace, to, device.stream, causal);
     };
     DecodeGraphDefinition definition;
     DecodeGraphExecutable graph;
@@ -246,12 +252,12 @@ int run_case(Cache& cache, int width, int batch, int base_context, int envelope_
         // Inert physical tails may contain arbitrary bits, including NaNs.
         for (int b = 0; b < batch; ++b)
             for (int t = valid[b]; t < width; ++t) {
-                std::fill_n(q_bits.begin() + (static_cast<std::size_t>(b) * width + t) * Hq * D,
-                            Hq * D, 0x7fc1);
-                std::fill_n(k_bits.begin() + (static_cast<std::size_t>(b) * width + t) * Hkv * D,
-                            Hkv * D, 0x7fc1);
-                std::fill_n(v_bits.begin() + (static_cast<std::size_t>(b) * width + t) * Hkv * D,
-                            Hkv * D, 0x7fc1);
+                std::fill_n(q_bits.begin() + (static_cast<std::size_t>(b) * width + t) * hq * D,
+                            hq * D, 0x7fc1);
+                std::fill_n(k_bits.begin() + (static_cast<std::size_t>(b) * width + t) * hkv * D,
+                            hkv * D, 0x7fc1);
+                std::fill_n(v_bits.begin() + (static_cast<std::size_t>(b) * width + t) * hkv * D,
+                            hkv * D, 0x7fc1);
             }
         dq.copy_from_host(q_bits.data(), q_bits.size() * 2);
         dk.copy_from_host(k_bits.data(), k_bits.size() * 2);
@@ -271,8 +277,11 @@ int run_case(Cache& cache, int width, int batch, int base_context, int envelope_
         else
             launch();
         cuda_synchronize(device.stream);
-        const auto expected = oracle(cache, width, batch, q, qk, value, positions, valid, lanes);
+        const auto expected =
+            oracle(cache, geometry, causal, width, batch, q, qk, value, positions, valid, lanes);
         const std::string label = "SWA window=" + std::to_string(cache.window) +
+                                  " H=" + std::to_string(hq) + "/" + std::to_string(hkv) +
+                                  (causal ? " causal" : " noncausal") +
                                   " W=" + std::to_string(width) + " B=" + std::to_string(batch) +
                                   " L=" + std::to_string(base_context) +
                                   " envelope=" + std::to_string(envelope_max) +
@@ -283,9 +292,9 @@ int run_case(Cache& cache, int width, int batch, int base_context, int envelope_
         bool zero           = true;
         for (int b = 0; b < batch; ++b)
             for (int t = valid[b]; t < width; ++t)
-                for (int i = 0; i < Hq * D; ++i)
+                for (int i = 0; i < hq * D; ++i)
                     zero = zero &&
-                           out_bits[(static_cast<std::size_t>(b) * width + t) * Hq * D + i] == 0;
+                           out_bits[(static_cast<std::size_t>(b) * width + t) * hq * D + i] == 0;
         if (!zero) {
             std::cerr << label << ": inert tail is not exact zero\n";
             ++failures;
@@ -329,7 +338,7 @@ int qualify() {
             const auto peak = *std::max_element(peaks.begin() + lo, peaks.begin() + hi + 1);
             if (peak !=
                 ops::sliding_window_attention_workspace_capacity_bytes(
-                    Geometry, 2048, {0, static_cast<std::uint32_t>(maximum)}, lo, hi, batch)) {
+                    {D, 32, 8}, 2048, {0, static_cast<std::uint32_t>(maximum)}, lo, hi, batch)) {
                 std::cerr << "SWA interval capacity differs from observed peak\n";
                 ++failures;
             }
@@ -364,6 +373,36 @@ int qualify() {
             for (int length : {511, 512, 513, 1024})
                 failures += run_case(cache, width, batch, length, length, Prefix::Mixed, false);
     failures += cache.verify();
+    // Causal mode at (Hq=32, Hkv=8).
+    for (int width : {1, 2, 8, 16}) {
+        failures += run_case(cache, width, 1, 0, 96, Prefix::Full, true, nullptr, {D, 32, 8}, true);
+        failures += run_case(cache, width, 6, 2048, 2048, Prefix::Mixed, true, nullptr, {D, 32, 8}, true);
+    }
+    failures += cache.verify();
+    // Compact GQA group-8 profile (Hq=16, Hkv=2) in both non-causal and causal modes.
+    {
+        constexpr ops::AttentionHeadGeometry kCompact{D, 16, 2};
+        Cache compact(2048, false, 2);
+        for (bool causal : {false, true}) {
+            for (int batch : {1, 2, 6, 8}) {
+                const int maximum = batch == 1 || batch == 6 ? 2048 : 96;
+                std::array<std::size_t, 17> peaks{};
+                for (int width : {1, 2, 3, 4, 8, 9, 15, 16}) {
+                    failures += run_case(compact, width, batch, -1, maximum, Prefix::Mixed,
+                                         width == 8 || width == 16, &peaks[width], kCompact, causal);
+                }
+                failures += run_case(compact, 8, batch, 0, 0, Prefix::Full, false, nullptr,
+                                     kCompact, causal);
+                failures += run_case(compact, 8, batch, 2048, 2048, Prefix::Mixed, batch == 6,
+                                     nullptr, kCompact, causal);
+                failures += run_case(compact, 16, batch, 262144, 262144, Prefix::Mixed, batch == 1,
+                                     nullptr, kCompact, causal);
+                failures += run_case(compact, 8, batch, 2048, 2048, Prefix::Zero, false, nullptr,
+                                     kCompact, causal);
+            }
+        }
+        failures += compact.verify();
+    }
     Cache boundary(2048, true);
     for (int width : {2, 3, 16})
         failures += run_case(boundary, width, width == 3 ? 8 : 1, 2048, 2048, Prefix::Full, true);

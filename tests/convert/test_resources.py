@@ -188,3 +188,36 @@ def test_defective_prefix_semantics_are_normalized(tmp_path):
     # Untouched source fields are preserved, not dropped.
     assert stored["eos_token"] == "<|im_end|>"
     assert stored["tokenizer_class"] == "Qwen2Tokenizer"
+
+
+def test_tokenizer_compat_fallback_for_missing_root_resources(tmp_path):
+    compat = tmp_path / "tokenizer-compat"
+    compat.mkdir()
+    tokenizer = {"model": {"type": "BPE", "vocab": {"a": 0, "b": 1}}, "normalizer": None}
+    (compat / "tokenizer.json").write_text(json.dumps(tokenizer))
+    (compat / "chat_template.jinja").write_text("compat {{ messages }}")
+    (tmp_path / "tokenizer_config.json").write_text(
+        json.dumps(
+            {
+                "add_bos_token": False,
+                "add_prefix_space": False,
+                "pad_token": "<|endoftext|>",
+                "added_tokens_decoder": {"2": {"content": "<end>", "special": True}},
+            }
+        )
+    )
+    (tmp_path / "generation_config.json").write_text('{"eos_token_id": 2}')
+    references, payloads, count, special = load_resources(
+        tmp_path, vocab_size=4, normalize=normalize_tokenizer
+    )
+    assert (count, special) == (3, (2,))
+    assert payloads[references["text"]["chat_template.jinja"]] == b"compat {{ messages }}"
+    custom = tmp_path / "override.jinja"
+    custom.write_text("override {{ messages }}")
+    references, payloads, _, _ = load_resources(
+        tmp_path,
+        vocab_size=4,
+        overrides={"chat_template.jinja": custom},
+        normalize=normalize_tokenizer,
+    )
+    assert payloads[references["text"]["chat_template.jinja"]] == b"override {{ messages }}"

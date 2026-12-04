@@ -90,13 +90,15 @@ bool is_wide_hidden_shape(const Q8LinearSwiGluProblem& problem) noexcept {
             problem.padded_k == 2560);
 }
 
-bool is_h2560_i640_shape(const Q8LinearSwiGluProblem& problem) noexcept {
-    return problem.gate_up_rows == 1280 && problem.output_rows == 640 && problem.k == 2560 &&
-           problem.padded_k == 2560;
+bool is_shared_expert_shape(const Q8LinearSwiGluProblem& problem) noexcept {
+    return (problem.gate_up_rows == 1280 && problem.output_rows == 640 && problem.k == 2560 &&
+            problem.padded_k == 2560) ||
+           (problem.gate_up_rows == 1024 && problem.output_rows == 512 && problem.k == 2048 &&
+            problem.padded_k == 2048);
 }
 
 bool supported_shape(const Q8LinearSwiGluProblem& problem) noexcept {
-    return is_h2048_shape(problem) || is_wide_hidden_shape(problem) || is_h2560_i640_shape(problem);
+    return is_h2048_shape(problem) || is_wide_hidden_shape(problem) || is_shared_expert_shape(problem);
 }
 
 } // namespace
@@ -165,7 +167,7 @@ Q8LinearSwiGluPlan q8_linear_swiglu_resolve_plan(const Q8LinearSwiGluProblem& pr
         throw std::logic_error("Q8 LinearSwiGLU: admitted problem has no route");
     };
     if (is_wide_hidden_shape(problem)) { return resolve_from(kWideHiddenRoutes); }
-    if (is_h2560_i640_shape(problem)) { return resolve_from(kH2560I640Routes); }
+    if (is_shared_expert_shape(problem)) { return resolve_from(kH2560I640Routes); }
     return resolve_from(kH2048Routes);
 }
 

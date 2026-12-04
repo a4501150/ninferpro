@@ -13,7 +13,6 @@
 namespace infernix::ops::detail {
 namespace {
 constexpr int kLayers  = static_cast<int>(kContextKVMaterializeLayers);
-constexpr int kRows    = 1024;
 constexpr int kHeadDim = 128;
 
 __device__ __forceinline__ int context_column(int column, int width, int prefix) {
@@ -50,6 +49,7 @@ __device__ __forceinline__ void rope_sincos(const DeviceLayers& layers, const in
     sincosf(reduced, sine, cosine);
 }
 
+template <int KVHeads>
 __device__ __forceinline__ void store_key_head(const float* input, const DeviceLayers& layers,
                                                DeviceLayerView layer, const int* positions,
                                                const int* slots, int column, int width, int head) {
@@ -65,8 +65,8 @@ __device__ __forceinline__ void store_key_head(const float* input, const DeviceL
     float sin0, cos0, sin1, cos1;
     rope_sincos(layers, positions, column, j, &sin0, &cos0);
     rope_sincos(layers, positions, column, j + 1, &sin1, &cos1);
-    const auto dst = 128LL * ((positions[column] & 2047) + (long long)layer.padded_capacity *
-                                                               (head + 8 * slots[column / width]));
+    const auto dst = 128LL * ((positions[column] & 2047) +
+                              (long long)layer.padded_capacity * (head + KVHeads * slots[column / width]));
     auto* out      = reinterpret_cast<__nv_bfloat162*>(layer.cache_k + dst);
     out[lane]      = __floats2bfloat162_rn(x0 * cos0 - y0 * sin0, x1 * cos1 - y1 * sin1);
     out[lane + 32] = __floats2bfloat162_rn(y0 * cos0 + x0 * sin0, y1 * cos1 + x1 * sin1);
@@ -93,10 +93,11 @@ union alignas(16) MaterializeStorage {
     float scores[Columns][Rows];
 };
 
-template <int Hidden, int Rows, int Columns, int BlockK, int ColumnWarps>
+template <int Hidden, int KVHeads, int Rows, int Columns, int BlockK, int ColumnWarps>
 __global__ __launch_bounds__(Rows / 16 * ColumnWarps * 32, 1) void context_kv_mma_kernel(
     const __nv_bfloat16* hidden, const int* positions, const int* counts, const int* slots,
     DeviceLayers layers, float* key_scratch, int width, int batch, int min_count, int max_count) {
+    constexpr int kKVRows    = KVHeads * kHeadDim;
     constexpr int kBlockRows = Rows, kBlockK = BlockK;
     constexpr int kBlockColumns = Columns;
     constexpr int kColumnWarps  = ColumnWarps;
@@ -293,8 +294,8 @@ __global__ __launch_bounds__(Rows / 16 * ColumnWarps * 32, 1) void context_kv_mm
         if (count < min_count || count > max_count || column % width >= count) continue;
         if constexpr (Rows == 128) {
             if (!value) {
-                store_key_head(storage.scores[local], layers, layer, positions, slots, column, width,
-                               row_begin / 128);
+                store_key_head<KVHeads>(storage.scores[local], layers, layer, positions, slots,
+                                        column, width, row_begin / 128);
                 continue;
             }
         }
@@ -302,28 +303,31 @@ __global__ __launch_bounds__(Rows / 16 * ColumnWarps * 32, 1) void context_kv_mm
             const int row      = row_begin + r;
             const float result = storage.scores[local][r];
             if (!value) {
-                key_scratch[row + 1024LL * (packed_column + max_count * batch * layer_index)] =
-                    result;
+                key_scratch[row + static_cast<long long>(kKVRows) *
+                                      (packed_column + max_count * batch * layer_index)] = result;
             } else {
-                const auto dst     = row % 128 + 128LL * ((positions[column] & 2047) +
+                const auto dst = row % 128 + 128LL * ((positions[column] & 2047) +
                                                       (long long)layer.padded_capacity *
-                                                          (row / 128 + 8 * slots[request]));
+                                                          (row / 128 + KVHeads * slots[request]));
                 layer.cache_v[dst] = __float2half_rn(__bfloat162float(__float2bfloat16_rn(result)));
             }
         }
     }
 }
 
-template <int Hidden, int Rows, int Columns, int BlockK, int ColumnWarps>
+template <int Hidden, int KVHeads, int Rows, int Columns, int BlockK, int ColumnWarps>
 void launch_mma(const Tensor& x, const Tensor& positions, const Tensor& counts, const Tensor& slots,
                 DeviceLayers layers, ContextKVMaterializeExecutionEnvelope envelope,
                 const Tensor& scratch, cudaStream_t stream) {
+    constexpr int kKVRows = KVHeads * kHeadDim;
+    static_assert(kKVRows % Rows == 0);
     constexpr int bytes = sizeof(MaterializeStorage<Rows, Columns, BlockK>);
     if constexpr (bytes > 48 * 1024)
-        CUDA_CHECK(cudaFuncSetAttribute(context_kv_mma_kernel<Hidden, Rows, Columns, BlockK, ColumnWarps>,
-                                        cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
-    context_kv_mma_kernel<Hidden, Rows, Columns, BlockK, ColumnWarps>
-        <<<dim3(1024 / Rows, (envelope.max_count * x.ne[2] + Columns - 1) / Columns, 10),
+        CUDA_CHECK(cudaFuncSetAttribute(
+            context_kv_mma_kernel<Hidden, KVHeads, Rows, Columns, BlockK, ColumnWarps>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
+    context_kv_mma_kernel<Hidden, KVHeads, Rows, Columns, BlockK, ColumnWarps>
+        <<<dim3(kKVRows / Rows, (envelope.max_count * x.ne[2] + Columns - 1) / Columns, 10),
            Rows / 16 * ColumnWarps * 32, bytes, stream>>>(
             static_cast<const __nv_bfloat16*>(x.data), static_cast<const int*>(positions.data),
             static_cast<const int*>(counts.data), static_cast<const int*>(slots.data), layers,
@@ -332,6 +336,7 @@ void launch_mma(const Tensor& x, const Tensor& positions, const Tensor& counts, 
     CUDA_CHECK(cudaGetLastError());
 }
 
+template <int KVHeads>
 struct MaterializeProjectionEpilogue {
     DeviceLayerView layer;
     const int* positions;
@@ -347,11 +352,12 @@ struct MaterializeProjectionEpilogue {
         const int request = column / width, count = counts[request];
         if (count < min_count || count > max_count || column % width >= count) return;
         if (!value)
-            scratch[row + 1024LL * (packed_column + max_count * batch * layer_index)] = result;
+            scratch[row + static_cast<long long>(KVHeads * kHeadDim) *
+                              (packed_column + max_count * batch * layer_index)] = result;
         else {
-            const auto dst     = row % 128 + 128LL * ((positions[column] & 2047) +
+            const auto dst = row % 128 + 128LL * ((positions[column] & 2047) +
                                                   (long long)layer.padded_capacity *
-                                                      (row / 128 + 8 * slots[request]));
+                                                      (row / 128 + KVHeads * slots[request]));
             layer.cache_v[dst] = __float2half_rn(__bfloat162float(__float2bfloat16_rn(result)));
         }
     }
@@ -383,7 +389,7 @@ using GroupedSchedule =
     Q8A16SlicedKMmaSchedule<Columns, KWarps, 1, 1, Q8ScaleAccess::Shared, Cache::ca, Cache::cg,
                             Q8ActivationStage::ActiveOnly, Hidden>;
 
-template <int Hidden, int Columns, int KWarps = 8>
+template <int Hidden, int KVHeads, int Columns, int KWarps = 8>
 __global__ __launch_bounds__(KWarps * 32, 1) void context_kv_grouped_kernel(
     const __nv_bfloat16* x, const int* positions, const int* counts, const int* slots,
     DeviceLayers layers, float* scratch, int width, int batch, int min_count, int max_count) {
@@ -392,37 +398,40 @@ __global__ __launch_bounds__(KWarps * 32, 1) void context_kv_grouped_kernel(
     const auto layer   = layers.layer[l];
     const auto* codes  = value ? layer.value_codes : layer.key_codes;
     const auto* scales = value ? layer.value_scales : layer.key_scales;
-    const MaterializeProjectionEpilogue epilogue{layer, positions, counts,    slots,     scratch, l,
-                                                 width, batch,     min_count, max_count, value};
+    const MaterializeProjectionEpilogue<KVHeads> epilogue{
+        layer, positions, counts, slots, scratch, l, width, batch, min_count, max_count, value};
     q8_a16_sliced_k_mma<GroupedSchedule<Hidden, Columns, KWarps>, true>(
-        Q8LinearOperands{x, codes, scales, 1024, Hidden, max_count * batch, Hidden},
+        Q8LinearOperands{x, codes, scales, KVHeads * kHeadDim, Hidden, max_count * batch, Hidden},
         LinearBf16Output{nullptr, 0}, epilogue, Q8SlicedKIdentityRows{}, 0,
         ContextPrefixColumns{width, max_count});
 }
 
-template <int Hidden, int Columns, int KWarps = 8>
+template <int Hidden, int KVHeads, int Columns, int KWarps = 8>
 void launch_grouped(const Tensor& x, const Tensor& positions, const Tensor& counts,
                     const Tensor& slots, DeviceLayers layers,
                     ContextKVMaterializeExecutionEnvelope envelope, const Tensor& scratch,
                     cudaStream_t stream) {
-    constexpr auto kernel = context_kv_grouped_kernel<Hidden, Columns, KWarps>;
+    constexpr auto kernel = context_kv_grouped_kernel<Hidden, KVHeads, Columns, KWarps>;
     const int shared =
         q8_prepare_shared<GroupedSchedule<Hidden, Columns, KWarps>::kSharedBytes, kernel>();
     CUDA_CHECK(pdl::launch_consumer(
-        {dim3(64, (envelope.max_count * x.ne[2] + Columns - 1) / Columns, 10), dim3(KWarps * 32),
-         static_cast<std::size_t>(shared), stream},
+        {dim3((KVHeads * kHeadDim) / 16, (envelope.max_count * x.ne[2] + Columns - 1) / Columns,
+              10),
+         dim3(KWarps * 32), static_cast<std::size_t>(shared), stream},
         kernel, static_cast<const __nv_bfloat16*>(x.data), static_cast<const int*>(positions.data),
         static_cast<const int*>(counts.data), static_cast<const int*>(slots.data), layers,
         static_cast<float*>(scratch.data), x.ne[1], x.ne[2], envelope.min_count,
         envelope.max_count));
 }
 
-__global__ __launch_bounds__(256) void context_kv_key_post_kernel(
+template <int KVHeads>
+__global__ __launch_bounds__(KVHeads * 32) void context_kv_key_post_kernel(
     const float* __restrict__ key_scratch, const std::int32_t* __restrict__ positions,
     const std::int32_t* __restrict__ counts, const std::int32_t* __restrict__ state_slots,
     DeviceLayers layers, std::int32_t batch_size, std::int32_t width, std::int32_t min_count,
     std::int32_t max_count) {
     pdl::enter();
+    constexpr int kKVRows     = KVHeads * kHeadDim;
     const int packed_column   = static_cast<int>(blockIdx.x);
     const int physical_column = context_column(packed_column, width, max_count);
     const int layer_index     = static_cast<int>(blockIdx.y);
@@ -433,9 +442,11 @@ __global__ __launch_bounds__(256) void context_kv_key_post_kernel(
     const auto layer   = layers.layer[layer_index];
     const int head     = threadIdx.x >> 5;
     const float* input = key_scratch +
-                         kRows * (packed_column + max_count * batch_size * layer_index) +
+                         static_cast<std::int64_t>(kKVRows) *
+                             (packed_column + max_count * batch_size * layer_index) +
                          head * kHeadDim;
-    store_key_head(input, layers, layer, positions, state_slots, physical_column, width, head);
+    store_key_head<KVHeads>(input, layers, layer, positions, state_slots, physical_column, width,
+                            head);
 }
 
 DeviceLayers make_device_layers(
@@ -461,7 +472,7 @@ DeviceLayers make_device_layers(
 }
 
 // The route's projection kernel; false when it also stored the keys (Fused64).
-template <int H>
+template <int H, int KVHeads>
 bool launch_projection(const Tensor& context, const Tensor& positions, const Tensor& counts,
                        const Tensor& state_slots, const DeviceLayers& device_layers,
                        ContextKVMaterializeExecutionEnvelope envelope,
@@ -470,35 +481,53 @@ bool launch_projection(const Tensor& context, const Tensor& positions, const Ten
     using Route = ContextKVMaterializeRoute;
     switch (route) {
     case Route::KSplit16:
-        launch_grouped<H, 16>(context, positions, counts, state_slots, device_layers, envelope,
-                              key_scratch, stream);
+        launch_grouped<H, KVHeads, 16>(context, positions, counts, state_slots, device_layers,
+                                       envelope, key_scratch, stream);
         return true;
     case Route::KSplit24:
-        launch_grouped<H, 24>(context, positions, counts, state_slots, device_layers, envelope,
-                              key_scratch, stream);
+        launch_grouped<H, KVHeads, 24>(context, positions, counts, state_slots, device_layers,
+                                       envelope, key_scratch, stream);
         return true;
     case Route::Mma32:
-        launch_mma<H, 64, 32, 128, 2>(context, positions, counts, state_slots, device_layers,
-                                      envelope, key_scratch, stream);
+        launch_mma<H, KVHeads, 64, 32, 128, 2>(context, positions, counts, state_slots,
+                                               device_layers, envelope, key_scratch, stream);
         return true;
     case Route::Mma80:
-        launch_mma<H, 64, 80, 128, 5>(context, positions, counts, state_slots, device_layers,
-                                      envelope, key_scratch, stream);
+        launch_mma<H, KVHeads, 64, 80, 128, 5>(context, positions, counts, state_slots,
+                                               device_layers, envelope, key_scratch, stream);
         return true;
     case Route::Mma96:
-        launch_mma<H, 64, 96, 128, 6>(context, positions, counts, state_slots, device_layers,
-                                      envelope, key_scratch, stream);
+        launch_mma<H, KVHeads, 64, 96, 128, 6>(context, positions, counts, state_slots,
+                                               device_layers, envelope, key_scratch, stream);
         return true;
     case Route::Fused64:
-        launch_mma<H, 128, 64, 128, 2>(context, positions, counts, state_slots, device_layers,
-                                       envelope, key_scratch, stream);
+        launch_mma<H, KVHeads, 128, 64, 128, 2>(context, positions, counts, state_slots,
+                                                device_layers, envelope, key_scratch, stream);
         return false;
     case Route::Mma64:
-        launch_mma<H, 64, 64, 64, 2>(context, positions, counts, state_slots, device_layers,
-                                     envelope, key_scratch, stream);
+        launch_mma<H, KVHeads, 64, 64, 64, 2>(context, positions, counts, state_slots,
+                                              device_layers, envelope, key_scratch, stream);
         return true;
     }
     throw std::logic_error("context_kv_materialize: invalid route");
+}
+
+template <int H, int KVHeads>
+void launch_profile(const Tensor& context, const Tensor& positions, const Tensor& counts,
+                    const Tensor& state_slots, const DeviceLayers& device_layers,
+                    ContextKVMaterializeExecutionEnvelope envelope,
+                    ContextKVMaterializeRoute route, const Tensor& key_scratch,
+                    cudaStream_t stream) {
+    const bool post = launch_projection<H, KVHeads>(context, positions, counts, state_slots,
+                                                    device_layers, envelope, route, key_scratch,
+                                                    stream);
+    if (!post) { return; }
+    CUDA_CHECK(pdl::launch_consumer(
+        {dim3(envelope.max_count * context.ne[2], kLayers), dim3(KVHeads * 32), 0, stream},
+        context_kv_key_post_kernel<KVHeads>, static_cast<const float*>(key_scratch.data),
+        static_cast<const int*>(positions.data), static_cast<const int*>(counts.data),
+        static_cast<const int*>(state_slots.data), device_layers, context.ne[2], context.ne[1],
+        envelope.min_count, envelope.max_count));
 }
 
 } // namespace
@@ -510,24 +539,21 @@ void context_kv_materialize_launch(
     ContextKVMaterializeExecutionEnvelope envelope,
     ContextKVMaterializeRoute route, const Tensor& key_scratch, cudaStream_t stream) {
     const DeviceLayers device_layers = make_device_layers(layers, inv_frequency, key_norm_epsilon);
-    bool post = false;
     if (context.ne[0] == 5120) {
-        post = launch_projection<5120>(context, positions, counts, state_slots, device_layers,
-                                       envelope, route, key_scratch, stream);
+        launch_profile<5120, 8>(context, positions, counts, state_slots, device_layers, envelope,
+                                route, key_scratch, stream);
     } else if (context.ne[0] == 4096) {
-        post = launch_projection<4096>(context, positions, counts, state_slots, device_layers,
-                                       envelope, route, key_scratch, stream);
+        launch_profile<4096, 8>(context, positions, counts, state_slots, device_layers, envelope,
+                                route, key_scratch, stream);
+    } else if (context.ne[0] == 2560) {
+        launch_profile<2560, 8>(context, positions, counts, state_slots, device_layers, envelope,
+                                route, key_scratch, stream);
+    } else if (context.ne[0] == 2048) {
+        launch_profile<2048, 2>(context, positions, counts, state_slots, device_layers, envelope,
+                                route, key_scratch, stream);
     } else {
-        post = launch_projection<2560>(context, positions, counts, state_slots, device_layers,
-                                       envelope, route, key_scratch, stream);
+        throw std::invalid_argument("context_kv_materialize: unsupported profile");
     }
-    if (!post) { return; }
-    CUDA_CHECK(pdl::launch_consumer(
-        {dim3(envelope.max_count * context.ne[2], kLayers), dim3(256), 0, stream},
-        context_kv_key_post_kernel, static_cast<const float*>(key_scratch.data),
-        static_cast<const int*>(positions.data), static_cast<const int*>(counts.data),
-        static_cast<const int*>(state_slots.data), device_layers, context.ne[2], context.ne[1],
-        envelope.min_count, envelope.max_count));
 }
 
 } // namespace infernix::ops::detail

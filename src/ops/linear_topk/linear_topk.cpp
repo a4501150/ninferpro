@@ -35,10 +35,10 @@ bool overlaps(const Tensor& lhs, const Tensor& rhs) {
     return overlaps(lhs.data, lhs.bytes(), rhs.data, rhs.bytes());
 }
 
-// The heads' hidden widths: Qwen3.8-27B's (5120; Q8, FP8 and Q4 heads) and Qwen3.8-Flash-Next's
-// (2560; Q8 and Q4 heads).
 bool registered_hidden(std::int32_t input_rows) {
-    return input_rows == detail::kLinearTopKHidden || input_rows == detail::kLinearTopKNarrowHidden;
+    return input_rows == detail::kLinearTopKHidden ||
+           input_rows == detail::kLinearTopKNarrowHidden ||
+           input_rows == detail::kLinearTopKCompactHidden;
 }
 
 HeadProfile resolve_profile(QType qtype, std::int32_t head_rows, std::int32_t input_rows) {

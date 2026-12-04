@@ -64,14 +64,14 @@ constexpr auto make_launchers(std::index_sequence<I...>) {
         &tiled_projection<Rows, C, 8 * (1 + static_cast<int>(I))>...};
 }
 
-// The registered (H, C) pairs: Qwen3.8-27B's drafter (5120; 4096 and 17408), GLM-5.3-Flash's
-// (4096; 4096 and 12288) and Qwen3.8-Flash-Next's (2560; 4096 and 7680).
 constexpr auto attention_5120 = make_launchers<5120, 4096>(std::make_index_sequence<11>{});
 constexpr auto mlp_5120       = make_launchers<5120, 17408>(std::make_index_sequence<11>{});
 constexpr auto attention_4096 = make_launchers<4096, 4096>(std::make_index_sequence<11>{});
 constexpr auto mlp_4096       = make_launchers<4096, 12288>(std::make_index_sequence<11>{});
 constexpr auto attention_2560 = make_launchers<2560, 4096>(std::make_index_sequence<11>{});
 constexpr auto mlp_2560       = make_launchers<2560, 7680>(std::make_index_sequence<11>{});
+constexpr auto attention_2048 = make_launchers<2048, 2048>(std::make_index_sequence<11>{});
+constexpr auto mlp_2048       = make_launchers<2048, 6144>(std::make_index_sequence<11>{});
 
 template <int Rows>
 __global__ void finish_kernel(const __nv_bfloat16* projected, const __nv_bfloat16* base,
@@ -92,6 +92,8 @@ const std::array<Launch, 11>& tiled_launchers(int rows, int input_rows) {
     if (rows == 4096 && input_rows == 12288) return mlp_4096;
     if (rows == 2560 && input_rows == 4096) return attention_2560;
     if (rows == 2560 && input_rows == 7680) return mlp_2560;
+    if (rows == 2048 && input_rows == 2048) return attention_2048;
+    if (rows == 2048 && input_rows == 6144) return mlp_2048;
     throw std::logic_error("linear dynamic grouped conv add: unregistered (H, C)");
 }
 
@@ -125,8 +127,10 @@ void materialized(Q8DynamicConvAddSchedule schedule, const Tensor& x, const Weig
         finish<5120>(projected, base, delta, residual, x.ne[1], tokens, stream);
     } else if (rows == 4096) {
         finish<4096>(projected, base, delta, residual, x.ne[1], tokens, stream);
-    } else {
+    } else if (rows == 2560) {
         finish<2560>(projected, base, delta, residual, x.ne[1], tokens, stream);
+    } else {
+        finish<2048>(projected, base, delta, residual, x.ne[1], tokens, stream);
     }
 }
 } // namespace

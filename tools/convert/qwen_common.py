@@ -213,13 +213,20 @@ def draft_config(raw: dict, target: dict, backend: str) -> dict:
     _fixed(raw, "model_type", "qwen3", backend)
     _fixed(raw, "hidden_act", "silu", backend)
     _fixed(raw, "attention_bias", False, backend)
-    _fixed(raw, "is_causal", False, backend)
+    if backend == "dflash2":
+        is_causal = raw.get("is_causal", False)
+        if type(is_causal) is not bool:
+            raise ValueError(f"{backend}.is_causal must be boolean")
+    else:
+        _fixed(raw, "is_causal", False, backend)
+        is_causal = False
     for key, value in (
         ("hidden_size", target["hidden_size"]),
         ("vocab_size", target["vocab_size"]),
-        ("num_target_layers", target["num_hidden_layers"]),
     ):
         _fixed(raw, key, value, backend)
+    if raw.get("num_target_layers") is not None:
+        _fixed(raw, "num_target_layers", target["num_hidden_layers"], backend)
     result = {"architectures": [architecture], "model_type": "qwen3"}
     for key in (
         "intermediate_size",
@@ -239,6 +246,7 @@ def draft_config(raw: dict, target: dict, backend: str) -> dict:
         raw.get("rms_norm_eps", 1e-6), backend + ".rms_norm_eps"
     )
     rope = _rope_source(raw, backend)
+    _fixed(rope, "use_fope", False, backend)
     result["rope_parameters"] = {
         "rope_theta": _f32(
             rope.get("rope_theta", raw.get("rope_theta", 10_000_000)),
@@ -296,15 +304,22 @@ def draft_config(raw: dict, target: dict, backend: str) -> dict:
             raise ValueError(
                 "DFlash2 hidden width must be divisible by conv_group_size"
             )
+        if is_causal:
+            output["is_causal"] = True
         for scope in (raw, draft):
             for key, expected in (
                 ("sample_from_anchor", False),
                 ("input_embedding_scale", 1.0),
                 ("output_multiplier", 1.0),
+                ("use_gemma_norm", False),
+                ("attention_sink_bias", False),
             ):
                 _fixed(scope, key, expected, backend)
             if scope.get("final_logit_softcapping") not in (None, 0, 0.0):
                 raise ValueError("DFlash2 final_logit_softcapping must be disabled")
+        _fixed(draft, "attention_mode", "gqa", backend)
+        if draft.get("attention_value_scale") not in (None, 1, 1.0):
+            raise ValueError("DFlash2 attention_value_scale is not implemented")
     result["dflash_config"] = output
     return result
 

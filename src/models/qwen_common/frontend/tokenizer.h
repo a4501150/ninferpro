@@ -20,6 +20,7 @@ inline constexpr common::frontend::BpeDialect kQwenTokenizerDialect{
     .split_regex =
         R"qwen((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)qwen",
     .normalize_nfc                = true,
+    .allow_null_normalizer        = true,
     .ignore_merges                = false,
     .letter_with_mark             = true,
     .max_digit_run                = 1,

@@ -9,13 +9,17 @@
 namespace infernix::ops::detail {
 namespace {
 
-template <bool Pair, class Coefficients = NativeRopeCoefficients>
+template <bool Pair, int QHeads, int KHeads, class Coefficients = NativeRopeCoefficients>
 void launch_fixed(const Tensor& positions, const Tensor* q_norm_weight, const Tensor& k_norm_weight,
                   Tensor* q, Tensor& k, std::int32_t tokens, cudaStream_t stream, float epsilon,
                   const Coefficients& coefficients = {}) {
-    const dim3 grid(tokens, Pair ? 5 : 1);
+    constexpr int kQBlocks = (QHeads + 7) / 8;
+    constexpr int kKBlocks = (KHeads + 7) / 8;
+    constexpr int kThreads = (!Pair && KHeads < 8) ? KHeads * 32 : 256;
+    const dim3 grid(tokens, Pair ? (kQBlocks + kKBlocks) : kKBlocks);
     CUDA_CHECK(pdl::launch_consumer(
-        {dim3(grid), dim3(256), 0, stream}, rmsnorm_rope_d128_kernel<Pair, Coefficients>,
+        {dim3(grid), dim3(kThreads), 0, stream},
+        rmsnorm_rope_d128_kernel<Pair, QHeads, KHeads, Coefficients>,
         static_cast<const std::int32_t*>(positions.data),
         q_norm_weight == nullptr ? nullptr : static_cast<const __nv_bfloat16*>(q_norm_weight->data),
         static_cast<const __nv_bfloat16*>(k_norm_weight.data),
@@ -49,17 +53,25 @@ void launch_text(const Tensor& positions, const Tensor& q_norm_weight, const Ten
 void rmsnorm_rope_pair_launch(const Tensor& positions, const Tensor& q_norm_weight,
                               const Tensor& k_norm_weight, Tensor& q, Tensor& k,
                               std::int32_t tokens, cudaStream_t stream) {
-    // Five independent head groups per token expose parallelism even at short block widths.
-    launch_fixed<true>(positions, &q_norm_weight, k_norm_weight, &q, k, tokens, stream,
-                       detail::kRmsnormRopeD128Epsilon);
+    if (q.ne[1] == 16 && k.ne[1] == 2) {
+        launch_fixed<true, 16, 2>(positions, &q_norm_weight, k_norm_weight, &q, k, tokens, stream,
+                                  detail::kRmsnormRopeD128Epsilon);
+    } else {
+        launch_fixed<true, 32, 8>(positions, &q_norm_weight, k_norm_weight, &q, k, tokens, stream,
+                                  detail::kRmsnormRopeD128Epsilon);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
 void rmsnorm_rope_single_launch(const Tensor& positions, const Tensor& norm_weight, Tensor& x,
                                 std::int32_t tokens, cudaStream_t stream) {
-    // One warp owns each K head while the CTA shares one coefficient table.
-    launch_fixed<false>(positions, nullptr, norm_weight, nullptr, x, tokens, stream,
-                        detail::kRmsnormRopeD128Epsilon);
+    if (x.ne[1] == 2) {
+        launch_fixed<false, 16, 2>(positions, nullptr, norm_weight, nullptr, x, tokens, stream,
+                                   detail::kRmsnormRopeD128Epsilon);
+    } else {
+        launch_fixed<false, 32, 8>(positions, nullptr, norm_weight, nullptr, x, tokens, stream,
+                                   detail::kRmsnormRopeD128Epsilon);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -69,11 +81,21 @@ void rmsnorm_rope_prepared_launch(const Tensor& positions, const Tensor* q_norm_
                               cudaStream_t stream) {
     const PreparedRopeCoefficients coefficients{prepared};
     if (q != nullptr) {
-        launch_fixed<true>(positions, q_norm_weight, k_norm_weight, q, k, tokens, stream, epsilon,
-                           coefficients);
+        if (q->ne[1] == 16 && k.ne[1] == 2) {
+            launch_fixed<true, 16, 2>(positions, q_norm_weight, k_norm_weight, q, k, tokens, stream,
+                                      epsilon, coefficients);
+        } else {
+            launch_fixed<true, 32, 8>(positions, q_norm_weight, k_norm_weight, q, k, tokens, stream,
+                                      epsilon, coefficients);
+        }
     } else {
-        launch_fixed<false>(positions, nullptr, k_norm_weight, nullptr, k, tokens, stream, epsilon,
-                            coefficients);
+        if (k.ne[1] == 2) {
+            launch_fixed<false, 16, 2>(positions, nullptr, k_norm_weight, nullptr, k, tokens,
+                                       stream, epsilon, coefficients);
+        } else {
+            launch_fixed<false, 32, 8>(positions, nullptr, k_norm_weight, nullptr, k, tokens,
+                                       stream, epsilon, coefficients);
+        }
     }
     CUDA_CHECK(cudaGetLastError());
 }

@@ -282,7 +282,7 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
         }
         if (options.vision) {
             if (!directory.components.contains("vision")) { throw ArtifactError("the artifact has no vision component"); }
-            constexpr std::string_view types[] = {"qwen4_vision", "qwen4_exp_vision"};
+            constexpr std::string_view types[] = {"qwen4_vision", "qwen4_exp_vision", "qwen4_moe_vision"};
             out.vision = qwen_common::parse_vision_config(directory.component("vision").config, types);
             if (out.vision->hidden_size / out.vision->num_heads != 72) {
                 throw ArtifactError("the Vision tower must have 72-wide heads");
@@ -335,7 +335,9 @@ DFlash2Config parse_dflash2_config(const artifact::Directory& companion, const T
         require_members(t, {"architectures", "hidden_size", "vocab_size", "num_hidden_layers"}, {}, "DFlash2 target");
         if (!t.at("architectures").is_array() || t.at("architectures").size() != 1 ||
             (t.at("architectures")[0] != "Qwen4ForCausalLM" &&
-             t.at("architectures")[0] != "Qwen4ExpForCausalLM") ||
+             t.at("architectures")[0] != "Qwen4ExpForCausalLM" &&
+             t.at("architectures")[0] != "Qwen4MoeForCausalLM" &&
+             t.at("architectures")[0] != "Qwen4MoeForConditionalGeneration") ||
             dimension(t, "hidden_size") != target.hidden_size ||
             dimension(t, "vocab_size") != target.vocab_size ||
             dimension(t, "num_hidden_layers") != target.num_hidden_layers) {
@@ -365,7 +367,13 @@ DFlash2Config parse_dflash2_config(const artifact::Directory& companion, const T
         require_members(d,
                         {"target_layer_ids", "mask_token_id", "conv_kernel_size", "conv_group_size", "selector_rank",
                          "selector_top_k"},
-                        {}, "DFlash2 dflash_config");
+                        {"is_causal"}, "DFlash2 dflash_config");
+        if (d.contains("is_causal")) {
+            if (!d.at("is_causal").is_boolean()) {
+                throw ArtifactError("DFlash2 is_causal must be boolean");
+            }
+            out.is_causal = d.at("is_causal").get<bool>();
+        }
         const auto& taps = d.at("target_layer_ids");
         if (!taps.is_array() || taps.empty()) { throw ArtifactError("target_layer_ids must be nonempty"); }
         for (const auto& tap : taps) {

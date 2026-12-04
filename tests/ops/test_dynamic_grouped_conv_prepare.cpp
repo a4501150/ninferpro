@@ -312,7 +312,7 @@ int run_geometry(std::int32_t hidden, float epsilon = kEps) {
     // the one-kernel route against the same oracle; wider calls and H 5120 keep the exact route
     // (the flag changes no capacity there). The drafter captures its proposal rounds in a graph, so
     // the route replays from one too.
-    if (g_hidden == 2560 || g_hidden == 4096) {
+    if (g_hidden == 2048 || g_hidden == 2560 || g_hidden == 4096) {
         for (int width = 2; width <= 16; ++width) {
             set_reference_width(reference, base_host, width);
             for (int batch = 1; batch * width <= 16; ++batch) {
@@ -399,7 +399,7 @@ int main() {
         }
         // Qwen3.8-27B's drafter, GLM-5.3-Flash's (epsilon 1e-5) and Qwen3.8-Flash-Next's.
         const int failures = run_geometry(5120) + run_geometry(4096, static_cast<float>(1.0e-5)) +
-                             run_geometry(2560);
+                             run_geometry(2560) + run_geometry(2048);
         std::cout << (failures == 0 ? "OK" : "FAIL") << " rmsnorm_dynamic_grouped_conv_prepare\n";
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {

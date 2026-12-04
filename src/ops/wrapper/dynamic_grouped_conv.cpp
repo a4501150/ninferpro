@@ -21,9 +21,8 @@ constexpr std::int32_t kSides      = 2;
 constexpr const char* kPrepareOp   = "dynamic grouped conv prepare";
 constexpr const char* kAddOp       = "linear dynamic grouped conv add";
 
-// The registered hidden widths: Qwen3.8-27B's drafter, GLM-5.3-Flash's and Qwen3.8-Flash-Next's.
 bool registered_hidden(std::int32_t hidden) {
-    return hidden == 5120 || hidden == 4096 || hidden == 2560;
+    return hidden == 5120 || hidden == 4096 || hidden == 2560 || hidden == 2048;
 }
 std::int32_t groups(std::int32_t hidden) { return hidden / kGroupWidth; }
 std::int32_t coefficient_rows(std::int32_t hidden) { return groups(hidden) * kTaps * kSides; }
@@ -128,7 +127,7 @@ void rmsnorm_dynamic_grouped_conv_prepare(const Tensor& residual, const Tensor& 
     const std::int32_t batch_size = residual.ne[2];
     const std::int32_t width      = residual.ne[1];
     if (!registered_hidden(hidden)) {
-        throw std::invalid_argument("dynamic grouped conv prepare: H must be 5120, 4096 or 2560");
+        throw std::invalid_argument("dynamic grouped conv prepare: H must be 5120, 4096, 2560 or 2048");
     }
     if (width < 2 || width > 16) {
         throw std::invalid_argument("dynamic grouped conv prepare: W must be in [2,16]");
@@ -188,9 +187,11 @@ void linear_dynamic_grouped_conv_add(const Tensor& x, const Weight& projection_w
         throw std::invalid_argument("linear dynamic grouped conv add: W must be in [2,16]");
     if (!(hidden == 5120 && (input_rows == 4096 || input_rows == 17408)) &&
         !(hidden == 4096 && (input_rows == 4096 || input_rows == 12288)) &&
-        !(hidden == 2560 && (input_rows == 4096 || input_rows == 7680))) {
+        !(hidden == 2560 && (input_rows == 4096 || input_rows == 7680)) &&
+        !(hidden == 2048 && (input_rows == 2048 || input_rows == 6144))) {
         throw std::invalid_argument("linear dynamic grouped conv add: (H, C) must be "
-                                    "(5120, 4096|17408), (4096, 4096|12288) or (2560, 4096|7680)");
+                                    "(5120, 4096|17408), (4096, 4096|12288), (2560, 4096|7680) or "
+                                    "(2048, 2048|6144)");
     }
     if (batch_size < 1 || batch_size > 8) {
         throw std::invalid_argument("linear dynamic grouped conv add: B must be in [1,8]");

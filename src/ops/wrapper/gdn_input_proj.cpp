@@ -279,11 +279,12 @@ void require_q8_rowsplit(const Weight& weight, std::int32_t rows, const char* la
     }
 }
 
-// Qwen3.8-Flash-Next's Q8_G32_FP16 [16384,2560] query/key/value/z parent.
-void require_q8_n16384_k2560_parent(const Weight& weight, const char* operation) {
-    if (weight.qtype != QType::Q8_G32_FP16 || weight.n != 16384 || weight.k != 2560 ||
+// Qwen4 Q8_G32_FP16 query/key/value/z parents: [16384,2560] and [12288,2048].
+void require_q8_gdn_routes_parent(const Weight& weight, std::int32_t rows, std::int32_t hidden,
+                                  const char* operation) {
+    if (weight.qtype != QType::Q8_G32_FP16 || weight.n != rows || weight.k != hidden ||
         weight.scale_dtype != DType::FP16 || weight.group_size != 32 || weight.ndim != 2 ||
-        weight.padded_shape[1] != 2560 || weight.qhigh != nullptr ||
+        weight.padded_shape[1] != hidden || weight.qhigh != nullptr ||
         !aligned_to(weight.qdata, 16) || !aligned_to(weight.scales, 16)) {
         throw std::invalid_argument(std::string(operation) +
                                     ": invalid query/key/value/z weight");
@@ -347,7 +348,7 @@ void dispatch_single_parent(const Tensor& x, const Weight& weight, Tensor& qkv, 
         require_matrix(qkv, kQkvRows, cols, "qkv");
         require_matrix(z, kZRows, cols, "z");
         require_single_parent_nonoverlap(x, qkv, z);
-        require_q8_n16384_k2560_parent(weight, "gdn_input_proj");
+        require_q8_gdn_routes_parent(weight, kQkvRows + kZRows, kHidden, "gdn_input_proj");
         detail::launch_q8_n16384_k2560_split(x, weight, qkv, z, routes, stream);
         return;
     }
@@ -361,6 +362,10 @@ void dispatch_single_parent(const Tensor& x, const Weight& weight, Tensor& qkv, 
     require_matrix(z, kZRows, cols, "z");
     require_single_parent_nonoverlap(x, qkv, z);
     require_q8_rowsplit(weight, kRows, "query/key/value/z weight");
+    if (has_route(routes, LinearRoutes::Q8SlicedK)) {
+        detail::launch_q8_n12288_k2048_split(x, weight, qkv, z, routes, stream);
+        return;
+    }
     detail::q8_gdn_input_dispatch(x, weight, qkv, z, stream);
 }
 
@@ -1061,30 +1066,31 @@ void gdn_input_proj_conv_snapshot(const Tensor& x, const Weight& query_key_value
                                   Tensor& value, Tensor& z, LinearRoutes routes,
                                   cudaStream_t stream) {
     static constexpr char kOperation[] = "gdn_input_proj_conv_snapshot";
-    constexpr std::int32_t kHidden     = 2560;
     constexpr std::int32_t kQueryRows  = 2048;
     constexpr std::int32_t kKeyRows    = 2048;
-    constexpr std::int32_t kValueRows  = 6144;
-    constexpr std::int32_t kZRows      = 6144;
-    constexpr std::int32_t kChannels   = kQueryRows + kKeyRows + kValueRows;
     constexpr std::int32_t kMaxBatch   = 8;
     if (!valid_linear_routes(routes)) {
         throw std::invalid_argument("gdn_input_proj_conv_snapshot: unsupported route set");
     }
-    require_q8_n16384_k2560_parent(query_key_value_z_weight, kOperation);
+    const bool h2048 = query_key_value_z_weight.k == 2048;
+    const std::int32_t hidden    = h2048 ? 2048 : 2560;
+    const std::int32_t value_rows = h2048 ? 4096 : 6144;
+    const std::int32_t z_rows     = value_rows;
+    const std::int32_t channels   = kQueryRows + kKeyRows + value_rows;
+    require_q8_gdn_routes_parent(query_key_value_z_weight, channels + z_rows, hidden, kOperation);
     const std::int32_t batch = x.ne[2];
     if (x.ne[1] != 1 || batch <= 0 || batch > kMaxBatch) {
         throw std::invalid_argument(
             "gdn_input_proj_conv_snapshot: the routes form takes W=1 and B=1..8");
     }
-    require_conv_tensor(x, kHidden, 1, batch, kOperation, "x");
+    require_conv_tensor(x, hidden, 1, batch, kOperation, "x");
     const ConvGeometry geometry{1, batch, batch};
     require_snapshot_operands(conv_weight, conv_states, Tensor{}, initial_state_slots,
-                              snapshot_base_slots, kChannels, geometry);
+                              snapshot_base_slots, channels, geometry);
     require_conv_tensor(query, kQueryRows, 1, batch, kOperation, "query");
     require_conv_tensor(key, kKeyRows, 1, batch, kOperation, "key");
-    require_conv_tensor(value, kValueRows, 1, batch, kOperation, "value");
-    require_conv_tensor(z, kZRows, 1, batch, kOperation, "z");
+    require_conv_tensor(value, value_rows, 1, batch, kOperation, "value");
+    require_conv_tensor(z, z_rows, 1, batch, kOperation, "z");
 
     // Every operand and the parent are mutually disjoint, except that the two read-only selectors
     // may be the same tensor (decode publishes each window over its own initial slot).
@@ -1108,7 +1114,13 @@ void gdn_input_proj_conv_snapshot(const Tensor& x, const Weight& query_key_value
         }
     }
 
-    const Tensor x_columns(x.data, x.dtype, {kHidden, batch});
+    const Tensor x_columns(x.data, x.dtype, {hidden, batch});
+    if (h2048) {
+        detail::launch_q8_n12288_k2048_conv_snapshot(x_columns, parent, conv_weight, conv_states,
+                                                     initial_state_slots, snapshot_base_slots,
+                                                     query, key, value, z, routes, stream);
+        return;
+    }
     detail::launch_q8_n16384_k2560_conv_snapshot(x_columns, parent, conv_weight, conv_states,
                                                  initial_state_slots, snapshot_base_slots, query,
                                                  key, value, z, routes, stream);

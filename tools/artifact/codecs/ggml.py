@@ -333,3 +333,20 @@ def decode_q8_0(raw, n: int, k: int) -> tuple[np.ndarray, np.ndarray]:
     scales = b[:, 0:2].copy().view("<u2")[:, 0].reshape(n, k // 32)
     codes = b[:, 2:34].copy().view(np.int8).reshape(n, k)
     return codes, scales
+
+
+def encode_q8_0(codes: np.ndarray, scales: np.ndarray) -> bytes:
+    """Pack (int8 codes [n, k], binary16 scales [n, k / 32]) into verbatim GGUF Q8_0 rows."""
+
+    codes = np.ascontiguousarray(codes, dtype=np.int8)
+    if codes.ndim != 2 or codes.shape[1] % 32:
+        raise ValueError("Q8_0 codes must be 2-D with K divisible by 32")
+    n, k = codes.shape
+    groups = k // 32
+    scales = np.ascontiguousarray(scales, dtype="<f2")
+    if scales.shape != (n, groups):
+        raise ValueError(f"Q8_0 scales must have shape {(n, groups)}, got {scales.shape}")
+    blocks = np.empty((n * groups, 34), dtype=np.uint8)
+    blocks[:, 0:2] = scales.view(np.uint8).reshape(n * groups, 2)
+    blocks[:, 2:34] = codes.view(np.uint8).reshape(n * groups, 32)
+    return blocks.tobytes()

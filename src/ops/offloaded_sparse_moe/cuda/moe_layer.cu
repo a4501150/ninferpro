@@ -79,6 +79,11 @@ decltype(auto) with_geometry(const moe::Geometry& geometry, F&& f) {
         return f(
             moe::Nvfp4Geometry<moe::kGeometries[1].hidden, moe::kGeometries[1].intermediate>{});
     }
+    if (geometry.hidden == moe::kGeometries[2].hidden &&
+        geometry.intermediate == moe::kGeometries[2].intermediate) {
+        return f(
+            moe::Nvfp4Geometry<moe::kGeometries[2].hidden, moe::kGeometries[2].intermediate>{});
+    }
     throw std::invalid_argument("offloaded_sparse_moe: unsupported expert record geometry");
 }
 
@@ -2905,7 +2910,7 @@ void launch_route_dispatch_plan(const float* logits, const float* bias, float ro
             reinterpret_cast<A16Act*>(layout.x_acts), layout.x_emax, nullptr, layout.x_limbs));
     };
     with_geometry(source.geometry, [&](auto geometry) {
-        if constexpr (std::is_same_v<decltype(geometry), GgmlDefault>) {
+        if constexpr (decltype(geometry)::kHidden != 4096) {
             launch_ggml(geometry, std::false_type{}, std::false_type{});
         } else if (sums && fast_kquant) {
             launch_ggml(geometry, std::true_type{}, std::true_type{});

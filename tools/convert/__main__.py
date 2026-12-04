@@ -170,6 +170,12 @@ def main(argv=None):
         "a BF16 volume (tools.flash_next.ngram_bf16) binds the unquantized table, checked against the checkpoint's",
     )
     parser.add_argument(
+        "--ngram-format",
+        choices=("auto", "fp8_e4m3fn", "bf16"),
+        default="auto",
+        help="Qwen4 n-gram volume format (auto: bf16 for qwen4_35b_a3b_q8, else fp8_e4m3fn)",
+    )
+    parser.add_argument(
         "--gguf",
         type=Path,
         action="append",
@@ -263,10 +269,18 @@ def main(argv=None):
             else:
                 model = glm5_next.build_model(base, components=components, resource_overrides=overrides)
         elif is_qwen4:
-            # A BF16 volume (tools/flash_next/ngram_bf16.py) binds the table as its unquantized rows.
-            ngram_format = "fp8_e4m3fn"
+            # A BF16 volume (or --ngram-format bf16, default for qwen4_35b_a3b_q8) binds the table
+            # as its unquantized BF16 rows.
             if args.ngram_reuse is not None:
                 ngram_format = qwen4.ngram_volume_format(base, args.ngram_reuse)
+                if args.ngram_format != "auto" and args.ngram_format != ngram_format:
+                    raise ValueError(
+                        f"--ngram-format {args.ngram_format} disagrees with --ngram-reuse volume ({ngram_format})"
+                    )
+            elif args.ngram_format != "auto":
+                ngram_format = args.ngram_format
+            else:
+                ngram_format = "bf16" if args.recipe == "qwen4_35b_a3b_q8" else "fp8_e4m3fn"
             if gguf_store is not None:
                 from . import qwen4_gguf
 

@@ -15,15 +15,18 @@ from pathlib import Path
 import struct
 from typing import Mapping
 
+import numpy as np
 import torch
 
 from tools.artifact.codecs.fp8_b128 import encode_expert as encode_fp8_expert
-from tools.artifact.layouts import fp8_expert_geometry
+from tools.artifact.codecs.ggml import encode_q8_0
+from tools.artifact.layouts import fp8_expert_geometry, ggml_expert_geometry
 from tools.flash_next.ngram import NgramConfig, head_tables, layer_multipliers
 
 from .config_values import _f32, _fixed, _positive
 from .methods import PrepareRequest, PreparedMethod
 from .model import Model, Parameter
+from .quantization.groupwise import quantize_matrix
 from .qwen_common import _Builder, _rope_source, normalize_tokenizer, vision_config
 from .resources import load_resources
 from .sources.logical import LogicalSource
@@ -35,7 +38,12 @@ from .sources.modelopt import (
 )
 from .sources.safetensors import SafetensorsSource, tensor_source
 
-ARCHITECTURES = ("Qwen4ExpForCausalLM", "Qwen4ExpForConditionalGeneration")
+ARCHITECTURES = (
+    "Qwen4ExpForCausalLM",
+    "Qwen4ExpForConditionalGeneration",
+    "Qwen4MoeForCausalLM",
+    "Qwen4MoeForConditionalGeneration",
+)
 _LAYER_KINDS = {
     "full_attention": "full_attention",
     "qwen_sparse_attention": "full_attention",
@@ -73,6 +81,12 @@ def text_config(source: dict, *, mtp: bool) -> dict:
     result["tie_word_embeddings"] = False
     result["rms_norm_eps"] = _f32(raw.get("rms_norm_eps", 1e-6), "text.rms_norm_eps")
     layers = raw.get("layer_types")
+    if layers is None and type(raw.get("full_attention_interval")) is int and raw["full_attention_interval"] > 0:
+        interval = raw["full_attention_interval"]
+        layers = [
+            "full_attention" if (i + 1) % interval == 0 else "linear_attention"
+            for i in range(result["num_hidden_layers"])
+        ]
     if not isinstance(layers, list) or len(layers) != result["num_hidden_layers"]:
         raise ValueError("text.layer_types must describe every block")
     if any(kind not in _LAYER_KINDS for kind in layers):
@@ -167,9 +181,9 @@ def text_config(source: dict, *, mtp: bool) -> dict:
         raise ValueError("text.seed must be a nonnegative integer")
     result["seed"] = seed
     result["split_ngram_parts"] = _positive(raw.get("split_ngram_parts", 512), "text.split_ngram_parts")
-    result["eos_token_id"] = _eos(raw)
-    if raw.get("ple_embedding_dtype", "float8_e4m3fn") != "float8_e4m3fn":
-        raise ValueError("this adapter imports the FP8 n-gram table")
+    result["eos_token_id"] = _eos(raw if "eos_token_id" in raw else source)
+    if raw.get("ple_embedding_dtype", "float8_e4m3fn") not in ("float8_e4m3fn", "bfloat16"):
+        raise ValueError("this adapter imports FP8 or BF16 n-gram tables")
 
     if mtp:
         _fixed(raw, "mtp_num_hidden_layers", 1, "text")
@@ -193,6 +207,104 @@ def ngram_config(config: dict) -> NgramConfig:
 
 
 # ---------------------------------------------------------------------------- routed expert banks
+
+
+@dataclass(frozen=True, slots=True)
+class Bf16ExpertBankSource:
+    """One layer's BF16 routed experts (fused 3-D ``gate_up_proj`` / ``down_proj`` as in
+    Qwen4-35B-A3B, or per-expert ``{e}.{gate,up,down}_proj.weight``); quantized per bank by
+    ``quantize_ggml_q8_0_expert_bank``."""
+
+    shape: tuple[int, int, int]
+    label: str
+    store: SafetensorsSource
+    prefix: str  # "...mlp.experts."
+    fused: bool = True
+    read_encoded: object = None
+    weight_divisor: object = None
+    input_divisor: object = None
+
+    def values(self, begin: int = 0, end: int | None = None) -> torch.Tensor:
+        raise ValueError(f"{self.label}: an expert bank is converted as a bank, never as flat values")
+
+
+def bf16_q8_0_expert_records(
+    source: Bf16ExpertBankSource,
+    first: int,
+    count: int,
+    *,
+    device: str = "cuda",
+) -> bytes:
+    """Quantize experts [first, first + count) of a BF16 bank to ``ggml_expert_q8_0_v1`` records."""
+
+    _, hidden, intermediate = source.shape
+    geometry = ggml_expert_geometry("ggml_expert_q8_0_v1", "ggml_q8_0", source.shape)
+    if source.fused:
+        gu_elems = 2 * intermediate * hidden
+        dn_elems = hidden * intermediate
+        gu = source.store.read_flat(
+            source.prefix + "gate_up_proj", first * gu_elems, (first + count) * gu_elems
+        ).reshape(count * 2 * intermediate, hidden)
+        dn = source.store.read_flat(
+            source.prefix + "down_proj", first * dn_elems, (first + count) * dn_elems
+        ).reshape(count * hidden, intermediate)
+    else:
+        gu_parts, dn_parts = [], []
+        for e in range(first, first + count):
+            leaf = f"{source.prefix}{e}."
+            gu_parts.append(source.store.read_flat(leaf + "gate_proj.weight").reshape(intermediate, hidden))
+            gu_parts.append(source.store.read_flat(leaf + "up_proj.weight").reshape(intermediate, hidden))
+            dn_parts.append(source.store.read_flat(leaf + "down_proj.weight").reshape(hidden, intermediate))
+        gu = torch.cat(gu_parts, dim=0)
+        dn = torch.cat(dn_parts, dim=0)
+    gu_q = quantize_matrix(gu, "q8_g32_fp16", device=device)
+    dn_q = quantize_matrix(dn, "q8_g32_fp16", device=device)
+    gu_groups = hidden // 32
+    dn_groups = intermediate // 32
+    gu_bytes = np.frombuffer(
+        encode_q8_0(
+            gu_q.codes[:, :gu_groups, :].reshape(-1, hidden).cpu().numpy(),
+            gu_q.scales[:, :gu_groups].cpu().numpy(),
+        ),
+        dtype=np.uint8,
+    ).reshape(count, 2 * geometry.gate_bytes)
+    dn_bytes = np.frombuffer(
+        encode_q8_0(
+            dn_q.codes[:, :dn_groups, :].reshape(-1, intermediate).cpu().numpy(),
+            dn_q.scales[:, :dn_groups].cpu().numpy(),
+        ),
+        dtype=np.uint8,
+    ).reshape(count, hidden * geometry.down_row_bytes)
+    out = np.zeros((count, geometry.record_stride), dtype=np.uint8)
+    out[:, : 2 * geometry.gate_bytes] = gu_bytes
+    out[:, geometry.down_offset : geometry.record_bytes] = dn_bytes
+    return out.tobytes()
+
+
+def quantize_ggml_q8_0_expert_bank(request: PrepareRequest) -> PreparedMethod:
+    """Quantize one layer's BF16 routed experts to ``ggml_q8_0`` in ``ggml_expert_q8_0_v1``."""
+
+    if request.target.format != "ggml_q8_0" or request.target.layout != "ggml_expert_q8_0_v1":
+        raise ValueError("quantize_ggml_q8_0_expert_bank requires ggml_q8_0 in ggml_expert_q8_0_v1")
+    if request.parameters:
+        raise ValueError("quantize_ggml_q8_0_expert_bank accepts no numerical parameters")
+    if len(request.inputs) != 1 or not isinstance(request.inputs[0].source, Bf16ExpertBankSource):
+        raise ValueError("quantize_ggml_q8_0_expert_bank requires one BF16 expert-bank source")
+    source = request.inputs[0].source
+    if tuple(request.target.shape) != source.shape:
+        raise ValueError("expert bank target shape differs from its source")
+    geometry = ggml_expert_geometry("ggml_expert_q8_0_v1", "ggml_q8_0", source.shape)
+    device = request.device
+
+    def produce(output):
+        for first in range(0, source.shape[0], _BANK_CHUNK):
+            count = min(_BANK_CHUNK, source.shape[0] - first)
+            output.write_bytes(
+                first * geometry.record_stride,
+                bf16_q8_0_expert_records(source, first, count, device=device),
+            )
+
+    return request.job(produce=produce)
 
 
 @dataclass(frozen=True, slots=True)
@@ -401,6 +513,24 @@ class _Qwen4Builder(_Builder):
             self.group(*gate_up)
             self.group(*downs)
             return
+        # BF16 routed experts (Qwen4-35B-A3B fused 3-D tensors, or unfused per-expert BF16).
+        if store.has(sp + "experts.gate_up_proj"):
+            gu_info = store.describe(sp + "experts.gate_up_proj")
+            dn_info = store.describe(sp + "experts.down_proj")
+            if gu_info.dtype != "BF16" or gu_info.shape != (e, 2 * ir, h):
+                raise ValueError(f"{sp}experts.gate_up_proj: expected BF16 {(e, 2 * ir, h)}, got {gu_info.dtype} {gu_info.shape}")
+            if dn_info.dtype != "BF16" or dn_info.shape != (e, h, ir):
+                raise ValueError(f"{sp}experts.down_proj: expected BF16 {(e, h, ir)}, got {dn_info.dtype} {dn_info.shape}")
+            bank = Bf16ExpertBankSource((e, h, ir), f"{store.path}:{sp}experts", store, sp + "experts.", fused=True)
+            self.model.add(Parameter(p + "experts", (e, h, ir), bank, None, (ffn_input,), "ggml_q8_0",
+                                     residency="text"))
+            return
+        if not store.has(sp + "experts.0.gate_proj.weight_packed") and \
+                store.describe(sp + "experts.0.gate_proj.weight").dtype == "BF16":
+            bank = Bf16ExpertBankSource((e, h, ir), f"{store.path}:{sp}experts", store, sp + "experts.", fused=False)
+            self.model.add(Parameter(p + "experts", (e, h, ir), bank, None, (ffn_input,), "ggml_q8_0",
+                                     residency="text"))
+            return
         # Qwen's official FP8 export: block-FP8 experts, imported verbatim and run W8A16 (design §6.2).
         if not store.has(sp + "experts.0.gate_proj.weight_packed") and \
                 store.describe(sp + "experts.0.gate_proj.weight").dtype == "F8_E4M3":
@@ -582,7 +712,7 @@ def build_model(
     (ple_layer,) = config["ple_layer_ids"]
     ple_prefix = f"{text_prefix}layers.{ple_layer - 1}."
     rows = _check_ngram_buffers(base, ple_prefix, config, 0)
-    table = NgramTable(base, ple_prefix, config, rows)
+    table = NgramTable(base, ple_prefix, config, rows, keep_bf16=ngram_format == "bf16")
     config["ngram_table"] = {
         "format": ngram_format,
         **ngram_geometry(rows, 2 * table.width if ngram_format == "bf16" else table.row_bytes),
@@ -669,7 +799,13 @@ def ngram_table(base: SafetensorsSource, config: dict) -> NgramTable:
 
     text_prefix = "model.language_model." if "text_config" in base.config else "model."
     (ple_layer,) = config["ple_layer_ids"]
-    return NgramTable(base, f"{text_prefix}layers.{ple_layer - 1}.", config, config["ngram_table"]["rows"])
+    return NgramTable(
+        base,
+        f"{text_prefix}layers.{ple_layer - 1}.",
+        config,
+        config["ngram_table"]["rows"],
+        keep_bf16=config["ngram_table"]["format"] == "bf16",
+    )
 
 
 # ---------------------------------------------------------------------------- n-gram volume

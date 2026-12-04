@@ -27,7 +27,8 @@ Architecture resolve_architecture(std::string_view architecture, std::string_vie
         return Architecture::Qwen3_5Moe;
     }
     if ((architecture == "Qwen4ForCausalLM" && model_type == "qwen4_text") ||
-        (architecture == "Qwen4ExpForCausalLM" && model_type == "qwen4_exp_text")) {
+        (architecture == "Qwen4ExpForCausalLM" && model_type == "qwen4_exp_text") ||
+        (architecture == "Qwen4MoeForCausalLM" && model_type == "qwen4_moe_text")) {
         return Architecture::Qwen4;
     }
     if (architecture == "Glm5NextForCausalLM" && model_type == "glm5_next_text") {

@@ -306,3 +306,202 @@ def test_dflash2_companion_recipe_refuses_other_models() -> None:
     # An external Use names a parameter of the target, never one of the companion's own.
     with pytest.raises(ValueError, match="external Use"):
         Recipe(_companion(external_uses=(("dflash2/feature_projection", "dflash2/final_hidden"),)))
+
+
+def test_qwen4_35b_a3b_q8_recipe_and_bf16_bank_quantization(tmp_path) -> None:
+    """qwen4_35b_a3b_q8 quantizes BF16 routed experts to ggml_q8_0 (ggml_expert_q8_0_v1), dense
+    projection classes to q8_g32_fp16, and keeps routers/attention-QKV/embeddings in BF16."""
+
+    import numpy as np
+    from safetensors.torch import save_file
+
+    from tools.artifact.codecs.ggml import decode_q8_0
+    from tools.artifact.layouts import ggml_expert_geometry
+    from tools.artifact.schema import TensorSpec
+    from tools.convert.methods import MethodInput, PrepareRequest
+    from tools.convert.official_recipes import RECIPES, qwen4_35b_a3b_q8
+    from tools.convert.quantization.groupwise import quantize_matrix
+    from tools.convert.qwen4 import Bf16ExpertBankSource, quantize_ggml_q8_0_expert_bank
+    from tools.convert.sources.safetensors import SafetensorsSource
+
+    model = _model()
+    del model.parameters[BANK]
+    bank = Bf16ExpertBankSource((2, 64, 32), BANK, None, "experts.", fused=True)
+    model.add(Parameter(BANK, (2, 64, 32), bank, inputs=("input",)))
+    recipe = Recipe(model)
+    qwen4_35b_a3b_q8(model, recipe, {})
+    chosen_bank = _only(recipe.selections, BANK)
+    assert (chosen_bank.format, chosen_bank.layout, chosen_bank.method) == (
+        "ggml_q8_0",
+        "ggml_expert_q8_0_v1",
+        quantize_ggml_q8_0_expert_bank,
+    )
+    assert recipe.policies[(BANK, "input")] == "A16Only"
+    for name in DENSE8:
+        chosen = _only(recipe.selections, name)
+        assert (chosen.format, chosen.method) == (Q8, grouped_absmax), name
+    for name in KEPT:
+        chosen = _only(recipe.selections, name)
+        assert (chosen.format, chosen.method) == ("bf16", cast_direct), name
+    # Cross-recipe guards: NVFP4 refuses BF16 banks and Q8 refuses non-BF16 banks.
+    with pytest.raises(ValueError, match="qwen4_35b_a3b_q8"):
+        qwen3_8_flash_next_nvfp4(model, Recipe(model), {})
+    with pytest.raises(ValueError, match="BF16 routed expert banks"):
+        qwen4_35b_a3b_q8(_model(), Recipe(_model()), {})
+    assert RECIPES["qwen4_dflash2"] is qwen3_8_flash_next_dflash2
+
+    # Round-trip fused and unfused BF16 expert banks against quantize_matrix("q8_g32_fp16").
+    experts, hidden, inter = 2, 64, 32
+    gen = torch.Generator().manual_seed(23)
+    gu = (torch.randn((experts, 2 * inter, hidden), generator=gen) * 0.25).to(torch.bfloat16)
+    dn = (torch.randn((experts, hidden, inter), generator=gen) * 0.25).to(torch.bfloat16)
+    fused_path = tmp_path / "fused.safetensors"
+    save_file({"experts.gate_up_proj": gu, "experts.down_proj": dn}, str(fused_path))
+    unfused = {}
+    for e in range(experts):
+        unfused[f"experts.{e}.gate_proj.weight"] = gu[e, :inter].contiguous()
+        unfused[f"experts.{e}.up_proj.weight"] = gu[e, inter:].contiguous()
+        unfused[f"experts.{e}.down_proj.weight"] = dn[e].contiguous()
+    unfused_path = tmp_path / "unfused.safetensors"
+    save_file(unfused, str(unfused_path))
+
+    class Output:
+        def __init__(self, size):
+            self.data = bytearray(size)
+
+        def write_bytes(self, offset, data):
+            self.data[offset : offset + len(data)] = data
+
+    g = ggml_expert_geometry("ggml_expert_q8_0_v1", "ggml_q8_0", (experts, hidden, inter))
+    spec = TensorSpec("weight/0", (experts, hidden, inter), "ggml_q8_0", "ggml_expert_q8_0_v1")
+    outputs = []
+    for path, is_fused in ((fused_path, True), (unfused_path, False)):
+        with SafetensorsSource(path) as store:
+            src = Bf16ExpertBankSource((experts, hidden, inter), BANK, store, "experts.", fused=is_fused)
+            out = Output(g.payload_bytes)
+            quantize_ggml_q8_0_expert_bank(
+                PrepareRequest(spec, (MethodInput("experts", src, ()),), {}, {}, device="cpu")
+            ).produce(out)
+            outputs.append(bytes(out.data))
+    assert outputs[0] == outputs[1]
+    for e in range(experts):
+        rec = outputs[0][e * g.record_stride : (e + 1) * g.record_stride]
+        assert rec[g.record_bytes :] == bytes(g.record_stride - g.record_bytes)
+        for mat, start, end, rows, cols in (
+            (gu[e, :inter], 0, g.gate_bytes, inter, hidden),
+            (gu[e, inter:], g.gate_bytes, 2 * g.gate_bytes, inter, hidden),
+            (dn[e], g.down_offset, g.record_bytes, hidden, inter),
+        ):
+            ref = quantize_matrix(mat, "q8_g32_fp16", device="cpu")
+            groups = cols // 32
+            got_codes, got_scales = decode_q8_0(rec[start:end], rows, cols)
+            assert np.array_equal(got_codes, ref.codes[:, :groups, :].reshape(rows, cols).numpy())
+            assert np.array_equal(got_scales, ref.scales[:, :groups].numpy().view("<u2"))
+
+
+def test_qwen4_35b_a3b_text_and_causal_dflash2_configs() -> None:
+    """Qwen4MoeForConditionalGeneration target config and RadixArk causal DFlash2 config parse cleanly."""
+
+    from tools.convert.qwen4 import is_qwen4, text_config
+    from tools.convert.qwen_common import draft_config
+
+    raw_target = {
+        "architectures": ["Qwen4MoeForConditionalGeneration"],
+        "model_type": "qwen4_moe",
+        "text_config": {
+            "hidden_size": 2048,
+            "vocab_size": 248320,
+            "num_hidden_layers": 40,
+            "max_position_embeddings": 1048576,
+            "full_attention_interval": 4,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 2,
+            "head_dim": 256,
+            "rope_parameters": {
+                "rope_theta": 10000000,
+                "partial_rotary_factor": 0.25,
+                "mrope_interleaved": True,
+                "mrope_section": [11, 11, 10],
+                "rope_type": "default",
+            },
+            "linear_num_key_heads": 16,
+            "linear_key_head_dim": 128,
+            "linear_num_value_heads": 32,
+            "linear_value_head_dim": 128,
+            "linear_conv_kernel_dim": 4,
+            "output_gate_type": "sigmoid",
+            "num_experts": 256,
+            "num_experts_per_tok": 8,
+            "moe_intermediate_size": 512,
+            "shared_expert_intermediate_size": 512,
+            "hc_count": 4,
+            "hc_lowrank": 256,
+            "indexer_n_heads": 4,
+            "indexer_kv_heads": 1,
+            "indexer_head_dim": 128,
+            "indexer_budget": 2048,
+            "indexer_compress_ratio": 4,
+            "ple_layer_ids": [2],
+            "ple_embed_dim": 2048,
+            "ple_conv_kernel_size": 4,
+            "ngram_size": 3,
+            "heads_per_ngram": 8,
+            "ngram_vocab_size_base": 10000000,
+            "make_ngram_vocab_size_divisible_by": 512,
+            "split_ngram_parts": 128,
+            "eos_token_id": 248044,
+        },
+    }
+    assert is_qwen4(raw_target)
+    target = text_config(raw_target, mtp=False)
+    assert target["architectures"] == ["Qwen4ForCausalLM"]
+    assert target["layer_types"][3] == "full_attention" and target["layer_types"][0] == "linear_attention"
+
+    raw_draft = {
+        "architectures": ["DFlash2DraftModel"],
+        "model_type": "qwen3",
+        "hidden_size": 2048,
+        "vocab_size": 248320,
+        "intermediate_size": 6144,
+        "num_hidden_layers": 5,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 2,
+        "head_dim": 128,
+        "max_position_embeddings": 1048576,
+        "rms_norm_eps": 1e-6,
+        "is_causal": True,
+        "use_gemma_norm": False,
+        "attention_sink_bias": False,
+        "num_target_layers": None,
+        "layer_types": ["sliding_attention"] * 5,
+        "sliding_window": 2048,
+        "rope_parameters": {
+            "rope_theta": 10000000,
+            "partial_rotary_factor": 1.0,
+            "rope_type": "default",
+            "use_fope": False,
+        },
+        "dflash_config": {
+            "target_layer_ids": [19, 23, 27, 31, 35],
+            "mask_token_id": 248077,
+            "attention_mode": "gqa",
+            "conv_kernel_size": 2,
+            "conv_group_size": 16,
+            "selector_rank": 256,
+            "selector_top_k": 16,
+            "output_multiplier": 1.0,
+            "final_logit_softcapping": None,
+            "attention_sink_bias": False,
+            "attention_value_scale": None,
+        },
+    }
+    parsed = draft_config(raw_draft, target, "dflash2")
+    assert parsed["dflash_config"]["is_causal"] is True
+    assert parsed["num_attention_heads"] == 16 and parsed["num_key_value_heads"] == 2
+    for bad_key, bad_val in (("use_gemma_norm", True), ("attention_sink_bias", True)):
+        bad = dict(raw_draft, **{bad_key: bad_val})
+        with pytest.raises(ValueError, match=bad_key):
+            draft_config(bad, target, "dflash2")
+    bad_rope = dict(raw_draft, rope_parameters=dict(raw_draft["rope_parameters"], use_fope=True))
+    with pytest.raises(ValueError, match="use_fope"):
+        draft_config(bad_rope, target, "dflash2")

@@ -197,3 +197,25 @@ def test_nvfp4_known_vector_geometry_swizzle_tail_and_round_trip():
     assert torch.equal(decoded_packed, packed)
     assert torch.equal(decoded_scales, scales)
     assert bytes(decoded_divisor.reshape(1).view(torch.uint8).numpy()) == divisor
+
+
+def test_ggml_q8_0_encode_decode_round_trip():
+    import numpy as np
+    from tools.artifact.codecs.ggml import decode_q8_0, encode_q8_0
+
+    rng = np.random.default_rng(17)
+    n, k = 5, 64
+    codes = rng.integers(-127, 128, size=(n, k), dtype=np.int8)
+    scales = rng.uniform(0.01, 2.0, size=(n, k // 32)).astype("<f2")
+    raw = encode_q8_0(codes, scales)
+    assert len(raw) == n * (k // 32) * 34
+    # First block: 2-byte FP16 little-endian scale followed by 32 int8 codes.
+    assert raw[:2] == scales[0, 0].tobytes()
+    assert raw[2:34] == codes[0, :32].tobytes()
+    got_codes, got_scale_words = decode_q8_0(raw, n, k)
+    assert np.array_equal(got_codes, codes)
+    assert np.array_equal(got_scale_words, scales.view("<u2"))
+    with pytest.raises(ValueError, match="divisible by 32"):
+        encode_q8_0(np.zeros((2, 33), dtype=np.int8), np.zeros((2, 1), dtype="<f2"))
+    with pytest.raises(ValueError, match="scales must have shape"):
+        encode_q8_0(codes, scales[:, :1])

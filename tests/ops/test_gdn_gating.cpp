@@ -15,7 +15,7 @@ using namespace infernix::test;
 
 namespace {
 
-constexpr std::int32_t kHeads = 48;
+std::int32_t g_heads = 48;
 
 constexpr PointwiseCriterion kGdnGatingFp32{/*absolute=*/1.0e-7, /*relative=*/2.2e-7};
 
@@ -46,7 +46,7 @@ void gating_oracle(const std::vector<float>& a, const std::vector<float>& b,
     g.resize(a.size());
     beta.resize(b.size());
     for (std::size_t i = 0; i < a.size(); ++i) {
-        const std::size_t head = i % kHeads;
+        const std::size_t head = i % g_heads;
         const double av        = static_cast<double>(a[i]);
         const double bv        = static_cast<double>(b[i]);
         const double bias      = static_cast<double>(dt_bias[head]);
@@ -56,10 +56,10 @@ void gating_oracle(const std::vector<float>& a, const std::vector<float>& b,
     }
 }
 
-// `parent`: a and b are the two row halves of one [96,T] control projection, passed as slices.
+// `parent`: a and b are the two row halves of one [2 * g_heads, T] control projection, passed as slices.
 int run_case(std::int32_t tokens, std::uint32_t seed, bool stress_transcendentals, bool parent = false) {
-    const std::size_t elements = static_cast<std::size_t>(kHeads) * tokens;
-    std::vector<float> a(elements), b(elements), a_log(kHeads), dt_bias(kHeads);
+    const std::size_t elements = static_cast<std::size_t>(g_heads) * tokens;
+    std::vector<float> a(elements), b(elements), a_log(g_heads), dt_bias(g_heads);
     fill_uniform(a, seed, -8.0F, 8.0F);
     fill_uniform(b, seed + 1u, -8.0F, 8.0F);
     fill_uniform(a_log, seed + 2u, -2.0F, 1.0F);
@@ -81,9 +81,9 @@ int run_case(std::int32_t tokens, std::uint32_t seed, bool stress_transcendental
     const std::vector<std::uint16_t> b_bits = bf16_bits(b);
     std::vector<std::uint16_t> parent_bits(parent ? 2 * elements : 0);
     for (std::size_t i = 0; parent && i < elements; ++i) {
-        const std::size_t column = i / kHeads, head = i % kHeads;
-        parent_bits[column * 2 * kHeads + head]          = a_bits[i];
-        parent_bits[column * 2 * kHeads + kHeads + head] = b_bits[i];
+        const std::size_t column = i / g_heads, head = i % g_heads;
+        parent_bits[column * 2 * g_heads + head]           = a_bits[i];
+        parent_bits[column * 2 * g_heads + g_heads + head] = b_bits[i];
     }
     DeviceBuffer device_parent              = to_device(parent ? parent_bits : a_bits);
     DeviceBuffer device_a                   = to_device(a_bits);
@@ -95,21 +95,22 @@ int run_case(std::int32_t tokens, std::uint32_t seed, bool stress_transcendental
     device_g.fill(0xff);
     device_beta.fill(0xff);
 
-    const Tensor tensor_parent(device_parent.p, DType::BF16, {2 * kHeads, tokens});
-    Tensor tensor_a = parent ? tensor_parent.slice(0, 0, kHeads)
-                             : Tensor(device_a.p, DType::BF16, {kHeads, tokens});
-    Tensor tensor_b = parent ? tensor_parent.slice(0, kHeads, kHeads)
-                             : Tensor(device_b.p, DType::BF16, {kHeads, tokens});
-    Tensor tensor_a_log(device_a_log.p, DType::FP32, {kHeads});
-    Tensor tensor_dt_bias(device_dt_bias.p, DType::FP32, {kHeads});
-    Tensor tensor_g(device_g.data(), DType::FP32, {kHeads, tokens});
-    Tensor tensor_beta(device_beta.data(), DType::FP32, {kHeads, tokens});
+    const Tensor tensor_parent(device_parent.p, DType::BF16, {2 * g_heads, tokens});
+    Tensor tensor_a = parent ? tensor_parent.slice(0, 0, g_heads)
+                             : Tensor(device_a.p, DType::BF16, {g_heads, tokens});
+    Tensor tensor_b = parent ? tensor_parent.slice(0, g_heads, g_heads)
+                             : Tensor(device_b.p, DType::BF16, {g_heads, tokens});
+    Tensor tensor_a_log(device_a_log.p, DType::FP32, {g_heads});
+    Tensor tensor_dt_bias(device_dt_bias.p, DType::FP32, {g_heads});
+    Tensor tensor_g(device_g.data(), DType::FP32, {g_heads, tokens});
+    Tensor tensor_beta(device_beta.data(), DType::FP32, {g_heads, tokens});
 
     ops::gdn_gating(tensor_a, tensor_b, tensor_a_log, tensor_dt_bias, tensor_g, tensor_beta,
                     nullptr);
     cuda_synchronize();
 
-    const std::string label = std::string("gdn_gating T=") + std::to_string(tokens) +
+    const std::string label = std::string("gdn_gating H=") + std::to_string(g_heads) +
+                              " T=" + std::to_string(tokens) +
                               (stress_transcendentals ? " transcendental-range" : "") +
                               (parent ? " parent slices" : "");
     int failures = 0;
@@ -144,15 +145,19 @@ int main() {
     }
 
     int failures = 0;
-    failures += run_case(1, 0x101u, false);
-    failures += run_case(7, 0x202u, false);
-    failures += run_case(128, 0x303u, false);
-    failures += run_case(4096, 0x404u, false);
-    failures += run_case(17, 0x505u, true);
-    // Qwen3.8-Flash-Next reads a and b straight out of its [96,T] control projection.
-    failures += run_case(1, 0x606u, false, true);
-    failures += run_case(5, 0x707u, false, true);
-    failures += run_case(4096, 0x808u, false, true);
+    for (const std::int32_t heads : {48, 32}) {
+        g_heads = heads;
+        const std::uint32_t base = heads == 48 ? 0U : 0x1000U;
+        failures += run_case(1, base + 0x101u, false);
+        failures += run_case(7, base + 0x202u, false);
+        failures += run_case(128, base + 0x303u, false);
+        failures += run_case(4096, base + 0x404u, false);
+        failures += run_case(17, base + 0x505u, true);
+        // Qwen4 models read a and b straight out of their [2 * NV, T] control projection.
+        failures += run_case(1, base + 0x606u, false, true);
+        failures += run_case(5, base + 0x707u, false, true);
+        failures += run_case(4096, base + 0x808u, false, true);
+    }
 
     std::cout << (failures == 0 ? "OK" : "FAIL") << " gdn_gating correctness\n";
     return failures == 0 ? 0 : 1;

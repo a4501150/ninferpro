@@ -755,6 +755,17 @@ int main(int argc, char** argv) {
         // The ggml-bf16-prefill route: jobs of about 37 entries on average, one of many 128-column tiles.
         run_bf16(gu, down, 600, rng, glm);
     }
+    // Qwen4-35B-A3B's Q8_0 pair at its geometry (2048 x 512): narrow, wide, CPU, and ggml-bf16-prefill.
+    {
+        const moe::Geometry qwen4_35b = moe::kGeometries[2];
+        for (const int columns : {1, 3, 9, 40, 300}) {
+            run(QType::GGML_Q8_0, QType::GGML_Q8_0, columns, rng, Spread::kMixed, qwen4_35b);
+        }
+        run(QType::GGML_Q8_0, QType::GGML_Q8_0, 40, rng, Spread::kModel, qwen4_35b);
+        run(QType::GGML_Q8_0, QType::GGML_Q8_0, 40, rng, Spread::kEdge, qwen4_35b);
+        run(QType::GGML_Q8_0, QType::GGML_Q8_0, 40, rng, Spread::kWide, qwen4_35b);
+        run_bf16(QType::GGML_Q8_0, QType::GGML_Q8_0, 600, rng, qwen4_35b);
+    }
     if (g_failures != 0) {
         std::fprintf(stderr, "%d ggml expert checks failed\n", g_failures);
         return 1;

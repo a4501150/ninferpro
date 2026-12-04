@@ -761,8 +761,8 @@ void launch_encode_x_ggml(const Tensor& x, const MoeExpertSource& source, const 
                 reinterpret_cast<std::int32_t*>(layout.x_acts));
     };
     with_geometry(source.geometry, [&](auto geometry) {
-        if constexpr (std::is_same_v<decltype(geometry), GgmlDefault>) {
-            if (sums) { throw std::invalid_argument("offloaded_sparse_moe: no ggml min-term bank at the default geometry"); }
+        if constexpr (decltype(geometry)::kHidden != 4096) {
+            if (sums) { throw std::invalid_argument("offloaded_sparse_moe: no ggml min-term bank at this geometry"); }
             launch(geometry, std::false_type{}, std::false_type{});
         } else if (sums && coalesced) {
             launch(geometry, std::true_type{}, std::true_type{});
@@ -1345,8 +1345,18 @@ void launch_pass_ggml(const bf16* x, const MoeDispatch& dispatch, const MoeExper
     if (entries > 0 && phase != PassPhase::All) {
         throw std::logic_error("offloaded_sparse_moe: the GGUF wide tiles do not split by pass phase");
     }
-    // The K-quant and Q8_0 banks of the 4096 x 2048 geometry.
+    // The K-quant and Q8_0 banks of the non-default geometries (4096 x 2048 and 2048 x 512).
     if (source.geometry.hidden != moe::kDefaultGeometry.hidden) {
+        using H2048 = moe::Nvfp4Geometry<moe::kGeometries[2].hidden, moe::kGeometries[2].intermediate>;
+        if (source.geometry.hidden == H2048::kHidden && source.geometry.intermediate == H2048::kIntermediate) {
+            if (gu == QType::GGML_Q8_0 && d == QType::GGML_Q8_0) {
+                launch_expert_pass_ggml<QType::GGML_Q8_0, QType::GGML_Q8_0, H2048>(
+                    x, dispatch, source, top_k, job_records, flags, base, jobs, layout, outputs, stream, phase, entries,
+                    columns);
+                return;
+            }
+            throw std::invalid_argument("offloaded_sparse_moe: unsupported ggml expert format pair at this geometry");
+        }
         using H4096 = moe::Nvfp4Geometry<moe::kGeometries[1].hidden, moe::kGeometries[1].intermediate>;
         if (source.geometry.hidden != H4096::kHidden || source.geometry.intermediate != H4096::kIntermediate) {
             throw std::invalid_argument("offloaded_sparse_moe: unsupported ggml expert geometry");

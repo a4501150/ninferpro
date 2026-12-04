@@ -141,6 +141,7 @@ Json template_parameters(const ChatRenderOptions& options, const Json& special_t
         }
         if (!thinking) {
             context["enable_thinking"] = false;
+            context.erase("reasoning_effort");
         } else {
             const std::string requested = effort.get<std::string>();
             context["reasoning_effort"] = accepted_effort(requested, accepted_efforts);

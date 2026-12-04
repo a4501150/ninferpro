@@ -533,9 +533,10 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
                 }
                 if (kind && *kind != k) { throw ArtifactError("Qwen4: every layer's expert bank must be of one kind"); }
                 kind = k;
-                if ((k == QuantLayout::GgmlExpertIq4Nl) != out->config.text.ggml_weights) {
-                    throw ArtifactError("Qwen4: ggml expert banks belong to a GGUF import (and only there)");
+                if (out->config.text.ggml_weights && k != QuantLayout::GgmlExpertIq4Nl) {
+                    throw ArtifactError("Qwen4: a GGUF import requires ggml expert banks");
                 }
+                if (k == QuantLayout::GgmlExpertIq4Nl) { out->config.text.ggml_experts = true; }
                 if (k == QuantLayout::ExpertRg16 && g.format != QType::NVFP4_MUL) {
                     throw ArtifactError("Qwen4: an nvfp4_expert_rg16_v1 bank must be nvfp4_mul");
                 }

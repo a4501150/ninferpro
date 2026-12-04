@@ -9,6 +9,7 @@ using namespace ops::detail;
 
 const Q8ShapeEntry q8_shapes[] = {
     {16384, 2560, select_q8_n16384_k2560, select_q8_n16384_k2560_fast},
+    {12288, 2048, select_q8_n12288_k2048, select_q8_n12288_k2048_fast},
     {12800, 2560, select_q8_n12800_k2560},
     {13952, 2560, select_q8_n13952_k2560},
     {2560, 2560, select_q8_n2560_k2560},

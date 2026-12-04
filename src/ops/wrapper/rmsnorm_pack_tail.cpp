@@ -32,15 +32,13 @@ void rmsnorm_pack_tail(const Tensor& input, const Tensor& weight, float epsilon,
     require_bf16_contiguous_aligned(weight, "weight");
     require_bf16_contiguous_aligned(output, "output");
 
-    // The hidden width: 5120 (Qwen3.8-27B's DFlash2), 4096 (GLM-5.3-Flash's) or 2560
-    // (Qwen3.8-Flash-Next's).
     const std::int32_t rows  = input.ne[0];
     const std::int32_t batch = input.ne[2];
     const std::int32_t width = input.ne[1];
-    if ((rows != 5120 && rows != 4096 && rows != 2560) || (width < 2 || width > 16) || batch < 1 ||
-        batch > 8 || input.ne[3] != 1) {
+    if ((rows != 5120 && rows != 4096 && rows != 2560 && rows != 2048) || (width < 2 || width > 16) ||
+        batch < 1 || batch > 8 || input.ne[3] != 1) {
         throw std::invalid_argument("rmsnorm_pack_tail: input must have shape [H,W,B], "
-                                    "H=5120|4096|2560, W=2..16, B=1..8");
+                                    "H=5120|4096|2560|2048, W=2..16, B=1..8");
     }
     if (!(std::isfinite(epsilon) && epsilon > 0.0F)) {
         throw std::invalid_argument("rmsnorm_pack_tail: epsilon must be finite and positive");

@@ -22,6 +22,7 @@ struct BpeDialect {
     std::string_view label;
     std::string_view split_regex;
     bool normalize_nfc                 = true;
+    bool allow_null_normalizer         = false;
     bool ignore_merges                 = false;
     bool letter_with_mark              = true;
     std::size_t max_digit_run          = 1;

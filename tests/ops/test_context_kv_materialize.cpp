@@ -23,11 +23,11 @@ using namespace infernix::test;
 namespace {
 
 constexpr int kLayers             = static_cast<int>(ops::kContextKVMaterializeLayers);
-// The drafter geometry under test (run_geometry): context width H and the rotation's theta.
+// The drafter geometry under test (run_geometry): context width H, KV heads, and rotation theta.
 int g_hidden                      = 0;
-constexpr int kRows               = 1024;
+int g_heads                       = 8;
+int g_rows                        = 1024;
 constexpr int kHeadDim            = 128;
-constexpr int kHeads              = 8;
 constexpr int kCapacity           = 2048;
 constexpr int kLaneCapacity       = 8;
 constexpr int kPaddedCapacity     = 2056;
@@ -50,7 +50,7 @@ constexpr ReductionCriterion kValueCriterion{
 };
 
 std::size_t cache_elements() {
-    return static_cast<std::size_t>(kHeadDim) * kPaddedCapacity * kHeads * kLaneCapacity;
+    return static_cast<std::size_t>(kHeadDim) * kPaddedCapacity * g_heads * kLaneCapacity;
 }
 
 std::size_t cache_index(int lane, int head, int slot, int dim) {
@@ -58,7 +58,7 @@ std::size_t cache_index(int lane, int head, int slot, int dim) {
            static_cast<std::size_t>(kHeadDim) *
                (static_cast<std::size_t>(slot) +
                 static_cast<std::size_t>(kPaddedCapacity) *
-                    (static_cast<std::size_t>(head) + static_cast<std::size_t>(kHeads) * lane));
+                    (static_cast<std::size_t>(head) + static_cast<std::size_t>(g_heads) * lane));
 }
 
 std::vector<float> make_context(int columns, std::uint32_t seed) {
@@ -86,10 +86,10 @@ std::vector<float> make_norm(int layer) {
 }
 
 // A projection's stored codes decoded once to FP64 by the independent fixture decoder, row-major
-// [kRows, g_hidden], so every oracle dot reads the same logical weights without decoding them again.
+// [g_rows, g_hidden], so every oracle dot reads the same logical weights without decoding them again.
 std::vector<double> logical_weights(const quantized_weight::PackedWeight& weight) {
-    std::vector<double> logical(static_cast<std::size_t>(kRows) * g_hidden);
-    parallel_ranges(kRows, host_thread_count(), [&](std::int64_t begin, std::int64_t end) {
+    std::vector<double> logical(static_cast<std::size_t>(g_rows) * g_hidden);
+    parallel_ranges(g_rows, host_thread_count(), [&](std::int64_t begin, std::int64_t end) {
         for (auto row = static_cast<int>(begin); row < end; ++row)
             for (int column = 0; column < g_hidden; ++column)
                 logical[static_cast<std::size_t>(row) * g_hidden + column] =
@@ -128,32 +128,36 @@ struct Fixture {
     Fixture() {
         const quantized_weight::PatternedWeightOptions weight_options{
             quantized_weight::RowSplitScalePattern::Tiny};
+        const std::int32_t q_rows      = g_heads == 8 ? 4096 : 2048;
+        const std::int32_t parent_rows = q_rows + 2 * g_rows;
         for (int layer = 0; layer < kLayers; ++layer) {
             LayerStorage& target = storage[static_cast<std::size_t>(layer)];
             target.key_host      = quantized_weight::make_patterned_weight(
-                QType::Q8_G32_FP16, kRows, g_hidden, 0x310U + 2U * layer, weight_options);
+                QType::Q8_G32_FP16, g_rows, g_hidden, 0x310U + 2U * layer, weight_options);
             target.value_host = quantized_weight::make_patterned_weight(
-                QType::Q8_G32_FP16, kRows, g_hidden, 0x311U + 2U * layer, weight_options);
-            target.key_logical                 = logical_weights(target.key_host);
-            target.value_logical               = logical_weights(target.value_host);
-            const std::size_t parent_codes = 6144ULL * g_hidden;
-            target.parent_host.resize(parent_codes + 6144ULL * (g_hidden / 32) * 2, 0x63);
+                QType::Q8_G32_FP16, g_rows, g_hidden, 0x311U + 2U * layer, weight_options);
+            target.key_logical             = logical_weights(target.key_host);
+            target.value_logical           = logical_weights(target.value_host);
+            const std::size_t parent_codes = static_cast<std::size_t>(parent_rows) * g_hidden;
+            target.parent_host.resize(
+                parent_codes + static_cast<std::size_t>(parent_rows) * (g_hidden / 32) * 2, 0x63);
             const auto put = [&](const quantized_weight::PackedWeight& weight, int row) {
                 std::copy_n(weight.payload.data(), weight.code_plane_bytes,
-                            target.parent_host.data() + row * g_hidden);
+                            target.parent_host.data() + static_cast<std::size_t>(row) * g_hidden);
                 std::copy_n(weight.payload.data() + weight.scale_plane_offset,
                             weight.scale_plane_bytes,
-                            target.parent_host.data() + parent_codes + row * (g_hidden / 32) * 2);
+                            target.parent_host.data() + parent_codes +
+                                static_cast<std::size_t>(row) * (g_hidden / 32) * 2);
             };
-            put(target.key_host, 4096);
-            put(target.value_host, 5120);
+            put(target.key_host, q_rows);
+            put(target.value_host, q_rows + g_rows);
             target.parent_device = to_device(target.parent_host);
             const auto row_view  = [&](const quantized_weight::PackedWeight& weight, int row) {
                 auto result = weight.device_weight(target.parent_device.p);
-                result.qdata =
-                    static_cast<const std::uint8_t*>(target.parent_device.p) + row * g_hidden;
+                result.qdata = static_cast<const std::uint8_t*>(target.parent_device.p) +
+                               static_cast<std::size_t>(row) * g_hidden;
                 result.scales = static_cast<const std::uint8_t*>(target.parent_device.p) +
-                                parent_codes + row * (g_hidden / 32) * 2;
+                                parent_codes + static_cast<std::size_t>(row) * (g_hidden / 32) * 2;
                 result.payload_bytes = target.parent_host.size();
                 return result;
             };
@@ -163,17 +167,17 @@ struct Fixture {
             target.cache_v.fill(0xa5);
 
             views[static_cast<std::size_t>(layer)] = {
-                row_view(target.key_host, 4096),
-                row_view(target.value_host, 5120),
+                row_view(target.key_host, q_rows),
+                row_view(target.value_host, q_rows + g_rows),
                 Tensor(target.norm_device.p, DType::BF16, {kHeadDim}),
                 CyclicKVCacheLayerView{
                     .k               = Tensor(target.cache_k.data(), DType::BF16,
-                                              {kHeadDim, kPaddedCapacity, kHeads, kLaneCapacity}),
+                                              {kHeadDim, kPaddedCapacity, g_heads, kLaneCapacity}),
                     .v               = Tensor(target.cache_v.data(), DType::FP16,
-                                              {kHeadDim, kPaddedCapacity, kHeads, kLaneCapacity}),
+                                              {kHeadDim, kPaddedCapacity, g_heads, kLaneCapacity}),
                     .capacity        = kCapacity,
                     .padded_capacity = kPaddedCapacity,
-                    .num_kv_heads    = kHeads,
+                    .num_kv_heads    = g_heads,
                     .head_dim        = kHeadDim,
                     .lane_capacity   = kLaneCapacity,
                 },
@@ -254,13 +258,13 @@ int verify_state_effect(const std::string& label, const CacheSnapshot& snapshot,
 
     // Each (layer, lane, head) ring row is scanned independently for its first bad element; the
     // first one found per layer in row order is the element one ascending scan would report.
-    constexpr int kRingRows = kLayers * kLaneCapacity * kHeads;
-    std::vector<int> row_first_bad(kRingRows, -1);
-    parallel_ranges(kRingRows, host_thread_count(), [&](std::int64_t begin, std::int64_t end) {
+    const int ring_rows = kLayers * kLaneCapacity * g_heads;
+    std::vector<int> row_first_bad(ring_rows, -1);
+    parallel_ranges(ring_rows, host_thread_count(), [&](std::int64_t begin, std::int64_t end) {
         for (auto ring = static_cast<int>(begin); ring < end; ++ring) {
-            const int layer     = ring / (kLaneCapacity * kHeads);
-            const int lane      = ring / kHeads % kLaneCapacity;
-            const int head      = ring % kHeads;
+            const int layer     = ring / (kLaneCapacity * g_heads);
+            const int lane      = ring / g_heads % kLaneCapacity;
+            const int head      = ring % g_heads;
             const auto& cache_k = snapshot.k[static_cast<std::size_t>(layer)];
             const auto& cache_v = snapshot.v[static_cast<std::size_t>(layer)];
             int& first_bad      = row_first_bad[static_cast<std::size_t>(ring)];
@@ -282,9 +286,9 @@ int verify_state_effect(const std::string& label, const CacheSnapshot& snapshot,
     int failures = 0;
     for (int layer = 0; layer < kLayers; ++layer) {
         int first_bad = -1;
-        for (int row = 0; row < kLaneCapacity * kHeads && first_bad < 0; ++row) {
+        for (int row = 0; row < kLaneCapacity * g_heads && first_bad < 0; ++row) {
             first_bad =
-                row_first_bad[static_cast<std::size_t>(layer * kLaneCapacity * kHeads + row)];
+                row_first_bad[static_cast<std::size_t>(layer * kLaneCapacity * g_heads + row)];
         }
         if (first_bad >= 0) {
             std::cerr << label << " layer=" << layer
@@ -309,10 +313,13 @@ int verify_numeric_samples(const std::string& label, const Fixture& fixture,
     }
 
     if (samples.empty()) return 0;
-    const std::vector<int> heads = (width == 1 || width == 8 || width == 16 || width > 16)
-                                       ? std::vector<int>{0, 3, 7}
-                                       : std::vector<int>{width % 8};
-    const std::array<int, 4> value_rows{0, 127, 511, 1023};
+    const std::vector<int> heads =
+        g_heads == 2 ? std::vector<int>{0, 1}
+                     : ((width == 1 || width == 8 || width == 16 || width > 16)
+                            ? std::vector<int>{0, 3, 7}
+                            : std::vector<int>{width % 8});
+    const std::array<int, 4> value_rows = g_heads == 2 ? std::array<int, 4>{0, 63, 128, 255}
+                                                       : std::array<int, 4>{0, 127, 511, 1023};
     // Every (layer, sample, head) key oracle is independent: evaluate them all at once, then
     // compare in the original layer, sample and head order.
     const std::int64_t key_oracle_count =
@@ -399,7 +406,7 @@ int run_case(Fixture& fixture, const std::string& label, int width, int batch,
     DeviceBuffer counts_device    = to_device_i32(counts);
     DeviceBuffer slots_device     = to_device_i32(state_slots);
     const std::size_t workspace_bytes =
-        ops::context_kv_materialize_workspace_capacity_bytes(batch, width, width);
+        ops::context_kv_materialize_workspace_capacity_bytes(batch, width, width, g_heads);
     GuardedDeviceBuffer scratch(std::max<std::size_t>(workspace_bytes, 1));
     WorkspaceArena workspace(DeviceSpan{scratch.data(), scratch.bytes()});
     Tensor context_tensor(context_device.p, DType::BF16, {g_hidden, width, batch});
@@ -483,8 +490,10 @@ int run_case(Fixture& fixture, const std::string& label, int width, int batch,
     return failures;
 }
 
-int run_geometry(int hidden, double theta, double epsilon = kEpsilon) {
+int run_geometry(int hidden, int heads, double theta, double epsilon = kEpsilon) {
     g_hidden  = hidden;
+    g_heads   = heads;
+    g_rows    = heads * kHeadDim;
     g_theta   = theta;
     g_epsilon = epsilon;
     Fixture fixture;
@@ -543,7 +552,7 @@ int run_geometry(int hidden, double theta, double epsilon = kEpsilon) {
                          {-1, -1, -1, 2047, -1, -1, 262142, 262143, 262144}, 0, true, true);
     for (int batch = 1; batch <= 8; ++batch) {
         const auto capacity = ops::context_kv_materialize_workspace_capacity_bytes(
-            batch, 1, batch == 1 ? 2048 : 64);
+            batch, 1, batch == 1 ? 2048 : 64, g_heads);
         if (capacity != fixture.observed_peak[batch]) {
             std::cerr << "workspace interval peak mismatch B=" << batch << "\n";
             ++failures;
@@ -572,9 +581,10 @@ int main() {
         // Qwen3.8-27B's drafter (H 5120, theta 1e7), GLM-5.3-Flash's (H 4096, theta 1e4, epsilon
         // 1e-5) and Qwen3.8-Flash-Next's (H 2560, theta 1e4).
         const int failures =
-            run_geometry(5120, 1.0e7) +
-            run_geometry(4096, 1.0e4, static_cast<double>(static_cast<float>(1.0e-5))) +
-            run_geometry(2560, 1.0e4);
+            run_geometry(5120, 8, 1.0e7) +
+            run_geometry(4096, 8, 1.0e4, static_cast<double>(static_cast<float>(1.0e-5))) +
+            run_geometry(2560, 8, 1.0e4) +
+            run_geometry(2048, 2, 1.0e7);
         if (failures != 0) {
             std::cerr << "context_kv_materialize failures=" << failures << '\n';
             return 1;

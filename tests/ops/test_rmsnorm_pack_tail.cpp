@@ -138,6 +138,13 @@ int main() {
                 failures += run_case(width, batch, 2100U + width * 8 + batch);
         failures += run_case(8, 1, 2101U, true);
         failures += run_case(16, 8, 2108U, true);
+        g_rows = 2048;
+        g_eps  = 1.0e-6;
+        for (int width = 2; width <= 16; ++width)
+            for (int batch = 1; batch <= 8; ++batch)
+                failures += run_case(width, batch, 2300U + width * 8 + batch);
+        failures += run_case(8, 1, 2301U, true);
+        failures += run_case(16, 8, 2308U, true);
         std::cout << (failures == 0 ? "OK" : "FAIL") << " rmsnorm_pack_tail\n";
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {

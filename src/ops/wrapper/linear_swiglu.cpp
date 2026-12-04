@@ -52,9 +52,12 @@ std::size_t linear_swiglu_workspace_capacity_bytes(QType qtype, std::int32_t gat
         return 0;
     }
     if (qtype == QType::BF16) {
-        // The register-streamed route of Qwen3.8-Flash-Next's shared expert, decode widths only.
-        if (gate_up_rows != 1280 || input_rows != 2560 || max_tokens > detail::kBf16LinearSwiGluStreamMaxColumns) {
-            throw std::invalid_argument("linear_swiglu workspace: BF16 serves gate/up [1280, 2560] at 1..16 columns");
+        // The register-streamed route of shared experts, decode widths only.
+        const bool bf16_shape =
+            (gate_up_rows == 1280 && input_rows == 2560) || (gate_up_rows == 1024 && input_rows == 2048);
+        if (!bf16_shape || max_tokens > detail::kBf16LinearSwiGluStreamMaxColumns) {
+            throw std::invalid_argument(
+                "linear_swiglu workspace: BF16 serves gate/up [1280, 2560] or [1024, 2048] at 1..16 columns");
         }
         return 0;
     }
@@ -93,6 +96,9 @@ void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, L
                              gate_up_weight.padded_shape[1] == 5120;
     const bool q8_shape = (x.ne[0] == 2048 && out.ne[0] == 6144 && gate_up_weight.n == 12288 &&
                            gate_up_weight.k == 2048 && gate_up_weight.padded_shape[0] == 12288 &&
+                           gate_up_weight.padded_shape[1] == 2048) ||
+                          (x.ne[0] == 2048 && out.ne[0] == 512 && gate_up_weight.n == 1024 &&
+                           gate_up_weight.k == 2048 && gate_up_weight.padded_shape[0] == 1024 &&
                            gate_up_weight.padded_shape[1] == 2048) ||
                           (x.ne[0] == 2560 && out.ne[0] == 640 && gate_up_weight.n == 1280 &&
                            gate_up_weight.k == 2560 && gate_up_weight.padded_shape[0] == 1280 &&

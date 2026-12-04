@@ -29,8 +29,10 @@ void rmsnorm_pack_tail_launch(const Tensor& input, const Tensor& weight, float e
         launch<5120, 512>(input, weight, output, epsilon, stream);
     } else if (input.ne[0] == 4096) {
         launch<4096, 512>(input, weight, output, epsilon, stream);
-    } else {
+    } else if (input.ne[0] == 2560) {
         launch<2560, 256>(input, weight, output, epsilon, stream);
+    } else {
+        launch<2048, 256>(input, weight, output, epsilon, stream);
     }
 }
 

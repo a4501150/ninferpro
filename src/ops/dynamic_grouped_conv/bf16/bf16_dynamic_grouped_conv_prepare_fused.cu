@@ -260,25 +260,29 @@ void launch(const Tensor& residual, const Tensor& norm, float eps, const Tensor&
 } // namespace
 
 bool bf16_dynamic_grouped_conv_prepare_fused_supported(int hidden, int tokens) {
-    return (hidden == 2560 || hidden == 4096) && tokens <= 16;
+    return (hidden == 2048 || hidden == 2560 || hidden == 4096) && tokens <= 16;
 }
 
 void bf16_dynamic_grouped_conv_prepare_fused_launch(const Tensor& residual, const Tensor& norm, float eps,
                                                     const Tensor& base, const Weight& weight, Tensor& prepared,
                                                     Tensor& finish, cudaStream_t stream) {
     const int tokens = residual.ne[1] * residual.ne[2];
-    if ((residual.ne[0] != 2560 && residual.ne[0] != 4096) || tokens > 16) {
-        throw std::logic_error("dynamic grouped conv prepare: the fused route takes H 2560 or 4096 "
+    if ((residual.ne[0] != 2048 && residual.ne[0] != 2560 && residual.ne[0] != 4096) || tokens > 16) {
+        throw std::logic_error("dynamic grouped conv prepare: the fused route takes H 2048, 2560 or 4096 "
                                "and at most 16 columns");
     }
     if (tokens <= 8) {
-        if (residual.ne[0] == 2560) {
+        if (residual.ne[0] == 2048) {
+            launch<2048, 8>(residual, norm, eps, base, weight, prepared, finish, stream);
+        } else if (residual.ne[0] == 2560) {
             launch<2560, 8>(residual, norm, eps, base, weight, prepared, finish, stream);
         } else {
             launch<4096, 8>(residual, norm, eps, base, weight, prepared, finish, stream);
         }
     } else {
-        if (residual.ne[0] == 2560) {
+        if (residual.ne[0] == 2048) {
+            launch<2048, 16>(residual, norm, eps, base, weight, prepared, finish, stream);
+        } else if (residual.ne[0] == 2560) {
             launch<2560, 16>(residual, norm, eps, base, weight, prepared, finish, stream);
         } else {
             launch<4096, 16>(residual, norm, eps, base, weight, prepared, finish, stream);

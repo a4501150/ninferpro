@@ -49,16 +49,26 @@ PromptLayout inspect_prompt_layout(const text::TemplateOutput& output,
         result.messages.push_back({parsed, pos, header_end + 1, content_end, end, closed});
         if (parsed == ChatRole::Assistant) {
             result.execution_boundaries.push_back(header_end + 1);
-            constexpr std::string_view open = "<think>\n";
+            constexpr std::string_view open_nl = "<think>\n";
+            constexpr std::string_view open    = "<think>";
             const auto body = source.substr(header_end + 1, content_end - header_end - 1);
-            if (body.starts_with(open) &&
-                template_bytes(output, header_end + 1, header_end + 1 + open.size())) {
-                result.execution_boundaries.push_back(header_end + 1 + open.size());
+            if (body.starts_with(open_nl) &&
+                template_bytes(output, header_end + 1, header_end + 1 + open_nl.size())) {
+                result.execution_boundaries.push_back(header_end + 1 + open_nl.size());
                 const auto reasoning_close = find_template_marker(
-                    output, kCanonicalReasoningCloseSerialization, header_end + 1 + open.size());
+                    output, kCanonicalReasoningCloseSerialization,
+                    header_end + 1 + open_nl.size());
                 if (reasoning_close != std::string::npos && reasoning_close < content_end) {
                     result.execution_boundaries.push_back(
                         reasoning_close + kCanonicalReasoningCloseSerialization.size());
+                }
+            } else if (body.starts_with(open) &&
+                       template_bytes(output, header_end + 1, header_end + 1 + open.size())) {
+                result.execution_boundaries.push_back(header_end + 1 + open.size());
+                const auto reasoning_close =
+                    find_template_marker(output, "</think>", header_end + 1 + open.size());
+                if (reasoning_close != std::string::npos && reasoning_close < content_end) {
+                    result.execution_boundaries.push_back(reasoning_close + 8);
                 }
             }
             if (!closed && next == std::string::npos) {

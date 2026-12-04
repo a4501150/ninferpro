@@ -672,6 +672,9 @@ Call prepare(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSource
         } else if (source.geometry.hidden == kGeometries[1].hidden &&
                    source.geometry.intermediate == kGeometries[1].intermediate) {
             prepare_terms(Nvfp4Geometry<kGeometries[1].hidden, kGeometries[1].intermediate>{});
+        } else if (source.geometry.hidden == kGeometries[2].hidden &&
+                   source.geometry.intermediate == kGeometries[2].intermediate) {
+            prepare_terms(Nvfp4Geometry<kGeometries[2].hidden, kGeometries[2].intermediate>{});
         } else {
             throw std::invalid_argument("offloaded_sparse_moe wide: unsupported record geometry");
         }
@@ -701,6 +704,9 @@ Call prepare(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSource
             } else if (source.geometry.hidden == kGeometries[1].hidden &&
                        source.geometry.intermediate == kGeometries[1].intermediate) {
                 encode_x(Nvfp4Geometry<kGeometries[1].hidden, kGeometries[1].intermediate>{});
+            } else if (source.geometry.hidden == kGeometries[2].hidden &&
+                       source.geometry.intermediate == kGeometries[2].intermediate) {
+                encode_x(Nvfp4Geometry<kGeometries[2].hidden, kGeometries[2].intermediate>{});
             } else {
                 throw std::invalid_argument("offloaded_sparse_moe wide: unsupported record geometry");
             }
@@ -763,6 +769,9 @@ void run_pass(const Call& call, std::int32_t pass, cudaStream_t stream) {
         } else if (call.geometry.hidden == kGeometries[1].hidden &&
                    call.geometry.intermediate == kGeometries[1].intermediate) {
             run_residual(Nvfp4Geometry<kGeometries[1].hidden, kGeometries[1].intermediate>{});
+        } else if (call.geometry.hidden == kGeometries[2].hidden &&
+                   call.geometry.intermediate == kGeometries[2].intermediate) {
+            run_residual(Nvfp4Geometry<kGeometries[2].hidden, kGeometries[2].intermediate>{});
         } else {
             throw std::invalid_argument("offloaded_sparse_moe wide: unsupported record geometry");
         }
@@ -791,6 +800,9 @@ void run_pass(const Call& call, std::int32_t pass, cudaStream_t stream) {
         } else if (call.geometry.hidden == kGeometries[1].hidden &&
                    call.geometry.intermediate == kGeometries[1].intermediate) {
             run_one(Nvfp4Geometry<kGeometries[1].hidden, kGeometries[1].intermediate>{});
+        } else if (call.geometry.hidden == kGeometries[2].hidden &&
+                   call.geometry.intermediate == kGeometries[2].intermediate) {
+            run_one(Nvfp4Geometry<kGeometries[2].hidden, kGeometries[2].intermediate>{});
         } else {
             throw std::invalid_argument("offloaded_sparse_moe wide: unsupported record geometry");
         }

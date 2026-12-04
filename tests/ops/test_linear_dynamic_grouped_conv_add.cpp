@@ -312,7 +312,8 @@ int main() {
         // carries its own measured criterion (kGlmMlpCriterion).
         const int failures = run_profile(5120, 4096) + run_profile(5120, 17408) +
                              run_profile(4096, 4096) + run_profile(4096, 12288, kGlmMlpCriterion) +
-                             run_profile(2560, 4096) + run_profile(2560, 7680);
+                             run_profile(2560, 4096) + run_profile(2560, 7680) +
+                             run_profile(2048, 2048) + run_profile(2048, 6144);
         std::cout << (failures == 0 ? "OK" : "FAIL") << " linear_dynamic_grouped_conv_add\n";
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {

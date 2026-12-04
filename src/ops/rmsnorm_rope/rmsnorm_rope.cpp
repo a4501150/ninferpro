@@ -78,18 +78,29 @@ void require_text_nonoverlap(const Tensor& positions, const Tensor& q_norm_weigh
     }
 }
 
+bool supported_d128_pair(std::int32_t q_heads, std::int32_t k_heads) {
+    return (q_heads == kQueryHeads && k_heads == kKeyHeads) || (q_heads == 16 && k_heads == 2);
+}
+
+bool supported_d128_single(std::int32_t k_heads) { return k_heads == kKeyHeads || k_heads == 2; }
+
 } // namespace
 
 void rmsnorm_rope(const Tensor& positions, const Tensor& q_norm_weight, const Tensor& k_norm_weight,
                   Tensor& q, Tensor& k, cudaStream_t stream) {
-    const std::int32_t batch = q.ne[3];
-    const std::int32_t width = q.ne[2];
+    const std::int32_t q_heads = q.ne[1];
+    const std::int32_t k_heads = k.ne[1];
+    const std::int32_t batch   = q.ne[3];
+    const std::int32_t width   = q.ne[2];
+    if (!supported_d128_pair(q_heads, k_heads)) {
+        throw std::invalid_argument("rmsnorm_rope: pair (Q,K) must be (32,8) or (16,2)");
+    }
     if (width < 2 || width > 16) throw std::invalid_argument("rmsnorm_rope: pair W must be 2..16");
     if (batch < 1 || batch > kMaximumBatch) {
         throw std::invalid_argument("rmsnorm_rope: pair B must be 1..8");
     }
-    require_tensor(q, DType::BF16, {kHeadDim, kQueryHeads, width, batch}, "q");
-    require_tensor(k, DType::BF16, {kHeadDim, kKeyHeads, width, batch}, "k");
+    require_tensor(q, DType::BF16, {kHeadDim, q_heads, width, batch}, "q");
+    require_tensor(k, DType::BF16, {kHeadDim, k_heads, width, batch}, "k");
     require_tensor(q_norm_weight, DType::BF16, {kHeadDim, 1, 1, 1}, "q norm weight");
     require_tensor(k_norm_weight, DType::BF16, {kHeadDim, 1, 1, 1}, "k norm weight");
     require_tensor(positions, DType::I32, {width, batch, 1, 1}, "positions");
@@ -100,11 +111,15 @@ void rmsnorm_rope(const Tensor& positions, const Tensor& q_norm_weight, const Te
 
 void rmsnorm_rope(const Tensor& positions, const Tensor& norm_weight, Tensor& x,
                   cudaStream_t stream) {
-    const std::int32_t tokens = x.ne[2];
+    const std::int32_t k_heads = x.ne[1];
+    const std::int32_t tokens  = x.ne[2];
+    if (!supported_d128_single(k_heads)) {
+        throw std::invalid_argument("rmsnorm_rope: single K must be 8 or 2");
+    }
     if (tokens < 1 || tokens > kMaximumSingle) {
         throw std::invalid_argument("rmsnorm_rope: single T must be 1..2048");
     }
-    require_tensor(x, DType::BF16, {kHeadDim, kKeyHeads, tokens, 1}, "x");
+    require_tensor(x, DType::BF16, {kHeadDim, k_heads, tokens, 1}, "x");
     require_tensor(norm_weight, DType::BF16, {kHeadDim, 1, 1, 1}, "norm weight");
     require_tensor(positions, DType::I32, {tokens, 1, 1, 1}, "positions");
     require_single_nonoverlap(positions, norm_weight, x);
@@ -123,13 +138,18 @@ void rmsnorm_rope(const Tensor& positions, const Tensor& q_norm_weight, const Te
     if (prepared.factor == 1.0F && prepared.theta == 1.0e7F && epsilon == 1.0e-6F) {
         return rmsnorm_rope(positions, q_norm_weight, k_norm_weight, q, k, stream);
     }
+    const std::int32_t q_heads = q.ne[1];
+    const std::int32_t k_heads = k.ne[1];
     const int batch = q.ne[3];
     const int width = q.ne[2];
+    if (!supported_d128_pair(q_heads, k_heads)) {
+        throw std::invalid_argument("rmsnorm_rope: pair (Q,K) must be (32,8) or (16,2)");
+    }
     if (width < 2 || width > 16 || batch < 1 || batch > kMaximumBatch) {
         throw std::invalid_argument("rmsnorm_rope: pair W must be 2..16 and B must be 1..8");
     }
-    require_tensor(q, DType::BF16, {kHeadDim, kQueryHeads, width, batch}, "q");
-    require_tensor(k, DType::BF16, {kHeadDim, kKeyHeads, width, batch}, "k");
+    require_tensor(q, DType::BF16, {kHeadDim, q_heads, width, batch}, "q");
+    require_tensor(k, DType::BF16, {kHeadDim, k_heads, width, batch}, "k");
     require_tensor(q_norm_weight, DType::BF16, {kHeadDim, 1, 1, 1}, "q norm weight");
     require_tensor(k_norm_weight, DType::BF16, {kHeadDim, 1, 1, 1}, "k norm weight");
     require_tensor(positions, DType::I32, {width, batch, 1, 1}, "positions");
@@ -149,11 +169,15 @@ void rmsnorm_rope(const Tensor& positions, const Tensor& norm_weight, const Prep
     if (prepared.factor == 1.0F && prepared.theta == 1.0e7F && epsilon == 1.0e-6F) {
         return rmsnorm_rope(positions, norm_weight, x, stream);
     }
+    const std::int32_t k_heads = x.ne[1];
     const int tokens = x.ne[2];
+    if (!supported_d128_single(k_heads)) {
+        throw std::invalid_argument("rmsnorm_rope: single K must be 8 or 2");
+    }
     if (tokens < 1 || tokens > kMaximumSingle) {
         throw std::invalid_argument("rmsnorm_rope: single T must be 1..2048");
     }
-    require_tensor(x, DType::BF16, {kHeadDim, kKeyHeads, tokens, 1}, "x");
+    require_tensor(x, DType::BF16, {kHeadDim, k_heads, tokens, 1}, "x");
     require_tensor(norm_weight, DType::BF16, {kHeadDim, 1, 1, 1}, "norm weight");
     require_tensor(positions, DType::I32, {tokens, 1, 1, 1}, "positions");
     require_single_nonoverlap(positions, norm_weight, x);

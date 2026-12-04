@@ -50,6 +50,7 @@ using Q8N248320K5120 = Q8LinearGeometry<248320, 5120>;
 [[nodiscard]] Q8Launch select_q8_n9216_k2048(std::int32_t tokens);
 [[nodiscard]] Q8Launch select_q8_n10240_k2560(std::int32_t tokens);
 [[nodiscard]] Q8Launch select_q8_n12288_k2048(std::int32_t tokens);
+[[nodiscard]] Q8Launch select_q8_n12288_k2048_fast(std::int32_t tokens);
 [[nodiscard]] Q8Launch select_q8_n12288_k2560(std::int32_t tokens);
 [[nodiscard]] Q8Launch select_q8_n14336_k5120(std::int32_t tokens);
 [[nodiscard]] Q8Launch select_q8_n16384_k2560(std::int32_t tokens);
@@ -89,6 +90,16 @@ void launch_q8_n16384_k2560_split(const Tensor& x, const Weight& weight, Tensor&
 // convolution in its epilogue (gdn_input_proj_conv_snapshot's routes form): the decode routes of
 // the selected table, each row's FP32 projection consumed as the current tap.
 void launch_q8_n16384_k2560_conv_snapshot(const Tensor& x, const Weight& weight,
+                                          const Tensor& conv_weight, Tensor& conv_states,
+                                          const Tensor& initial_state_slots,
+                                          const Tensor& snapshot_base_slots, Tensor& query,
+                                          Tensor& key, Tensor& value, Tensor& z, LinearRoutes routes,
+                                          cudaStream_t stream);
+// Qwen4-35B-A3B [12288,2048] GDN projection: rows [0,8192) -> qkv [8192,T], [8192,12288) -> z [4096,T],
+// and the fused W=1 B=1..8 causal convolution epilogue.
+void launch_q8_n12288_k2048_split(const Tensor& x, const Weight& weight, Tensor& qkv, Tensor& z,
+                                  LinearRoutes routes, cudaStream_t stream);
+void launch_q8_n12288_k2048_conv_snapshot(const Tensor& x, const Weight& weight,
                                           const Tensor& conv_weight, Tensor& conv_states,
                                           const Tensor& initial_state_slots,
                                           const Tensor& snapshot_base_slots, Tensor& query,

@@ -224,7 +224,8 @@ void DFlash2::propose(const DFlash2ProposalCall& call) {
                               config_.rms_norm_eps, q, k, s);
             Tensor attention = work_.alloc(DType::BF16, {D, Hq, W, B});
             ops::sliding_window_attention(q, k, v, positions, call.valid_columns, call.slots, {D, Hq, Hk},
-                                          config_.window, scale, ring_[l], envelope, work_, attention, s);
+                                          config_.window, scale, ring_[l], envelope, work_, attention, s,
+                                          config_.is_causal);
             WorkspaceArena scratch(work_.alloc_bytes(
                 ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(H, D * Hq, W, W, B, B)));
             ops::linear_dynamic_grouped_conv_add(attention.view({D * Hq, W, B}), layer.output.weight,
@@ -281,7 +282,8 @@ std::size_t DFlash2::workspace_bytes(const TextConfig& text, const DFlash2Config
         const std::size_t cells = static_cast<std::size_t>(columns) * static_cast<std::size_t>(rows);
         context = std::max(context, 2 * (H * cells * 2 + kSlack) +
                                         ops::linear_workspace_capacity_bytes(kQ8, dim(H), dim(F), kA16, 1, dim(cells)) +
-                                        ops::context_kv_materialize_workspace_capacity_bytes(rows, 1, columns));
+                                        ops::context_kv_materialize_workspace_capacity_bytes(
+                                            rows, 1, columns, dim(config.attention.kv_heads)));
     }
     // propose at the widest block (every buffer grows with W and B): the residual, one branch's
     // buffers and scratch, then the head's candidates and the selector.

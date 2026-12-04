@@ -21,8 +21,6 @@ namespace {
 
 using bf16 = __nv_bfloat16;
 
-constexpr int kK          = 2560;
-constexpr int kChunks     = kK / 256;
 constexpr int kWarps      = 4; // output rows per CTA
 constexpr int kPassCols   = 8;
 
@@ -38,9 +36,12 @@ __device__ __forceinline__ void decode8(uint2 code, float scale, float (&w)[8]) 
     }
 }
 
+template <int kK>
 __global__ __launch_bounds__(kWarps * 32) void q8_linear_swiglu_stream_pair_kernel(
     const bf16* __restrict__ x, const std::uint8_t* __restrict__ codes, const std::uint8_t* __restrict__ scales,
     int m_rows, int padded_k, int columns, bf16* __restrict__ out) {
+    constexpr int kChunks = kK / 256;
+    static_assert(kK % 256 == 0);
     const int lane = static_cast<int>(threadIdx.x) & 31, warp = static_cast<int>(threadIdx.x) >> 5;
     const int i    = static_cast<int>(blockIdx.x) * kWarps + warp;
     if (i >= m_rows) { return; }
@@ -108,12 +109,21 @@ __global__ __launch_bounds__(kWarps * 32) void q8_linear_swiglu_stream_pair_kern
 
 void q8_linear_swiglu_stream_pair_launch(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) {
     const int m_rows = out.ne[0], columns = x.ne[1];
-    if (x.ne[0] != kK || w.k != kK || w.n != 2 * m_rows || columns <= 0) {
+    if ((x.ne[0] != 2560 && x.ne[0] != 2048) || w.k != x.ne[0] || w.n != 2 * m_rows || columns <= 0) {
         throw std::invalid_argument("Q8 LinearSwiGLU stream pair: unsupported problem");
     }
-    q8_linear_swiglu_stream_pair_kernel<<<(m_rows + kWarps - 1) / kWarps, kWarps * 32, 0, stream>>>(
-        static_cast<const bf16*>(x.data), static_cast<const std::uint8_t*>(w.qdata),
-        static_cast<const std::uint8_t*>(w.scales), m_rows, w.padded_shape[1], columns, static_cast<bf16*>(out.data));
+    const int blocks = (m_rows + kWarps - 1) / kWarps;
+    if (x.ne[0] == 2560) {
+        q8_linear_swiglu_stream_pair_kernel<2560><<<blocks, kWarps * 32, 0, stream>>>(
+            static_cast<const bf16*>(x.data), static_cast<const std::uint8_t*>(w.qdata),
+            static_cast<const std::uint8_t*>(w.scales), m_rows, w.padded_shape[1], columns,
+            static_cast<bf16*>(out.data));
+    } else {
+        q8_linear_swiglu_stream_pair_kernel<2048><<<blocks, kWarps * 32, 0, stream>>>(
+            static_cast<const bf16*>(x.data), static_cast<const std::uint8_t*>(w.qdata),
+            static_cast<const std::uint8_t*>(w.scales), m_rows, w.padded_shape[1], columns,
+            static_cast<bf16*>(out.data));
+    }
     const cudaError_t error = cudaGetLastError();
     if (error != cudaSuccess) {
         throw std::runtime_error(std::string("Q8 LinearSwiGLU stream pair: ") + cudaGetErrorString(error));

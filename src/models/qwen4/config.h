@@ -5,6 +5,7 @@
 // supplies dimensions and the n-gram hash and table geometry
 // (docs/maintainer/qwen3_8-flash-next-design.md §2, §12).
 
+#include "infernix/ops/offloaded_sparse_moe.h"
 #include "models/load_options.h"
 #include "models/qwen_common/vision_config.h"
 #include "models/offload/geometry.h"
@@ -154,8 +155,11 @@ struct TextConfig {
     // Weights imported from a GGUF (tools/convert/qwen4_gguf.py; the converter writes the gdn_a and
     // gdn_output_order keys): ggml block formats, an IQ4_XS embedding and ggml expert banks.
     bool ggml_weights = false;
-    // The routed experts run exact A16 arithmetic over their records' own block scales: a GGUF
-    // import's ggml banks or Qwen's block-FP8 banks (fp8_expert_b128_v1). Set by the loader.
+    // Routed experts stored in a ggml expert bank layout (GGUF import K-quants/IQ-quants, or
+    // safetensors-converted GGML_Q8_0 banks). Set by the loader.
+    bool ggml_experts = false;
+    // The routed experts run exact A16 arithmetic over their records' own block scales: ggml banks
+    // or Qwen's block-FP8 banks (fp8_expert_b128_v1). Set by the loader.
     bool exact_experts = false;
     // The largest record stride of exact banks (a GGUF import's strides differ by layer: staging,
     // stream-ring and RAM slots take it), set by the loader from the stored banks; 0 means the NVFP4
@@ -189,6 +193,9 @@ struct DFlash2Config {
     std::uint32_t conv_group     = 0; // channels sharing one dynamic coefficient
     std::uint32_t selector_rank  = 0;
     std::uint32_t selector_top_k = 0;
+    // Causal within the live draft block (RadixArk Qwen4-35B-A3B-Dflash2 sets is_causal=true;
+    // non-causal bidirectional block attention is false).
+    bool is_causal = false;
     // Set by the loader from the bound head the drafts read (the proposal head with --lm-head-draft,
     // else the text head): its rows, whether its top-16 runs the fused ops::linear_topk (a Q4
     // proposal head or a Q8 text head), and whether it is a GGUF import's (ggml blocks).
@@ -219,11 +226,17 @@ struct Config {
 // the target's text config.
 [[nodiscard]] DFlash2Config parse_dflash2_config(const artifact::Directory& companion, const TextConfig& target);
 
-// The offload tier's view of this family's expert banks (models/offload/geometry.h): 48 routed
-// layers of 512 NVFP4 experts, 10 routed per token per layer.
+// The offload tier's view of this family's expert banks (models/offload/geometry.h).
 [[nodiscard]] inline offload::ExpertBankGeometry bank_geometry(const TextConfig& config) noexcept {
     return {.banks = config.num_hidden_layers, .experts_per_bank = config.moe.experts,
             .top_k = config.moe.top_k};
+}
+
+// The routed expert record geometry (hidden x intermediate, unclamped SwiGLU).
+[[nodiscard]] inline ops::offloaded_moe::Geometry expert_geometry(const TextConfig& config) noexcept {
+    return {.hidden       = static_cast<std::int32_t>(config.hidden_size),
+            .intermediate = static_cast<std::int32_t>(config.moe.intermediate),
+            .swiglu_limit = 0.0F};
 }
 
 } // namespace infernix::models::qwen4

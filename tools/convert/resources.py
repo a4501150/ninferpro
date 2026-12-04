@@ -117,7 +117,14 @@ def load_resources(
     for component, names in roles.items():
         references[component] = {}
         for role in names:
-            path = Path(overrides[role]) if role in overrides else model_dir / role
+            if role in overrides:
+                path = Path(overrides[role])
+            else:
+                path = model_dir / role
+                if not path.is_file():
+                    compat = model_dir / "tokenizer-compat" / role
+                    if compat.is_file():
+                        path = compat
             data = path.read_bytes()
             if not data:
                 raise ValueError(f"{path}: resource is empty")

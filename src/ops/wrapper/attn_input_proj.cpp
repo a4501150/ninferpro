@@ -269,20 +269,23 @@ void attn_input_proj(const Tensor& x, const Weight& query_key_gate_value_weight,
 
 void attn_input_proj(const Tensor& x, const Weight& query_key_value_weight, Tensor& q, Tensor& k,
                      Tensor& v, cudaStream_t stream) {
-    constexpr std::int32_t kQRows  = 4096;
-    constexpr std::int32_t kKvRows = 1024;
-    constexpr std::int32_t kRows   = 6144;
-    const std::int32_t hidden      = x.ne[0];
-    const std::int32_t cols        = x.ne[1];
+    const std::int32_t hidden  = x.ne[0];
+    const std::int32_t q_rows  = q.ne[0];
+    const std::int32_t kv_rows = k.ne[0];
+    const std::int32_t cols    = x.ne[1];
     if (cols <= 0) { throw std::invalid_argument("attn_input_proj: T must be positive"); }
-    if (hidden != 2048 && hidden != 2560 && hidden != 4096 && hidden != 5120) {
+    const bool kv1024 = (hidden == 2048 || hidden == 2560 || hidden == 4096 || hidden == 5120) &&
+                        q_rows == 4096 && kv_rows == 1024;
+    const bool kv256 = hidden == 2048 && q_rows == 2048 && kv_rows == 256;
+    if (!kv1024 && !kv256) {
         throw std::invalid_argument("attn_input_proj: unsupported Q8 Q/K/V profile");
     }
+    const std::int32_t rows = q_rows + 2 * kv_rows;
     require_matrix(x, hidden, cols, "x");
-    require_matrix(q, kQRows, cols, "q");
-    require_matrix(k, kKvRows, cols, "k");
-    require_matrix(v, kKvRows, cols, "v");
-    require_q8_rowsplit(query_key_value_weight, kRows, hidden, "query/key/value weight");
+    require_matrix(q, q_rows, cols, "q");
+    require_matrix(k, kv_rows, cols, "k");
+    require_matrix(v, kv_rows, cols, "v");
+    require_q8_rowsplit(query_key_value_weight, rows, hidden, "query/key/value weight");
 
     detail::q8_attn_input_dispatch(x, query_key_value_weight, q, k, v, stream);
 }

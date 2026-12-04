@@ -39,7 +39,10 @@ namespace t = infernix::test;
 using infernix::DType;
 using infernix::Tensor;
 
-constexpr int kS = 4, kH = 2560, kRank = 320, kW = kS * kH;
+constexpr int kS     = 4;
+int g_h              = 2560;
+int g_rank           = 320;
+int g_w              = kS * g_h;
 constexpr float kEps = 1e-6F;
 
 int failures = 0;
@@ -72,38 +75,38 @@ struct Reference {
 Reference oracle(const std::vector<std::uint16_t>& r, const std::vector<std::uint16_t>& w, const std::vector<float>& down,
                  int down_rows, const std::vector<float>& up, int T) {
     Reference out;
-    out.x.assign(static_cast<std::size_t>(T) * kH, 0.0);
+    out.x.assign(static_cast<std::size_t>(T) * g_h, 0.0);
     out.inject.assign(static_cast<std::size_t>(T) * kS, 0.0);
-    std::vector<double> rn(kW), z(down_rows), m(kRank);
+    std::vector<double> rn(g_w), z(down_rows), m(g_rank);
     for (int c = 0; c < T; ++c) {
         for (int s = 0; s < kS; ++s) {
             double ss = 0;
-            for (int d = 0; d < kH; ++d) {
-                const double v = t::bf16_to_f32(r[static_cast<std::size_t>(c) * kW + s * kH + d]);
+            for (int d = 0; d < g_h; ++d) {
+                const double v = t::bf16_to_f32(r[static_cast<std::size_t>(c) * g_w + s * g_h + d]);
                 ss += v * v;
             }
-            const double inv = 1.0 / std::sqrt(ss / kH + kEps);
-            for (int d = 0; d < kH; ++d) {
-                const std::size_t i = static_cast<std::size_t>(s) * kH + d;
-                rn[i] = t::bf16_to_f32(r[static_cast<std::size_t>(c) * kW + i]) * inv * (1.0 + t::bf16_to_f32(w[i]));
+            const double inv = 1.0 / std::sqrt(ss / g_h + kEps);
+            for (int d = 0; d < g_h; ++d) {
+                const std::size_t i = static_cast<std::size_t>(s) * g_h + d;
+                rn[i] = t::bf16_to_f32(r[static_cast<std::size_t>(c) * g_w + i]) * inv * (1.0 + t::bf16_to_f32(w[i]));
             }
         }
         for (int k = 0; k < down_rows; ++k) {
             double acc = 0;
-            for (int i = 0; i < kW; ++i) { acc += static_cast<double>(down[static_cast<std::size_t>(k) * kW + i]) * rn[i]; }
+            for (int i = 0; i < g_w; ++i) { acc += static_cast<double>(down[static_cast<std::size_t>(k) * g_w + i]) * rn[i]; }
             z[k] = acc / kS;
         }
-        for (int k = 0; k < kRank; ++k) { m[k] = z[k] / (1.0 + std::exp(-z[k])); }
-        for (int k = kRank; k < down_rows; ++k) { out.inject[static_cast<std::size_t>(c) * kS + (k - kRank)] = 2.0 / (1.0 + std::exp(-z[k])); }
-        for (int d = 0; d < kH; ++d) {
+        for (int k = 0; k < g_rank; ++k) { m[k] = z[k] / (1.0 + std::exp(-z[k])); }
+        for (int k = g_rank; k < down_rows; ++k) { out.inject[static_cast<std::size_t>(c) * kS + (k - g_rank)] = 2.0 / (1.0 + std::exp(-z[k])); }
+        for (int d = 0; d < g_h; ++d) {
             double sum = 0;
             for (int s = 0; s < kS; ++s) {
-                const std::size_t row = static_cast<std::size_t>(s) * kH + d;
+                const std::size_t row = static_cast<std::size_t>(s) * g_h + d;
                 double u = 0;
-                for (int k = 0; k < kRank; ++k) { u += static_cast<double>(up[row * kRank + k]) * m[k]; }
+                for (int k = 0; k < g_rank; ++k) { u += static_cast<double>(up[row * g_rank + k]) * m[k]; }
                 sum += rn[row] / (1.0 + std::exp(-u));
             }
-            out.x[static_cast<std::size_t>(c) * kH + d] = sum / kS;
+            out.x[static_cast<std::size_t>(c) * g_h + d] = sum / kS;
         }
     }
     return out;
@@ -210,17 +213,17 @@ struct Problem {
 
 Problem make_problem(bool inject, Codec codec) {
     Problem p;
-    p.down_rows = kRank + (inject ? kS : 0);
+    p.down_rows = g_rank + (inject ? kS : 0);
     if (codec == Codec::Q8) {
-        p.down = t::linear::make_q8_g32_fp16_weight(p.down_rows, kW, inject ? 501U : 503U);
-        p.up   = t::linear::make_q8_g32_fp16_weight(kW, kRank, 509U);
+        p.down = t::linear::make_q8_g32_fp16_weight(p.down_rows, g_w, inject ? 501U : 503U);
+        p.up   = t::linear::make_q8_g32_fp16_weight(g_w, g_rank, 509U);
         randomize_q8(p.down, inject ? 601U : 603U);
         randomize_q8(p.up, 607U);
         p.down_values = decode_q8(p.down);
         p.up_values   = decode_q8(p.up);
     } else {
-        p.down = t::linear::make_bf16_weight(p.down_rows, kW, inject ? 511U : 513U);
-        p.up   = t::linear::make_bf16_weight(kW, kRank, 519U);
+        p.down = t::linear::make_bf16_weight(p.down_rows, g_w, inject ? 511U : 513U);
+        p.up   = t::linear::make_bf16_weight(g_w, g_rank, 519U);
         randomize_bf16(p.down, inject ? 611U : 613U);
         randomize_bf16(p.up, 617U);
         p.down_values = decode_bf16(p.down);
@@ -233,19 +236,19 @@ Problem make_problem(bool inject, Codec codec) {
     p.down_w = p.down.device_weight(p.down_payload->p);
     p.up_w   = p.up.device_weight(p.up_payload->p);
     std::uint32_t state = 77U;
-    p.norm.resize(kW);
+    p.norm.resize(g_w);
     for (auto& v : p.norm) { v = t::f32_to_bf16(0.25F * uniform(state)); }
-    p.norm_device = std::make_unique<Device>(kW * 2);
-    t::cuda_check(cudaMemcpy(p.norm_device->p, p.norm.data(), kW * 2, cudaMemcpyHostToDevice), "norm");
+    p.norm_device = std::make_unique<Device>(g_w * 2);
+    t::cuda_check(cudaMemcpy(p.norm_device->p, p.norm.data(), g_w * 2, cudaMemcpyHostToDevice), "norm");
     return p;
 }
 
 std::vector<std::uint16_t> residual(int T, std::uint32_t seed) {
-    std::vector<std::uint16_t> r(static_cast<std::size_t>(T) * kW);
+    std::vector<std::uint16_t> r(static_cast<std::size_t>(T) * g_w);
     std::uint32_t state = seed;
     for (std::size_t i = 0; i < r.size(); ++i) {
         // Streams at different scales, so the per-stream norms matter.
-        const int s = static_cast<int>((i % kW) / kH);
+        const int s = static_cast<int>((i % g_w) / g_h);
         r[i]        = t::f32_to_bf16(uniform(state) * static_cast<float>(1 << s));
     }
     return r;
@@ -258,14 +261,14 @@ struct Result {
 
 Result run(Problem& p, const std::vector<std::uint16_t>& r, int T, bool inject, infernix::WorkspaceArena& ws,
            cudaStream_t stream, bool graph = false) {
-    Device rd(r.size() * 2), xd(static_cast<std::size_t>(kH) * T * 2), id(static_cast<std::size_t>(kS) * T * 4);
+    Device rd(r.size() * 2), xd(static_cast<std::size_t>(g_h) * T * 2), id(static_cast<std::size_t>(kS) * T * 4);
     t::cuda_check(cudaMemcpy(rd.p, r.data(), r.size() * 2, cudaMemcpyHostToDevice), "residual");
-    const Tensor R(rd.p, DType::BF16, {kW, T});
-    const Tensor w(p.norm_device->p, DType::BF16, {kW});
-    Tensor x(xd.p, DType::BF16, {kH, T});
+    const Tensor R(rd.p, DType::BF16, {g_w, T});
+    const Tensor w(p.norm_device->p, DType::BF16, {g_w});
+    Tensor x(xd.p, DType::BF16, {g_h, T});
     Tensor inj(id.p, DType::FP32, {kS, T});
     const auto call = [&] {
-        infernix::ops::hyper_connection_mix(R, w, p.down_w, p.up_w, infernix::ops::LinearPolicy::A16Only, kS, kRank, kEps,
+        infernix::ops::hyper_connection_mix(R, w, p.down_w, p.up_w, infernix::ops::LinearPolicy::A16Only, kS, g_rank, kEps,
                                           x, inject ? &inj : nullptr, ws, stream);
     };
     if (graph) {
@@ -284,7 +287,7 @@ Result run(Problem& p, const std::vector<std::uint16_t>& r, int T, bool inject, 
         t::cuda_check(cudaStreamSynchronize(stream), "sync");
     }
     Result out;
-    out.x.resize(static_cast<std::size_t>(kH) * T);
+    out.x.resize(static_cast<std::size_t>(g_h) * T);
     t::cuda_check(cudaMemcpy(out.x.data(), xd.p, out.x.size() * 2, cudaMemcpyDeviceToHost), "x");
     if (inject) {
         out.inject.resize(static_cast<std::size_t>(kS) * T);
@@ -328,7 +331,7 @@ void compare(const Result& got, const Reference& ref, bool fused, bool inject, c
 void check_inject_mix(Problem& p, int T, bool inject_out, infernix::WorkspaceArena& ws, cudaStream_t stream,
                       const std::string& tag) {
     const auto r = residual(T, 9000U + static_cast<std::uint32_t>(T));
-    std::vector<std::uint16_t> y(static_cast<std::size_t>(kH) * T);
+    std::vector<std::uint16_t> y(static_cast<std::size_t>(g_h) * T);
     std::vector<float> a(static_cast<std::size_t>(kS) * T);
     std::uint32_t state = 31U + static_cast<std::uint32_t>(T);
     for (auto& v : y) { v = t::f32_to_bf16(uniform(state)); }
@@ -338,26 +341,26 @@ void check_inject_mix(Problem& p, int T, bool inject_out, infernix::WorkspaceAre
         std::vector<float> inject;
     };
     const auto go = [&](bool fused) {
-        Device rd(r.size() * 2), yd(y.size() * 2), ad(a.size() * 4), xd(static_cast<std::size_t>(kH) * T * 2);
+        Device rd(r.size() * 2), yd(y.size() * 2), ad(a.size() * 4), xd(static_cast<std::size_t>(g_h) * T * 2);
         t::cuda_check(cudaMemcpy(rd.p, r.data(), r.size() * 2, cudaMemcpyHostToDevice), "residual");
         t::cuda_check(cudaMemcpy(yd.p, y.data(), y.size() * 2, cudaMemcpyHostToDevice), "y");
         t::cuda_check(cudaMemcpy(ad.p, a.data(), a.size() * 4, cudaMemcpyHostToDevice), "inject");
-        Tensor R(rd.p, DType::BF16, {kW, T});
-        const Tensor Y(yd.p, DType::BF16, {kH, T});
+        Tensor R(rd.p, DType::BF16, {g_w, T});
+        const Tensor Y(yd.p, DType::BF16, {g_h, T});
         Tensor A(ad.p, DType::FP32, {kS, T});
-        const Tensor w(p.norm_device->p, DType::BF16, {kW});
-        Tensor x(xd.p, DType::BF16, {kH, T});
+        const Tensor w(p.norm_device->p, DType::BF16, {g_w});
+        Tensor x(xd.p, DType::BF16, {g_h, T});
         const auto policy = infernix::ops::LinearPolicy::A16Only;
         if (fused) {
-            infernix::ops::hyper_connection_inject_mix(Y, A, R, w, p.down_w, p.up_w, policy, kS, kRank, kEps, x,
+            infernix::ops::hyper_connection_inject_mix(Y, A, R, w, p.down_w, p.up_w, policy, kS, g_rank, kEps, x,
                                                        inject_out ? &A : nullptr, ws, stream);
         } else {
             infernix::ops::hyper_connection_inject(Y, A, R, stream);
-            infernix::ops::hyper_connection_mix(R, w, p.down_w, p.up_w, policy, kS, kRank, kEps, x,
+            infernix::ops::hyper_connection_mix(R, w, p.down_w, p.up_w, policy, kS, g_rank, kEps, x,
                                                 inject_out ? &A : nullptr, ws, stream);
         }
         t::cuda_check(cudaStreamSynchronize(stream), "sync");
-        Out out{std::vector<std::uint16_t>(r.size()), std::vector<std::uint16_t>(static_cast<std::size_t>(kH) * T),
+        Out out{std::vector<std::uint16_t>(r.size()), std::vector<std::uint16_t>(static_cast<std::size_t>(g_h) * T),
                 std::vector<float>(a.size())};
         t::cuda_check(cudaMemcpy(out.r.data(), rd.p, out.r.size() * 2, cudaMemcpyDeviceToHost), "residual");
         t::cuda_check(cudaMemcpy(out.x.data(), xd.p, out.x.size() * 2, cudaMemcpyDeviceToHost), "x");
@@ -371,6 +374,73 @@ void check_inject_mix(Problem& p, int T, bool inject_out, infernix::WorkspaceAre
     check(joined.inject == separate.inject, label + ": the injects equal inject then mix");
 }
 
+void run_geometry(int H, int rank, cudaStream_t stream) {
+    g_h    = H;
+    g_rank = rank;
+    g_w    = kS * g_h;
+    for (const Codec codec : {Codec::Q8, Codec::Bf16})
+    for (const bool inject : {true, false}) {
+        Problem p = make_problem(inject, codec);
+        const std::size_t capacity = infernix::ops::hyper_connection_mix_workspace_capacity_bytes(
+            p.down_w, p.up_w, infernix::ops::LinearPolicy::A16Only, kS, g_rank, 193);
+        infernix::WorkspaceArena ws(capacity);
+        const std::string tag = "H=" + std::to_string(H) + " R=" + std::to_string(rank) + " " +
+                                (codec == Codec::Q8 ? "q8 " : "bf16 ") + (inject ? "inject" : "no inject");
+        for (const int T : {1, 2, 3, 4, 5, 6, 8, 9, 12, 16, 17, 18, 28, 29, 64, 96, 97, 129, 193}) {
+            const auto r     = residual(T, 1000U + static_cast<std::uint32_t>(T));
+            const Result got = run(p, r, T, inject, ws, stream);
+            compare(got, oracle(r, p.norm, p.down_values, p.down_rows, p.up_values, T), T <= 28, inject,
+                    tag + " T=" + std::to_string(T));
+            check(ws.peak_used() <= capacity, tag + ": the workspace capacity covers T=" + std::to_string(T));
+        }
+        // Column invariance of the fused route.
+        const auto r16   = residual(28, 4242U);
+        const Result all = run(p, r16, 28, inject, ws, stream);
+        bool same        = true;
+        for (int c = 0; c < 28 && same; ++c) {
+            const std::vector<std::uint16_t> one(r16.begin() + static_cast<std::ptrdiff_t>(c) * g_w,
+                                                 r16.begin() + static_cast<std::ptrdiff_t>(c + 1) * g_w);
+            const Result alone = run(p, one, 1, inject, ws, stream);
+            same = std::equal(alone.x.begin(), alone.x.end(), all.x.begin() + static_cast<std::ptrdiff_t>(c) * g_h) &&
+                   (!inject || std::equal(alone.inject.begin(), alone.inject.end(),
+                                          all.inject.begin() + static_cast<std::ptrdiff_t>(c) * kS));
+        }
+        check(same, tag + ": each column of a 28-column call equals that column alone");
+        for (const int sub : {5, 6, 12, 18}) {
+            const std::vector<std::uint16_t> rsub(r16.begin(), r16.begin() + static_cast<std::ptrdiff_t>(sub) * g_w);
+            const Result got_sub = run(p, rsub, sub, inject, ws, stream);
+            check(std::equal(got_sub.x.begin(), got_sub.x.end(), all.x.begin()),
+                  tag + ": a " + std::to_string(sub) + "-column call equals the first " + std::to_string(sub));
+            if (inject) {
+                check(std::equal(got_sub.inject.begin(), got_sub.inject.end(), all.inject.begin()),
+                      tag + ": a " + std::to_string(sub) + "-column inject equals the first " + std::to_string(sub));
+            }
+        }
+        const std::vector<std::uint16_t> r5(r16.begin(), r16.begin() + 5 * g_w);
+        const Result five     = run(p, r5, 5, inject, ws, stream);
+        const Result captured = run(p, r5, 5, inject, ws, stream, true);
+        check(captured.x == five.x && captured.inject == five.inject, tag + ": a graph-captured call equals the eager call");
+        // One column takes the fused route's injecting kernels; 2 and 29 columns the two steps.
+        for (const int T : {1, 2, 29}) { check_inject_mix(p, T, inject, ws, stream, tag); }
+    }
+    // Shapes that disagree are refused.
+    {
+        Problem p = make_problem(true, Codec::Q8);
+        infernix::WorkspaceArena ws(1 << 20);
+        Device rd(static_cast<std::size_t>(g_w) * 2), xd(g_h * 2);
+        const Tensor R(rd.p, DType::BF16, {g_w, 1});
+        const Tensor w(p.norm_device->p, DType::BF16, {g_w});
+        Tensor x(xd.p, DType::BF16, {g_h, 1});
+        bool threw = false;
+        try {
+            // The down projection carries injection rows the call does not ask for.
+            infernix::ops::hyper_connection_mix(R, w, p.down_w, p.up_w, infernix::ops::LinearPolicy::A16Only, kS, g_rank,
+                                                kEps, x, nullptr, ws, stream);
+        } catch (const std::invalid_argument&) { threw = true; }
+        check(threw, "H=" + std::to_string(H) + ": a down projection with unused injection rows is refused");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -381,66 +451,8 @@ int main() {
         }
         cudaStream_t stream = nullptr;
         t::cuda_check(cudaStreamCreate(&stream), "stream");
-        for (const Codec codec : {Codec::Q8, Codec::Bf16})
-        for (const bool inject : {true, false}) {
-            Problem p = make_problem(inject, codec);
-            const std::size_t capacity = infernix::ops::hyper_connection_mix_workspace_capacity_bytes(
-                p.down_w, p.up_w, infernix::ops::LinearPolicy::A16Only, kS, kRank, 193);
-            infernix::WorkspaceArena ws(capacity);
-            const std::string tag = std::string(codec == Codec::Q8 ? "q8 " : "bf16 ") + (inject ? "inject" : "no inject");
-            for (const int T : {1, 2, 3, 4, 5, 6, 8, 9, 12, 16, 17, 18, 28, 29, 64, 96, 97, 129, 193}) {
-                const auto r     = residual(T, 1000U + static_cast<std::uint32_t>(T));
-                const Result got = run(p, r, T, inject, ws, stream);
-                compare(got, oracle(r, p.norm, p.down_values, p.down_rows, p.up_values, T), T <= 28, inject,
-                        tag + " T=" + std::to_string(T));
-                check(ws.peak_used() <= capacity, tag + ": the workspace capacity covers T=" + std::to_string(T));
-            }
-            // Column invariance of the fused route.
-            const auto r16    = residual(28, 4242U);
-            const Result all  = run(p, r16, 28, inject, ws, stream);
-            bool same         = true;
-            for (int c = 0; c < 28 && same; ++c) {
-                const std::vector<std::uint16_t> one(r16.begin() + static_cast<std::ptrdiff_t>(c) * kW,
-                                                     r16.begin() + static_cast<std::ptrdiff_t>(c + 1) * kW);
-                const Result alone = run(p, one, 1, inject, ws, stream);
-                same = std::equal(alone.x.begin(), alone.x.end(), all.x.begin() + static_cast<std::ptrdiff_t>(c) * kH) &&
-                       (!inject || std::equal(alone.inject.begin(), alone.inject.end(),
-                                              all.inject.begin() + static_cast<std::ptrdiff_t>(c) * kS));
-            }
-            check(same, tag + ": each column of a 28-column call equals that column alone");
-            for (const int sub : {5, 6, 12, 18}) {
-                const std::vector<std::uint16_t> rsub(r16.begin(), r16.begin() + static_cast<std::ptrdiff_t>(sub) * kW);
-                const Result got_sub = run(p, rsub, sub, inject, ws, stream);
-                check(std::equal(got_sub.x.begin(), got_sub.x.end(), all.x.begin()),
-                      tag + ": a " + std::to_string(sub) + "-column call equals the first " + std::to_string(sub));
-                if (inject) {
-                    check(std::equal(got_sub.inject.begin(), got_sub.inject.end(), all.inject.begin()),
-                          tag + ": a " + std::to_string(sub) + "-column inject equals the first " + std::to_string(sub));
-                }
-            }
-            const std::vector<std::uint16_t> r5(r16.begin(), r16.begin() + 5 * kW);
-            const Result five     = run(p, r5, 5, inject, ws, stream);
-            const Result captured = run(p, r5, 5, inject, ws, stream, true);
-            check(captured.x == five.x && captured.inject == five.inject, tag + ": a graph-captured call equals the eager call");
-            // One column takes the fused route's injecting kernels; 2 and 29 columns the two steps.
-            for (const int T : {1, 2, 29}) { check_inject_mix(p, T, inject, ws, stream, tag); }
-        }
-        // Shapes that disagree are refused.
-        {
-            Problem p = make_problem(true, Codec::Q8);
-            infernix::WorkspaceArena ws(1 << 20);
-            Device rd(static_cast<std::size_t>(kW) * 2), xd(kH * 2);
-            const Tensor R(rd.p, DType::BF16, {kW, 1});
-            const Tensor w(p.norm_device->p, DType::BF16, {kW});
-            Tensor x(xd.p, DType::BF16, {kH, 1});
-            bool threw = false;
-            try {
-                // The down projection carries injection rows the call does not ask for.
-                infernix::ops::hyper_connection_mix(R, w, p.down_w, p.up_w, infernix::ops::LinearPolicy::A16Only, kS, kRank,
-                                                  kEps, x, nullptr, ws, stream);
-            } catch (const std::invalid_argument&) { threw = true; }
-            check(threw, "a down projection with unused injection rows is refused");
-        }
+        run_geometry(2560, 320, stream);
+        run_geometry(2048, 256, stream);
         cudaStreamDestroy(stream);
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL: %s\n", error.what());

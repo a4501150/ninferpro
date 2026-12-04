@@ -37,10 +37,10 @@ DeviceExecutionView execution_on(cudaStream_t stream) {
 }
 
 
-constexpr int kHeadDim         = 128;
-constexpr int kQueryHeads      = 32;
-constexpr int kKeyHeads        = 8;
-constexpr double kEpsilon      = 1.0e-6;
+constexpr int kHeadDim = 128;
+int g_query_heads    = 32;
+int g_key_heads      = 8;
+constexpr double kEpsilon = 1.0e-6;
 constexpr double kTheta        = 1.0e7;
 // The prepared (PreparedRope) forms' theta: kTheta, or Qwen3.8-Flash-Next's / GLM-5.3-Flash's
 // DFlash2 1e4.
@@ -231,15 +231,15 @@ void execute(Launch launch, Reset reset, bool graph) {
 int run_pair_case(int width, int batch, int first_position, std::uint32_t seed,
                   bool graph = false, const ops::RopeScaling& scaling = {}, bool scaled_api = false) {
     const int tokens              = width * batch;
-    const std::size_t q_count     = static_cast<std::size_t>(kHeadDim) * kQueryHeads * tokens;
-    const std::size_t k_count     = static_cast<std::size_t>(kHeadDim) * kKeyHeads * tokens;
+    const std::size_t q_count     = static_cast<std::size_t>(kHeadDim) * g_query_heads * tokens;
+    const std::size_t k_count     = static_cast<std::size_t>(kHeadDim) * g_key_heads * tokens;
     const auto q                  = make_bf16_values(q_count, seed, -4.0F, 4.0F);
     const auto k                  = make_bf16_values(k_count, seed + 1U, -4.0F, 4.0F);
     const auto q_weight           = make_bf16_values(kHeadDim, seed + 2U, 0.25F, 1.75F);
     const auto k_weight           = make_bf16_values(kHeadDim, seed + 3U, 0.25F, 1.75F);
     const auto positions          = make_positions(tokens, first_position);
-    const OracleResult q_expected = fused_oracle(q, q_weight, positions, kQueryHeads, scaling);
-    const OracleResult k_expected = fused_oracle(k, k_weight, positions, kKeyHeads, scaling);
+    const OracleResult q_expected = fused_oracle(q, q_weight, positions, g_query_heads, scaling);
+    const OracleResult k_expected = fused_oracle(k, k_weight, positions, g_key_heads, scaling);
     const auto q_bits             = bf16_bits(q);
     const auto k_bits             = bf16_bits(k);
     const auto q_weight_bits      = bf16_bits(q_weight);
@@ -252,8 +252,8 @@ int run_pair_case(int width, int batch, int first_position, std::uint32_t seed,
     DeviceBuffer q_weight_device = to_device(q_weight_bits);
     DeviceBuffer k_weight_device = to_device(k_weight_bits);
     DeviceBuffer position_device = to_device(positions);
-    Tensor q_tensor(q_device.data(), DType::BF16, {kHeadDim, kQueryHeads, width, batch});
-    Tensor k_tensor(k_device.data(), DType::BF16, {kHeadDim, kKeyHeads, width, batch});
+    Tensor q_tensor(q_device.data(), DType::BF16, {kHeadDim, g_query_heads, width, batch});
+    Tensor k_tensor(k_device.data(), DType::BF16, {kHeadDim, g_key_heads, width, batch});
     Tensor q_weight_tensor(q_weight_device.p, DType::BF16, {kHeadDim});
     Tensor k_weight_tensor(k_weight_device.p, DType::BF16, {kHeadDim});
     Tensor position_tensor(position_device.p, DType::I32, {width, batch});
@@ -278,7 +278,8 @@ int run_pair_case(int width, int batch, int first_position, std::uint32_t seed,
         },
         graph);
 
-    const std::string label = "rmsnorm_rope pair W=" + std::to_string(width) +
+    const std::string label = "rmsnorm_rope pair Q=" + std::to_string(g_query_heads) +
+                              " K=" + std::to_string(g_key_heads) + " W=" + std::to_string(width) +
                               " graph=" + std::to_string(graph) + " B=" + std::to_string(batch) +
                               " P=" + std::to_string(first_position);
     int failures =
@@ -313,11 +314,11 @@ int run_pair_case(int width, int batch, int first_position, std::uint32_t seed,
 
 int run_single_case(int tokens, int first_position, std::uint32_t seed, bool graph = false,
                     const ops::RopeScaling& scaling = {}, bool scaled_api = false) {
-    const std::size_t count     = static_cast<std::size_t>(kHeadDim) * kKeyHeads * tokens;
+    const std::size_t count     = static_cast<std::size_t>(kHeadDim) * g_key_heads * tokens;
     const auto input            = make_bf16_values(count, seed, -4.0F, 4.0F);
     const auto weight           = make_bf16_values(kHeadDim, seed + 1U, 0.25F, 1.75F);
     const auto positions        = make_positions(tokens, first_position);
-    const OracleResult expected = fused_oracle(input, weight, positions, kKeyHeads, scaling);
+    const OracleResult expected = fused_oracle(input, weight, positions, g_key_heads, scaling);
     const auto input_bits       = bf16_bits(input);
     const auto weight_bits      = bf16_bits(weight);
 
@@ -325,7 +326,7 @@ int run_single_case(int tokens, int first_position, std::uint32_t seed, bool gra
     input_device.copy_from_host(input_bits.data(), input_device.bytes());
     DeviceBuffer weight_device   = to_device(weight_bits);
     DeviceBuffer position_device = to_device(positions);
-    Tensor input_tensor(input_device.data(), DType::BF16, {kHeadDim, kKeyHeads, tokens});
+    Tensor input_tensor(input_device.data(), DType::BF16, {kHeadDim, g_key_heads, tokens});
     Tensor weight_tensor(weight_device.p, DType::BF16, {kHeadDim});
     Tensor position_tensor(position_device.p, DType::I32, {tokens});
     const auto prepared = ops::prepare_rope(128, static_cast<float>(g_theta), scaling);
@@ -345,7 +346,8 @@ int run_single_case(int tokens, int first_position, std::uint32_t seed, bool gra
         },
         graph);
 
-    const std::string label = "rmsnorm_rope single graph=" + std::to_string(graph) +
+    const std::string label = "rmsnorm_rope single K=" + std::to_string(g_key_heads) +
+                              " graph=" + std::to_string(graph) +
                               " T=" + std::to_string(tokens) +
                               " P=" + std::to_string(first_position);
     int failures = verify_profile(label, from_device_bf16(input_device.data(), count), expected);
@@ -617,6 +619,28 @@ int main() {
     }
     g_theta   = kTheta;
     g_epsilon = kEpsilon;
+
+    // Qwen4-35B-A3B's DFlash2: 16 query heads, 2 key heads, theta 1e7, epsilon 1e-6.
+    g_query_heads = 16;
+    g_key_heads   = 2;
+    for (int width = 2; width <= 16; ++width)
+        for (int batch : {1, 2, 4, 8})
+            failures += run_pair_case(width, batch, width == 2 && batch == 1 ? 0 : 262000,
+                                      0x8000U + width * 8 + batch);
+    failures += run_pair_case(8, 1, 0, 0x8101U, true);
+    failures += run_pair_case(16, 8, 262000, 0x8102U, true);
+    for (int position : {0, 2047, 262143}) {
+        failures += run_pair_case(2, 1, position, 0x8201U, false, {}, true);
+        failures += run_pair_case(8, 1, position, 0x8202U, true, {}, true);
+        failures += run_pair_case(16, 8, position, 0x8203U, true, {}, true);
+        failures += run_single_case(1, position, 0x8204U, false, {}, true);
+        failures += run_single_case(2048, position, 0x8205U, true, {}, true);
+    }
+    failures += run_single_case(1, 0, 0x8301U);
+    failures += run_single_case(64, 262'080, 0x8302U);
+    failures += run_single_case(2048, 260'032, 0x8303U, true);
+    g_query_heads = 32;
+    g_key_heads   = 8;
 
     // Text profile: both registered head geometries, widths from one token to a prefill chunk,
     // and both graph modes.

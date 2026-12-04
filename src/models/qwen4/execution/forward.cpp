@@ -206,7 +206,7 @@ ops::LinearRoutes Forward::production_dense_routes() noexcept {
 }
 
 ops::offloaded_moe::WideA16 Forward::wide_a16(const TextConfig& c) noexcept {
-    if (c.ggml_weights) { return ops::offloaded_moe::WideA16::kGgmlBf16; }
+    if (c.ggml_experts) { return ops::offloaded_moe::WideA16::kGgmlBf16; }
     if (!c.exact_experts && c.moe.a16_experts) { return ops::offloaded_moe::WideA16::kA4Residual; }
     return ops::offloaded_moe::WideA16::kExact;
 }
@@ -262,7 +262,7 @@ std::size_t Forward::workspace_bytes(const TextConfig& c, std::int32_t columns, 
                             align((2 * k + 1) * n * 4) +              // the routing ids, weights, shared gate
                             ops::moe_dispatch_bytes(dim(c.moe.experts), dim(e)) + plane(h, e, bf) + // outputs
                             ops::moe_experts_workspace_bytes(dim(jobs), dim(e), dim(n), expert_activation(c),
-                                                             wide) +
+                                                             wide, expert_geometry(c)) +
                             plane(c.moe.shared_intermediate, n, bf) + // the shared expert's product
                             plane(h, n, bf) +                          // and output
                             2 * plane(c.moe.shared_intermediate, n, bf) + // its gate/up scope
@@ -540,7 +540,7 @@ std::size_t Forward::moe_workspace_bytes(const TextConfig& c, std::int32_t colum
     std::size_t bytes = (c.moe.experts + 1) * t * 4 + k * t * 8 + t * 4; // router logits, routing
     bytes += ops::moe_dispatch_bytes(dim(c.moe.experts), dim(k * t));
     bytes += h * k * t * 2 + ops::moe_experts_workspace_bytes(dim(c.moe.experts), dim(k * t), std::max(columns, 1),
-                                                             expert_activation(c), wide_a16(c));
+                                                             expert_activation(c), wide_a16(c), expert_geometry(c));
     bytes += 2 * std::size_t(c.moe.shared_intermediate) * t * 2 * 3 + h * t * 2 * 2; // shared expert, y
     if (c.ggml_weights) { // the shared expert's projections encode their inputs
         bytes += ops::ggml_linear_workspace_bytes(dim(h), std::max(columns, 1)) +
@@ -1085,8 +1085,8 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
                           : ggml_bank && ops::has_route(dense_routes(), ops::LinearRoutes::GgmlBf16Wide)
                               ? ops::offloaded_moe::WideA16::kGgmlBf16
                               : ops::offloaded_moe::WideA16::kExact;
-    const DeviceSpan expert_ws =
-        work_.alloc_bytes(ops::moe_experts_workspace_bytes(max_jobs, K * T, T, p.bank->activation, wide_a16));
+    const DeviceSpan expert_ws = work_.alloc_bytes(ops::moe_experts_workspace_bytes(
+        max_jobs, K * T, T, p.bank->activation, wide_a16, expert_geometry(config_)));
     const std::int32_t I = dim(m.shared_intermediate);
     Tensor product = work_.alloc(DType::BF16, {I, T});
     Tensor shared  = work_.alloc(DType::BF16, {H, T});
@@ -1127,6 +1127,7 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
                                 .staging_base  = experts_.staging_base,
                                 .staging_slots = experts_.staging_slots,
                                 .cpu           = experts_.cpu.empty() ? ops::MoeCpuChannel{} : experts_.cpu.at(layer)};
+    source.geometry = expert_geometry(config_);
     if (!experts_.host_tables.empty()) {
         source.host_records = nullptr; // the banks hold no records in tier mode
         source.host_table   = experts_.host_tables.at(layer);

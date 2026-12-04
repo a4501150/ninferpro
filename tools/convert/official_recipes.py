@@ -304,13 +304,15 @@ def qwen3_8_flash_next_nvfp4(model, recipe, sources):
     experts become exact ``nvfp4_mul`` banks in ``nvfp4_expert_rg16_v1`` with each matrix's own
     ModelOpt input scale; the FP8 n-gram table is written to its own volume) and every BF16 or FP32
     tensor keeps its dtype. Only the MTP drafter is re-quantized (``_flash_next_drafter``)."""
-    from .qwen4 import Fp8ExpertBankSource
+    from .qwen4 import Bf16ExpertBankSource, Fp8ExpertBankSource
     from .sources.nvfp4_banks import import_expert_bank, weight_only_bank
 
     if not _is_qwen4_model(model):
         raise ValueError("this official recipe requires Qwen4 mathematics")
     for name, parameter in model.parameters.items():
         if name.startswith("text/layers/") and name.endswith("/moe/experts"):
+            if isinstance(parameter.source, Bf16ExpertBankSource):
+                raise ValueError(f"{name}: BF16 experts take the Q8 recipe (qwen4_35b_a3b_q8)")
             if weight_only_bank(parameter.source):
                 raise ValueError(f"{name}: weight-only experts take recipe C (qwen3_8_flash_next_nvfp4_orcarouter)")
             if isinstance(parameter.source, Fp8ExpertBankSource):
@@ -487,13 +489,44 @@ def qwen3_8_flash_next_gsq_rco_iq3s(model, recipe, sources):
     _flash_next_drafter(model, recipe, experts=Q2)
 
 
+def qwen4_35b_a3b_q8(model, recipe, sources):
+    """Qwen4-35B-A3B from a BF16 Safetensors checkpoint (e.g. OpenUncensored/Qwen4-35B-A3B-Uncensored):
+    weight-only symmetric Q8 (W8A16, no calibration data required).
+
+    Routed experts are quantized per 32-element group to ``ggml_q8_0`` in ``ggml_expert_q8_0_v1``
+    (exact A16 decode + BF16 prefill); dense projection classes (hyper-connection mixers, GDN
+    q/k/v/z and output, QSA output, shared experts, PLE projections, and ``lm_head``) use
+    ``q8_g32_fp16`` (enabling the fused ``linear_topk`` fast path for DFlash2); routers, shared
+    expert gates, GDN a/b, QSA q/gate/k/v/indexer, token embedding, and the optional vision tower
+    remain BF16. Paired with ``--ngram-format bf16`` (the default for this recipe) to keep the PLE
+    n-gram volume lossless in BF16."""
+
+    from .qwen4 import Bf16ExpertBankSource, quantize_ggml_q8_0_expert_bank
+
+    if not _is_qwen4_model(model):
+        raise ValueError("this official recipe requires Qwen4 mathematics")
+    banks = [name for name in model.parameters if name.startswith("text/layers/") and name.endswith("/moe/experts")]
+    if not banks or not all(isinstance(model.parameters[name].source, Bf16ExpertBankSource) for name in banks):
+        raise ValueError("qwen4_35b_a3b_q8 requires BF16 routed expert banks")
+    for name in banks:
+        recipe.assign(
+            name,
+            format="ggml_q8_0",
+            layout="ggml_expert_q8_0_v1",
+            method=quantize_ggml_q8_0_expert_bank,
+            activation_policy="A16Only",
+        )
+        recipe.group(name, shape=model.parameters[name].shape)
+    _flash_next_dense8(model, recipe)
+    _flash_next_drafter(model, recipe)
+
+
 def qwen3_8_flash_next_dflash2(model, recipe, sources):
-    """A Qwen3.8-Flash-Next DFlash2 drafter as a companion artifact (``tools.convert --components
-    dflash2``), quantized as NInfer's official Qwen3.8-27B artifact stores its DFlash2: every
-    projection in ``q8_g32_fp16`` (absmax group scales; the context K/V roles share the query
+    """A Qwen4 DFlash2 drafter as a companion artifact (``tools.convert --components dflash2``):
+    every projection in ``q8_g32_fp16`` (absmax group scales; the context K/V roles share the query
     block's K/V words) except the dynamic-convolution kernel projections and the selector's hidden
-    projection, which stay BF16 with the norms, base kernels and codebooks. The drafter only
-    proposes tokens the main model verifies, so its precision changes acceptance, never output."""
+    projection, which stay BF16 with the norms, base kernels and codebooks. Works for both
+    non-causal (Qwen3.8-Flash-Next) and causal (RadixArk Qwen4-35B-A3B-Dflash2) drafters."""
 
     if set(model.components) != {"dflash2"} or not _is_qwen4_model(model):
         raise ValueError("this recipe converts a Qwen4 DFlash2 companion (--components dflash2)")
@@ -607,6 +640,8 @@ RECIPES = {
     "qwen3_8_flash_next_fp8": qwen3_8_flash_next_fp8,
     "qwen3_8_flash_next_gsq_rco_iq3s": qwen3_8_flash_next_gsq_rco_iq3s,
     "qwen3_8_flash_next_dflash2": qwen3_8_flash_next_dflash2,
+    "qwen4_35b_a3b_q8": qwen4_35b_a3b_q8,
+    "qwen4_dflash2": qwen3_8_flash_next_dflash2,
     "glm5_3_flash_nvfp4_orcarouter": glm5_3_flash_nvfp4_orcarouter,
     "glm5_3_flash_nvfp4_orcarouter_q8dense": glm5_3_flash_nvfp4_orcarouter_q8dense,
     "glm5_3_flash_gcsa_gguf": glm5_3_flash_gcsa_gguf,

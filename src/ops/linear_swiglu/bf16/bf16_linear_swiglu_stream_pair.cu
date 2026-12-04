@@ -20,8 +20,6 @@ namespace {
 
 using bf16 = __nv_bfloat16;
 
-constexpr int kK        = 2560;
-constexpr int kChunks   = kK / 256;
 constexpr int kWarps    = 4; // output rows per CTA
 constexpr int kPassCols = 8;
 
@@ -36,9 +34,12 @@ __device__ __forceinline__ void widen8(uint4 bits, float (&w)[8]) {
     w[0] = a.x, w[1] = a.y, w[2] = b.x, w[3] = b.y, w[4] = c.x, w[5] = c.y, w[6] = d.x, w[7] = d.y;
 }
 
+template <int kK>
 __global__ __launch_bounds__(kWarps * 32) void bf16_linear_swiglu_stream_pair_kernel(
     const bf16* __restrict__ x, const bf16* __restrict__ weight, int m_rows, int stride, int columns,
     bf16* __restrict__ out) {
+    constexpr int kChunks = kK / 256;
+    static_assert(kK % 256 == 0);
     const int lane = static_cast<int>(threadIdx.x) & 31, warp = static_cast<int>(threadIdx.x) >> 5;
     const int i    = static_cast<int>(blockIdx.x) * kWarps + warp;
     if (i >= m_rows) { return; }
@@ -98,7 +99,8 @@ __global__ __launch_bounds__(kWarps * 32) void bf16_linear_swiglu_stream_pair_ke
 bool bf16_linear_swiglu_stream_pair_supported(const Tensor& x, const Weight& w, const Tensor& out) noexcept {
     const int stride = w.padded_shape[1] >= w.k ? w.padded_shape[1] : w.k;
     return w.qtype == QType::BF16 && w.layout == QuantLayout::Contiguous && w.qdata != nullptr &&
-           reinterpret_cast<std::uintptr_t>(w.qdata) % 16 == 0 && stride % 8 == 0 && x.ne[0] == kK && w.k == kK &&
+           reinterpret_cast<std::uintptr_t>(w.qdata) % 16 == 0 && stride % 8 == 0 &&
+           (x.ne[0] == 2560 || x.ne[0] == 2048) && w.k == x.ne[0] &&
            w.n == 2 * out.ne[0] && x.ne[1] >= 1 && x.ne[1] <= kBf16LinearSwiGluStreamMaxColumns;
 }
 
@@ -108,9 +110,16 @@ void bf16_linear_swiglu_stream_pair_launch(const Tensor& x, const Weight& w, Ten
     }
     const int m_rows = out.ne[0], columns = x.ne[1];
     const int stride = w.padded_shape[1] >= w.k ? w.padded_shape[1] : w.k;
-    bf16_linear_swiglu_stream_pair_kernel<<<(m_rows + kWarps - 1) / kWarps, kWarps * 32, 0, stream>>>(
-        static_cast<const bf16*>(x.data), static_cast<const bf16*>(w.qdata), m_rows, stride, columns,
-        static_cast<bf16*>(out.data));
+    const int blocks = (m_rows + kWarps - 1) / kWarps;
+    if (x.ne[0] == 2560) {
+        bf16_linear_swiglu_stream_pair_kernel<2560><<<blocks, kWarps * 32, 0, stream>>>(
+            static_cast<const bf16*>(x.data), static_cast<const bf16*>(w.qdata), m_rows, stride, columns,
+            static_cast<bf16*>(out.data));
+    } else {
+        bf16_linear_swiglu_stream_pair_kernel<2048><<<blocks, kWarps * 32, 0, stream>>>(
+            static_cast<const bf16*>(x.data), static_cast<const bf16*>(w.qdata), m_rows, stride, columns,
+            static_cast<bf16*>(out.data));
+    }
     const cudaError_t error = cudaGetLastError();
     if (error != cudaSuccess) {
         throw std::runtime_error(std::string("BF16 LinearSwiGLU stream pair: ") + cudaGetErrorString(error));

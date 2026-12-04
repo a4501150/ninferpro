@@ -12,17 +12,20 @@ namespace infernix::ops::detail {
 
 void gdn_gating_launch(const Tensor& a, const Tensor& b, const Tensor& A_log, const Tensor& dt_bias,
                        Tensor& g, Tensor& beta, bool a_direct, cudaStream_t stream) {
-    const std::int64_t n = g.numel();
-    constexpr int kBlock = 256;
+    const std::int32_t heads = a.ne[0];
+    const std::int64_t n     = g.numel();
+    constexpr int kBlock     = 256;
     const int grid =
         static_cast<int>(std::max<std::int64_t>(1, div_up(n, static_cast<std::int64_t>(kBlock))));
 
     // A single column has no stride of its own; its heads are contiguous either way.
-    const auto column_stride = [](const Tensor& t) {
-        return t.ne[1] == 1 ? std::int64_t{48} : t.nb[1] / static_cast<std::int64_t>(sizeof(__nv_bfloat16));
+    const auto column_stride = [heads](const Tensor& t) {
+        return t.ne[1] == 1 ? static_cast<std::int64_t>(heads)
+                            : t.nb[1] / static_cast<std::int64_t>(sizeof(__nv_bfloat16));
     };
-    CUDA_CHECK(pdl::launch_consumer({dim3(grid), dim3(kBlock), 0, stream},
-                                    a_direct ? gdn_gating_kernel<true> : gdn_gating_kernel<false>,
+    const auto kernel = heads == 32 ? (a_direct ? gdn_gating_kernel<true, 32> : gdn_gating_kernel<false, 32>)
+                                    : (a_direct ? gdn_gating_kernel<true, 48> : gdn_gating_kernel<false, 48>);
+    CUDA_CHECK(pdl::launch_consumer({dim3(grid), dim3(kBlock), 0, stream}, kernel,
                                     static_cast<const __nv_bfloat16*>(a.data),
                                     static_cast<const __nv_bfloat16*>(b.data), column_stride(a),
                                     column_stride(b), static_cast<const float*>(A_log.data),

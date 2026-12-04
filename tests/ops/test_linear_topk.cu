@@ -501,6 +501,14 @@ int main() {
         failures += run_full(QType::Q8_G32_FP16, "q8-full H=2560", narrow,
                              base_scores(QType::Q8_G32_FP16, narrow_hidden));
         failures += run_q4(narrow, base_scores(QType::Q4_G64_FP16, narrow_hidden));
+        // Qwen4-35B-A3B's heads: Q8 full head and Q4 proposal head at H=2048.
+        g_hidden = 2048;
+        const std::vector<std::uint16_t> compact_hidden = make_hidden();
+        DeviceBuffer compact(compact_hidden.size() * sizeof(std::uint16_t));
+        compact.copy_from_host(compact_hidden.data(), compact.bytes);
+        failures += run_full(QType::Q8_G32_FP16, "q8-full H=2048", compact,
+                             base_scores(QType::Q8_G32_FP16, compact_hidden));
+        failures += run_q4(compact, base_scores(QType::Q4_G64_FP16, compact_hidden));
         std::cout << (failures == 0 ? "OK" : "FAIL") << " linear_topk\n";
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {

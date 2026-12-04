@@ -525,7 +525,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
     // the placement orchestration; the hooks carry what stays with the family (diagnostics, the
     // calibrated order, the tier's consumers, the round-cost reset, the elastic KV interplay).
     offload::ExpertPlacementRuntime::Options placement;
-    placement.label                   = "Qwen3.8-Flash-Next";
+    placement.label                   = parameters_.model.info().name;
     placement.geometry                = bank_geometry(c_);
     placement.expert_state            = options_.expert_state;
     placement.expert_state_identity   = options_.expert_state_identity;
@@ -678,6 +678,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
                 .wide_jobs          = assist ? static_cast<int>(std::min<std::uint32_t>(assist_jobs, ops::offloaded_moe::kMaxCpuJobs)) : 0,
                 .cpus               = {},
                 .activation         = parameters_.layers.front().moe.bank->activation,
+                .geometry           = expert_geometry(c_),
                 .records            = tier_}); // tier mode: SSD-only jobs read through the tier
         for (std::uint32_t l = 0; l < c_.num_hidden_layers; ++l) {
             experts.cpu.push_back(cpu_service_->channel(static_cast<int>(l)));

@@ -476,6 +476,16 @@ int test_declared_frontend_semantics() {
                                    fixture_byte_token('C'), fixture_byte_token(' '),
                                    fixture_byte_token(0xc3), fixture_byte_token(0xa9)},
               "declared NFC/ByteLevel tokenizer did not preserve case and compose Unicode");
+    // Qwen4 tiktoken compatibility tokenizer declares normalizer: null (no NFC normalization).
+    auto no_norm          = tokenizer;
+    no_norm["normalizer"] = nullptr;
+    const fi::Tokenizer tiktoken_compat(
+        {no_norm.dump(), source.tokenizer_config_json, source.generation_config_json});
+    failures += check(
+        tiktoken_compat.encode("e\xcc\x81") ==
+            std::vector<int>{fixture_byte_token('e'), fixture_byte_token(0xcc),
+                             fixture_byte_token(0x81)},
+        "declared null-normalizer Qwen tokenizer still applied NFC normalization");
     const auto& ascii = std::use_facet<std::ctype<char>>(std::locale::classic());
     std::string ascii_text;
     for (int codepoint = 0; codepoint < 128; ++codepoint) {
@@ -1160,6 +1170,26 @@ int test_reasoning_effort_substitution() {
     const std::string medium = rendered_effort(qwen38, ReasoningEffort::Medium);
     failures += check(!effort_is(medium, "xhigh") && !effort_is(medium, "low"),
                       "Qwen3.8 changed an effort it accepts");
+
+    // Qwen4-35B-A3B template accepts xhigh, high, low and off; ReasoningEffort::None disables
+    // thinking without forwarding "none" into reasoning_effort, and <think></think> starts outside
+    // reasoning.
+    const auto qwen4 = fi::CompiledChatTemplate::resolve(
+        "{%- set enable_thinking = enable_thinking | default(none) -%}"
+        "{%- set reasoning_effort = reasoning_effort | default(none) -%}"
+        "{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}"
+        "{{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort) -}}{%- endif -%}"
+        "{%- if enable_thinking is none -%}{%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}"
+        "{%- elif enable_thinking -%}{%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}"
+        "{%- else -%}{%- set effort = 'off' -%}{%- endif -%}"
+        "<|im_start|>system\nReasoning effort is set to {{ effort }}.<|im_end|>\n"
+        "<|im_start|>user\n{{ messages[0].content }}<|im_end|>\n"
+        "<|im_start|>assistant\n<think>{%- if effort == 'off' -%}</think>{%- endif -%}");
+    const auto qwen4_off = qwen4.render(question, {.reasoning_effort = ReasoningEffort::None});
+    const auto qwen4_med = qwen4.render(question, {.reasoning_effort = ReasoningEffort::Medium});
+    failures += check(effort_is(qwen4_off.text, "off") && !qwen4_off.starts_in_reasoning &&
+                          effort_is(qwen4_med.text, "high") && qwen4_med.starts_in_reasoning,
+                      "Qwen4 reasoning_effort none/medium handling failed");
 
     // The nearest accepted effort wins in either direction; the substitute is what renders.
     const auto sparse = fi::CompiledChatTemplate::resolve(

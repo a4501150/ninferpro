@@ -1,5 +1,6 @@
 #include "models/qwen4/instance.h"
 
+#include "artifact/formats.h"
 #include "artifact/reader.h"
 #include "core/device.h"
 #include "core/host_memory.h"
@@ -226,7 +227,8 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& options, DeviceContext& de
         program_options.prefix_cost.chunk_tokens           = chunk;
         program_options.prefix_cost.token_seconds          = 2.23e-5;
         program_options.prefix_cost.attention_pair_seconds = 1.06e-9;
-        program_options.prefix_cost.call_route_fraction    = 10.0 / 512.0;
+        program_options.prefix_cost.call_route_fraction    =
+            static_cast<double>(plan.config().text.moe.top_k) / static_cast<double>(plan.config().text.moe.experts);
         program_options.prefix_span_seconds                = 1.67;
         program_options.prefix_cost.h2d_bytes_per_second   = 27.5e9; // the reference link, until measured
         program_options.prefix_cost.transfer_batch_seconds = 20.0e-6;
@@ -586,7 +588,11 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& options, DeviceContext& de
     summary.peak_staging_bytes   = stats.peak_staging_bytes;
     summary.device_object_count  = stats.device_object_count;
     summary.host_object_count    = stats.host_object_count;
-    summary.weight_formats       = {"bf16", "fp32", "nvfp4_mul"};
+    const std::string expert_format =
+        instance->model->expert_banks().empty()
+            ? "nvfp4_mul"
+            : std::string(artifact::format_name(instance->model->expert_banks().front().planes.gate_up_format));
+    summary.weight_formats       = {"bf16", "fp32", expert_format};
     summary.prefix_disk          = std::move(disk);
 
     ModelMetadata metadata;
@@ -594,7 +600,7 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& options, DeviceContext& de
     metadata.vocab_size     = text.vocab_size;
     metadata.embedding_size = text.hidden_size;
     metadata.native_context = text.max_position_embeddings;
-    metadata.weights_id     = "nvfp4_mul";
+    metadata.weights_id     = expert_format;
     metadata.weight_bytes   = stats.device_capacity_bytes + stats.pinned_bytes;
 
     return {std::move(instance), std::move(summary), std::move(metadata), std::move(resolved_options)};

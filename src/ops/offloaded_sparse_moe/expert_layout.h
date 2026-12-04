@@ -62,10 +62,11 @@ struct Geometry {
 
 // The registered geometries. The first is the one every other bank format and the layout
 // constants below are built at; the second is the served geometry with 16-bit activations and a
-// SwiGLU limit of 10.
+// SwiGLU limit of 10; the third is the compact 2048 x 512 geometry (no SwiGLU clamp).
 inline constexpr Geometry kGeometries[] = {
     {2560, 640, 0.0F},
     {4096, 2048, 10.0F},
+    {2048, 512, 0.0F},
 };
 
 // The geometry the layout constants describe (kGeometries[0]).
@@ -91,6 +92,7 @@ struct Nvfp4Geometry {
 
 static_assert(Nvfp4Geometry<2560, 640>::kRecordBytes == 675 * 4096);
 static_assert(Nvfp4Geometry<4096, 2048>::kRecordBytes == 9437184ULL + 4718592ULL);
+static_assert(Nvfp4Geometry<2048, 512>::kRecordBytes == 432 * 4096);
 
 // Record layout `nvfp4_expert_rg16_v1` at the default geometry (design §6.3). The W4A4,
 // block-FP8 and ggml banks and their routes are built at this geometry only.
