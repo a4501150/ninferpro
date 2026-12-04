@@ -406,15 +406,21 @@ void test_disk_only_and_ram_plus_disk(cudaStream_t stream) {
         const DiskAttachResult attached = cache.attach_disk(dir_disk_only, "fp-disk-only");
         check(attached.reset_reason == "new Disk tier" && cache.disk_attached(), "Disk-only attached");
 
-        auto res    = pool.reserve(1);
+        auto res    = pool.reserve(2);
         auto lease0 = pool.materialize_one(*res);
-        const auto toks = make_tokens(pc::kBlockTokens, 500);
-        const std::uint64_t h0 = pc::block_lookup_hash(pc::kRootLookupHash, toks, 0);
-        const auto r0 = cache.insert_block({}, h0, toks, 0, lease0, true);
+        auto lease1 = pool.materialize_one(*res);
+        const auto toks0 = make_tokens(pc::kBlockTokens, 500);
+        const auto toks1 = make_tokens(pc::kBlockTokens, 501);
+        const std::uint64_t h0 = pc::block_lookup_hash(pc::kRootLookupHash, toks0, 0);
+        const std::uint64_t h1 = pc::block_lookup_hash(h0, toks1, 0);
+        const auto r0 = cache.insert_block({}, h0, toks0, 0, lease0, true);
+        const auto r1 = cache.insert_block(r0.node, h1, toks1, 0, lease1, true);
 
         cache.set_lane_active(0, true);
         adapter.fill_lane(0, 0x5A, stream);
         const auto orig = adapter.read_lane(0, stream);
+        // Queue two Disk-born snapshots before draining so the second waits in path_jobs_ while
+        // the first drives writer_, ensuring service_journal() does not drop queued snapshots.
         TieredPrefixCache::Capture c;
         c.id                  = 1;
         c.anchor              = r0.node;
@@ -423,11 +429,24 @@ void test_disk_only_and_ram_plus_disk(cudaStream_t stream) {
         c.mirror_to_idle_lane = false;
         c.claim               = 10.0;
         c.header              = FakeStateImage::make_header(pc::kBlockTokens);
-        check(cache.capture(0, std::move(c), stream), "Disk-only capture started");
+        check(cache.capture(0, std::move(c), stream), "Disk-only capture 1 started");
+
+        TieredPrefixCache::Capture c2;
+        c2.id                  = 2;
+        c2.anchor              = r1.node;
+        c2.frontier            = 2 * pc::kBlockTokens;
+        c2.kind                = pc::SnapshotKind::Tap;
+        c2.mirror_to_idle_lane = false;
+        c2.claim               = 12.0;
+        c2.header              = FakeStateImage::make_header(2 * pc::kBlockTokens);
+        check(cache.capture(0, std::move(c2), stream), "Disk-only capture 2 started");
+
         while (cache.background_pending()) { cache.poll(); }
-        const auto pub = cache.capture_result(1);
-        check(pub && pub->created && cache.counters().disk_image_writes >= 1U,
-              "Disk-only snapshot written to Disk");
+        const auto pub  = cache.capture_result(1);
+        const auto pub2 = cache.capture_result(2);
+        check(pub && pub->created && pub2 && pub2->created &&
+                  cache.counters().disk_image_writes >= 2U,
+              "Disk-only snapshots written to Disk");
 
         // Fetch from Disk and restore into lane 2.
         const pc::NodeRef path[1] = {r0.node};
@@ -452,8 +471,8 @@ void test_disk_only_and_ram_plus_disk(cudaStream_t stream) {
         TieredPrefixCache cache(cfg, pool, geom, adapter, /*host_bytes=*/0, /*disk_bytes=*/4ULL << 20U);
         cache.set_compute_stream(stream);
         const DiskAttachResult reopened = cache.attach_disk(dir_disk_only, "fp-disk-only");
-        check(reopened.reset_reason.empty() && reopened.blocks == 1U && reopened.snapshots == 1U,
-              "Disk-only journal replayed 1 block and 1 snapshot on restart");
+        check(reopened.reset_reason.empty() && reopened.blocks == 2U && reopened.snapshots == 2U,
+              "Disk-only journal replayed both blocks and both snapshots on restart");
     }
 
     // RAM + Disk mode: RAM serves hot cache, shutdown spills retained snapshot to Disk.

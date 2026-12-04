@@ -794,6 +794,13 @@ void TieredPrefixCache::service_journal() {
                         slot_journaled_[view.disk_slots.front()]      = true;
                         journaled_snapshots_[view.disk_slots.front()] = wait.snapshot;
                         progress                                      = true;
+                    } else if ((writer_ && writer_->snapshot == wait.snapshot) ||
+                               std::find(path_jobs_.begin(), path_jobs_.end(), wait.snapshot) !=
+                                   path_jobs_.end()) {
+                        // A Disk-born snapshot's path writer queues blocks in kDiskWriteWindow
+                        // batches (or waits in path_jobs_), so its anchor may still be Absent
+                        // while path writes are in progress.
+                        drop = false;
                     }
                 }
             }
