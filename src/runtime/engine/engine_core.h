@@ -77,7 +77,8 @@ public:
         // Whether the round needs this provider: a row with a grammar, or one whose thinking is
         // open.
         bool needed(std::size_t row) const noexcept {
-            return outputs[row] && (outputs[row]->constrained() || outputs[row]->reasoning_ban().active());
+            return outputs[row] &&
+                   (outputs[row]->constrained() || outputs[row]->reasoning_ban().active());
         }
 
         std::uint64_t fill(std::size_t row, std::span<const TokenId> drafts,
@@ -90,65 +91,17 @@ public:
         }
     };
 
-    EngineCore(Instance& instance, DeviceContext& device, const EngineOptions& options)
-        : instance_(instance), device_(device), max_context_(options.max_context),
-          max_concurrency_(options.max_concurrency),
-          max_outstanding_(static_cast<std::size_t>(options.max_concurrency) +
-                           options.max_pending_requests),
-          pending_timeout_(std::chrono::milliseconds(options.pending_timeout_ms)),
-          queue_holds_(options.context_cache.enabled && options.context_cache.hybrid.queue_holds) {
-        if (max_concurrency_ == 0 || max_concurrency_ > kMaximumConcurrency ||
-            options.max_pending_requests == 0 || pending_timeout_.count() <= 0) {
-            throw std::invalid_argument("Engine core bounds are invalid");
-        }
-        paused_.reserve(max_outstanding_);
-        if constexpr (kHasNgramArchive<ModelContract>) {
-            if (options.speculative.ngram_archive_bytes != 0) {
-                ngram_archive_ = std::make_unique<NgramArchive>(typename NgramArchive::Limits{
-                    .session_bytes = options.speculative.ngram_session_bytes,
-                    .total_bytes   = options.speculative.ngram_archive_bytes});
-            }
-        }
-        diagnostics_ = options.diagnostic_observer;
-        std::promise<void> startup;
-        std::future<void> started = startup.get_future();
-        worker_                   = std::thread([this, startup = std::move(startup)]() mutable {
-            try {
-                device_.bind_to_current_thread();
-                startup.set_value();
-            } catch (...) {
-                startup.set_exception(std::current_exception());
-                return;
-            }
-            worker_loop();
-        });
-        try {
-            started.get();
-        } catch (...) {
-            if (worker_.joinable()) { worker_.join(); }
-            throw;
-        }
-        if constexpr (kProgramMaintains) {
-            instance_.program->set_maintenance_waker([this] { request_maintenance(); });
-        }
-    }
-
-    ~EngineCore() noexcept {
-        // The Program's monitor thread must not wake an engine that is going away.
-        if constexpr (kProgramMaintains) {
-            try { instance_.program->set_maintenance_waker({}); } catch (...) {}
-        }
-        stop();
-        if (worker_.joinable()) { worker_.join(); }
-    }
+    EngineCore(Instance& instance, DeviceContext& device, const EngineOptions& options);
+    ~EngineCore() noexcept;
 
     // A Program with cache-tier work that advances outside requests (Qwen4Exp's prefix-cache Disk
     // tier, hybrid-prefix-cache-spec §17.1 rule 6): polled at the start of every worker step and,
     // while it reports work, every kBackgroundTick from the idle wait.
-    static constexpr bool kProgramPollsBackground = requires(typename Instance::ModelContract::Program& program) {
-        program.background_poll();
-        { program.background_pending() } -> std::convertible_to<bool>;
-    };
+    static constexpr bool kProgramPollsBackground =
+        requires(typename Instance::ModelContract::Program& program) {
+            program.background_poll();
+            { program.background_pending() } -> std::convertible_to<bool>;
+        };
     static constexpr auto kBackgroundTick = std::chrono::milliseconds(2);
 
     // Under the execution lock, on the worker.
@@ -161,10 +114,11 @@ public:
 
     // A Program that resizes resources outside rounds (Qwen4Exp's expert cache, design §9.1)
     // asks for maintain() through a waker; the idle worker runs it under the execution lock.
-    static constexpr bool kProgramMaintains = requires(typename Instance::ModelContract::Program& program) {
-        program.maintain();
-        program.set_maintenance_waker(std::function<void()>{});
-    };
+    static constexpr bool kProgramMaintains =
+        requires(typename Instance::ModelContract::Program& program) {
+            program.maintain();
+            program.set_maintenance_waker(std::function<void()>{});
+        };
 
     void request_maintenance() noexcept {
         {
@@ -241,86 +195,7 @@ public:
     Submission submit(PreparedPrompt prompt, PromptSummary prompt_summary, double prepare_seconds,
                       ResolvedRequestOptions options, OutputConsumerMode consumer_mode,
                       GenerationObservationOptions observation,
-                      Clock::time_point pending_deadline = {}) {
-        const Clock::time_point submitted = Clock::now();
-        if (pending_deadline == Clock::time_point{}) {
-            pending_deadline = submitted + pending_timeout_;
-        }
-        if (submitted >= pending_deadline) {
-            throw RequestError(RequestErrorKind::QueueTimeout,
-                               "inference request expired before submission");
-        }
-
-        std::uint64_t request_id        = 0;
-        std::uint64_t publication_order = 0;
-        {
-            std::lock_guard lock(queue_mutex_);
-            if (stopping_ || failed_) {
-                throw RequestError(RequestErrorKind::Unavailable,
-                                   "inference engine is unavailable");
-            }
-            if (outstanding_ >= max_outstanding_) {
-                throw RequestError(RequestErrorKind::Overloaded, "inference request queue is full");
-            }
-            if (next_request_id_ == 0 || next_publication_order_ == 0) {
-                throw std::overflow_error("request identity space exhausted");
-            }
-            ++outstanding_;
-            request_id        = next_request_id_++;
-            publication_order = next_publication_order_++;
-        }
-
-        std::shared_ptr<Request> request;
-        try {
-            if (ngram_archive_ && !options.ngram_session.key.empty()) {
-                std::random_device entropy;
-                options.execution.sampling.seed ^=
-                    (static_cast<std::uint64_t>(entropy()) << 32) ^ entropy();
-            }
-            const auto constraint_started = observation.phase_timings ? Clock::now() : submitted;
-            auto output                   = instance_.frontend.make_output_session(
-                prompt, options.stop, options.output, options.execution.thinking,
-                options.constraint, options.tool_choice);
-            if (Clock::now() >= pending_deadline) {
-                throw RequestError(RequestErrorKind::QueueTimeout,
-                                   "inference request expired during grammar preparation");
-            }
-            const std::uint32_t capacity_output =
-                max_context_ - prompt_summary.prompt_tokens + static_cast<std::uint32_t>(1);
-            try {
-                output.validate_generation_capacity(
-                    std::min(options.execution.requested_output_tokens, capacity_output));
-            } catch (const std::invalid_argument& error) {
-                throw RequestError(RequestErrorKind::ThinkingBudgetCapacityInsufficient,
-                                   error.what());
-            }
-            const auto ready = Clock::now();
-            output.observe_constraint(
-                observation.phase_timings,
-                std::chrono::duration<double>(ready - constraint_started).count());
-            prepare_seconds += std::chrono::duration<double>(ready - submitted).count();
-            request = std::make_shared<Request>(request_id, publication_order, std::move(prompt),
-                                                std::move(output), prompt_summary, prepare_seconds,
-                                                std::move(options), consumer_mode,
-                                                std::move(observation), pending_deadline, ready);
-        } catch (...) {
-            release_reserved_capacity();
-            throw;
-        }
-
-        {
-            std::lock_guard lock(queue_mutex_);
-            if (stopping_ || failed_) {
-                --outstanding_;
-                throw RequestError(RequestErrorKind::Unavailable,
-                                   "inference engine is unavailable");
-            }
-            pending_.push_back(request);
-        }
-        request_admission_check();
-        queue_cv_.notify_one();
-        return Submission(*this, std::move(request));
-    }
+                      Clock::time_point pending_deadline = {});
 
     // execution_mutex_ for a caller outside the worker (status, export, placement requests).
     // std::mutex is not fair and the worker relocks it at the start of every step, so without the
@@ -335,22 +210,7 @@ public:
         return std::unique_lock(execution_mutex_);
     }
 
-    [[nodiscard]] MemorySummary memory_summary() const {
-        const auto lock = lock_between_steps();
-        MemorySummary out                      = instance_.program->memory_summary();
-        const KvCapacityResolution& resolution = instance_.kv_capacity_resolution;
-        out.kv_capacity_mode                   = resolution.mode;
-        out.kv_capacity_page_groups            = resolution.main_page_groups;
-        out.kv_capacity_max_page_groups        = resolution.maximum_main_page_groups;
-        out.minimum_runtime_reservation_bytes  = resolution.minimum_runtime_reservation_bytes;
-        out.kv_capacity_increment_bytes        = resolution.bytes_per_additional_main_page_group;
-        out.runtime_reservation_bytes          = resolution.runtime_reservation_bytes;
-        out.available_after_weights_bytes      = resolution.available_after_weights_bytes;
-        out.available_after_startup_bytes      = resolution.available_after_startup_bytes;
-        out.vram_headroom_bytes                = resolution.automatic_headroom_bytes;
-        out.planned_slack_bytes                = resolution.planned_slack_bytes;
-        return out;
-    }
+    [[nodiscard]] MemorySummary memory_summary() const;
 
     [[nodiscard]] RuntimeStats runtime_stats() const {
         std::lock_guard lock(stats_mutex_);
@@ -372,48 +232,11 @@ public:
     // /admin/expert-placement (Qwen3.8-Flash-Next; see types.h). The lock serializes with round
     // execution, so the tables the status and export read are not mid-round. A model without an
     // expert cache reports unsupported and refuses switches.
-    [[nodiscard]] ExpertPlacementReport expert_placement_status() const {
-        if constexpr (requires { instance_.expert_placement_status(); }) {
-            try {
-                const auto lock = lock_between_steps();
-                return instance_.expert_placement_status();
-            } catch (...) {
-                return {};
-            }
-        } else {
-            return {};
-        }
-    }
-
-    [[nodiscard]] bool request_expert_placement(const ExpertPlacementSwitch& request, std::string* error = nullptr) {
-        if constexpr (requires { instance_.request_expert_placement(request, error); }) {
-            try {
-                const auto lock = lock_between_steps();
-                return instance_.request_expert_placement(request, error);
-            } catch (const std::exception& failure) {
-                if (error != nullptr) { *error = failure.what(); }
-                return false;
-            }
-        } else {
-            if (error != nullptr) { *error = "this model has no expert placement"; }
-            return false;
-        }
-    }
-
-    [[nodiscard]] bool export_expert_placement_csv(std::string* csv, std::string* error = nullptr) {
-        if constexpr (requires { instance_.export_expert_placement_csv(csv, error); }) {
-            try {
-                const auto lock = lock_between_steps();
-                return instance_.export_expert_placement_csv(csv, error);
-            } catch (const std::exception& failure) {
-                if (error != nullptr) { *error = failure.what(); }
-                return false;
-            }
-        } else {
-            if (error != nullptr) { *error = "this model has no expert placement"; }
-            return false;
-        }
-    }
+    [[nodiscard]] ExpertPlacementReport expert_placement_status() const;
+    [[nodiscard]] bool request_expert_placement(const ExpertPlacementSwitch& request,
+                                                std::string* error = nullptr);
+    [[nodiscard]] bool export_expert_placement_csv(std::string* csv,
+                                                   std::string* error = nullptr);
 
 private:
     enum class HostWorkClass : std::uint8_t {
@@ -446,28 +269,19 @@ private:
                                                   Clock::time_point finished) noexcept;
 
     [[nodiscard]] ActiveExposureSet active_exposure_set() const;
-
     [[nodiscard]] HostPhaseMeasurement begin_host_phase() const;
-
     void set_host_work_class(HostWorkClass work_class,
                              std::span<const std::uint32_t> decode_lanes = {}) noexcept;
-
     [[nodiscard]] bool current_decode_contains(std::uint32_t lane) const noexcept;
-
     void add_class_host_time(std::uint64_t host_ns, std::uint64_t device_wait_ns) noexcept;
-
     void expose_engine_phase(const ActiveExposureSet& exposed, EngineHostPhase phase,
                              std::uint64_t elapsed) noexcept;
-
     void finish_engine_phase(const HostPhaseMeasurement& measurement,
                              EngineHostPhase phase) noexcept;
-
     void record_program_timing(runtime::ExecutionTiming timing,
                                const ActiveExposureSet& exposed) noexcept;
-
     void finish_program_call(const HostPhaseMeasurement& measurement,
                              runtime::ExecutionTiming timing) noexcept;
-
     void record_detail(std::uint64_t RuntimeHostWorkStats::*elapsed_member,
                        std::uint64_t RuntimeHostWorkStats::*invocation_member,
                        Clock::time_point started) noexcept;
@@ -540,97 +354,6 @@ private:
 
     void publish_runtime_stats();
 
-    GenerationResult wait_for_request(std::shared_ptr<Request> request, OutputSink* sink,
-                                      const CancellationView& cancellation) {
-        struct ConsumerGuard {
-            EngineCore* owner;
-            std::shared_ptr<Request> request;
-
-            ~ConsumerGuard() { owner->release_consumer(request); }
-        } guard{this, request};
-
-        std::exception_ptr caller_error;
-        bool scheduling_failed   = false;
-        const auto fail_consumer = [&] {
-            if (caller_error == nullptr) { caller_error = std::current_exception(); }
-            request->cancelled.store(true, std::memory_order_release);
-            request_admission_check();
-            queue_cv_.notify_one();
-        };
-        std::optional<GenerationStart> start;
-        std::optional<PromptProgress> progress;
-        std::vector<typename Request::StreamEvent> events;
-        for (;;) {
-            start.reset();
-            progress.reset();
-            events.clear();
-            bool done = false;
-            {
-                std::unique_lock lock(request->mutex);
-                request->cv.wait_for(lock, std::chrono::milliseconds(10), [&] {
-                    return request->response_done || request->stream_start.has_value() ||
-                           request->stream_progress.has_value() || !request->events.empty();
-                });
-                start = std::move(request->stream_start);
-                request->stream_start.reset();
-                progress = std::move(request->stream_progress);
-                request->stream_progress.reset();
-                events.swap(request->events);
-                done = request->response_done;
-            }
-
-            if (caller_error == nullptr && sink != nullptr) {
-                try {
-                    if (start) { sink->start(std::move(*start)); }
-                    if (progress) { sink->progress(std::move(*progress)); }
-                } catch (...) { fail_consumer(); }
-            }
-            for (auto& event : events) {
-                if (const auto* scheduling =
-                        std::get_if<std::unique_ptr<GenerationSchedulingObservation>>(&event)) {
-                    if (scheduling_failed) { continue; }
-                    try {
-                        request->observation.scheduling(**scheduling);
-                    } catch (...) {
-                        scheduling_failed = true;
-                        fail_consumer();
-                    }
-                } else if (const auto* first_token =
-                               std::get_if<GenerationFirstTokenObservation>(&event)) {
-                    if (caller_error == nullptr) {
-                        try {
-                            request->observation.first_token(*first_token);
-                        } catch (...) { fail_consumer(); }
-                    }
-                } else if (caller_error == nullptr && sink != nullptr) {
-                    try {
-                        if (auto* timing = std::get_if<GenerationTimingObservation>(&event)) {
-                            sink->timing(std::move(*timing));
-                        } else {
-                            sink->publish(std::move(std::get<OutputDelta>(event)));
-                        }
-                    } catch (...) { fail_consumer(); }
-                }
-            }
-
-            if (caller_error == nullptr) {
-                try {
-                    if (cancellation.requested()) {
-                        request->cancelled.store(true, std::memory_order_release);
-                        request_admission_check();
-                        queue_cv_.notify_one();
-                    }
-                } catch (...) { fail_consumer(); }
-            }
-            if (!done) { continue; }
-
-            if (caller_error != nullptr) { std::rethrow_exception(caller_error); }
-            std::lock_guard lock(request->mutex);
-            if (request->error != nullptr) { std::rethrow_exception(request->error); }
-            return std::move(request->result);
-        }
-    }
-
     // Coalesces admission-visible queue/resource changes. Ordinary prefill/decode progress does not
     // re-arm a temporarily blocked inspection.
     void request_admission_check() noexcept {
@@ -655,126 +378,21 @@ private:
         std::size_t current = 0;
     };
 
-    [[nodiscard]] std::optional<GenerationTimingObservation>
-    record_committed_output(const std::shared_ptr<Request>& request,
-                            std::uint32_t accepted_tokens) {
-        if (accepted_tokens == 0) { return std::nullopt; }
-        cumulative_stats_.generated_tokens += accepted_tokens;
-        const bool observe_wall =
-            request->observation.phase_timings || request->observation.live_timings;
-        const bool need_now         = !request->first_token || observe_wall;
-        const Clock::time_point now = need_now ? Clock::now() : Clock::time_point{};
-        if (!request->first_token) {
-            request->first_token = now;
-            if (request->observation.first_token) {
-                GenerationFirstTokenObservation observation{
-                    .prepare_seconds = request->prepare_seconds,
-                    .elapsed_since_submit_seconds =
-                        std::chrono::duration<double>(now - request->submitted).count(),
-                    .queue_wait_seconds = request->admitted_at
-                                              ? std::chrono::duration<double>(
-                                                    *request->admitted_at - request->submitted)
-                                                    .count()
-                                              : 0.0,
-                };
-                {
-                    std::lock_guard lock(request->mutex);
-                    request->events.emplace_back(observation);
-                }
-                request->cv.notify_one();
-            }
-        }
-        if (!observe_wall) { return std::nullopt; }
-        if (!request->admitted_at || !request->first_token) {
-            throw std::logic_error("committed output has no observed admission boundary");
-        }
-        request->last_token = now;
-        if (!request->observation.live_timings) { return std::nullopt; }
-        if (request->generated.size() > std::numeric_limits<std::uint32_t>::max()) {
-            throw std::overflow_error("generated token count exceeds observation domain");
-        }
-        return GenerationTimingObservation{
-            .generated_tokens      = static_cast<std::uint32_t>(request->generated.size()),
-            .prompt_elapsed_ns     = elapsed_ns(*request->admitted_at, *request->first_token),
-            .generation_elapsed_ns = elapsed_ns(*request->first_token, *request->last_token),
-        };
-    }
+    enum class ReservationScope { Round, Prefill };
 
+    // Request lifecycle, output publication, completion, cancellation, and expiry
+    // (engine_core_requests.inl).
+    GenerationResult wait_for_request(std::shared_ptr<Request> request, OutputSink* sink,
+                                      const CancellationView& cancellation);
+    [[nodiscard]] std::optional<GenerationTimingObservation>
+    record_committed_output(const std::shared_ptr<Request>& request, std::uint32_t accepted_tokens);
     void record_first_output(const std::shared_ptr<Request>& request);
     static void record_execution_work(GenerationWorkTiming& work, ExecutionTiming timing) noexcept;
-
     void append_output(const std::shared_ptr<Request>& request, PublishedOutput output,
                        std::optional<GenerationTimingObservation> timing = std::nullopt,
-                       EnginePhaseScope* phase                           = nullptr) {
-        if (output.empty() && !timing) { return; }
-        if (!request->first_output_timing &&
-            std::any_of(output.begin(), output.end(),
-                        [](const auto& delta) { return !delta.text.empty(); })) {
-            if (phase) { phase->checkpoint(); }
-            record_first_output(request);
-        }
-        const bool streaming = request->consumer_mode == OutputConsumerMode::Streaming;
-        {
-            std::lock_guard lock(request->mutex);
-            if (streaming && timing) { request->events.emplace_back(std::move(*timing)); }
-            for (OutputDelta& delta : output) {
-                std::string& full = delta.channel == OutputChannel::Reasoning ? request->reasoning
-                                                                              : request->content;
-                full += delta.text;
-                if (streaming) { request->events.emplace_back(std::move(delta)); }
-            }
-        }
-        if (streaming) { request->cv.notify_one(); }
-    }
-
-    void publish_prompt_progress(const std::shared_ptr<Request>& request) {
-        if (!request->observation.prompt_progress) { return; }
-        if (!request->admitted_begin || !request->admitted_at) {
-            throw std::logic_error("prompt progress has no admitted request boundary");
-        }
-        const BeginSummary& begin = *request->admitted_begin;
-        if (begin.reused_prompt_tokens > begin.prompt_tokens ||
-            request->computed_prompt_tokens > begin.prompt_tokens - begin.reused_prompt_tokens) {
-            throw std::logic_error("prompt progress exceeds the admitted prompt frontier");
-        }
-        const PromptProgress progress{
-            .total_prompt_tokens     = begin.prompt_tokens,
-            .reused_prompt_tokens    = begin.reused_prompt_tokens,
-            .processed_prompt_tokens = begin.reused_prompt_tokens + request->computed_prompt_tokens,
-            .elapsed_ns              = elapsed_ns(*request->admitted_at, Clock::now()),
-        };
-        {
-            std::lock_guard lock(request->mutex);
-            if (request->response_done) { return; }
-            request->stream_progress = progress;
-        }
-        request->cv.notify_one();
-    }
-
-    void publish_generation_start(const std::shared_ptr<Request>& request, BeginSummary begin) {
-        if (request->admitted_begin) {
-            throw std::logic_error("request admission published generation start twice");
-        }
-        request->admitted_begin = begin;
-        if (request->observation.phase_timings || request->observation.live_timings ||
-            request->observation.prompt_progress) {
-            if (!request->admitted_at) {
-                throw std::logic_error("generation start has no binding timestamp");
-            }
-        }
-        if (request->consumer_mode != OutputConsumerMode::Streaming) { return; }
-        {
-            std::lock_guard lock(request->mutex);
-            if (request->stream_start || request->response_done) {
-                throw std::logic_error("streaming request has an invalid generation-start state");
-            }
-            request->stream_start = GenerationStart{
-                .prompt               = request->prompt_summary,
-                .reused_prompt_tokens = begin.reused_prompt_tokens,
-            };
-        }
-        request->cv.notify_one();
-    }
+                       EnginePhaseScope* phase                           = nullptr);
+    void publish_prompt_progress(const std::shared_ptr<Request>& request);
+    void publish_generation_start(const std::shared_ptr<Request>& request, BeginSummary begin);
 
     void release_reserved_capacity() noexcept {
         std::lock_guard lock(queue_mutex_);
@@ -822,175 +440,14 @@ private:
         request->base_plan.reset();
     }
 
-    void complete_error(const std::shared_ptr<Request>& request, std::exception_ptr error) {
-        if (request->preemption_count) {
-            observe_scheduling(request, GenerationSchedulingTransition::Terminal);
-        }
-        release_planning_state(request);
-        request->ngram_archive.reset();
-        request->prompt      = {};
-        request->model_state = EngineRequestState::ModelFinished;
-        request->sequence.reset();
-        request->lane.reset();
-        request->budget.reset();
-        request->terminal_reason.reset();
-        bool answered = false;
-        {
-            std::lock_guard lock(request->mutex);
-            if (!request->response_done) {
-                request->error         = std::move(error);
-                request->response_done = true;
-                answered               = true;
-            }
-        }
-        // A request answered early (an orderly stop) still returns its capacity here.
-        if (mark_completed(request)) { release_reserved_capacity(); }
-        if (answered) { request->cv.notify_one(); }
-    }
-
+    void complete_error(const std::shared_ptr<Request>& request, std::exception_ptr error);
     // Ends the consumer's wait with `error` while the worker still owns the request. The worker
     // completes the request later with complete_error, which keeps this answer.
     void answer_error(const std::shared_ptr<Request>& request,
-                      const std::exception_ptr& error) noexcept {
-        try {
-            std::lock_guard lock(request->mutex);
-            if (!request->response_done) {
-                request->error         = error;
-                request->response_done = true;
-            }
-        } catch (...) {}
-        try {
-            request->cv.notify_one();
-        } catch (...) {}
-    }
-
-    void complete_success(const std::shared_ptr<Request>& request, FinishReason reason) {
-        HostPhaseMeasurement completion = begin_host_phase();
-        if (request->preemption_count) {
-            observe_scheduling(request, GenerationSchedulingTransition::Terminal);
-        }
-        double prompt_wall_seconds     = 0.0;
-        double generation_wall_seconds = 0.0;
-        if (request->observation.phase_timings && request->first_token) {
-            if (!request->admitted_at || !request->last_token) {
-                throw std::logic_error("observed request completed without stable timing bounds");
-            }
-            prompt_wall_seconds =
-                std::chrono::duration<double>(*request->first_token - *request->admitted_at)
-                    .count();
-            generation_wall_seconds =
-                std::chrono::duration<double>(*request->last_token - *request->first_token).count();
-        }
-        release_planning_state(request);
-        request->prompt      = {};
-        request->model_state = EngineRequestState::ModelFinished;
-        if (!request->queue_wait_recorded) {
-            request->host_timing.queue_wait_ns = elapsed_ns(request->submitted, Clock::now());
-            request->queue_wait_recorded       = true;
-        }
-        GenerationResult result;
-        result.engine_request_id            = request->id;
-        result.admission                    = request->admission;
-        result.computed_prefill_tokens      = request->computed_prompt_tokens;
-        result.scheduling.preemptions       = request->preemption_count;
-        result.scheduling.replay_restores   = request->replay_restores;
-        result.scheduling.snapshot_restores = request->snapshot_restores;
-        result.scheduling.replayed_tokens   = request->replayed_tokens;
-        if (request->paused_at) {
-            request->paused_ns += elapsed_ns(*request->paused_at, Clock::now());
-            request->paused_at.reset();
-        }
-        result.scheduling.paused_ns            = request->paused_ns;
-        result.prompt                          = request->prompt_summary;
-        result.generated_token_ids             = std::move(request->generated);
-        result.content                         = std::move(request->content);
-        result.reasoning                       = std::move(request->reasoning);
-        result.constraint                      = request->output.constraint_observation();
-        result.tool_calls                      = request->output.take_tool_calls();
-        result.tool_call_parse                 = request->output.tool_call_parse_diagnostics();
-        result.reasoning_tokens                = request->output.reasoning_tokens();
-        result.finish_reason                   = reason;
-        result.matched_stop_string             = request->output.matched_stop_string();
-        if (request->begin) {
-            result.reused_prompt_tokens = request->begin->reused_prompt_tokens;
-            result.prefix_reuse_path    = request->begin->prefix_reuse_path;
-            result.prefix_from_disk     = request->begin->prefix_from_disk;
-        }
-        result.timings                 = request->generation_timings;
-        result.timings.prepare_seconds = request->prepare_seconds;
-        result.speculative             = std::move(request->speculative_stats);
-        result.expert_cache            = request->expert_cache;
-        result.thinking                = request->output.thinking_stats();
-        result.readout                 = std::move(request->readout);
-        result.constrained_draws       = std::move(request->constrained_draws);
-        if constexpr (kHasNgramArchive<ModelContract>) {
-            if (request->ngram_archive) {
-                result.ngram_archive.bound = true;
-                if (reason != FinishReason::Cancelled &&
-                    !request->cancelled.load(std::memory_order_acquire)) {
-                    result.ngram_archive.published = ngram_archive_->publish(
-                        std::move(request->ngram_archive), result.generated_token_ids,
-                        result.reasoning_tokens);
-                } else {
-                    request->ngram_archive.reset();
-                }
-            }
-            if (ngram_archive_) {
-                auto stats      = ngram_archive_->stats(request->options.ngram_session.key);
-                stats.bound     = result.ngram_archive.bound;
-                stats.published = result.ngram_archive.published;
-                if (!request->options.ngram_session.key.empty()) {
-                    stats.sampling_seed = request->options.execution.sampling.seed;
-                }
-                result.ngram_archive = stats;
-            }
-        }
-        if (request->first_token) {
-            result.timings.first_token_seconds =
-                request->prepare_seconds +
-                std::chrono::duration<double>(*request->first_token - request->submitted).count();
-        }
-        result.timings.prompt_wall_seconds     = prompt_wall_seconds;
-        result.timings.generation_wall_seconds = generation_wall_seconds;
-        result.timings.total_seconds =
-            request->prepare_seconds +
-            std::chrono::duration<double>(Clock::now() - request->submitted).count();
-        request->sequence.reset();
-        request->lane.reset();
-        request->budget.reset();
-        request->terminal_reason.reset();
-        finish_engine_phase(completion, EngineHostPhase::CommitOutput);
-        result.engine_timing       = request->host_timing.public_snapshot();
-        result.first_output_timing = request->first_output_timing;
-        {
-            std::lock_guard lock(request->mutex);
-            if (request->response_done) { return; }
-            request->result        = std::move(result);
-            request->response_done = true;
-        }
-        if (mark_completed(request)) { release_reserved_capacity(); }
-        request->cv.notify_one();
-    }
-
-    void complete_cancelled(const std::shared_ptr<Request>& request) {
-        (void)request->output.preview_terminal(FinishReason::Cancelled);
-        append_output(request, request->output.commit_preview());
-        complete_success(request, FinishReason::Cancelled);
-    }
-
-    void complete_detached_cancelled(const std::shared_ptr<Request>& request) {
-        try {
-            complete_cancelled(request);
-        } catch (const std::exception& error) {
-            publish_diagnostic(diagnostics_, DiagnosticLevel::Error,
-                               "%s: failed 1 request; the Engine keeps serving", error.what());
-            complete_error(request, std::current_exception());
-        } catch (...) {
-            publish_diagnostic(diagnostics_, DiagnosticLevel::Error,
-                               "unknown error: failed 1 request; the Engine keeps serving");
-            complete_error(request, std::current_exception());
-        }
-    }
+                      const std::exception_ptr& error) noexcept;
+    void complete_success(const std::shared_ptr<Request>& request, FinishReason reason);
+    void complete_cancelled(const std::shared_ptr<Request>& request);
+    void complete_detached_cancelled(const std::shared_ptr<Request>& request);
 
     void remove_completed_slot(std::uint32_t lane) {
         slots_[lane].reset();
@@ -1004,26 +461,7 @@ private:
     // keeps serving. Returns nothing once the request has been failed.
     std::optional<PublishedOutput> commit_output(std::uint32_t lane,
                                                  const std::shared_ptr<Request>& request,
-                                                 bool released) {
-        try {
-            return request->output.commit_preview();
-        } catch (const std::exception& error) {
-            publish_diagnostic(diagnostics_, DiagnosticLevel::Error,
-                               "%s: failed 1 request; the Engine keeps serving", error.what());
-            const std::exception_ptr failure = std::current_exception();
-            if (!released) {
-                auto aborted = instance_.program->abort(*request->sequence);
-                if (aborted.status != ConsumeStatus::Consumed) {
-                    throw std::logic_error("a request whose output failed could not be released");
-                }
-                request->generation_timings = aborted.timings;
-                request->speculative_stats  = std::move(aborted.speculative);
-            }
-            complete_error(request, failure);
-            remove_completed_slot(lane);
-            return std::nullopt;
-        }
-    }
+                                                 bool released);
 
     [[nodiscard]] std::array<bool, kMaximumConcurrency> snapshot_cancellations() const noexcept {
         std::array<bool, kMaximumConcurrency> cancelled{};
@@ -1035,472 +473,38 @@ private:
         return cancelled;
     }
 
-    bool settle_terminal_requests(HostPhaseMeasurement& boundary) {
-        if (instance_.program->has_context_transaction()) { return false; }
-
-        bool changed = false;
-        for (;;) {
-            std::optional<std::uint32_t> selected;
-            for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
-                const auto& request = slots_[lane];
-                if (request == nullptr || !request->terminal_reason) { continue; }
-                if (!selected ||
-                    request->publication_order < slots_[*selected]->publication_order) {
-                    selected = lane;
-                }
-            }
-            if (!selected) { break; }
-
-            const std::uint32_t lane = *selected;
-            const auto request       = slots_[lane];
-            if (!request->is_model_finished() || !request->sequence || !request->lane ||
-                request->lane->value != lane) {
-                throw std::logic_error("terminal-pending request has invalid ownership");
-            }
-            const FinishReason reason = *request->terminal_reason;
-            auto finished             = instance_.program->finish(*request->sequence);
-            if (finished.status != ConsumeStatus::Consumed) {
-                throw std::logic_error("terminal native sequence could not finish");
-            }
-            request->generation_timings = finished.timings;
-            request->speculative_stats  = std::move(finished.speculative);
-            request->constrained_draws  = std::move(finished.constrained_draws);
-            if constexpr (requires { finished.expert_cache; }) { request->expert_cache = finished.expert_cache; }
-            request->terminal_reason.reset();
-
-            finish_engine_phase(boundary, EngineHostPhase::Boundary);
-            complete_success(request, reason);
-            remove_completed_slot(lane);
-            boundary = begin_host_phase();
-            changed  = true;
-        }
-        if (changed) { publish_runtime_stats(); }
-        return changed;
-    }
-
+    bool settle_terminal_requests(HostPhaseMeasurement& boundary);
     void cancel_active_requests(const std::array<bool, kMaximumConcurrency>& cancelled_at_boundary,
-                                HostPhaseMeasurement& boundary) {
-        if (instance_.program->has_context_transaction()) { return; }
-        bool changed = false;
-        for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
-            const auto& request = slots_[lane];
-            if (request == nullptr || !cancelled_at_boundary[lane]) { continue; }
-            if (!request->sequence || !request->lane || request->lane->value != lane) {
-                throw std::logic_error("active cancellation has no sequence binding");
-            }
-            (void)request->output.preview_terminal(FinishReason::Cancelled);
-            auto aborted                = instance_.program->abort(*request->sequence);
-            request->generation_timings = aborted.timings;
-            request->speculative_stats  = std::move(aborted.speculative);
-            finish_engine_phase(boundary, EngineHostPhase::Boundary);
-            if (auto published = commit_output(lane, request, true)) {
-                append_output(request, std::move(*published));
-                complete_success(request, FinishReason::Cancelled);
-                remove_completed_slot(lane);
-            }
-            boundary = begin_host_phase();
-            changed  = true;
-        }
-        if (changed) { publish_runtime_stats(); }
-    }
+                                HostPhaseMeasurement& boundary);
+    [[nodiscard]] bool expire_pending_requests();
 
-    [[nodiscard]] bool expire_pending_requests() {
-        std::vector<std::shared_ptr<Request>> cancelled;
-        std::vector<std::shared_ptr<Request>> expired;
-        bool have_pending = false;
-        {
-            std::lock_guard lock(queue_mutex_);
-            const auto now = Clock::now();
-            for (auto it = pending_.begin(); it != pending_.end();) {
-                if ((*it)->cancelled.load(std::memory_order_acquire)) {
-                    cancelled.push_back(*it);
-                    it = pending_.erase(it);
-                } else if (now >= (*it)->deadline) {
-                    expired.push_back(*it);
-                    it = pending_.erase(it);
-                } else {
-                    ++it;
-                }
-            }
-            have_pending = !pending_.empty();
-        }
-        try {
-            for (const auto& request : cancelled) { complete_detached_cancelled(request); }
-            for (const auto& request : expired) {
-                complete_error(request,
-                               std::make_exception_ptr(RequestError(
-                                   RequestErrorKind::QueueTimeout,
-                                   "inference request expired while waiting for admission")));
-            }
-        } catch (...) {
-            const std::exception_ptr error = std::current_exception();
-            for (const auto& request : cancelled) { complete_error(request, error); }
-            for (const auto& request : expired) { complete_error(request, error); }
-            throw;
-        }
-        if (!cancelled.empty() || !expired.empty()) {
-            request_admission_check();
-            publish_runtime_stats();
-        }
-        return have_pending;
-    }
-
+    // Batch commit, prefill, decode, mixed rounds, and control batches
+    // (engine_core_execution.inl).
     void commit_pending(PendingBatch&& pending, std::span<const std::uint32_t> lane_indices,
                         bool decode_round,
-                        const std::array<bool, kMaximumConcurrency>& cancelled_at_unit_start) {
-        EnginePhaseScope phase(*this, EngineHostPhase::CommitOutput);
-        const std::size_t row_count = lane_indices.size();
-        if (row_count == 0 || row_count != pending.row_count() || pending.row_stride() == 0 ||
-            (!pending.row_counts().empty() && pending.row_counts().size() != row_count) ||
-            pending.tokens().size() < static_cast<std::size_t>(pending.row_stride()) * row_count) {
-            (void)instance_.program->abort_pending(std::move(pending));
-            throw std::logic_error("pending batch returned an invalid ragged layout");
-        }
-
-        std::array<CommitDecision, kMaximumConcurrency> decisions{};
-        std::array<FinishReason, kMaximumConcurrency> finish_reasons{};
-        std::array<ContinuationAction, kMaximumConcurrency> continuations{};
-        std::array<std::size_t, kMaximumConcurrency> generated_sizes{};
-        std::array<bool, kMaximumConcurrency> cancelled{};
-        std::array<bool, kMaximumConcurrency> failed{};
-        std::array<PendingRowFailure, kMaximumConcurrency> failures{};
-        // A row whose output refused its tokens: released like a cancelled row, failed alone.
-        std::array<std::exception_ptr, kMaximumConcurrency> refused{};
-        bool generated_staged = false;
-        std::array<std::shared_ptr<Request>, kMaximumConcurrency> terminal_requests{};
-        std::array<std::uint32_t, kMaximumConcurrency> terminal_lanes{};
-        std::array<FinishReason, kMaximumConcurrency> terminal_reasons{};
-        std::size_t terminal_count    = 0;
-        const auto rollback_generated = [&]() {
-            for (std::size_t row = 0; row < row_count; ++row) {
-                const auto& request = slots_[lane_indices[row]];
-                if (request != nullptr) { request->output.discard_preview(); }
-                if (generated_staged && request != nullptr &&
-                    request->generated.size() >= generated_sizes[row]) {
-                    request->generated.resize(generated_sizes[row]);
-                }
-            }
-            generated_staged = false;
-        };
-        try {
-            for (std::size_t row = 0; row < row_count; ++row) {
-                const std::uint32_t lane = lane_indices[row];
-                const auto& request      = slots_[lane];
-                if (request == nullptr || !request->sequence || !request->lane ||
-                    request->lane->value != lane || !request->budget) {
-                    throw std::logic_error("pending row has no active Engine request");
-                }
-                if (decode_round) { ++request->host_timing.decode_rounds; }
-                cancelled[row] = cancelled_at_unit_start[lane];
-                failures[row] = cancelled[row] ? PendingRowFailure::None : pending.row_failure(row);
-                failed[row]    = failures[row] != PendingRowFailure::None;
-                const std::int32_t raw_count =
-                    pending.row_counts().empty() ? 1 : pending.row_counts()[row];
-                if (raw_count <= 0 || raw_count > static_cast<std::int32_t>(pending.row_stride())) {
-                    throw std::logic_error("pending row has an invalid licensed extent");
-                }
-                const std::uint32_t count = static_cast<std::uint32_t>(raw_count);
-                const auto row_tokens     = pending.tokens().subspan(row * pending.row_stride(),
-                                                                     static_cast<std::size_t>(count));
-                generated_sizes[row]      = request->generated.size();
-                if (failed[row]) {
-                    decisions[row] = CommitDecision{.terminal = true, .failed = true};
-                    continue;
-                }
-                if (cancelled[row]) {
-                    (void)request->output.preview_terminal(FinishReason::Cancelled);
-                    decisions[row] = CommitDecision{
-                        .accepted_tokens = 0,
-                        .terminal        = true,
-                        .cancelled       = true,
-                    };
-                    finish_reasons[row] = FinishReason::Cancelled;
-                    continue;
-                }
-                OutputDecision decision;
-                try {
-                    decision = request->output.preview_model(
-                        row_tokens, request->budget->remaining(), request->budget->limit_reason());
-                } catch (const RequestOutputError&) {
-                    refused[row]   = std::current_exception();
-                    cancelled[row] = true;
-                    request->output.discard_preview();
-                    decisions[row] = CommitDecision{
-                        .accepted_tokens = 0,
-                        .terminal        = true,
-                        .cancelled       = true,
-                    };
-                    continue;
-                }
-                if (decision.accepted_tokens == 0 || decision.accepted_tokens > count ||
-                    (!decision.finished() && decision.accepted_tokens != count) ||
-                    (decision.finished() && decision.continuation != ContinuationAction::Decode) ||
-                    (decision.prefix_execution_split_after &&
-                     (*decision.prefix_execution_split_after == 0 ||
-                      *decision.prefix_execution_split_after > decision.accepted_tokens))) {
-                    throw std::logic_error("output policy returned an invalid licensed prefix");
-                }
-                decisions[row] = CommitDecision{
-                    .accepted_tokens              = decision.accepted_tokens,
-                    .terminal                     = decision.finished(),
-                    .cancelled                    = false,
-                    .prefix_execution_split_after = decision.prefix_execution_split_after,
-                };
-                finish_reasons[row] = decision.finish_reason;
-                continuations[row]  = decision.continuation;
-            }
-            generated_staged = true;
-            for (std::size_t row = 0; row < row_count; ++row) {
-                const std::uint32_t accepted = decisions[row].accepted_tokens;
-                if (accepted == 0) { continue; }
-                const auto& request = slots_[lane_indices[row]];
-                if (request->generated.size() > request->generated.capacity() ||
-                    accepted > request->generated.capacity() - request->generated.size()) {
-                    throw std::logic_error("admission did not reserve generated-token capacity");
-                }
-                const auto first = pending.tokens().begin() +
-                                   static_cast<std::ptrdiff_t>(row * pending.row_stride());
-                request->generated.insert(request->generated.end(), first,
-                                          first + static_cast<std::ptrdiff_t>(accepted));
-            }
-        } catch (...) {
-            const std::exception_ptr error = std::current_exception();
-            rollback_generated();
-            const auto discarded = instance_.program->abort_pending(std::move(pending));
-            if (discarded.status != ConsumeStatus::Consumed) {
-                throw std::logic_error("failed pending batch could not be discarded");
-            }
-            std::rethrow_exception(error);
-        }
-
-        std::optional<typename ModelContract::CommitResult> committed_storage;
-        try {
-            phase.pause_range();
-            ProgramCallScope program_call(*this);
-            auto committed = instance_.program->commit(
-                std::move(pending), std::span<const CommitDecision>(decisions.data(), row_count),
-                CommitObservation::ReleasedRowsOnly, &program_call.failed_timing());
-            program_call.finish(committed.timing);
-            committed_storage.emplace(std::move(committed));
-            phase.resume_range();
-        } catch (...) {
-            rollback_generated();
-            throw;
-        }
-        generated_staged = false;
-        auto& committed  = *committed_storage;
-        if (committed.row_count != row_count) {
-            throw std::logic_error("Runtime commit result is not row aligned");
-        }
-        for (std::size_t row = 0; row < row_count; ++row) {
-            const CommitDisposition expected =
-                failed[row]               ? CommitDisposition::FailedReleased
-                : cancelled[row]          ? CommitDisposition::CancelledReleased
-                : decisions[row].terminal ? CommitDisposition::Finishable
-                                          : CommitDisposition::Active;
-            if (committed.rows[row].disposition != expected) {
-                throw std::logic_error("Runtime commit row disposition is invalid");
-            }
-        }
-
-        for (std::size_t row = 0; row < row_count; ++row) {
-            const auto& request  = slots_[lane_indices[row]];
-            auto& observed       = request->speculative_stats;
-            const auto& counters = committed.rows[row].speculative_counters;
-            cumulative_stats_.speculative_rounds += counters.rounds - observed.rounds;
-            cumulative_stats_.speculative_draft_tokens +=
-                counters.drafted_tokens - observed.drafted_tokens;
-            cumulative_stats_.speculative_accepted_tokens +=
-                counters.accepted_tokens - observed.accepted_tokens;
-            cumulative_stats_.speculative_fallback_steps +=
-                counters.fallback_steps - observed.fallback_steps;
-            observed.rounds          = counters.rounds;
-            observed.drafted_tokens  = counters.drafted_tokens;
-            observed.accepted_tokens = counters.accepted_tokens;
-            observed.fallback_steps  = counters.fallback_steps;
-            if (cancelled[row] || failed[row]) {
-                request->generation_timings = committed.rows[row].timings;
-                request->speculative_stats  = std::move(committed.rows[row].speculative);
-            }
-        }
-
-        if (decode_round) {
-            ++cumulative_stats_.decode_rounds;
-            cumulative_stats_.decode_row_rounds += row_count;
-            for (std::size_t row = 0; row < row_count; ++row) {
-                if (!cancelled[row]) {
-                    cumulative_stats_.committed_decode_tokens += decisions[row].accepted_tokens;
-                    slots_[lane_indices[row]]->committed_decode_tokens +=
-                        decisions[row].accepted_tokens;
-                }
-            }
-        }
-
-        try {
-            for (std::size_t row = 0; row < row_count; ++row) {
-                const std::uint32_t lane     = lane_indices[row];
-                const auto& request          = slots_[lane];
-                const std::uint32_t accepted = decisions[row].accepted_tokens;
-                if (failures[row] == PendingRowFailure::ConstraintDeadEnd) {
-                    complete_error(request, std::make_exception_ptr(
-                                                RequestError(RequestErrorKind::ConstraintDeadEnd,
-                                                             "grammar has no valid next token")));
-                    remove_completed_slot(lane);
-                    continue;
-                }
-                if (failures[row] == PendingRowFailure::NonFiniteLogits) {
-                    // A numerical failure of this request's execution, not of its input.
-                    publish_diagnostic(diagnostics_, DiagnosticLevel::Error,
-                                       "the model produced non-finite logits: failed 1 request; "
-                                       "the Engine keeps serving");
-                    complete_error(request, std::make_exception_ptr(std::runtime_error(
-                                                "the model produced non-finite logits (NaN or "
-                                                "infinity); the request was not completed")));
-                    remove_completed_slot(lane);
-                    continue;
-                }
-                if (refused[row]) {
-                    std::string what = "unknown error";
-                    try {
-                        std::rethrow_exception(refused[row]);
-                    } catch (const std::exception& e) { what = e.what(); } catch (...) {}
-                    publish_diagnostic(diagnostics_, DiagnosticLevel::Error,
-                                       "%s: failed 1 request; the Engine keeps serving",
-                                       what.c_str());
-                    complete_error(request, refused[row]);
-                    remove_completed_slot(lane);
-                    continue;
-                }
-                if (!cancelled[row]) { request->budget->commit(accepted); }
-                update_recovery(request, cancelled[row]);
-                auto published = commit_output(lane, request, cancelled[row]);
-                if (!published) { continue; }
-                auto timing = record_committed_output(request, accepted);
-                append_output(request, std::move(*published), std::move(timing), &phase);
-                if (decisions[row].terminal) {
-                    if (cancelled[row]) {
-                        terminal_requests[terminal_count] = request;
-                        terminal_lanes[terminal_count]    = lane;
-                        terminal_reasons[terminal_count]  = finish_reasons[row];
-                        ++terminal_count;
-                    } else {
-                        request->model_state     = EngineRequestState::ModelFinished;
-                        request->terminal_reason = finish_reasons[row];
-                    }
-                } else {
-                    request->model_state =
-                        continuations[row] == ContinuationAction::ApplyTargetControl
-                            ? EngineRequestState::ControlReady
-                            : EngineRequestState::DecodeReady;
-                }
-            }
-        } catch (...) {
-            phase.finish();
-            for (std::size_t index = 0; index < terminal_count; ++index) {
-                complete_success(terminal_requests[index], terminal_reasons[index]);
-                remove_completed_slot(terminal_lanes[index]);
-            }
-            throw;
-        }
-        phase.finish();
-        for (std::size_t index = 0; index < terminal_count; ++index) {
-            complete_success(terminal_requests[index], terminal_reasons[index]);
-            remove_completed_slot(terminal_lanes[index]);
-        }
-    }
-
-    void
-    resolve_prefill_progress(const std::shared_ptr<Request>& request,
-                             typename ModelContract::PrefillProgress&& progress,
-                             const std::array<bool, kMaximumConcurrency>& cancelled_at_unit_start) {
-        EnginePhaseScope phase(*this, EngineHostPhase::CommitOutput);
-        ++cumulative_stats_.host_work.prefill_units;
-        ++request->host_timing.prefill_units;
-        cumulative_stats_.computed_prefill_tokens += progress.processed_prompt_tokens;
-        if (!request->admitted_begin) {
-            throw std::logic_error("prefill progress has no committed admission summary");
-        }
-        const BeginSummary& begin = *request->admitted_begin;
-        if (begin.reused_prompt_tokens > begin.prompt_tokens) {
-            throw std::logic_error("admitted prefix exceeds its prompt");
-        }
-        const std::uint32_t suffix_tokens = begin.prompt_tokens - begin.reused_prompt_tokens;
-        if (request->computed_prompt_tokens > suffix_tokens ||
-            progress.processed_prompt_tokens > suffix_tokens - request->computed_prompt_tokens) {
-            throw std::logic_error("prefill unit exceeded the admitted prompt suffix");
-        }
-        request->computed_prompt_tokens += progress.processed_prompt_tokens;
-        if (progress.complete && request->computed_prompt_tokens != suffix_tokens) {
-            throw std::logic_error("completed prefill did not reach the admitted prompt frontier");
-        }
-        if (progress.processed_prompt_tokens != 0) { publish_prompt_progress(request); }
-        // Between a long prompt's calls (Qwen4Exp: after each layer-walk span) the frames it borrows
-        // can be returned, so a request waiting for KV growth need not wait for the whole prompt
-        // (GitHub #24: admitted after the first 65,536-token span instead of expiring in the queue).
-        if (progress.capacity_released) { request_admission_check(); }
-        if (!progress.complete) { return; }
-        if (!request->lane || !progress.pending) {
-            throw std::logic_error("completed prefill has no lane or pending token");
-        }
-        if (!request->admitted_begin || progress.summary != *request->admitted_begin) {
-            throw std::logic_error("runtime Begin summary differs from committed admission");
-        }
-        const std::uint32_t lane = request->lane->value;
-        request->begin           = progress.summary;
-        request->readout         = std::move(progress.readout);
-        const std::array<std::uint32_t, 1> lanes{lane};
-        phase.finish();
-        commit_pending(std::move(*progress.pending), lanes, false, cancelled_at_unit_start);
-        progress.pending.reset();
-        // A completed prompt returns what its prefill held (Qwen4Exp lends expert frames to a long
-        // prompt), which a request waiting for KV growth may need.
-        request_admission_check();
-    }
-
+                        const std::array<bool, kMaximumConcurrency>& cancelled_at_unit_start);
+    void resolve_prefill_progress(
+        const std::shared_ptr<Request>& request,
+        typename ModelContract::PrefillProgress&& progress,
+        const std::array<bool, kMaximumConcurrency>& cancelled_at_unit_start);
     void run_prefill_step(std::uint32_t lane,
-                          const std::array<bool, kMaximumConcurrency>& cancelled_at_unit_start) {
-        nvtx::ScopedRange prefill_range(nvtx::Name::Prefill, nvtx::Category::Prefill);
-        EnginePhaseScope setup(*this, EngineHostPhase::CommitOutput);
-        const auto request = slots_[lane];
-        if (request == nullptr || !request->is_prefilling()) {
-            throw std::logic_error("staged prefill lane has invalid request state");
-        }
-        if (!request->sequence) {
-            throw std::logic_error("prefill request has no sequence handle");
-        }
-        setup.finish();
-        RoundMasks masks;
-        masks.outputs[0] = &request->output;
-        auto* provider   = masks.needed(0) ? &masks : nullptr;
-        ProgramCallScope program_call(*this);
-        auto progress = instance_.program->advance_prefill(*request->sequence,
-                                                           &program_call.failed_timing(), provider);
-        program_call.finish(progress.timing);
-        if (!request->first_output_timing) {
-            record_execution_work(request->prefill_work, progress.timing);
-        }
-        resolve_prefill_progress(request, std::move(progress), cancelled_at_unit_start);
-        publish_runtime_stats();
-    }
+                          const std::array<bool, kMaximumConcurrency>& cancelled_at_unit_start);
+    void run_decode_round(const RoundMembership& membership,
+                          const std::array<bool, kMaximumConcurrency>& cancelled_at_unit_start);
+    // The prefill turn this cycle would run, when its next call can ride in the decode round
+    // (a Program with mixed rounds, Qwen3.8-Flash-Next): no context transaction is open, and the
+    // lane holds its unit, is not cancelled and prefills (a replay keeps its own calls).
+    std::optional<std::uint32_t> mixable_prefill();
+    // A decode round whose Forward also runs `lane`'s next prompt call: the round commits as
+    // run_decode_round's, then the call's progress resolves as run_prefill_step's (never its
+    // prompt's last call, so it holds no pending token).
+    void run_mixed_round(const RoundMembership& membership, std::uint32_t lane,
+                         const std::array<bool, kMaximumConcurrency>& cancelled_at_unit_start);
+    void run_control_batch(const ControlMembership& membership);
 
-    void ensure_base_plan(const std::shared_ptr<Request>& request) {
-        if (!request->base_plan) {
-            // The proposal-only ngram view binds once, before the prompt moves into its plan;
-            // replay after a pause reuses the same snapshot.
-            if constexpr (kHasNgramArchive<ModelContract>) {
-                if (ngram_archive_) {
-                    request->ngram_archive =
-                        request->prompt.bind_ngram(*ngram_archive_, request->options.ngram_session);
-                }
-            }
-            request->base_plan.emplace(instance_.program->plan_request(std::move(request->prompt),
-                                                                       request->options.execution));
-            const auto& summary = request->base_plan->summary();
-            request->budget.emplace(summary.effective_output_tokens,
-                                    summary.effective_limit_reason);
-            request->generated.reserve(summary.effective_output_tokens);
-        }
-    }
+    // Admission, context transactions, reclamation, pausing, and unit reservation
+    // (engine_core_admission.inl).
+    void ensure_base_plan(const std::shared_ptr<Request>& request);
 
     [[nodiscard]] std::uint32_t free_lane_mask() const noexcept {
         std::uint32_t mask = 0;
@@ -1523,7 +527,9 @@ private:
     [[nodiscard]] std::uint32_t choose_free_lane(std::uint32_t free_mask,
                                                  const SourceCandidate& source) const noexcept {
         if constexpr (requires(const typename ModelContract::Program& program) {
-                          { program.hybrid_choose_lane(free_mask, source) } -> std::convertible_to<std::uint32_t>;
+                          {
+                              program.hybrid_choose_lane(free_mask, source)
+                          } -> std::convertible_to<std::uint32_t>;
                       }) {
             const std::uint32_t picked =
                 instance_.program->hybrid_choose_lane(free_mask, source);
@@ -1547,842 +553,48 @@ private:
     }
 
     void record_context_work(const typename ModelContract::ContextProgress& progress);
-
-    bool progress_context_transaction(HostPhaseMeasurement& boundary) {
-        if (!instance_.program->has_context_transaction()) { return false; }
-        const auto owner = materializing_ ? materializing_->request : context_owner_;
-        const auto cancellation =
-            owner ? CancellationFlagView{&owner->cancelled} : CancellationFlagView{};
-        auto progress = instance_.program->poll_context(cancellation);
-        if (!progress.complete) { return progress.advanced; }
-        record_context_work(progress);
-        if (owner && progress.request_timings) {
-            owner->generation_timings = *progress.request_timings;
-            owner->speculative_stats  = std::move(progress.request_speculative);
-        }
-        if (materializing_) {
-            const auto control  = std::move(*materializing_);
-            const auto& request = control.request;
-            if (!progress.published) {
-                complete_detached_cancelled(request);
-                materializing_.reset();
-                scheduler_.capacity_released();
-                request_admission_check();
-                return true;
-            }
-            request->lane     = control.destination;
-            request->sequence = progress.sequence;
-            if (!request->sequence) {
-                throw std::logic_error("binding completed without a native sequence");
-            }
-            request->model_state = progress.replaying ? EngineRequestState::Replay
-                                   : control.resumed  ? request->resume_phase
-                                                      : EngineRequestState::Prefill;
-            if (control.resumed) {
-                // The prefix cache may hold a snapshot at the paused frontier itself: the request
-                // then resumes from it without replay.
-                if (!progress.replaying) {
-                    ++cumulative_stats_.snapshot_restores;
-                    ++request->snapshot_restores;
-                }
-                request->suspended.reset();
-                request->recovery_pending = instance_.program->recovery_pending(*request->sequence);
-                if (request->paused_at) {
-                    request->paused_ns += elapsed_ns(*request->paused_at, Clock::now());
-                }
-                request->paused_at.reset();
-                observe_scheduling(request, GenerationSchedulingTransition::Restored);
-            } else {
-                request->initial_binding_ns = elapsed_ns(*request->admitted_at, Clock::now());
-                if (control.summary.reused_prompt_tokens) {
-                    ++cumulative_stats_.prefix_selections;
-                } else {
-                    ++cumulative_stats_.root_selections;
-                }
-                cumulative_stats_.reused_prompt_tokens += control.summary.reused_prompt_tokens;
-                cumulative_stats_.prompt_tokens += control.summary.prompt_tokens;
-                cumulative_stats_.last_selected_frontier_tokens =
-                    control.summary.reused_prompt_tokens;
-                // Generation start was published when the first binding obtained its resources.
-            }
-            finish_engine_phase(boundary, EngineHostPhase::Boundary);
-            slots_[control.destination.value] = request;
-            materializing_.reset();
-            boundary = begin_host_phase();
-        } else if (context_owner_) {
-            // The only other transaction is a pause.
-            const auto request = context_owner_;
-            if (request->model_state != EngineRequestState::Pausing) {
-                throw std::logic_error("a context transaction completed without a pausing owner");
-            }
-            const auto lane = request->lane->value;
-            if (!progress.published) {
-                finish_engine_phase(boundary, EngineHostPhase::Boundary);
-                slots_[lane].reset();
-                request->lane.reset();
-                request->sequence.reset();
-                context_owner_.reset();
-                complete_detached_cancelled(request);
-                scheduler_.capacity_released();
-                request_admission_check();
-                boundary = begin_host_phase();
-                return true;
-            }
-            request->suspended      = std::move(progress.paused);
-            request->model_state    = EngineRequestState::Paused;
-            request->recovery_route = GenerationRecoveryRoute::Replay;
-            observe_scheduling(request, GenerationSchedulingTransition::Paused);
-            paused_.push_back(request);
-            std::sort(paused_.begin(), paused_.end(),
-                      [](const auto& a, const auto& b) { return a->id < b->id; });
-            // Yielding a borrower may unblock an older suspended request. The newly
-            // paused request itself waits for a later event, avoiding immediate churn.
-            if (paused_.front() != request) { scheduler_.capacity_released(); }
-            finish_engine_phase(boundary, EngineHostPhase::Boundary);
-            slots_[lane].reset();
-            request->lane.reset();
-            request->sequence.reset();
-            request_admission_check();
-            boundary = begin_host_phase();
-            context_owner_.reset();
-        }
-        request_admission_check();
-        return true;
-    }
-
+    bool progress_context_transaction(HostPhaseMeasurement& boundary);
     // Evicts cached prefix blocks to cover `shortage`; when the cache cannot and `allow_pause`,
     // pauses the youngest resident (one older than `priority_ticket` is protected).
     bool reclaim(ContextResourceUsage shortage, bool allow_pause,
-                 std::optional<std::uint64_t> priority_ticket = std::nullopt) {
-        if (!shortage.state_slots && !shortage.main_kv_pages && !shortage.backend_kv_pages) {
-            return false;
-        }
-        const auto progress = resources_.reclaim(*instance_.program, shortage);
-        if (progress != ReclaimProgress::Blocked) {
-            if (progress == ReclaimProgress::Changed) {
-                scheduler_.capacity_released();
-                request_admission_check();
-            }
-            return true;
-        }
-        return allow_pause && pause_reclaim_victim(priority_ticket);
-    }
-
-    bool pause_reclaim_victim(std::optional<std::uint64_t> priority_ticket) {
-        const auto victim = scheduler_.youngest_victim(slots_, max_concurrency_, priority_ticket);
-        if (!victim) { return false; }
-        return pause_resident(*victim);
-    }
-
+                 std::optional<std::uint64_t> priority_ticket = std::nullopt);
+    bool pause_reclaim_victim(std::optional<std::uint64_t> priority_ticket);
     // A paused request keeps its ledger; its resume binding restores from the deepest cached
     // state and replays the rest.
-    bool pause_resident(std::uint32_t lane) {
-        if (instance_.program->has_context_transaction()) { return false; }
-        auto request = slots_[lane];
-        ProgramCallScope call(*this);
-        const auto pause_started = Clock::now();
-        if (!instance_.program->start_pause(*request->sequence, &call.failed_timing())) {
-            return false;
-        }
-        call.finish(call.failed_timing());
-        if (!request->is_replaying()) { request->resume_phase = request->model_state; }
-        request->model_state = EngineRequestState::Pausing;
-        request->paused_at   = pause_started;
-        ++request->preemption_count;
-        ++cumulative_stats_.preemptions;
-        request->recovery_route = GenerationRecoveryRoute::None;
-        observe_scheduling(request, GenerationSchedulingTransition::PauseStarted, pause_started);
-        publish_trace(diagnostics_, DebugCategory::Scheduler, "req#%llu paused on lane %u for capacity (pause %llu)",
-                      static_cast<unsigned long long>(request->id), lane,
-                      static_cast<unsigned long long>(request->preemption_count));
-        context_owner_ = request;
-        scheduler_.preempted();
-        return true;
-    }
-
+    bool pause_resident(std::uint32_t lane);
     void finish_source_wait(const std::shared_ptr<Request>& request,
-                            Clock::time_point now) noexcept {
-        if (!request->source_wait_started) { return; }
-        request->admission.source_wait_seconds +=
-            static_cast<double>(elapsed_ns(*request->source_wait_started, now)) * 1.0e-9;
-        request->source_wait_started.reset();
-    }
-
+                            Clock::time_point now) noexcept;
     // --debug scheduler: an admission deferral, once per reason until the request binds.
-    void trace_deferral(const std::shared_ptr<Request>& request, bool restoring, std::uint8_t reason, const char* why,
-                        const SourceCandidate& source, const ContextResourceUsage* shortage = nullptr) {
-        if (!diagnostics_.tracing(DebugCategory::Scheduler) || request->traced_deferral == reason) { return; }
-        request->traced_deferral = reason;
-        publish_trace(diagnostics_, DebugCategory::Scheduler,
-                      "req#%llu %s waits: %s (source reuses %u tokens; short main_kv=%u state=%u backend_kv=%u)",
-                      static_cast<unsigned long long>(request->id), restoring ? "restore" : "admission", why,
-                      static_cast<unsigned>(source.reused_tokens), shortage ? shortage->main_kv_pages : 0U,
-                      shortage ? shortage->state_slots : 0U, shortage ? shortage->backend_kv_pages : 0U);
-    }
-
+    void trace_deferral(const std::shared_ptr<Request>& request, bool restoring,
+                        std::uint8_t reason, const char* why, const SourceCandidate& source,
+                        const ContextResourceUsage* shortage = nullptr);
     // A fresh request waiting with a useful source accrues source-wait time until it binds.
     void note_source_wait(const std::shared_ptr<Request>& request, const SourceCandidate& source,
-                          bool restoring) {
-        if (restoring) { return; }
-        if (source.reused_tokens && !request->source_wait_started) {
-            request->source_wait_started = Clock::now();
-        } else if (!source.reused_tokens) {
-            finish_source_wait(request, Clock::now());
-        }
-    }
-
+                          bool restoring);
     // Hybrid prefix cache: copies the waiting FIFO head's Host-only blocks into spare Device cache
     // (hybrid-prefix-cache-spec §6.6).
-    void prefetch_blocked_head() {
-        std::shared_ptr<Request> head;
-        {
-            std::lock_guard lock(queue_mutex_);
-            if (!pending_.empty()) { head = pending_.front(); }
-        }
-        if (!head || !head->base_plan) { return; }
-        resources_.prefetch_blocked_head(*instance_.program, *head->base_plan,
-                                         head->publication_order);
-    }
-
+    void prefetch_blocked_head();
     // Hybrid prefix cache: the sources of the requests waiting for admission are evicted last, the
     // request furthest back first (hybrid-prefix-cache-spec §9.6). Paused requests restore before
     // fresh ones, so they come first. A request no admission pass has planned yet is skipped.
-    void hold_queued_sources() {
-        if (!queue_holds_) { return; }
-        std::vector<std::shared_ptr<Request>> queue(paused_.begin(), paused_.end());
-        {
-            std::lock_guard lock(queue_mutex_);
-            queue.insert(queue.end(), pending_.begin(), pending_.end());
-        }
-        std::vector<std::uint64_t> ids;
-        std::vector<const typename ModelContract::RequestBasePlan*> bases;
-        for (const auto& request : queue) {
-            if (!request->base_plan || request->cancelled.load(std::memory_order_acquire)) {
-                continue;
-            }
-            ids.push_back(request->id);
-            bases.push_back(&*request->base_plan);
-        }
-        resources_.hold_queue(*instance_.program, ids, bases);
-    }
-
-    bool try_admit_one(bool restoring) {
-        if (instance_.program->has_context_transaction()) { return false; }
-        const std::uint32_t free_mask = free_lane_mask();
-        const bool has_free_lane      = free_mask != 0U;
-        if (!has_free_lane && !restoring) { prefetch_blocked_head(); }
-        if (!has_free_lane && restoring) {
-            if (!paused_.empty() && !has_older_resident(paused_.front()->id)) {
-                if (const auto victim =
-                        scheduler_.youngest_victim(slots_, max_concurrency_, paused_.front()->id)) {
-                    return pause_resident(*victim);
-                }
-            }
-            return false;
-        }
-        if (admission_decision_ &&
-            (admission_decision_->restoring != restoring ||
-             (restoring && (paused_.empty() || paused_.front() != admission_decision_->request)))) {
-            admission_decision_.reset();
-        }
-        std::vector<std::shared_ptr<Request>> candidates;
-        if (admission_decision_) {
-            candidates.push_back(admission_decision_->request);
-        } else if (restoring) {
-            if (!paused_.empty()) { candidates.push_back(paused_.front()); }
-        } else {
-            std::lock_guard lock(queue_mutex_);
-            candidates = scheduler_.fresh_candidates(pending_, max_concurrency_);
-        }
-        for (const auto& request : candidates) {
-            if (!admission_decision_) {
-                if (!restoring) {
-                    scheduler_.admission_candidate_checked(request->id);
-                    if (request->admission_generation == admission_generation_) { continue; }
-                    request->admission_generation = admission_generation_;
-                }
-                ensure_base_plan(request);
-                std::vector<SourceCandidate> sources = resources_.candidates(
-                    *instance_.program, *request->base_plan,
-                    restoring ? request->suspended->frontier() : UINT32_MAX);
-                if (!restoring && !sources.empty() && !request->admission_observed) {
-                    request->admission.preferred_reused_tokens = sources.front().reused_tokens;
-                    request->admission_observed                = true;
-                }
-                admission_decision_.emplace(
-                    AdmissionDecision{request, restoring, std::move(sources), 0});
-            }
-            auto& decision = *admission_decision_;
-            ContextResourceUsage shortage;
-            bool deferred = false;
-            // No source at all: the Program defers the request (a Disk fetch, a sibling's tap) and
-            // asks to be asked again; a restore then retries at the next step, not the next event.
-            const bool asked_again = decision.sources.empty();
-            while (decision.current < decision.sources.size()) {
-                const SourceCandidate& source = decision.sources[decision.current];
-                if (!has_free_lane) {
-                    note_source_wait(request, source, restoring);
-                    trace_deferral(request, restoring, 1, "no free lane", source);
-                    deferred = true;
-                    break;
-                }
-                const std::uint32_t chosen_lane = choose_free_lane(free_mask, source);
-                const auto binding_started      = Clock::now();
-                auto reservation                = instance_.program->start_binding(
-                    *request->base_plan, LaneId{chosen_lane}, source,
-                    restoring ? &*request->suspended : nullptr,
-                    request->resume_phase == EngineRequestState::Prefill ? UnitKind::Prefill
-                              : request->resume_phase == EngineRequestState::ControlReady
-                                  ? UnitKind::Control
-                                  : UnitKind::Decode,
-                    request->resume_phase == EngineRequestState::Prefill ? 0U
-                              : request->resume_phase == EngineRequestState::ControlReady
-                                  ? static_cast<std::uint32_t>(
-                                    request->output.pending_control_tokens().size())
-                                  : 1U);
-                if (!reservation && !reservation.source_valid) {
-                    if (!restoring) {
-                        request->admission.fallback_reason = AdmissionFallbackReason::SourceInvalid;
-                    }
-                    ++decision.current;
-                    continue;
-                }
-                if (!reservation) {
-                    shortage = reservation.shortage;
-                    note_source_wait(request, source, restoring);
-                    if (reclaim(shortage, restoring && !has_older_resident(request->id),
-                                restoring ? std::optional(request->id) : std::nullopt)) {
-                        if (instance_.program->has_context_transaction()) { return true; }
-                        continue;
-                    }
-                    // Resident progress can release/unlock capacity. A root chunk's smaller
-                    // initial allocation is not a reason to discard this source.
-                    if (reservation.capacity_possible &&
-                        (!resident_empty() || (!restoring && !paused_.empty()))) {
-                        trace_deferral(request, restoring, 2, "short of capacity until a resident request frees it",
-                                       source, &shortage);
-                        deferred = true;
-                        break;
-                    }
-                    if (!restoring) {
-                        request->admission.fallback_reason =
-                            reservation.capacity_possible ? AdmissionFallbackReason::IsolatedCapacity
-                                                          : AdmissionFallbackReason::CapacityLimit;
-                    }
-                    ++decision.current;
-                    continue;
-                }
-                BeginSummary begin{
-                    .prompt_tokens        = request->base_plan->summary().prompt_tokens,
-                    .reused_prompt_tokens = source.reused_tokens,
-                    .prefix_reuse_path =
-                        source.reused_tokens ? source.reuse_path : PrefixReusePath::Root};
-                if constexpr (requires { source.from_disk; }) {
-                    begin.prefix_from_disk = source.reused_tokens != 0 && source.from_disk;
-                }
-                if (restoring) {
-                    std::erase(paused_, request);
-                } else {
-                    std::lock_guard lock(queue_mutex_);
-                    scheduler_.admitted(pending_, *request, max_concurrency_);
-                    std::erase(pending_, request);
-                }
-                request->model_state = EngineRequestState::Materializing;
-                materializing_.emplace(MaterializingRequest{request, LaneId{chosen_lane}, begin, restoring});
-                // Observed once materializing_ owns the request: an observation that throws then fails it
-                // with the others instead of leaving it in no list, unanswered.
-                if (restoring) {
-                    observe_scheduling(request, GenerationSchedulingTransition::RestoreStarted, binding_started);
-                }
-                admission_decision_.reset();
-                request->traced_deferral = 0;
-                publish_trace(diagnostics_, DebugCategory::Scheduler,
-                              "req#%llu %s on lane %u: %u of %u prompt tokens reused%s",
-                              static_cast<unsigned long long>(request->id), restoring ? "restores" : "admitted",
-                              chosen_lane, begin.reused_prompt_tokens, begin.prompt_tokens,
-                              begin.prefix_from_disk ? " (from disk)" : "");
-                if (!restoring) {
-                    finish_source_wait(request, binding_started);
-                    request->admitted_at = binding_started;
-                    request->host_timing.queue_wait_ns =
-                        elapsed_ns(request->submitted, *request->admitted_at);
-                    request->queue_wait_recorded = true;
-                    publish_generation_start(request, begin);
-                }
-                return true;
-            }
-            admission_decision_.reset();
-            if (deferred) {
-                if (restoring) {
-                    scheduler_.restoration_blocked();
-                    return false;
-                }
-                continue;
-            }
-            if (admission_check_pending_.load(std::memory_order_acquire)) { return true; }
-            if (resident_empty()) {
-                // Nothing running can free resources for this request, so it would wait forever.
-                // Fail it alone: as a worker error it would fail the whole Engine. It is a
-                // capacity condition, so the client sees it as unavailable, not as an internal
-                // server error.
-                if (restoring) {
-                    std::erase(paused_, request);
-                } else {
-                    std::lock_guard lock(queue_mutex_);
-                    std::erase(pending_, request);
-                }
-                complete_error(
-                    request,
-                    std::make_exception_ptr(RequestError(
-                        RequestErrorKind::Unavailable,
-                        "the Engine cannot admit this request: its first unit needs state=" +
-                            std::to_string(shortage.state_slots) +
-                            ", main_kv=" + std::to_string(shortage.main_kv_pages) +
-                            ", backend_kv=" + std::to_string(shortage.backend_kv_pages) +
-                            " more than an idle Engine has")));
-                request_admission_check();
-                publish_runtime_stats();
-                return true;
-            }
-            if (restoring) {
-                if (!asked_again) { scheduler_.restoration_blocked(); }
-                return false;
-            }
-        }
-        if (!restoring) { prefetch_blocked_head(); }
-        return false;
-    }
-
+    void hold_queued_sources();
+    bool try_admit_one(bool restoring);
     void observe_scheduling(const std::shared_ptr<Request>& request,
-                            GenerationSchedulingTransition transition, Clock::time_point now = {}) {
-        if (!request->observation.scheduling) { return; }
-        if (now == Clock::time_point{}) { now = Clock::now(); }
-        const GenerationSchedulingObservation observation{
-            .transition              = transition,
-            .route                   = request->recovery_route,
-            .engine_request_id       = request->id,
-            .steady_ns               = elapsed_ns(Clock::time_point{}, now),
-            .elapsed_ns              = elapsed_ns(request->submitted, now),
-            .preemption_index        = request->preemption_count,
-            .global_prefill_tokens   = cumulative_stats_.computed_prefill_tokens,
-            .global_decode_tokens    = cumulative_stats_.committed_decode_tokens,
-            .global_replayed_tokens  = cumulative_stats_.replayed_tokens,
-            .request_prefill_tokens  = request->computed_prompt_tokens,
-            .request_decode_tokens   = request->committed_decode_tokens,
-            .request_replayed_tokens = request->replayed_tokens,
-        };
-        {
-            std::lock_guard lock(request->mutex);
-            request->events.emplace_back(
-                std::make_unique<GenerationSchedulingObservation>(observation));
-        }
-        request->cv.notify_one();
-    }
+                            GenerationSchedulingTransition transition, Clock::time_point now = {});
+    void update_recovery(const std::shared_ptr<Request>& request, bool released = false);
+    void reserve_resident_units(ReservationScope scope = ReservationScope::Round);
 
-    void update_recovery(const std::shared_ptr<Request>& request, bool released = false) {
-        if (!request->recovery_pending) { return; }
-        request->recovery_pending = !released && request->sequence &&
-                                    instance_.program->recovery_pending(*request->sequence);
-        if (!request->recovery_pending) {
-            if (!released) {
-                observe_scheduling(request, GenerationSchedulingTransition::RecoveryComplete);
-            }
-            scheduler_.capacity_released();
-            request_admission_check();
-        }
-    }
-
-    enum class ReservationScope { Round, Prefill };
-
-    void reserve_resident_units(ReservationScope scope = ReservationScope::Round) {
-        runnable_units_.fill(false);
-        std::optional<std::uint32_t> recovering;
-        std::optional<std::uint32_t> oldest;
-        for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
-            const auto& request = slots_[lane];
-            if (!request || !request->sequence || request->is_model_finished()) { continue; }
-            if (!oldest || request->id < slots_[*oldest]->id) { oldest = lane; }
-            if (request->recovery_pending) {
-                if (recovering) { throw std::logic_error("multiple protected recoveries"); }
-                recovering = lane;
-            }
-        }
-        // A lane whose context the Program blocks cannot take this cycle's prefill turn: offering
-        // it would idle the turn while the lane it waits for never runs.
-        auto prefill_view = slots_;
-        for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
-            if (prefill_view[lane] && prefill_view[lane]->sequence &&
-                instance_.program->context_blocks(*prefill_view[lane]->sequence)) {
-                prefill_view[lane].reset();
-            }
-        }
-        const auto prefill = recovering && (slots_[*recovering]->is_prefilling() ||
-                                            slots_[*recovering]->is_replaying())
-                                 ? recovering
-                                 : scheduler_.next_prefill(prefill_view, max_concurrency_);
-        std::vector<std::uint32_t> candidates;
-        for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
-            const auto& request = slots_[lane];
-            if (!request || !request->sequence ||
-                request->cancelled.load(std::memory_order_acquire) ||
-                instance_.program->context_blocks(*request->sequence)) {
-                continue;
-            }
-            if (prefill == lane || (scope == ReservationScope::Round &&
-                                    (request->is_control_ready() || request->is_decode_ready()))) {
-                candidates.push_back(lane);
-            }
-        }
-        std::sort(candidates.begin(), candidates.end(), [&](auto a, auto b) {
-            if (a == b) { return false; }
-            if (recovering == a || recovering == b) { return recovering == a; }
-            return slots_[a]->id < slots_[b]->id;
-        });
-        std::optional<std::uint32_t> blocked;
-        for (const auto lane : candidates) {
-            const auto request = slots_[lane];
-            // Reclaiming for an earlier row may already have paused this candidate.
-            if (!request || !request->sequence ||
-                request->cancelled.load(std::memory_order_acquire) ||
-                instance_.program->context_blocks(*request->sequence) ||
-                !(request->is_control_ready() || request->is_decode_ready() ||
-                  request->is_prefilling() || request->is_replaying())) {
-                continue;
-            }
-            const ExecutionUnit unit{
-                *request->sequence,
-                request->is_control_ready()  ? UnitKind::Control
-                : request->is_decode_ready() ? UnitKind::Decode
-                : request->is_replaying()    ? UnitKind::Replay
-                                             : UnitKind::Prefill,
-                request->is_control_ready()
-                    ? static_cast<std::uint32_t>(request->output.pending_control_tokens().size())
-                : request->is_decode_ready()
-                    ? (request->recovery_pending ? 1U
-                                                 : request->output.model_token_budget_remaining(
-                                                       request->budget->remaining()))
-                    : 0U};
-            for (;;) {
-                const auto result = instance_.program->reserve_units({&unit, 1});
-                if (result) {
-                    runnable_units_[lane] = true;
-                    break;
-                }
-                if (instance_.program->has_context_transaction()) { break; }
-                if (reclaim(result.shortage, false)) {
-                    if (!instance_.program->has_context_transaction()) { continue; }
-                    break;
-                }
-                if (recovering == lane) {
-                    throw std::logic_error("protected recovery exceeded its Native reservation");
-                }
-                if (!recovering && oldest == lane) {
-                    // Only the oldest required unit can displace younger residents. Other
-                    // failed rows wait or yield their own lane; they cannot block ready rows.
-                    // The same shortage has already exhausted the cache.
-                    if (pause_reclaim_victim(request->id)) { break; }
-                    // The capacity contract error (resource-scheduling §3): nothing of the unit
-                    // ran, so only the residents and paused requests fail and the Engine keeps
-                    // serving (recover_locked).
-                    const char* kind = unit.kind == UnitKind::Control  ? "control"
-                                       : unit.kind == UnitKind::Decode ? "decode"
-                                       : unit.kind == UnitKind::Replay ? "replay"
-                                                                       : "prefill";
-                    throw RecoverableExecutionError(
-                        "oldest resident cannot obtain its legal unit (request " +
-                        std::to_string(request->id) + ", " + kind + " unit, " +
-                        std::to_string(result.shortage.main_kv_pages) +
-                        " KV page(s) short after reclaim)");
-                }
-                if (oldest != lane && (!blocked || request->id > slots_[*blocked]->id)) {
-                    blocked = lane;
-                }
-                break;
-            }
-        }
-        if (blocked && !instance_.program->has_context_transaction()) {
-            (void)pause_resident(*blocked);
-        }
-        // A pause may have selected an already licensed younger row. Its permit belongs
-        // to Native cleanup, and it must not enter this cycle's compact execution batch.
-        for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
-            if (!slots_[lane] || slots_[lane]->model_state == EngineRequestState::Pausing ||
-                (slots_[lane]->sequence &&
-                 instance_.program->context_blocks(*slots_[lane]->sequence))) {
-                runnable_units_[lane] = false;
-            }
-        }
-    }
-
-    void run_decode_round(const RoundMembership& membership,
-                          const std::array<bool, kMaximumConcurrency>& cancelled_at_unit_start) {
-        nvtx::ScopedRange decode_range(nvtx::Name::Decode, nvtx::Category::Decode,
-                                       static_cast<std::uint64_t>(membership.size));
-        ProgramCallScope program_call(*this);
-        RoundMasks masks;
-        bool masked = false;
-        for (std::size_t row = 0; row < membership.size; ++row) {
-            masks.outputs[row] = &slots_[membership.lane_span()[row]]->output;
-            masked |= masks.needed(row);
-        }
-        auto pending = instance_.program->decode(
-            membership.sequence_span(), membership.budget_span(), &program_call.failed_timing(),
-            masked ? &masks : nullptr);
-        program_call.finish(pending.execution_timing());
-        commit_pending(std::move(pending), membership.lane_span(), true, cancelled_at_unit_start);
-        publish_runtime_stats();
-    }
-
-    // The prefill turn this cycle would run, when its next call can ride in the decode round
-    // (a Program with mixed rounds, Qwen3.8-Flash-Next): no context transaction is open, and the lane
-    // holds its unit, is not cancelled and prefills (a replay keeps its own calls).
-    std::optional<std::uint32_t> mixable_prefill() {
-        if constexpr (requires { instance_.program->can_mix(std::declval<const SequenceHandle&>()); }) {
-            if (instance_.program->has_context_transaction()) { return std::nullopt; }
-            auto prefill_slots = slots_;
-            for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
-                if (!runnable_units_[lane] ||
-                    (prefill_slots[lane] &&
-                     prefill_slots[lane]->cancelled.load(std::memory_order_acquire))) {
-                    prefill_slots[lane].reset();
-                }
-            }
-            const auto lane = scheduler_.next_prefill(prefill_slots, max_concurrency_);
-            if (!lane) { return std::nullopt; }
-            const auto& request = slots_[*lane];
-            if (!request->is_prefilling() || !request->sequence ||
-                !instance_.program->can_mix(*request->sequence)) {
-                return std::nullopt;
-            }
-            return lane;
-        } else {
-            return std::nullopt;
-        }
-    }
-
-    // A decode round whose Forward also runs `lane`'s next prompt call: the round commits as
-    // run_decode_round's, then the call's progress resolves as run_prefill_step's (never its
-    // prompt's last call, so it holds no pending token).
-    void run_mixed_round(const RoundMembership& membership, std::uint32_t lane,
-                         const std::array<bool, kMaximumConcurrency>& cancelled_at_unit_start) {
-        if constexpr (requires { instance_.program->can_mix(std::declval<const SequenceHandle&>()); }) {
-            nvtx::ScopedRange decode_range(nvtx::Name::Decode, nvtx::Category::Decode,
-                                           static_cast<std::uint64_t>(membership.size));
-            const auto request = slots_[lane];
-            ProgramCallScope program_call(*this);
-            RoundMasks masks;
-            bool masked = false;
-            for (std::size_t row = 0; row < membership.size; ++row) {
-                masks.outputs[row] = &slots_[membership.lane_span()[row]]->output;
-                masked |= masks.needed(row);
-            }
-            auto progress = instance_.program->mixed(*request->sequence, membership.sequence_span(),
-                                                     membership.budget_span(), masked ? &masks : nullptr);
-            program_call.finish(progress.pending.execution_timing());
-            ++cumulative_stats_.mixed_rounds;
-            if (!request->first_output_timing) {
-                record_execution_work(request->prefill_work, progress.prefill.timing);
-            }
-            commit_pending(std::move(progress.pending), membership.lane_span(), true, cancelled_at_unit_start);
-            resolve_prefill_progress(request, std::move(progress.prefill), cancelled_at_unit_start);
-            publish_runtime_stats();
-        } else {
-            (void)membership;
-            (void)lane;
-            (void)cancelled_at_unit_start;
-            throw std::logic_error("the Program has no mixed rounds");
-        }
-    }
-
-    void run_control_batch(const ControlMembership& membership) {
-        nvtx::ScopedRange control_range(nvtx::Name::ControlBatch, nvtx::Category::Control,
-                                        static_cast<std::uint64_t>(membership.size));
-        EnginePhaseScope phase(*this, EngineHostPhase::CommitOutput);
-        if (membership.empty() || membership.row_stride == 0 ||
-            membership.tokens.size() !=
-                static_cast<std::size_t>(membership.row_stride) * membership.size) {
-            throw std::logic_error("thinking control membership is invalid");
-        }
-
-        std::array<std::size_t, kMaximumConcurrency> generated_sizes{};
-        std::array<std::optional<std::uint32_t>, kMaximumConcurrency> prefix_execution_splits{};
-        bool generated_staged         = false;
-        const auto rollback_generated = [&]() {
-            if (!generated_staged) { return; }
-            for (std::size_t row = 0; row < membership.size; ++row) {
-                const auto& request = slots_[membership.lanes[row]];
-                if (request != nullptr) { request->output.discard_preview(); }
-                if (request != nullptr && request->generated.size() >= generated_sizes[row]) {
-                    request->generated.resize(generated_sizes[row]);
-                }
-            }
-            generated_staged = false;
-        };
-
-        for (std::size_t row = 0; row < membership.size; ++row) {
-            const auto& request = slots_[membership.lanes[row]];
-            if (request == nullptr) {
-                throw std::logic_error("thinking control membership lost its request");
-            }
-            generated_sizes[row] = request->generated.size();
-        }
-        generated_staged = true;
-        try {
-            for (std::size_t row = 0; row < membership.size; ++row) {
-                const std::uint32_t lane = membership.lanes[row];
-                const auto& request      = slots_[lane];
-                if (request == nullptr || !request->is_control_ready() || !request->budget ||
-                    !request->sequence ||
-                    !request->lane || request->lane->value != lane) {
-                    throw std::logic_error("thinking control row lost its active request");
-                }
-                const std::span<const TokenId> tokens =
-                    std::span<const TokenId>(membership.tokens)
-                        .subspan(row * membership.row_stride, membership.row_stride);
-                const OutputDecision decision =
-                    request->output.preview_control(tokens, request->budget->remaining());
-                if (decision.accepted_tokens != membership.row_stride || decision.finished() ||
-                    decision.continuation != ContinuationAction::Decode ||
-                    (decision.prefix_execution_split_after &&
-                     (*decision.prefix_execution_split_after == 0 ||
-                      *decision.prefix_execution_split_after > decision.accepted_tokens))) {
-                    throw std::logic_error("target control preview returned an invalid decision");
-                }
-                prefix_execution_splits[row] = decision.prefix_execution_split_after;
-                if (request->generated.size() > request->generated.capacity() ||
-                    tokens.size() > request->generated.capacity() - request->generated.size()) {
-                    throw std::logic_error(
-                        "admission did not reserve thinking-control token capacity");
-                }
-                request->generated.insert(request->generated.end(), tokens.begin(), tokens.end());
-            }
-            phase.pause_range();
-            ProgramCallScope program_call(*this);
-            const runtime::ExecutionTiming timing = instance_.program->append_forced_tokens(
-                membership.sequence_span(), membership.tokens, membership.row_stride,
-                std::span<const std::optional<std::uint32_t>>(prefix_execution_splits.data(),
-                                                              membership.size),
-                &program_call.failed_timing());
-            program_call.finish(timing);
-            phase.resume_range();
-        } catch (...) {
-            rollback_generated();
-            throw;
-        }
-        generated_staged = false;
-
-        ++cumulative_stats_.host_work.control_units;
-        for (const std::uint32_t lane : membership.lane_span()) {
-            ++slots_[lane]->host_timing.control_units;
-            slots_[lane]->committed_decode_tokens += membership.row_stride;
-        }
-        cumulative_stats_.committed_decode_tokens += membership.size * membership.row_stride;
-
-        for (std::size_t row = 0; row < membership.size; ++row) {
-            const std::uint32_t lane = membership.lanes[row];
-            const auto& request      = slots_[lane];
-            request->budget->commit(membership.row_stride);
-            if (auto published = commit_output(lane, request, false)) {
-                auto timing = record_committed_output(request, membership.row_stride);
-                append_output(request, std::move(*published), std::move(timing), &phase);
-                update_recovery(request);
-                request->model_state = EngineRequestState::DecodeReady;
-            }
-        }
-        publish_runtime_stats();
-    }
-
+    // Worker loop, recovery, failure/shutdown cleanup, and step watchdog
+    // (engine_core_worker.inl).
     // A RecoverableExecutionError (an expert record that could not be read, or a resident that
     // cannot obtain its legal unit): the requests holding lanes and the paused requests fail with
     // it, the Program discards their state, and queued requests keep waiting. False when this state
     // is not one it handles (a binding or materialization in flight) or the Program's cleanup
     // failed; the caller then fails everything, as for any other worker error.
-    bool recover_locked(const std::exception_ptr& error) noexcept {
-        if constexpr (!requires { instance_.program->recover_after_failure(); }) {
-            return false;
-        } else {
-            try {
-                if (materializing_ || context_owner_) { return false; }
-                // A paused request releases its suspended state as a cancelled one does, while the
-                // Program still owns it.
-                std::uint32_t failed = 0;
-                for (auto& request : paused_) {
-                    request->suspended.reset();
-                    complete_error(request, error);
-                    scheduler_.capacity_released();
-                    ++failed;
-                }
-                paused_.clear();
-                if (!instance_.program->recover_after_failure()) { return false; }
-                admission_decision_.reset();
-                for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
-                    if (slots_[lane] == nullptr) { continue; }
-                    complete_error(slots_[lane], error);
-                    remove_completed_slot(lane);
-                    ++failed;
-                }
-                std::string what = "unknown error";
-                try {
-                    std::rethrow_exception(error);
-                } catch (const std::exception& e) { what = e.what(); } catch (...) {}
-                publish_diagnostic(diagnostics_, DiagnosticLevel::Error,
-                                   "%s: failed %u running request(s); the Engine keeps serving",
-                                   what.c_str(), failed);
-                request_admission_check();
-                publish_runtime_stats();
-                return true;
-            } catch (...) {
-                return false;
-            }
-        }
-    }
-
+    bool recover_locked(const std::exception_ptr& error) noexcept;
     // The worker holds execution_mutex_ across the failing operation and this cleanup, so no
     // Program introspection can observe a partially cleared physical state.
-    void fail_all_locked(std::exception_ptr error, bool shutdown = false) noexcept {
-        std::deque<std::shared_ptr<Request>> pending;
-        {
-            std::lock_guard lock(queue_mutex_);
-            failed_ = true;
-            pending.swap(pending_);
-        }
-        scheduler_ = Scheduling{};
-        const std::shared_ptr<Request> materializing_request =
-            materializing_ ? materializing_->request : nullptr;
-        // An orderly stop saves the prefix cache during the Program cleanup, which takes seconds
-        // for a large Host tier: answer every request first rather than after the save.
-        if (shutdown) {
-            for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
-                if (slots_[lane] != nullptr) { answer_error(slots_[lane], error); }
-            }
-            if (materializing_request != nullptr) { answer_error(materializing_request, error); }
-            for (const auto& request : pending) { complete_error(request, error); }
-            pending.clear();
-        }
-        // An orderly stop also saves an attached prefix cache file.
-        if (shutdown) {
-            instance_.program->shutdown_cleanup();
-        } else {
-            instance_.program->fail_all_cleanup();
-        }
-        materializing_.reset();
-        admission_decision_.reset();
-        context_owner_.reset();
-        for (auto& request : paused_) {
-            request->suspended.reset();
-            complete_error(request, error);
-        }
-        paused_.clear();
-        for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
-            if (slots_[lane] != nullptr) {
-                complete_error(slots_[lane], error);
-                slots_[lane].reset();
-            }
-        }
-        if (materializing_request != nullptr) { complete_error(materializing_request, error); }
-        for (const auto& request : pending) { complete_error(request, error); }
-        publish_runtime_stats();
-    }
+    void fail_all_locked(std::exception_ptr error, bool shutdown = false) noexcept;
 
     // One worker step holds every request, so a step whose work outside its prefill call takes
     // kLongStep, or that takes kLongPrefillStep in all, stalls all of them: it is reported at any
@@ -2391,296 +603,9 @@ private:
     static constexpr auto kLongStep        = std::chrono::seconds(1);
     static constexpr auto kLongPrefillStep = std::chrono::seconds(10);
     static constexpr auto kLongStepQuiet   = std::chrono::seconds(10);
-    void warn_long_step(Clock::time_point started, Clock::time_point admitted, Clock::time_point rounds) noexcept {
-        const Clock::time_point ended = Clock::now();
-        if (ended - started < kLongStep) [[likely]] { return; }
-        if (rounds < admitted) { rounds = admitted; } // a step that threw before its rounds
-        if (rounds - started < kLongStep && ended - started < kLongPrefillStep) { return; }
-        ++long_steps_unreported_;
-        if (ended < next_long_step_report_) { return; }
-        next_long_step_report_ = ended + kLongStepQuiet;
-        const auto seconds     = [](Clock::time_point a, Clock::time_point b) {
-            return std::chrono::duration<double>(b - a).count();
-        };
-        publish_diagnostic(diagnostics_, DiagnosticLevel::Warning,
-                           "an engine step took %.2f s, holding every request (admission and cache work %.2f s, "
-                           "rounds %.2f s, prefill %.2f s); %llu such steps since the last report",
-                           seconds(started, ended), seconds(started, std::max(admitted, started)),
-                           seconds(std::max(admitted, started), rounds), seconds(rounds, ended),
-                           static_cast<unsigned long long>(long_steps_unreported_));
-        long_steps_unreported_ = 0;
-    }
-
-    void worker_loop() noexcept {
-        for (;;) {
-            {
-                std::unique_lock lock(queue_mutex_);
-                if (!stopping_ && pending_.empty() && resident_empty() && paused_.empty() &&
-                    !instance_.program->has_context_transaction()) {
-                    const auto woken = [&] { return stopping_ || !pending_.empty() || maintenance_requested_; };
-                    if (background_pending_) {
-                        if (!queue_cv_.wait_for(lock, kBackgroundTick, woken)) {
-                            lock.unlock();
-                            std::scoped_lock execution_lock(execution_mutex_);
-                            try {
-                                poll_background_locked();
-                            } catch (...) {
-                                fail_all_locked(std::current_exception());
-                                return;
-                            }
-                            continue;
-                        }
-                    } else {
-                        queue_cv_.wait(lock, woken);
-                    }
-                    if (!stopping_ && pending_.empty() && maintenance_requested_) {
-                        maintenance_requested_ = false;
-                        lock.unlock();
-                        if constexpr (kProgramMaintains) {
-                            std::scoped_lock execution_lock(execution_mutex_);
-                            try {
-                                instance_.program->maintain();
-                            } catch (const std::exception& error) {
-                                publish_diagnostic(diagnostics_, DiagnosticLevel::Warning,
-                                                   "VRAM resize outside rounds failed: %s", error.what());
-                            }
-                        }
-                        continue;
-                    }
-                }
-                if (maintenance_requested_) {
-                    maintenance_requested_ = false; // rounds resize at their own boundaries
-                }
-                if (stopping_) {
-                    lock.unlock();
-                    std::scoped_lock execution_lock(execution_mutex_);
-                    fail_all_locked(
-                        std::make_exception_ptr(RequestError(RequestErrorKind::Unavailable,
-                                                             "inference engine is shutting down")),
-                        true);
-                    return;
-                }
-            }
-            // A status or admin call waiting for the lock goes first (lock_between_steps).
-            while (external_waiters_.load(std::memory_order_acquire) != 0) { std::this_thread::yield(); }
-            std::unique_lock execution_lock(execution_mutex_);
-            bool executed = false;
-            // The step's phase boundaries, for the long-step warning.
-            const Clock::time_point step_started = Clock::now();
-            Clock::time_point admitted = step_started, rounds = step_started;
-            try {
-                poll_background_locked();
-                set_host_work_class(HostWorkClass::Control);
-                auto boundary = begin_host_phase();
-                (void)expire_pending_requests();
-                executed = progress_context_transaction(boundary);
-                (void)settle_terminal_requests(boundary);
-                cancel_active_requests(snapshot_cancellations(), boundary);
-                for (auto it = paused_.begin();
-                     !instance_.program->has_context_transaction() && it != paused_.end();) {
-                    const auto request = *it;
-                    if (!request->cancelled.load(std::memory_order_acquire)) {
-                        ++it;
-                        continue;
-                    }
-                    request->suspended.reset();
-                    it = paused_.erase(it);
-                    complete_detached_cancelled(request);
-                    scheduler_.capacity_released();
-                }
-                const bool recovering =
-                    std::any_of(slots_.begin(), slots_.end(),
-                                [](const auto& r) { return r && r->recovery_pending; }) ||
-                    (materializing_ && materializing_->resumed);
-                if (paused_.empty() && !context_owner_ && !recovering) {
-                    scheduler_.paused_queue_empty();
-                }
-                if (!recovering &&
-                    ((admission_decision_ && admission_decision_->restoring) ||
-                     scheduler_.should_restore(!paused_.empty(), resident_empty()))) {
-                    (void)try_admit_one(true);
-                    executed |= progress_context_transaction(boundary);
-                }
-                reserve_resident_units();
-                // A failed restore leaves spare resources available to fresh requests.
-                // An in-flight restoration/reclaim keeps its own candidate until settled.
-                if (!admission_decision_ || !admission_decision_->restoring) {
-                    if (!admission_decision_ && consume_admission_check()) {
-                        ++admission_generation_;
-                        scheduler_.begin_admission_scan();
-                    }
-                    if (admission_decision_ || scheduler_.admission_scan_pending()) {
-                        (void)try_admit_one(false);
-                    }
-                }
-                hold_queued_sources();
-                if (instance_.program->has_context_transaction()) {
-                    executed |= progress_context_transaction(boundary);
-                    if (!instance_.program->has_context_transaction()) { reserve_resident_units(); }
-                }
-                admitted = Clock::now();
-                const auto cancelled = snapshot_cancellations();
-                auto controls = scheduler_.build_control_membership(slots_, max_concurrency_);
-                ControlMembership selected_control;
-                selected_control.row_stride = controls.row_stride;
-                for (std::size_t row = 0; row < controls.size; ++row) {
-                    if (!runnable_units_[controls.lanes[row]] ||
-                        slots_[controls.lanes[row]]->cancelled.load(std::memory_order_acquire)) {
-                        continue;
-                    }
-                    selected_control.lanes[selected_control.size]       = controls.lanes[row];
-                    selected_control.sequences[selected_control.size++] = controls.sequences[row];
-                    const auto begin = controls.tokens.begin() + row * controls.row_stride;
-                    selected_control.tokens.insert(selected_control.tokens.end(), begin,
-                                                   begin + controls.row_stride);
-                }
-                controls = std::move(selected_control);
-                finish_engine_phase(boundary, EngineHostPhase::Boundary);
-                if (!controls.empty()) {
-                    set_host_work_class(HostWorkClass::Control);
-                    run_control_batch(controls);
-                    executed = true;
-                }
-                // Control rows become decode-ready next cycle, after reserving their new unit.
-                auto decode = scheduler_.build_round_membership(slots_, max_concurrency_);
-                {
-                    RoundMembership selected;
-                    for (std::size_t row = 0; row < decode.size; ++row) {
-                        if (!runnable_units_[decode.lanes[row]] ||
-                            slots_[decode.lanes[row]]->cancelled.load(std::memory_order_acquire)) {
-                            continue;
-                        }
-                        if (std::find(controls.lane_span().begin(), controls.lane_span().end(),
-                                      decode.lanes[row]) != controls.lane_span().end()) {
-                            continue;
-                        }
-                        selected.lanes[selected.size]     = decode.lanes[row];
-                        selected.sequences[selected.size] = decode.sequences[row];
-                        selected.budgets[selected.size++] = decode.budgets[row];
-                    }
-                    decode = selected;
-                }
-                // With a Program that mixes, the prefill turn's call can ride in the decode round:
-                // one Forward runs both, and the turn is taken.
-                std::optional<std::uint32_t> mixed_lane;
-                std::uint64_t decode_round_ns = 0;
-                if (!decode.empty()) {
-                    const auto decode_start = Clock::now();
-                    set_host_work_class(HostWorkClass::Decode, decode.lane_span());
-                    mixed_lane = mixable_prefill();
-                    if (mixed_lane) {
-                        const auto request = slots_[*mixed_lane];
-                        run_mixed_round(decode, *mixed_lane, cancelled);
-                        scheduler_.prefill_executed(*mixed_lane, max_concurrency_);
-                        update_recovery(request);
-                        decode_catchup_ns_ = 0;
-                        prefill_skips_     = 0;
-                    } else {
-                        run_decode_round(decode, cancelled);
-                        decode_round_ns = elapsed_ns(decode_start, Clock::now());
-                        decode_catchup_ns_ = decode_catchup_ns_ > decode_round_ns
-                                                 ? decode_catchup_ns_ - decode_round_ns
-                                                 : 0U;
-                    }
-                    executed = true;
-                }
-                if (instance_.program->has_context_transaction()) {
-                    set_host_work_class(HostWorkClass::Control);
-                    auto progress_boundary = begin_host_phase();
-                    executed |= progress_context_transaction(progress_boundary);
-                    if (!instance_.program->has_context_transaction()) {
-                        // Control/Decode permits were consumed. Only the still-unexecuted
-                        // Prefill/Replay turn can receive a new permit in this round.
-                        reserve_resident_units(ReservationScope::Prefill);
-                    }
-                    finish_engine_phase(progress_boundary, EngineHostPhase::Boundary);
-                }
-                rounds = Clock::now();
-                auto prefill_slots = slots_;
-                for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
-                    if (!runnable_units_[lane] ||
-                        (prefill_slots[lane] &&
-                         prefill_slots[lane]->cancelled.load(std::memory_order_acquire))) {
-                        prefill_slots[lane].reset();
-                    }
-                }
-                const auto prefill_lane =
-                    mixed_lane ? std::nullopt : scheduler_.next_prefill(prefill_slots, max_concurrency_);
-                const bool decode_still_active =
-                    !decode.empty() &&
-                    std::any_of(slots_.begin(), slots_.begin() + max_concurrency_, [](const auto& req) {
-                        return req && req->model_state == EngineRequestState::DecodeReady &&
-                               !req->cancelled.load(std::memory_order_acquire);
-                    });
-                // Time-balanced decode-beside-prefill pacing: after a heavy non-mixed prefill step
-                // runs beside active decode, give decode additional rounds (bounded by
-                // kMaxPrefillSkips and kMaxPrefillDebtNs) so decode stays interactive without
-                // starving prefill.
-                const bool pace_skip_prefill =
-                    prefill_lane.has_value() && decode_still_active && decode_catchup_ns_ > 0 &&
-                    prefill_skips_ < kMaxPrefillSkips;
-                if (pace_skip_prefill) {
-                    ++prefill_skips_;
-                } else if (const auto lane = prefill_lane) {
-                    const auto prefill_start = Clock::now();
-                    const auto request       = slots_[*lane];
-                    set_host_work_class(HostWorkClass::Prefill);
-                    if (request->is_replaying()) {
-                        ProgramCallScope call(*this);
-                        auto progress = instance_.program->advance_replay(*request->sequence,
-                                                                          &call.failed_timing());
-                        call.finish(progress.timing);
-                        if (!request->first_output_timing) {
-                            record_execution_work(request->replay_work, progress.timing);
-                        }
-                        request->replayed_tokens += progress.processed_tokens;
-                        cumulative_stats_.replayed_tokens += progress.processed_tokens;
-                        if (progress.complete) {
-                            ++cumulative_stats_.replay_restores;
-                            ++request->replay_restores;
-                            request->model_state = request->resume_phase;
-                            observe_scheduling(request,
-                                               GenerationSchedulingTransition::ReplayComplete);
-                        }
-                    } else {
-                        run_prefill_step(*lane, snapshot_cancellations());
-                    }
-                    scheduler_.prefill_executed(*lane, max_concurrency_);
-                    update_recovery(request);
-                    const std::uint64_t prefill_ns = elapsed_ns(prefill_start, Clock::now());
-                    if (decode_still_active) {
-                        decode_catchup_ns_ = std::min(prefill_ns, kMaxPrefillDebtNs);
-                    } else {
-                        decode_catchup_ns_ = 0;
-                    }
-                    prefill_skips_ = 0;
-                    executed       = true;
-                } else {
-                    decode_catchup_ns_ = 0;
-                    prefill_skips_     = 0;
-                }
-                publish_runtime_stats();
-            } catch (const RecoverableExecutionError&) {
-                auto error = std::current_exception();
-                if (!recover_locked(error)) {
-                    fail_all_locked(error);
-                    return;
-                }
-                executed = true;
-            } catch (...) {
-                auto error = std::current_exception();
-                fail_all_locked(error);
-                return;
-            }
-            if constexpr (kProgramPollsBackground) { background_pending_ = instance_.program->background_pending(); }
-            execution_lock.unlock();
-            warn_long_step(step_started, admitted, rounds);
-            if (!executed) {
-                std::unique_lock lock(queue_mutex_);
-                queue_cv_.wait_for(lock, std::chrono::milliseconds(1));
-            }
-        }
-    }
+    void warn_long_step(Clock::time_point started, Clock::time_point admitted,
+                        Clock::time_point rounds) noexcept;
+    void worker_loop() noexcept;
 
     Instance& instance_;
     DeviceContext& device_;
@@ -2724,13 +649,17 @@ private:
     std::size_t current_decode_lane_count_ = 0;
     RuntimeStats cumulative_stats_;
     RuntimeStats published_stats_;
-    bool stopping_ = false;
+    bool stopping_              = false;
     bool maintenance_requested_ = false; // guarded by queue_mutex_
     bool background_pending_    = false; // the worker's own: set by poll_background_locked
-    bool failed_   = false;
+    bool failed_                = false;
     std::thread worker_;
 };
 
 } // namespace infernix::runtime
 
 #include "runtime/engine/engine_metrics.inl"
+#include "runtime/engine/engine_core_requests.inl"
+#include "runtime/engine/engine_core_admission.inl"
+#include "runtime/engine/engine_core_execution.inl"
+#include "runtime/engine/engine_core_worker.inl"

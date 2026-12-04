@@ -463,7 +463,7 @@ no cached prefix that external requests could hit.
 | Responsibility | Main location |
 |---|---|
 | Public Engine facade | `include/infernix/engine.h`, `src/runtime/engine/engine.cpp` |
-| Request lifecycle, scheduling and observation | `src/runtime/engine/engine_core.h`, `request_record.h`, `scheduler.h`, `engine_metrics.inl` |
+| Request lifecycle, scheduling and observation | `src/runtime/engine/engine_core.h`, `engine_core_*.inl`, `request_record.h`, `scheduler.h`, `engine_metrics.inl` |
 | Shared artifact-free option checks, defaults and the hybrid-cache fingerprint | `src/runtime/engine/engine_options.*` |
 | The Engine's handle on a family (`EngineBackend`, `EngineBackendFor`) | `src/runtime/engine/engine_backend*.h` |
 | Family instance construction, Engine backend and option rules | `src/models/<family>/instance.*`, `options.*` (`qwen3_5`, `qwen4_exp`, `glm5_next`) |

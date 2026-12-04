@@ -9,6 +9,10 @@ add_library(infernix_runtime_support ${INFERNIX_LIB_TYPE}
   prefix_cache/block_hash.cpp
   prefix_cache/call_plan.cpp
   prefix_cache/prefix_index.cpp
+  prefix_cache/prefix_index_disk.cpp
+  prefix_cache/prefix_index_residency.cpp
+  prefix_cache/prefix_index_snapshots.cpp
+  prefix_cache/prefix_index_views.cpp
   prefix_cache/tap_planner.cpp
 )
 infernix_internal_includes(infernix_runtime_support)
