@@ -60,7 +60,7 @@ Measurements ran on the production machine — one RTX PRO 6000 Blackwell (96 GB
   7,379 RAM / 0 SSD), INT8 latents, `--max-context 524288`, unified `--kv-capacity 1048576`
   (6.36 GiB) shared across six concurrent lanes via incremental KV reservation and pause/Replay,
   online per-batch DFlash2 `--draft-tokens auto` (§10.2), the centralized 3-tier prefix cache with
-  idle-lane GPU residency, auto-sized Host tier (13.81 GiB = 3 × 512K INT8 lines + 24 snapshots) and
+  idle-lane GPU residency, pinned Host tier (`--host-context-mib 13312` in the checked-in profiles) and
   optional cuFile Disk tier (§12), and `--vision` with the tower streamed from pinned RAM.
 - **GSQ-Q4 GGUF (optional)** (`configs/GLM-5.3-Flash-GSQ.toml`): `GCSA-AiLab` RCO-GSQ Q4
   GGUF (Q8 dense 9.25 GiB, Q4_K/Q3_K/Q2_K experts 118.1 GiB, §3.3), `--experts vram=59%,ram=41%`
@@ -70,7 +70,7 @@ Measurements ran on the production machine — one RTX PRO 6000 Blackwell (96 GB
 Both configurations stay under the 95 % VRAM cap (92,993 MiB). Explicit `--kv-capacity` sizes one
 unified paged KV pool shared across concurrent lanes (6.36 GiB INT8 at 1,048,576 tokens), while
 requests reserve KV incrementally per unit and recover by pause/Replay if active tokens exceed the
-pool; automatic mode sizes KV to `max-concurrency × max-context`.
+pool.
 
 Measured on the 2026-11-28 build for decode and T1 (and 2026-11-27 for prefill and perplexity:
 LRFU-Blend shared offload cache policy with adaptive decode admissions, fused route/dispatch/plan
@@ -545,12 +545,13 @@ layer walks promote nothing (MoE §7.3).
 ### 6.3 Miss service
 
 CPU-served misses resolve through the shared offload policy (`models/offload/cpu_offload_policy.h`,
-MoE §5.6) after the startup PCIe link probe (`measure_link()`), with manual CLI/TOML overrides
-(`--cpu-expert-workers`, `--cpu-expert-jobs`, `--cpu-pcie-share`). Automatic defaults are 14
-workers (clamped to host hardware threads), up to 16 CPU jobs per layer call, `128/256` (50 % PCIe,
-preserving `M / 2` landing copies so `M = 2` misses never starve VRAM cache warm-up) on narrow
-calls (`T = 1..3`), stepping at `T >= 4` to `120/256` (~46.9 % PCIe) for NVFP4 and `104/256`
-(~40.6 % PCIe) for GGUF K-quant banks on fast links (`>= 40 GB/s`), and `64/256` on narrower links.
+MoE §5.6) from explicit CLI/TOML configuration (`--cpu-expert-workers`, `--cpu-expert-jobs`,
+`--cpu-pcie-share`). The checked-in 96 GB profiles use 14 workers (clamped to host hardware
+threads), up to 16 CPU jobs per layer call, `128/256` (50 % PCIe, preserving `M / 2` landing
+copies so `M = 2` misses never starve VRAM cache warm-up) on narrow calls (`T = 1..3`), stepping
+at `T >= 4` to `120/256` (~46.9 % PCIe, `"128,120@4"`) for NVFP4 and `104/256` (~40.6 % PCIe,
+`"128,104@4"`) for GGUF K-quant banks on fast links (`>= 40 GB/s`); narrower PCIe links can pass
+`64/256` explicitly.
 Re-swept under BIOS UCLK = MEMCLK (1:1) on Ryzen 9 9950X3D2 (2026-12-03, cold-DRAM CPU rate rose
 +32.6 % from 54.3 → 72.0 GB/s on GGUF Q3_K and 75.0 GB/s on NVFP4): because CPU workers and PCIe
 DMA share the DDR5 bus, `wide = 104/256` remained optimal on GSQ-Q4 (`vram=59%`, `1x1` 64.8, `4x1`
@@ -915,17 +916,11 @@ the family's specifics (`src/models/glm5_next/program/prefix/`):
 - **Centralized 3-tier cache (`src/models/common/prefix/tiered_cache.h`):** VRAM KV pages plus
   idle-lane GPU snapshot mirrors (zero extra VRAM; `EngineCore` binds non-`Boundary` hits in place,
   D2D-copies shared `Boundary` snapshots while keeping them hot, and steers unrelated queries to
-  empty lanes) backed by pinned Host RAM (`--host-context-mib`) and/or a persistent Linux cuFile
-  Disk tier (`--prefix-cache-disk DIR`, `--prefix-cache-disk-gib 64`). Passing
-  `--host-context-mib auto` computes `lines * KV_bytes(max-context) + 4 * max-concurrency * snapshot_bytes`
-  from the loaded model's exact KV slab and StateImage sizes (64 MiB step, no hardcoded GiB floor):
-  1 full `max-context` line when all lanes fit in the KV pool, or 2–3 lines when
-  `max-concurrency × max-context` exceeds `--kv-capacity` (`13.81 GiB` for 6 × 524K on a 1M INT8
-  pool with DFlash2), clamped against half of spare Host RAM after RAM experts (failing fast if
-  below one snapshot so smaller-RAM hosts do not spill experts to SSD; each GiB costs ≈ 78 RAM
-  expert slots when RAM-constrained).
-  `--host-context-mib 0` is allowed with `--prefix-cache-disk` (Disk-only write-through via VRAM
-  staging).
+  empty lanes) backed by pinned Host RAM (`--host-context-mib`, explicitly sized in MiB;
+  `13312` MiB in the checked-in profiles, where each GiB trades ≈ 78 RAM expert slots when
+  RAM-constrained) and/or a persistent Linux cuFile Disk tier (`--prefix-cache-disk DIR`,
+  `--prefix-cache-disk-gib 64`). `--host-context-mib 0` is allowed with `--prefix-cache-disk`
+  (Disk-only write-through via VRAM staging).
 - **Prefix cost model:** uses GLM-calibrated per-chunk and per-token prefill estimates scaled by
   the live startup PCIe link probe (`measure_link()`) and non-resident expert bytes (updated on
   expert-placement switches), paired with the compiled RTX PRO 6000 transfer preset in
@@ -959,7 +954,7 @@ INT8 KV pool with prefix cache, `--draft-tokens auto`, `--vision`, against the 9
   across stride pools, +84 VRAM experts over prior `vram=58%`); measured total GPU memory
   **92,512 MiB** post-graph-capture (headroom 481 MiB under the 92,993 MiB cap).
 
-KV pool size is fixed by `--kv-capacity` (default `max-concurrency × max-context`), and each extra
+KV pool size is fixed explicitly by `--kv-capacity`, and each extra
 lane adds ≈ 185 MiB of state/rings plus graph reserve, so the VRAM share must be re-measured
 whenever `--kv-capacity`, `--max-context`, or `--max-concurrency` changes. Each lane holds its KDA
 state (141 MB).
@@ -968,8 +963,8 @@ state (141 MB).
 
 The ledger's law and terms are the shared tier's (MoE §4.10). At the serving split the RAM tier
 holds every expert outside VRAM (7,379 NVFP4 records ≈ 97.5 GiB; 5,082 GGUF records ≈ 64.7 GiB).
-Beside it sit the pinned token embedding (1.18 GiB), the auto-sized prefix Host tier (13.81 GiB at
-6 × 524K / 1M pool with DFlash2), the streamed vision tower (1.13 GB pinned) and the process; the rest of the
+Beside it sit the pinned token embedding (1.18 GiB), the configured prefix Host tier (13,312 MiB in
+the checked-in profiles), the streamed vision tower (1.13 GB pinned) and the process; the rest of the
 182 GiB stays with the OS, the page cache and other programs.
 
 ## 14. Numerics and qualification
@@ -1091,7 +1086,7 @@ Behind `--vision`.
   downsample (its weight permuted at load to the merged column order) and the gated merger into the
   text width. One pass runs every item of a prompt layer-major; each image, and each frame pair of a
   video, is its own item, so an item's embeddings are the same alone or beside others.
-- **Offload** (`--vision-offload auto|on|off`, auto on). Uses the shared vision weight stream over
+- **Offload** (`--vision-offload on|off`, `on` in checked-in profiles). Uses the shared vision weight stream over
   lent expert frames (MoE §4.5, `src/models/common/vision/`); only the blocks' joined gate/up biases
   (0.4 MB) stay resident in device memory.
 - **Program** (`program/vision.cpp`). Binding plans the items whose tokens end past the reused
@@ -1140,12 +1135,12 @@ sizing headrooms (`--vram-headroom-mib`, `--ram-headroom-mib`) are shared. This 
 | `--spec-min-p P` | 0 | Verify drafts only up to the first whose temperature-1 selector probability falls below P (§10.2) |
 | `--kv-dtype bf16\|int8` | `bf16` | **Changes output**; every other profile is refused |
 | `--max-context N` | the Engine's | Up to 1,048,576, from the device cache |
-| `--kv-capacity N\|auto` | `auto` (`C × max-context`) | Explicit `N` sets a unified paged KV pool shared across lanes via incremental reservation and pause/Replay |
+| `--kv-capacity N` | required (`>= max-context`) | Explicit unified paged KV pool shared across lanes via incremental reservation and pause/Replay |
 | `--prefill-chunk N`, `--prefill-chunk-beside-decode N` | 4,096, 1,024 | Chunking (§11) |
 | `--prefill-expert-stream on\|off` | on | The streamed ring (§11.2) |
-| `--host-context-mib N` | auto (1–3 lines, floor 2048 MiB) | The prefix Host tier (`0` allowed with `--prefix-cache-disk`) |
+| `--host-context-mib N` | required (13,312 in profiles) | The prefix Host tier (`0` allowed with `--prefix-cache-disk`) |
 | `--prefix-cache-disk DIR`, `--prefix-cache-disk-gib N` | off, 64 | Persistent Linux cuFile SSD prefix tier |
-| `--vision`, `--vision-offload auto\|on\|off`, `--vision-max-merged-tokens N` | off, auto (on) | Image and video prompts (§15.2) |
+| `--vision`, `--vision-offload on\|off`, `--vision-max-merged-tokens N` | off, `on` when `--vision` | Image and video prompts (§15.2) |
 | `--route-trace FILE` | off | Write per-round expert routing trace for offline policy replay (`src/models/offload/route_trace.h`) |
 | `--reasoning-effort low\|high\|max` | max | Template default; requests may override |
 

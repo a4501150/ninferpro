@@ -138,7 +138,7 @@ DFlash2 only. The same converter stores the checkpoint's vision tower as a `visi
 — a single file holding the image and the video processor — kept byte for byte as the component's
 one resource) by default; `--components text` converts text only, and a checkpoint without
 `model.visual.*` tensors converts text only regardless. The GLM engine binds `vision` when started
-with `--vision` (streaming the tower from pinned RAM by default under `--vision-offload auto`).
+with `--vision` (streaming the tower from pinned RAM with `--vision-offload on`).
 
 A Qwen3.8-Flash-Next DFlash2 drafter is converted on its own, into a companion artifact that runs
 beside any Flash-Next artifact (`--spec dflash2 --draft-model FILE`): `--components dflash2` alone,

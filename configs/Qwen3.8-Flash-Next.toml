@@ -4,15 +4,16 @@
 
 model = "~/models/infernix/Qwen3.8-Flash-Next-Uncensored-NVFP4-Infernix.infernix"
 ngram-volume = "~/models/infernix/Qwen3.8-Flash-Next-BF16.ngram"
-ngram-residency = "auto"
+ngram-residency = "volume"
 kv-dtype = "int8"
 max-context = 262144
-kv-capacity = "auto"
+kv-capacity = 1572864
+vram-headroom-mib = 1024
 experts = "vram=100%"
-prefill-chunk = "auto"
-cpu-expert-workers = "auto"
-cpu-expert-jobs = "auto"
-cpu-pcie-share = "auto"
+prefill-chunk = 16384
+cpu-expert-workers = 14
+cpu-expert-jobs = 16
+cpu-pcie-share = "104"
 spec = "dflash2"
 draft-model = "~/models/infernix/Qwen3.8-Flash-Next-DFlash2-Infernix.infernix"
 draft-tokens = "auto"
@@ -24,7 +25,7 @@ chat-template = "tools/chat_templates/qwen3_8.jinja"
 [serve]
 served-model-name = ["qwen3.8-flash-next"]
 max-concurrency = 6
-prefill-chunk-beside-decode = "auto"
+prefill-chunk-beside-decode = 1024
 host-context-mib = 8192
 tolerant-tool-calls = true
 host = "0.0.0.0"

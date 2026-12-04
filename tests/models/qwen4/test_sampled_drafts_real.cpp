@@ -131,8 +131,9 @@ infernix::EngineOptions engine_options(const char* artifact, const char* ngram, 
     infernix::EngineOptions options;
     options.artifact_path = artifact;
     if (ngram != nullptr) { options.ngram_volume_path = ngram; }
-    options.max_context     = 4096;
-    const char* kv          = std::getenv("INFERNIX_QWEN4_KV");
+    options.max_context          = 4096;
+    options.kv_capacity          = options.max_context * concurrency;
+    const char* kv               = std::getenv("INFERNIX_QWEN4_KV");
     options.kv_cache        = kv != nullptr ? infernix::test::parse_kv_cache_storage(kv) : infernix::KvCacheStorage::Int8Group64;
     options.max_concurrency = concurrency;
     options.max_pending_requests = 2 * concurrency;

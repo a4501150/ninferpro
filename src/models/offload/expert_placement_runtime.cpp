@@ -177,7 +177,7 @@ void ExpertPlacementRuntime::start_vram_monitor(const VramDemand& demand) {
 void ExpertPlacementRuntime::on_vram_snapshot(const VramSnapshot& snapshot) {
     const std::lock_guard<std::recursive_mutex> lock(vram_mutex_);
     if (hooks_.kv_idle_due && hooks_.kv_idle_due() && waker_) { waker_(); }
-    const std::uint64_t headroom = display_headroom(snapshot.display, false, options_.vram_headroom);
+    const std::uint64_t headroom = options_.vram_headroom;
     const bool pressure = snapshot.device_free < headroom / 2;
     if (pressure && !pressure_warned_) {
         const std::uint64_t short_by = headroom > snapshot.device_free ? headroom - snapshot.device_free : 0;

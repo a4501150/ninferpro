@@ -233,7 +233,7 @@ def test_selected_kv_reaches_server_and_is_verified(
             Path("serve"), point, tmp_path / "log", args
         )
         engine.update(
-            kv_capacity_mode="explicit",
+            kv_capacity=262144,
             max_concurrency=1,
             max_pending_requests=1,
             pending_timeout_ms=concurrency.PENDING_TIMEOUT_MS,

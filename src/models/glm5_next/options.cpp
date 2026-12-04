@@ -1,60 +1,8 @@
 #include "models/glm5_next/options.h"
 
-#include "models/common/prefix/auto_host_budget.h"
-
 #include <stdexcept>
 
 namespace infernix::models::glm5_next {
-
-std::uint64_t default_host_cache_bytes(const EngineOptions& options) {
-    // 11 MLA layers, 64-token pages rounded to the Host slab pool's 4 KiB alignment
-    // (glm5_3-flash-design.md §7.4):
-    //   INT8-G64: 64 * 11 * (528 + 64) = 416,768 B -> 417,792 B (408 KiB) per page
-    //   BF16:     64 * 11 * (1024 + 64) = 765,952 B (748 KiB) per page
-    // Plus 4 recurrent StateImages per lane (~144 MiB each: 136 MiB KDA + conv + indexer + ring).
-    constexpr std::uint64_t kPageTokens    = 64ULL;
-    constexpr std::uint64_t kInt8SlabBytes = 417'792ULL;
-    constexpr std::uint64_t kBf16SlabBytes = 765'952ULL;
-    constexpr std::uint64_t kSnapshotBytes = 144ULL << 20;
-
-    const std::uint64_t slab_bytes =
-        options.kv_cache == KvCacheStorage::Int8Group64 ? kInt8SlabBytes : kBf16SlabBytes;
-    const std::uint64_t context_pages =
-        (static_cast<std::uint64_t>(options.max_context) + kPageTokens - 1U) / kPageTokens;
-    const std::uint64_t pool_tokens =
-        options.kv_capacity.mode == KvCapacityMode::Explicit
-            ? static_cast<std::uint64_t>(options.kv_capacity.explicit_tokens)
-            : 0ULL;
-    return common::prefix::compute_auto_host_cache_bytes({
-        .kv_bytes_per_context = context_pages * slab_bytes,
-        .snapshot_bytes       = kSnapshotBytes,
-        .max_context          = options.max_context,
-        .max_concurrency      = options.max_concurrency,
-        .kv_pool_tokens       = pool_tokens,
-    });
-}
-
-void resolve_cache(ContextCacheOptions& cache, const EngineOptions& options,
-                   std::uint32_t concurrency, bool host_tier) {
-    (void)options;
-    (void)concurrency;
-    // The Disk tier's default capacity, only when a directory names one (shared normalize refused
-    // the family-less path and zeroed the field otherwise).
-    if (!cache.hybrid.disk_directory.empty()) {
-        if (cache.hybrid.disk_capacity_bytes.is_auto()) {
-            cache.hybrid.disk_capacity_bytes.resolve(kDefaultPrefixDiskCacheBytes);
-        }
-        if (cache.hybrid.disk_capacity_bytes.resolved() == 0U) {
-            throw std::invalid_argument("--prefix-cache-disk-gib must be positive");
-        }
-    }
-    // Snapshots are born in the Host tier, or without one written through to the Disk tier.
-    if (!host_tier && cache.hybrid.disk_directory.empty()) {
-        throw std::invalid_argument(
-            "GLM-5.3-Flash's prefix cache keeps its snapshots in the Host or Disk tier: "
-            "--host-context-mib must be positive without --prefix-cache-disk");
-    }
-}
 
 void validate_expert_tail_skip(const EngineOptions& options) {
     if (options.expert_tail_skip != 0) {
@@ -64,13 +12,9 @@ void validate_expert_tail_skip(const EngineOptions& options) {
 }
 
 const runtime::FamilyOptionRules& option_rules() {
-    static const runtime::FamilyOptionRules rules{
-        .prefill_chunk               = kPrefillChunk,
-        .prefill_chunk_beside_decode = kPrefillChunkBesideDecode,
-        .draft_tokens_auto           = kDraftTokensAuto,
-        .default_host_cache_bytes    = default_host_cache_bytes,
-        .validate_expert_tail_skip   = validate_expert_tail_skip,
-        .resolve_cache               = resolve_cache,
+    static constexpr runtime::FamilyOptionRules rules{
+        .draft_tokens_auto         = kDraftTokensAuto,
+        .validate_expert_tail_skip = validate_expert_tail_skip,
     };
     return rules;
 }

@@ -3,8 +3,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
-#include <limits>
-#include <stdexcept>
 #include <string>
 
 namespace infernix::models::offload {
@@ -40,49 +38,13 @@ HostMemoryLedger plan_host_memory(const HostMemorySnapshot& snapshot, const Host
     if (demand.expert_cap) {
         out.cap_too_large = *demand.expert_cap > room && *demand.expert_cap < out.full_need;
         if (*demand.expert_cap < out.expert_ram) {
-            out.expert_ram  = *demand.expert_cap;
-            out.capped      = true;
-            out.auto_capped = demand.lean_auto_cap;
+            out.expert_ram = *demand.expert_cap;
+            out.capped     = true;
         }
     }
     out.placement = out.expert_ram >= out.full_need ? ExpertPlacement::Full : ExpertPlacement::Tier;
     if (out.placement == ExpertPlacement::Full || out.capped) { out.commit_limited = false; }
     return out;
-}
-
-std::uint64_t clamp_auto_prefix_host_bytes(const HostMemorySnapshot& snapshot,
-                                           const HostMemoryDemand& demand,
-                                           std::uint64_t desired,
-                                           std::uint64_t min_required_bytes,
-                                           std::optional<std::uint64_t> expert_ram_target) {
-    const std::uint64_t min_bytes = std::max<std::uint64_t>(min_required_bytes, 1ULL);
-    const std::uint64_t target    = std::max(desired, min_bytes);
-    const std::uint64_t expert_target =
-        demand.expert_cap
-            ? std::min(*demand.expert_cap, demand.expert_banks)
-            : (expert_ram_target ? std::min(*expert_ram_target, demand.expert_banks)
-                                 : demand.expert_banks);
-    const std::uint64_t non_cache_need =
-        demand.reserve +
-        with_lock_overhead(demand.other_pinned + demand.later_pinned + expert_target, demand.lock_overhead) +
-        demand.pageable + demand.load_staging + demand.process_growth + demand.full_margin;
-    const std::uint64_t avail = std::min(snapshot.available_physical, snapshot.available_commit);
-    const std::uint64_t spare = saturating_sub(avail, non_cache_need);
-    const std::uint64_t max_auto_prefix =
-        static_cast<std::uint64_t>(static_cast<double>(spare / 2U) / (1.0 + demand.lock_overhead));
-    if (max_auto_prefix < min_bytes) {
-        const std::uint64_t need_mib  = (min_bytes + (1ULL << 20) - 1U) >> 20;
-        const std::uint64_t avail_mib = max_auto_prefix >> 20;
-        throw std::runtime_error(
-            "--host-context-mib auto: spare Host RAM after RAM experts leaves " +
-            std::to_string(avail_mib) + " MiB for the automatic Host prefix cache, below the " +
-            std::to_string(need_mib) +
-            " MiB minimum for one snapshot; pass an explicit --host-context-mib N (or 0 with "
-            "--prefix-cache-disk), lower the RAM expert share, or pass --no-prefix-reuse");
-    }
-    constexpr std::uint64_t kAutoStep = 64ULL << 20;
-    const std::uint64_t cap           = std::max(min_bytes, max_auto_prefix / kAutoStep * kAutoStep);
-    return std::min(target, cap);
 }
 
 std::string HostMemoryLedger::describe() const {
@@ -96,7 +58,7 @@ std::string HostMemoryLedger::describe() const {
                   gib(demand.pageable), gib(demand.load_staging), gib(demand.process_growth), gib(expert_ram),
                   gib(full_need), gib(demand.expert_banks), gib(demand.full_margin),
                   commit_limited ? ", limited by commit room" : "",
-                  capped ? (auto_capped ? ", capped by the RAM-lean default" : ", capped by --expert-ram-mib") : "",
+                  capped ? ", capped by --expert-ram-mib" : "",
                   placement == ExpertPlacement::Full ? "full mode (every expert in RAM)"
                                                      : "SSD tier (experts not in RAM are read from the artifact)");
     return line;
@@ -114,14 +76,8 @@ std::string HostMemoryLedger::summary() const {
                   "from the model files on demand (slower)",
                   gib(snapshot.available_physical), gib(snapshot.total_physical), gib(expert_ram),
                   gib(demand.expert_banks),
-                  capped ? (auto_capped ? " (the RAM-lean default)" : " (--expert-ram-mib)") : "");
+                  capped ? " (--expert-ram-mib)" : "");
     return line;
-}
-
-std::uint64_t display_headroom(DisplayState display, bool elastic, std::optional<std::uint64_t> requested) {
-    if (requested) { return *requested; }
-    if (display == DisplayState::Headless) { return 256 * kLedgerMiB; }
-    return (elastic ? 512 : 1024) * kLedgerMiB;
 }
 
 std::uint64_t internal_reserve(std::uint32_t graphs, std::uint64_t graph_bytes, bool elastic) {
@@ -133,7 +89,7 @@ VramSizing size_expert_frames(const VramSnapshot& snapshot, const VramDemand& de
     VramSizing out;
     out.snapshot = snapshot;
     out.demand   = demand;
-    out.headroom = display_headroom(snapshot.display, demand.elastic, demand.headroom);
+    out.headroom = demand.headroom;
     out.reserve  = internal_reserve(demand.graphs, demand.graph_bytes, demand.elastic);
     const auto signed_bytes = [](std::uint64_t v) { return static_cast<std::int64_t>(v); };
     const std::int64_t room =
@@ -150,8 +106,7 @@ std::uint32_t frame_target(const VramDemand& demand, std::uint64_t chunk_bytes, 
                            std::uint64_t pool_bytes) {
     const auto s              = [](std::uint64_t v) { return static_cast<std::int64_t>(v); };
     const std::uint64_t total = internal_reserve(demand.graphs, demand.graph_bytes, true);
-    const std::int64_t room   = s(snapshot.device_free) + s(pool_bytes) -
-                                s(display_headroom(snapshot.display, true, demand.headroom));
+    const std::int64_t room   = s(snapshot.device_free) + s(pool_bytes) - s(demand.headroom);
     const std::int64_t bytes  = room - s(total);
     if (bytes <= 0 || chunk_bytes == 0 || demand.frame_bytes == 0) { return 0; }
     // Whole chunks: the pool maps and releases in chunks.
@@ -164,13 +119,13 @@ std::string VramSizing::describe() const {
     const auto mib = [](std::uint64_t bytes) { return static_cast<unsigned long long>(bytes / kLedgerMiB); };
     const char* display = snapshot.display == DisplayState::Headless   ? "no display"
                           : snapshot.display == DisplayState::Attached ? "display attached"
-                                                                       : "display unknown (treated as attached)";
+                                                                       : "display unknown";
     char line[512];
     std::snprintf(line, sizeof(line),
                   "VRAM sizing: free %llu of %llu MiB; %s; to allocate %llu; reserve %llu (%u graphs); headroom "
-                  "%llu (%s) -> expert frames %u (%.2f GiB)%s",
+                  "%llu -> expert frames %u (%.2f GiB)%s",
                   mib(snapshot.device_free), mib(snapshot.device_total), display, mib(demand.fixed),
-                  mib(reserve), demand.graphs, mib(headroom), demand.headroom ? "set" : "auto", frames,
+                  mib(reserve), demand.graphs, mib(headroom), frames,
                   gib(static_cast<std::uint64_t>(frames) * demand.frame_bytes),
                   frame_bytes < 0 ? "; the fixed allocations do not fit" : "");
     return line;

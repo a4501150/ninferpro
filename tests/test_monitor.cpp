@@ -189,6 +189,7 @@ void test_profiles() {
     check(mix && mix->vram == 65 && mix->ram == 15, "three-tier percentages parse");
     const auto all = parse_experts_shares("vram=all");
     check(all && all->vram == 100 && all->ram == 0, "vram=all parses to 100/0");
+    check(!parse_experts_shares("auto"), "legacy 'auto' experts refused");
     check(!parse_experts_shares("vram=50%,ram=60%"), "percentages past 100 refused");
     check(!parse_experts_shares("vram=1000,ram=500"), "raw counts return nullopt");
 
@@ -208,13 +209,12 @@ void test_profiles() {
                "max-context = 524288\n"
                "kv-capacity = 1048576\n"
                "max-concurrency = 6\n"
-               "host-context-mib = \"auto\"\n"
+               "host-context-mib = 13312\n"
                "port = 8123\n");
     write_file(dir / "Alpha.toml",
                "model = \"" + (dir / "missing.infernix").string() + "\"\n"
                "[serve]\n"
                "max-context = 262144\n"
-               "kv-capacity = \"auto\"\n"
                "max-concurrency = 6\n"
                "host-context-mib = 8192\n"
                "port = 8000\n");
@@ -233,7 +233,7 @@ void test_profiles() {
     check(kv_pool_mode(1048576, 524288, 6) == "shared", "kv_pool_mode shared when capacity < lanes * ctx");
     check(kv_pool_mode(1572864, 262144, 6) == "full_fit", "kv_pool_mode full_fit when capacity >= lanes * ctx");
     check(kv_pool_mode(1048576, std::nullopt, 6) == "fixed", "kv_pool_mode fixed when geometry missing");
-    check(kv_pool_mode(std::nullopt, 262144, 6) == "auto", "kv_pool_mode auto when capacity absent");
+    check(kv_pool_mode(std::nullopt, 262144, 6) == "unset", "kv_pool_mode unset when capacity absent");
 
     const auto profiles = scan_profiles(dir);
     check(profiles.size() == 4, "scans non-hidden *.toml profiles sorted alphabetically");
@@ -241,21 +241,22 @@ void test_profiles() {
         check(profiles[0].name == "Alpha" && !profiles[0].artifact_exists && profiles[0].default_shares &&
                   profiles[0].default_shares->vram == 100 && !profiles[0].kv_capacity.has_value() &&
                   profiles[0].host_context_mib == 8192,
-              "Alpha profile defaults to auto KV capacity and parses host-context-mib");
+              "Alpha profile omits kv-capacity and parses host-context-mib");
         const auto alpha_j = profile_to_json(profiles[0]);
-        check(alpha_j["kv_capacity"].is_null() && alpha_j["kv_mode"] == "auto" && alpha_j["host_context_mib"] == 8192,
-              "Alpha JSON exposes auto kv_mode and host_context_mib");
+        check(alpha_j["kv_capacity"].is_null() && alpha_j["kv_mode"] == "unset" && alpha_j["host_context_mib"] == 8192,
+              "Alpha JSON exposes unset kv_mode and host_context_mib");
 
         check(profiles[1].name == "Beta" && profiles[1].artifact_exists && profiles[1].served_name == "beta-alias" &&
                   profiles[1].port == 8123 && profiles[1].kv_dtype == "int8" && profiles[1].spec == "dflash2" &&
                   profiles[1].max_context == 524288 && profiles[1].max_concurrency == 6 &&
-                  profiles[1].kv_capacity == 1048576 && !profiles[1].host_context_mib.has_value() &&
+                  profiles[1].kv_capacity == 1048576 && profiles[1].host_context_mib == 13312 &&
                   profiles[1].default_shares && profiles[1].default_shares->vram == 40 &&
                   profiles[1].default_shares->ram == 60,
               "Beta profile reads top-level and [serve] metadata including kv-capacity accurately");
         const auto beta_j = profile_to_json(profiles[1]);
-        check(beta_j["kv_capacity"] == 1048576 && beta_j["kv_mode"] == "shared" && beta_j["host_context_mib"].is_null(),
-              "Beta JSON exposes shared kv_mode and auto host_context_mib");
+        check(beta_j["kv_capacity"] == 1048576 && beta_j["kv_mode"] == "shared" &&
+                  beta_j["host_context_mib"] == 13312,
+              "Beta JSON exposes shared kv_mode and explicit host_context_mib");
 
         check(profiles[2].name == "Broken" && !profiles[2].parse_error.empty(), "Broken profile captures parse error");
 

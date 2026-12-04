@@ -109,7 +109,7 @@ infernix::EngineOptions oracle_options(const char* artifact, const char* ngram) 
     if (ngram != nullptr && *ngram != '\0') { options.ngram_volume_path = ngram; }
     options.kv_cache            = infernix::KvCacheStorage::BFloat16;
     options.max_context         = 8192;
-    options.kv_capacity         = infernix::KvCapacityPolicy::explicit_capacity(8192);
+    options.kv_capacity         = 8192;
     options.max_concurrency      = 1;
     options.max_pending_requests = 1;
     options.enable_vision        = true;
@@ -146,8 +146,7 @@ FrontendHolder artifact_frontend(const char* artifact, const infernix::EngineOpt
     auto reader  = std::make_unique<infernix::artifact::Reader>(artifact);
     auto binder  = std::make_unique<infernix::artifact::Binder>(*reader);
     const q4::Config config =
-        q4::parse_config(reader->directory(),
-                         infernix::models::load_options(options, infernix::models::qwen4::kVisionOffloadAuto));
+        q4::parse_config(reader->directory(), infernix::models::load_options(options));
     if (!config.vision) { throw std::runtime_error("the artifact carries no Vision component"); }
     const auto bytes = [&](std::string_view component, std::string_view role) {
         const auto span = binder->host_object(binder->resource(component, role));

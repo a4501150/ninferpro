@@ -54,7 +54,7 @@ std::optional<std::int64_t> get_int(const toml::table& root, std::string_view ke
 }
 
 // Parses `kv-capacity` matching infernix-serve: positive integer (or numeric string) => explicit
-// token budget; "auto" or absent => nullopt.
+// token budget; absent or non-numeric => nullopt.
 std::optional<std::uint64_t> get_kv_capacity(const toml::table& root) {
     const toml::node* node = lookup_serve_key(root, "kv-capacity");
     if (node == nullptr) { return std::nullopt; }
@@ -64,7 +64,7 @@ std::optional<std::uint64_t> get_kv_capacity(const toml::table& root) {
     }
     if (const auto* s = node->as_string()) {
         const std::string text = trim(s->get());
-        if (text.empty() || text == "auto") { return std::nullopt; }
+        if (text.empty()) { return std::nullopt; }
         std::uint64_t parsed = 0;
         const auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), parsed);
         if (ec == std::errc{} && ptr == text.data() + text.size() && parsed > 0) { return parsed; }
@@ -73,7 +73,7 @@ std::optional<std::uint64_t> get_kv_capacity(const toml::table& root) {
 }
 
 // Parses `host-context-mib` matching infernix-serve: nonnegative integer (or numeric string) =>
-// explicit MiB cap; "auto" or absent => nullopt.
+// explicit MiB cap; absent or non-numeric => nullopt.
 std::optional<std::uint64_t> get_host_context_mib(const toml::table& root) {
     const toml::node* node = lookup_serve_key(root, "host-context-mib");
     if (node == nullptr) { return std::nullopt; }
@@ -83,7 +83,7 @@ std::optional<std::uint64_t> get_host_context_mib(const toml::table& root) {
     }
     if (const auto* s = node->as_string()) {
         const std::string text = trim(s->get());
-        if (text.empty() || text == "auto") { return std::nullopt; }
+        if (text.empty()) { return std::nullopt; }
         std::uint64_t parsed = 0;
         const auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), parsed);
         if (ec == std::errc{} && ptr == text.data() + text.size()) { return parsed; }
@@ -147,7 +147,7 @@ ModelProfile parse_profile_file(const std::filesystem::path& path) {
 
 std::optional<ExpertsShares> parse_experts_shares(std::string_view spec) {
     const std::string cleaned = trim(spec);
-    if (cleaned.empty() || cleaned == "auto") { return ExpertsShares{100, 0}; }
+    if (cleaned.empty()) { return ExpertsShares{100, 0}; }
 
     std::optional<int> vram, ram, ssd;
     std::size_t at = 0;
@@ -220,7 +220,7 @@ std::string profile_engine_url(const ModelProfile& profile) {
 std::string kv_pool_mode(std::optional<std::uint64_t> kv_capacity_tokens,
                          std::optional<std::uint64_t> max_context,
                          std::optional<std::uint64_t> max_concurrency) {
-    if (!kv_capacity_tokens || *kv_capacity_tokens == 0) { return "auto"; }
+    if (!kv_capacity_tokens || *kv_capacity_tokens == 0) { return "unset"; }
     if (max_context && max_concurrency && *max_context > 0 && *max_concurrency > 0) {
         const std::uint64_t logical_total = *max_context * *max_concurrency;
         return *kv_capacity_tokens < logical_total ? "shared" : "full_fit";

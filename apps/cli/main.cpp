@@ -103,10 +103,6 @@ std::string format_kv_cache(infernix::KvCacheStorage storage) {
     return "unknown";
 }
 
-std::string format_kv_capacity_mode(infernix::KvCapacityMode mode) {
-    return mode == infernix::KvCapacityMode::Automatic ? "auto" : "explicit";
-}
-
 // Stats colouring (stderr only). Each statistic gets a stable 256-colour ANSI
 // colour keyed by its name (see product/log_colour), so it keeps the same
 // colour on every line and can be tracked across the log as its value
@@ -221,7 +217,6 @@ void print_generation_summary(const infernix::GenerationResult& result,
                                    memory.runtime_reservation_bytes;
     print_metric("device", std::to_string(memory.device));
     print_metric("max context", std::to_string(memory.max_context));
-    print_metric("KV capacity policy", format_kv_capacity_mode(memory.kv_capacity_mode));
     print_metric("KV capacity", std::to_string(memory.kv_capacity));
     print_metric("KV page groups", std::to_string(memory.kv_capacity_page_groups) + " / " +
                                        std::to_string(memory.kv_capacity_max_page_groups));
@@ -349,9 +344,8 @@ int main(int argc, char** argv) {
         infernix::EngineOptions engine_options;
         infernix::product::apply_engine_config(engine_options, cli);
         // One CLI invocation owns exactly one request and needs no prefix cache.
-        engine_options.context_cache.enabled = false;
-        engine_options.context_cache.host_capacity =
-            infernix::PolicyValue<std::size_t>::explicit_value(0);
+        engine_options.context_cache.enabled             = false;
+        engine_options.context_cache.host_capacity_bytes = 0;
         engine_options.startup_observer    = startup_log.observer();
         engine_options.diagnostic_observer = infernix::product::engine_diagnostic_observer(logger);
 

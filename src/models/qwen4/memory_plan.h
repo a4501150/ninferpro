@@ -19,7 +19,6 @@ using offload::kLedgerMiB;
 using offload::kGraphExecutableBytes;
 using offload::VramDemand;
 using offload::VramSizing;
-using offload::display_headroom;
 using offload::internal_reserve;
 using offload::size_expert_frames;
 using offload::frame_target;

@@ -21,25 +21,6 @@ namespace {
 // floor is in hundreds of slots, not the thousands of a smaller expert.
 constexpr std::uint32_t kMinTierSlots = 64;
 
-// Automatic CPU offload policy defaults for GLM-5.3-Flash (docs/maintainer/glm5_3-flash-design.md §6.3):
-// narrow calls keep 128/256 on PCIe (M / 2 floor so M = 2 misses still land into VRAM frames);
-// wide calls (T >= 4) step to 120/256 NVFP4 or 104/256 GGUF on >= 40 GB/s PCIe x16 links, and
-// 64/256 on narrower links.
-constexpr offload::CpuOffloadProfile kCpuOffloadProfile{
-    .default_workers      = 14,
-    .default_ggml_workers = 14,
-    .default_jobs         = 16,
-    .default_wide_from    = 4,
-    .fast_nvfp4_narrow    = 128,
-    .fast_nvfp4_wide      = 120,
-    .fast_ggml_narrow     = 128,
-    .fast_ggml_wide       = 104,
-    .slow_nvfp4_narrow    = 128,
-    .slow_nvfp4_wide      = 64,
-    .slow_ggml_narrow     = 128,
-    .slow_ggml_wide       = 64,
-};
-
 } // namespace
 
 void ProgramImpl::create_experts(execution::ForwardExperts& experts, std::uint64_t& allocated) {
@@ -58,12 +39,7 @@ void ProgramImpl::create_experts(execution::ForwardExperts& experts, std::uint64
         throw std::logic_error("Glm5Next: the expert banks' largest record stride differs from the device plan's");
     }
 
-    const offload::CpuExpertFormat expert_format =
-        c_.ggml_experts ? offload::CpuExpertFormat::Ggml : offload::CpuExpertFormat::Nvfp4W4A16;
-    // Pre-resolve worker/job caps for the RAM tier's demand ring before tier construction; shares
-    // are resolved below once measure_link() measures the live PCIe H2D bandwidth.
-    const offload::ResolvedCpuOffload cpu_sizing =
-        offload::resolve_cpu_offload(options_.cpu_offload, kCpuOffloadProfile, expert_format, link_bytes_per_second_);
+    const offload::ResolvedCpuOffload cpu_sizing = offload::resolve_cpu_offload(options_.cpu_offload);
 
     offload::ExpertPlacementRuntime::Options placement = options_.placement;
     placement.label                 = "GLM-5.3-Flash";
@@ -146,13 +122,12 @@ void ProgramImpl::create_experts(execution::ForwardExperts& experts, std::uint64
                std::to_string((static_cast<std::uint64_t>(sizing_.frames) * residency_->frame_bytes()) >> 20) + " MiB)");
     diagnostic("device address map: " + residency_->address_map(), DiagnosticLevel::Debug);
 
-    // Measure the live PCIe H2D link before resolving automatic CPU/PCIe miss shares.
+    // Measure the live PCIe H2D link for prefix-cache transfer cost scaling.
     measure_link();
 
     // Decode and verification calls hand part of their host-memory misses to the CPU team, which
     // computes them from the records in place while the link stages the rest.
-    const offload::ResolvedCpuOffload cpu =
-        offload::resolve_cpu_offload(options_.cpu_offload, kCpuOffloadProfile, expert_format, link_bytes_per_second_);
+    const offload::ResolvedCpuOffload cpu = offload::resolve_cpu_offload(options_.cpu_offload);
     diagnostic(cpu.describe());
     if (cpu.enabled()) {
         std::vector<ops::offloaded_moe::CpuMissService::Layer> layers;

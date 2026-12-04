@@ -15,45 +15,39 @@ Or pass every required engine and serving flag directly on the command line (eve
 must be supplied explicitly via `--config` or CLI; missing options fail fast):
 
 ```bash
-./build/apps/infernix-serve models/qwen3_8_27b_nvfp4.ninfer \
+./build/apps/infernix-serve models/GLM-5.3-Flash-Uncensored-NVFP4-Infernix.infernix \
   --host 127.0.0.1 \
   --port 8080 \
-  --max-context 240000 \
-  --kv-capacity auto \
-  --max-concurrency 2 \
+  --max-context 524288 \
+  --kv-capacity 1048576 \
+  --max-concurrency 6 \
   --kv-dtype int8 \
-  --experts auto \
-  --prefill-chunk auto \
-  --prefill-chunk-beside-decode auto \
-  --cpu-expert-workers auto \
-  --cpu-expert-jobs auto \
-  --cpu-pcie-share auto \
-  --host-context-mib 8192 \
-  --spec mtp --draft-tokens 3 \
-  --lm-head-draft \
-  --no-vision \
+  --experts vram=39%,ram=61% \
+  --prefill-chunk 4096 \
+  --prefill-chunk-beside-decode 1024 \
+  --cpu-expert-workers 14 \
+  --cpu-expert-jobs 16 \
+  --cpu-pcie-share 128,120@4 \
+  --host-context-mib 13312 \
+  --spec dflash2 \
+  --draft-model models/GLM-5.3-Flash-DFlash2-Infernix.infernix \
+  --draft-tokens auto \
+  --vision --vision-offload on \
   --preserve-thinking
 ```
 
-The command uses Qwen3.8-27B NVFP4. Each request has a 240,000-token logical ceiling. The hybrid
-prefix cache ([spec](maintainer/hybrid-prefix-cache-spec.md)) with `--kv-capacity auto` sizes the
-shared Main Text KV pool to the Device memory the model and runtime leave free.
-Requests acquire KV pages as execution advances, and pages no active request holds are the Device
-block cache: content-addressed 64-token KV blocks shared across requests. If concurrent growth
-exhausts the pool, cached blocks are evicted first, then the scheduler can pause a request and
-restore it later. `--host-context-mib 8192` is the one pinned Host pool that blocks and sparse state
-snapshots share; every other cache capacity is derived from `--max-concurrency` and
-`--prefill-chunk`.
+Each request has a 524,288-token logical ceiling, sharing one fixed 1,048,576-token paged KV pool
+(`--kv-capacity`). Requests acquire KV pages as execution advances, and pages no active request
+holds are the Device block cache: content-addressed 64-token KV blocks shared across requests. If
+concurrent growth exhausts the pool, cached blocks are evicted first, then the scheduler can pause
+a request and restore it later. `--host-context-mib 13312` sizes the pinned Host pool that blocks
+and sparse state snapshots share.
 
-Other artifacts use the same command shape with their own path. For 35B-A3B DFlash, replace the MTP
-selection with `--spec dflash --draft-tokens 7 --lm-head-draft`. Qwen3.8-27B
-artifacts with DFlash2 companion weights also support `--spec dflash2 --draft-tokens 7`, with
-`--lm-head-draft` optional. DFlash2 accepts draft counts 1..15 and supports the same sampling,
-concurrency, prefix reuse, and image/video request surfaces. It may remain combined with
-`--vision`. Qwen3.8-Flash-Next takes its DFlash2 drafter from a companion artifact:
-`--spec dflash2 --draft-model Qwen3.8-Flash-Next-DFlash2-Infernix.infernix --draft-tokens 7`, with
-1..7 drafts or `auto` and `--lm-head-draft` optional (see the
-[Flash-Next guide](qwen3_8-flash-next.md)).
+Other artifacts use the same command shape with their own path and profile values. Qwen3.8-Flash-Next
+takes its DFlash2 drafter from a companion artifact (`--spec dflash2 --draft-model
+Qwen3.8-Flash-Next-DFlash2-Infernix.infernix --draft-tokens auto`, with 1..7 drafts or `auto` and
+`--lm-head-draft` optional) or its bundled MTP layer (`--spec mtp --draft-tokens auto`); see the
+[Flash-Next guide](qwen3_8-flash-next.md) and [GLM-5.3-Flash guide](glm5_3-flash.md).
 
 When `--model-id` is omitted, the server advertises and accepts the artifact's `metadata.name`,
 falling back to its architecture name when no name is stored. An explicit `--model-id` is a public
@@ -1476,8 +1470,8 @@ model-specific notes live in [GLM-5.3-Flash](glm5_3-flash.md) and
 | `--claude-code-prompt as-sent\|local` | Anthropic Messages from Claude Code: use its System prompt as sent, or replace its Claude-specific parts with a short local-agent preamble ([Anthropic Messages](#anthropic-messages)) | `as-sent` |
 | `--rope-yarn-factor F` | startup-fixed runtime YaRN factor, finite `[1,4]`; extends allowed ceiling only | `1` |
 | `--max-context N` | logical context ceiling of each sequence | **required** |
-| `--kv-capacity N\|auto` | explicit shared Main Text KV capacity, or maximize it from remaining GPU memory (`auto`; offloaded MoE models: `auto` = `max-concurrency * max-context`) | **required** |
-| `--vram-headroom-mib N\|auto` | VRAM in MiB left free after startup sizing (`auto`: 1024 with display / fixed pool, 512 with display / elastic pool, 256 headless; [Expert placement](expert-placement.md#vram-and-host-ram-budgets)) | `auto` |
+| `--kv-capacity N` | explicit shared Main Text KV pool capacity in tokens (`>= --max-context`) | **required** |
+| `--vram-headroom-mib N` | VRAM in MiB left free after startup sizing ([Expert placement](expert-placement.md#vram-and-host-ram-budgets)) | `1024` |
 | `--expert-tail-skip R` | Qwen3.8-Flash-Next approximate decode miss skip for rank `R..9` (`1..9`; [guide](qwen3_8-flash-next.md#run)) | off |
 | `--expert-state FILE\|off` | offloaded MoE saved expert usage ranking for warm starts; `off` starts cold and saves nothing ([Expert placement](expert-placement.md#startup-placement-forms)) | `<artifact>.expert-state` |
 | `--expert-stripe FILE` | offloaded MoE second-drive tail stripe (`tools/artifact/expert_stripe.py`) for SSD-tier reads ([Expert placement](expert-placement.md#ram-and-ssd-tiers)) | none |
@@ -1486,8 +1480,8 @@ model-specific notes live in [GLM-5.3-Flash](glm5_3-flash.md) and
 | `--pending-timeout-ms N` | maximum preparation-plus-admission wait | `30000` |
 | `--keep-alive-timeout-sec N` | how long an HTTP connection stays open after its response finishes, for the client's next request on the same connection (valid range `1..3600`). The server advertises it as `Keep-Alive: timeout=N` and closes an idle connection 10 s later. Client pools reuse connections between turns; when the server closes a connection first, a client can write its next request onto it (even one that checks a pooled socket before reusing it, if the close is in flight between the check and the write) and loses that request: Bun's `fetch` and the AI SDK do not retry a POST. The timeout close is graceful (a FIN first, then a short drain of anything the client sent), and a request that does arrive re-arms the window on both sides. Two kinds of client pool meet it: one that reads `Keep-Alive: timeout` retires the connection by the advertised deadline, before the server's close; one that ignores the header keeps its own idle timeout, which the window must exceed. Bun's `fetch` (opencode's client) is of the second kind, with a 5-minute idle timeout that fires 4-5 minutes after the last response, so the default outlasts it. Set the window above the longest idle timeout of the header-blind client pools you serve. Each open connection holds a request worker (an idle one wakes every 10 ms) for its whole idle window; the pool ceiling (`--max-http-clients`) bounds how many | `360` |
 | `--max-http-clients N` | ceiling on simultaneous open HTTP connections. cpp-httplib runs each connection's keep-alive loop as a request-worker task, so an open connection — idle or not — holds a worker; the pool spawns on demand from the admission-sized base up to this ceiling, and connections beyond it queue (`--max-pending-requests` deep) before the accept loop refuses them. Values below the admission requirement are raised to it at startup | `64` |
-| `--prefill-chunk N\|auto` | text-prefill chunk in multiples of 128, or `auto` (`16384` for `qwen4`, `2048` for `glm5_next`) | **required** |
-| `--prefill-chunk-beside-decode N\|auto` | `qwen4` and `glm5_next` prefill call size, a multiple of 128 or `auto` (`1024`), while another request decodes | **required** |
+| `--prefill-chunk N` | text-prefill chunk in multiples of 128 | **required** |
+| `--prefill-chunk-beside-decode N` | `qwen4` and `glm5_next` prefill call size, a multiple of 128, while another request decodes | **required** |
 | `--prefill-split-workspace-mib N` | workspace in MiB, `0..16384`, that FP32 prompt-attention partials may take when splitting keys across SMs (`0` turns splitting off; BF16 KV ignores it) | `256` |
 | `--log-stats-interval-ms N` | aggregate throughput report interval; `0` disables it | `5000` |
 | `--log-stats-panel on\|off` | pin the session statistics panel beneath the console log on an interactive terminal | `on` |
@@ -1497,12 +1491,12 @@ model-specific notes live in [GLM-5.3-Flash](glm5_3-flash.md) and
 | `--debug LIST` | log the Engine's trace lines for these subsystems at any log level, comma-separated: `prefix-cache` (captures, refusals, evictions, selections), `disk` (the prefix cache's Disk tier), `scheduler` (admissions, deferrals, pauses, restores), or `all` | off |
 | `--device N` | CUDA device index | `0` |
 | `--ram-headroom-mib N` | physical Host RAM in MiB left free by pinned weights and caches ([Expert placement](expert-placement.md#vram-and-host-ram-budgets)) | `2048` |
-| `--experts SPEC\|auto` | offloaded MoE three-tier placement (`auto`, `vram=all`, or shares/counts; [Expert placement](expert-placement.md#startup-placement-forms)) | **required** (unless `--expert-placement` or `--expert-ram-mib`) |
-| `--expert-ram-mib N\|auto` | offloaded MoE Host RAM budget in MiB for routed experts; cannot combine with `--experts` / `--expert-placement` ([Expert placement](expert-placement.md#startup-placement-forms)) | `auto` |
-| `--ngram-residency auto\|ram\|volume` | Qwen3.8-Flash-Next PLE n-gram table residency ([guide](qwen3_8-flash-next.md#ple-n-gram-table)) | **required** when `--ngram-volume` is set |
-| `--cpu-expert-workers N\|auto` | offloaded MoE CPU expert worker threads (`0..256`; `0` disables CPU-served misses; `auto` uses the family default clamped to host hardware threads; [Expert placement](expert-placement.md#cpu-expert-offload-tuning)) | **required** |
-| `--cpu-expert-jobs N\|auto` | offloaded MoE maximum CPU-served misses per layer call (`0..512`; `0` disables CPU-served misses; `auto` uses the family default) | **required** |
-| `--cpu-pcie-share SPEC\|auto` | offloaded MoE host-memory misses kept on PCIe staging (the rest go to CPU up to `--cpu-expert-jobs`): `auto` (centralized link-tier and format-aware default), `N` (`0..256` 256ths), `P%` (`0%..100%`), or `narrow,wide[@cols]` (e.g. `128,104@4` or `50%,40.6%@4`) | **required** |
+| `--experts SPEC` | offloaded MoE three-tier placement (`vram=all`, or shares/counts; [Expert placement](expert-placement.md#startup-placement-forms)) | **required** (unless `--expert-placement` or `--expert-ram-mib`) |
+| `--expert-ram-mib N` | offloaded MoE Host RAM budget in MiB for routed experts (positive integer); cannot combine with `--experts` / `--expert-placement` ([Expert placement](expert-placement.md#startup-placement-forms)) | unset |
+| `--ngram-residency ram\|volume` | Qwen3.8-Flash-Next PLE n-gram table residency ([guide](qwen3_8-flash-next.md#ple-n-gram-table)) | **required** when `--ngram-volume` is set |
+| `--cpu-expert-workers N` | offloaded MoE CPU expert worker threads (`0..256`; `0` disables CPU-served misses; clamped to host hardware threads; [Expert placement](expert-placement.md#cpu-expert-offload-tuning)) | **required** |
+| `--cpu-expert-jobs N` | offloaded MoE maximum CPU-served misses per layer call (`0..512`; `0` disables CPU-served misses) | **required** |
+| `--cpu-pcie-share SPEC` | offloaded MoE host-memory misses kept on PCIe staging (the rest go to CPU up to `--cpu-expert-jobs`): `N` (`0..256` 256ths), `P%` (`0%..100%`), or `narrow,wide[@cols]` (e.g. `128,104@4` or `50%,40.6%@4`) | **required** |
 | `--context-cost-presets FILE` | optional runtime context-cost preset registry | generic + compiled defaults |
 | `--max-request-mib N` | body-size limit before JSON parsing | `384` |
 | `--media-cache-mib N` | LRU-retained prepared BF16 media payloads; `0` disables retention | `1024` |
@@ -1520,9 +1514,7 @@ model-specific notes live in [GLM-5.3-Flash](glm5_3-flash.md) and
 | `--draft-tokens N\|auto` | MTP `1..7` (Qwen3.5/3.6 `1..5`); DFlash/DFlash2 `1..15` (Qwen3.8-Flash-Next and GLM-5.3-Flash DFlash2 `1..7`). `N` drafts and verifies N tokens every round (fewer only near the output limit). `auto` on Qwen3.8-Flash-Next DFlash2: each round drafts 7 and verifies the number its drafts' calibrated probabilities make fastest ([guide](qwen3_8-flash-next.md#run)); on GLM-5.3-Flash rounds draft 5 and verify the calibrated number via online per-batch `RoundCostModel` ([design §10.2](maintainer/glm5_3-flash-design.md#102-draft-policy)). `auto` (MTP): each round drafts the length the request's learned acceptance makes fastest (`0..7` on Qwen3.8-Flash-Next, `1..5` on Qwen3.5/3.6) | **required** when `--spec != none` |
 | `--lm-head-draft` | optimized proposal head | off |
 | `--draft-model FILE` | Qwen3.8-Flash-Next and GLM-5.3-Flash with `--spec dflash2`: the DFlash2 drafter's companion artifact (`tools.convert --components dflash2`); Qwen3.5/3.6 artifacts bundle their drafters and refuse it | unset |
-| `--spec-min-p P\|auto` | Qwen3.8-Flash-Next with `--spec mtp` or `--spec dflash2`, and GLM-5.3-Flash with `--spec dflash2`, only (other models refuse it at startup): a one-request round verifies its drafts up to the first whose drafter probability (MTP's draft head, DFlash2's candidate selector) is below `P`, `0..1`; `0` verifies every draft | `auto` (`0.5` with MTP `--draft-tokens auto`, else `0`) |
-| `--draft-tree-nodes auto\|LIST` | DFlash2 tree verification, each row's tree built on the device from the drafter's candidate lattice; works with every `--kv-dtype`. `auto` (recommended) lets every all-neural round of up to four rows choose the chain or a tree of `draft tokens + 5` or `+ 9` columns from measured round time and acceptance at its batch size and context length; on an artifact whose GDN input projections cannot verify trees it keeps chain verification and logs a warning. A LIST fixes the column count by batch size: entry *c* (anchor included, `draft tokens + 2..32`) applies to rounds of *c* rows, the last entry repeats for larger batches and `0` keeps chain verification; see [tree verification](maintainer/tree-verification.md) | off |
-| `--draft-tree-paths N` | most root-to-leaf paths per tree row, `2..8` | `8` |
+| `--spec-min-p P` | Qwen3.8-Flash-Next with `--spec mtp` or `--spec dflash2`, and GLM-5.3-Flash with `--spec dflash2`, only: a one-request round verifies its drafts up to the first whose drafter probability (MTP's draft head, DFlash2's candidate selector) is below `P`, `0..1`; `0` verifies every draft | `0` |
 | `--ngram-draft-tokens N` | verified n-gram copy proposals per round beside the `--spec` drafter (Qwen3.8-Flash-Next: also alone, `1..15`), `1..63`; `0` disables; see [ngram copy proposals](ngram.md) | `0` |
 | `--ngram-min-match N` | minimum matched tokens for an n-gram proposal, `4..64` | `12` |
 | `--ngram-archive-mib N` | RAM archive that keeps n-gram sources across the requests of a conversation; requires `--ngram-draft-tokens`; `0` keeps drafting request-local | `0` |
@@ -1534,16 +1526,16 @@ model-specific notes live in [GLM-5.3-Flash](glm5_3-flash.md) and
 | `--reasoning-loop MODE` | `off`, `stop` or `conclude`: reasoning-loop guard for thinking requests without a token constraint (details under [OpenAI Chat Completions](#openai-chat-completions)) | `off` |
 | `--end-in-thinking MODE` | `refuse` or `allow`: whether a reply may end while its thinking is open (`refuse`: the end-of-turn tokens get no probability until the thinking closes; details under [OpenAI Chat Completions](#openai-chat-completions)) | `refuse` |
 | `--vision` / `--no-vision` | explicitly enable or disable media input (in TOML: `vision = true \| false`) | **required** |
-| `--vision-offload auto\|on\|off` | keep the vision tower in pinned system RAM and borrow Device memory only while encoding; `on` requires `--vision`. `auto` is on for Qwen3.8-Flash-Next and GLM-5.3-Flash (the expert cache lends the encode memory) and off for Qwen3.5 | **required** when `--vision` is set |
+| `--vision-offload on\|off` | keep the vision tower in pinned system RAM and borrow Device memory only while encoding; `on` requires `--vision` | **required** when `--vision` is set |
 | `--vision-max-merged N` | merged vision tokens per image or video, `64..32768` | `32768` |
 | `--no-cuda-graph` | disable CUDA Graph decode | graphs on |
 | `--no-prefix-reuse` | disable the prefix cache: every request prefills from the root, and a paused request recovers by replay; rejected with `--host-context-mib` and the cache options below | prefix reuse on |
-| `--host-context-mib N\|auto` | pinned Host slab pool for prefix-cache KV blocks and state snapshots ([spec](maintainer/hybrid-prefix-cache-spec.md)). `0` disables Host tier (Qwen3.5: Device-only; GLM-5.3-Flash and Qwen3.8-Flash-Next: requires `--prefix-cache-disk`). `auto` computes `lines * KV_bytes(max-context) + 4 * max-concurrency * snapshot_bytes` (64 MiB step, no hardcoded GiB floor) from the loaded model's exact KV page and snapshot sizes and clamps to half of spare Host RAM (failing fast if below one snapshot) | **required** (unless `--no-prefix-reuse`) |
+| `--host-context-mib N` | pinned Host slab pool in MiB for prefix-cache KV blocks and state snapshots ([spec](maintainer/hybrid-prefix-cache-spec.md)); `0` disables Host tier (requires `--prefix-cache-disk`) | **required** (unless `--no-prefix-reuse`) |
 | `--prefix-cache-disk DIR` | GLM-5.3-Flash and Qwen3.8-Flash-Next: persistent cuFile SSD prefix-cache tier (`slots.bin`, journal, manifest, lock; [guide](qwen3_8-flash-next.md#prefix-cache-and-disk-tier)) | off |
 | `--prefix-cache-disk-gib N` | size of the `--prefix-cache-disk` tier in GiB | `64` |
-| `--cache-taps-per-request N` | new prefill state snapshots per request (`0..64`) | `8`; `2` without Host tier |
-| `--cache-tap-ladder N` | history-snapshot ladder base G; flexible taps at `prompt − G·2^k` | `max(4096, 2 * prefill-chunk)` (Flash-Next caps chunk at `4096`) |
-| `--cache-tap-min-gap N` | minimum tokens between ladder snapshots | `max(1024, prefill-chunk)` (Flash-Next caps chunk at `4096`) |
+| `--cache-taps-per-request N` | new prefill state snapshots per request (`0..64`) | `8` |
+| `--cache-tap-ladder N` | history-snapshot ladder base G; flexible taps at `prompt − G·2^k` | `8192` |
+| `--cache-tap-min-gap N` | minimum tokens between ladder snapshots | `4096` |
 | `--no-queue-holds` | disable queue holds on prefix-cache eviction ([spec](maintainer/hybrid-prefix-cache-spec.md#96-queue-holds)) | holds on |
 | `--no-thinking` | disable thinking by default | thinking on |
 | `--preserve-thinking` | preserve closed-turn assistant reasoning by default | off |
@@ -1644,24 +1636,24 @@ program skips the other's table. [`infernix.example.toml`](../infernix.example.t
 example.
 
 ```toml
-model = "models/qwen3_8_27b_nvfp4.ninfer"
-max-context = 240000
+model = "models/GLM-5.3-Flash-Uncensored-NVFP4-Infernix.infernix"
+max-context = 524288
 kv-dtype = "int8"
-kv-capacity = "auto"
-experts = "auto"
-prefill-chunk = "auto"
-cpu-expert-workers = "auto"
-cpu-expert-jobs = "auto"
-cpu-pcie-share = "auto"
+kv-capacity = 1048576
+experts = "vram=39%,ram=61%"
+prefill-chunk = 4096
+cpu-expert-workers = 14
+cpu-expert-jobs = 16
+cpu-pcie-share = "128,120@4"
 spec = "dflash2"
-draft-tokens = 7
-lm-head-draft = true
+draft-model = "models/GLM-5.3-Flash-DFlash2-Infernix.infernix"
+draft-tokens = "auto"
 vision = false
 
 [serve]
-max-concurrency = 2
-prefill-chunk-beside-decode = "auto"
-host-context-mib = "auto"
+max-concurrency = 6
+prefill-chunk-beside-decode = 1024
+host-context-mib = 13312
 host = "127.0.0.1"
 port = 8080
 api-key = "local-secret"
@@ -1844,10 +1836,7 @@ only with request logging and add no per-token records.
 `drafted_tokens`, and `accepted_tokens` whose proposal came from n-gram copy drafting, and the
 `ngram_archive_rounds`, `ngram_archive_drafted_tokens`, and `ngram_archive_accepted_tokens` counters
 are the part of those whose copy source was the retained draft archive (see [n-gram
-drafting](ngram.md)). With DFlash2 tree verification (`--draft-tree-nodes`), `tree_rounds` counts
-rounds that verified a tree, `tree_side_rounds` those whose accepted path left the main chain, and
-`tree_side_accepted_tokens` the drafts those paths accepted after leaving it, which a chain round
-would not have accepted; `drafted_tokens` counts every verified tree column. The `speculative.ngram_archive` object reports that archive at the end of the
+drafting](ngram.md)). The `speculative.ngram_archive` object reports that archive at the end of the
 request: `enabled` when the server has one (`--ngram-archive-mib`), `bound` when the request was
 bound to a draft session, `published` when its input and output were published into it,
 `generation` as the session's latest completed generation, `sources` and `session_bytes` as the
@@ -1862,17 +1851,12 @@ be added to `workspace.capacity_bytes`. The field is `null` when Vision is disab
 `cuda_graph_allowance_bytes` is the CUDA Graph memory
 the KV sizing reserved, and `cuda_graph_measured_bytes` the Device memory graph preparation
 actually took at startup (`0` without CUDA Graphs); the startup log warns when the second exceeds
-the first. When the graphs find no Device memory at all, a Qwen3.5-family engine with
-`--kv-capacity auto` warns and starts once more with 1 GiB more headroom (a smaller KV capacity);
-an explicit `--kv-capacity` fails startup instead.
+the first.
 
 `server_start.engine.prefill_split_workspace_mib` records `--prefill-split-workspace-mib`.
-`spec_min_p` records
-`--spec-min-p` (`null`: 0.5 with `--draft-tokens auto`, else 0). `speculative_draft_window` and
-`speculative_draft_auto` record `--draft-tokens` (`auto` records the resolved ceiling and true). `draft_tree_nodes` (eight
-entries, one per batch size, all zero for `auto`), `draft_tree_auto` and `draft_tree_paths`
-record `--draft-tree-nodes` and `--draft-tree-paths`; `draft_tree_auto` is the resolved value,
-false when the artifact cannot verify trees. `ngram_draft_window` and
+`spec_min_p` records `--spec-min-p` (default `0`). `speculative_draft_window` and
+`speculative_draft_auto` record `--draft-tokens` (`auto` records the resolved ceiling and true).
+`ngram_draft_window` and
 `ngram_min_match` record `--ngram-draft-tokens` (`0` disables n-gram drafting) and
 `--ngram-min-match`; `ngram_archive_bytes` and `ngram_session_bytes` are the draft-archive budgets
 from `--ngram-archive-mib` (`0` keeps drafting request-local) and `--ngram-session-mib`; and
@@ -2012,10 +1996,9 @@ values in `[1,4]` (default `1`, native RoPE unchanged). It extends only the allo
 selected speculative-backend limits still apply. Long-context extrapolation does not guarantee
 answer quality; validate the workload before deployment.
 
-`--max-context` is each sequence's logical ceiling. `--kv-capacity` fixes the shared Main Text KV
-pool used by active requests and retained prefixes. `auto` accounts for the complete enabled runtime
-and leaves 1 GiB of sizing headroom (`--vram-headroom-mib`); omitting the option selects `auto`
-with the prefix cache and follows `--max-context` with `--no-prefix-reuse`. The
+`--max-context` is each sequence's logical ceiling. `--kv-capacity` sets the explicit shared Main
+Text KV pool used by active requests and retained prefixes (`>= --max-context`), while
+`--vram-headroom-mib` (default `1024`) leaves sizing headroom for the display and other programs. The
 CUDA Graph driver-state allowance reserved against that budget is 64 MiB plus 4 MiB for every
 decode-graph executable the engine instantiates: one per topology class of each captured family,
 for every batch size up to `--max-concurrency` (DFlash and DFlash2 capture a second family when

@@ -150,30 +150,6 @@ void test_expert_cap() {
             "a cap larger than the ledger leaves is flagged");
 }
 
-
-// The RAM-lean default's cap (a card whose VRAM cache holds every expert): it selects the SSD tier
-// like an explicit cap but the ledger lines name the default, not --expert-ram-mib.
-void test_lean_auto_cap() {
-    HostMemoryDemand d       = flash_next();
-    const std::uint64_t need = need_for_full(d);
-    d.expert_cap             = 22 * kGiB;
-    d.lean_auto_cap          = true;
-    const HostMemoryLedger lean = plan_host_memory(snapshot(need + kGiB, 200 * kGiB), d);
-    require(lean.placement == ExpertPlacement::Tier && lean.expert_ram == 22 * kGiB && lean.capped &&
-                lean.auto_capped && !lean.cap_too_large,
-            "the lean default's cap gives the SSD tier with the hot set");
-    require(lean.describe().find("capped by the RAM-lean default") != std::string::npos &&
-                lean.describe().find("--expert-ram-mib") == std::string::npos,
-            "the ledger line names the RAM-lean default: " + lean.describe());
-    require(lean.summary().find("(the RAM-lean default)") != std::string::npos,
-            "the summary names the RAM-lean default: " + lean.summary());
-    // A RAM-starved machine (a game running): the cap the ledger cannot give is still flagged.
-    d.expert_cap    = 40 * kGiB;
-    d.lean_auto_cap = true;
-    const HostMemoryLedger tight = plan_host_memory(snapshot(30 * kGiB, 200 * kGiB), d);
-    require(tight.cap_too_large, "a lean cap beyond the room is flagged like an explicit one");
-}
-
 // ---------------------------------------------------------------- RT7
 
 constexpr std::uint64_t kRecord = 2'764'800; // one nvfp4_expert_rg16_v1 record of this model
@@ -186,12 +162,13 @@ VramSnapshot card(std::uint64_t free, DisplayState display) {
     return s;
 }
 
-VramDemand demand(std::uint64_t fixed, std::uint32_t graphs) {
+VramDemand demand(std::uint64_t fixed, std::uint32_t graphs, std::uint64_t headroom = 1024 * kMiB) {
     VramDemand d;
     d.graphs      = graphs;
     d.fixed       = fixed;
     d.frame_bytes = kRecord;
     d.max_frames  = 48 * 512 - 1;
+    d.headroom    = headroom;
     return d;
 }
 
@@ -206,19 +183,6 @@ void test_graph_bound() {
             "DFlash2: a proposal graph per batch size and a catch-up graph per batch size and width");
 }
 
-void test_display_headroom() {
-    require(display_headroom(DisplayState::Headless, false, std::nullopt) == 256 * kMiB, "headless: 256 MiB");
-    require(display_headroom(DisplayState::Attached, false, std::nullopt) == 1024 * kMiB,
-            "a display with a fixed pool: 1 GiB");
-    require(display_headroom(DisplayState::Attached, true, std::nullopt) == 512 * kMiB,
-            "a display with an elastic pool: 512 MiB");
-    require(display_headroom(DisplayState::Unknown, false, std::nullopt) == 1024 * kMiB,
-            "an unknown display counts as attached");
-    require(display_headroom(DisplayState::Attached, false, 0) == 0 &&
-                display_headroom(DisplayState::Headless, false, 3 * kGiB) == 3 * kGiB,
-            "a requested headroom wins in every state");
-}
-
 void test_internal_reserve() {
     require(internal_reserve(1, kGraphExecutableBytes, false) == 256 * kMiB, "few graphs: the 256 MiB floor");
     require(internal_reserve(40, kGraphExecutableBytes, false) == 128 * kMiB + 160 * kMiB,
@@ -228,16 +192,23 @@ void test_internal_reserve() {
 }
 
 void test_sizing() {
-    // Headless: frames take free - fixed - headroom - reserve.
+    // Frames take free - fixed - explicit headroom - reserve, independent of display state.
     const std::uint64_t free  = 28 * kGiB;
     const std::uint64_t fixed = 3 * kGiB;
-    const VramSizing headless = size_expert_frames(card(free, DisplayState::Headless), demand(fixed, 20));
+    const VramSizing low_headroom =
+        size_expert_frames(card(free, DisplayState::Headless), demand(fixed, 20, 256 * kMiB));
     const std::int64_t expect = static_cast<std::int64_t>(free - fixed - 256 * kMiB - 256 * kMiB);
-    require(headless.frame_bytes == expect && headless.frames == static_cast<std::uint32_t>(expect / kRecord),
-            "headless sizing");
-    const VramSizing attached = size_expert_frames(card(free, DisplayState::Attached), demand(fixed, 20));
-    require(attached.frame_bytes == expect - static_cast<std::int64_t>(768 * kMiB),
-            "a display takes 768 MiB more with a fixed pool");
+    require(low_headroom.frame_bytes == expect &&
+                low_headroom.frames == static_cast<std::uint32_t>(expect / kRecord),
+            "explicit 256 MiB headroom sizing");
+    const VramSizing default_headroom =
+        size_expert_frames(card(free, DisplayState::Attached), demand(fixed, 20));
+    require(default_headroom.frame_bytes == expect - static_cast<std::int64_t>(768 * kMiB),
+            "default 1024 MiB headroom takes 768 MiB more than 256 MiB");
+    const VramSizing headless_default =
+        size_expert_frames(card(free, DisplayState::Headless), demand(fixed, 20));
+    require(headless_default.frame_bytes == default_headroom.frame_bytes,
+            "explicit headroom does not vary with display state");
 
     // The fixed allocations do not fit: negative bytes, no frames, and the line says so.
     const VramSizing over = size_expert_frames(card(2 * kGiB, DisplayState::Headless), demand(fixed, 20));
@@ -250,11 +221,10 @@ void test_sizing() {
     all.max_frames = 100;
     require(size_expert_frames(card(free, DisplayState::Headless), all).frames == 100, "frames clamp to max_frames");
 
-    VramDemand set   = demand(fixed, 20);
-    set.headroom     = 0;
+    VramDemand set   = demand(fixed, 20, 0);
     const auto line  = size_expert_frames(card(free, DisplayState::Attached), set).describe();
-    require(line.find("headroom 0 (set)") != std::string::npos && line.find("display attached") != std::string::npos,
-            "the sizing line names the headroom's source and the display: " + line);
+    require(line.find("headroom 0") != std::string::npos && line.find("display attached") != std::string::npos,
+            "the sizing line names the headroom and the display: " + line);
 
     // The test seam replaces the sources opened afterwards.
     infernix::testing::set_vram_budget_source([] { return card(5 * kGiB, DisplayState::Headless); });
@@ -274,6 +244,7 @@ void test_frame_target() {
     d.graphs      = 20;
     d.frame_bytes = kRecord;
     d.max_frames  = 48 * 512 - 1;
+    d.headroom    = 256 * kMiB;
     const std::uint64_t total  = 31'419 * kMiB;
     const std::uint64_t other  = 6 * kGiB; // dense weights, KV, workspace, staging, context
     // Sizing left headroom (256) + reserve (256) free, on the chunk grid.
@@ -290,10 +261,12 @@ void test_frame_target() {
         d, kChunk, card(free0 > 2 * kGiB ? free0 - 2 * kGiB : 0, DisplayState::Headless), pool);
     require(squeezed_target < frames, "external pressure lowers the target");
 
-    // A display appears: elastic headroom rises from 256 to 512 MiB, lowering the target.
-    const std::uint32_t with_display =
-        frame_target(d, kChunk, card(free0, DisplayState::Attached), pool);
-    require(with_display < frames, "a display's headroom lowers the target");
+    // Higher explicit headroom lowers the target.
+    VramDemand more_headroom = d;
+    more_headroom.headroom   = 512 * kMiB;
+    const std::uint32_t with_headroom =
+        frame_target(more_headroom, kChunk, card(free0, DisplayState::Attached), pool);
+    require(with_headroom < frames, "higher explicit headroom lowers the target");
 
     // Extra free VRAM adds spare allowance above the current pool.
     const std::uint32_t roomy =
@@ -307,39 +280,6 @@ void test_frame_target() {
             "the frame clamp caps the target");
 }
 
-void test_clamp_auto_prefix_host_bytes() {
-    HostMemoryDemand d            = flash_next();
-    const std::uint64_t need      = need_for_full(d);
-    const std::uint64_t desired   = 12 * kGiB;
-    const std::uint64_t min_bytes = 160 * kMiB;
-
-    // Plenty of spare RAM (half of 30 GiB > 12 GiB): keeps desired untouched.
-    const auto plenty =
-        clamp_auto_prefix_host_bytes(snapshot(need + 30 * kGiB, 200 * kGiB), d, desired, min_bytes);
-    require(plenty == desired, "abundant RAM preserves auto prefix Host capacity");
-
-    // Moderate spare RAM (half of 10 GiB ~ 5 GiB): clamps below desired on 64 MiB step.
-    const auto tight =
-        clamp_auto_prefix_host_bytes(snapshot(need + 10 * kGiB, 200 * kGiB), d, desired, min_bytes);
-    require(tight >= min_bytes && tight < desired && (tight % (64 * kMiB)) == 0,
-            "tight RAM clamps auto prefix Host capacity to half of spare RAM on 64 MiB boundary");
-
-    // Starved RAM (spare/2 < min_bytes): fails fast instead of stealing RAM from experts.
-    bool threw = false;
-    try {
-        (void)clamp_auto_prefix_host_bytes(snapshot(need - 4 * kGiB, 200 * kGiB), d, desired, min_bytes);
-    } catch (const std::runtime_error&) { threw = true; }
-    require(threw, "starved RAM fails fast when half of spare RAM cannot hold one snapshot");
-
-    // Unplaced --experts auto override: subtracting only non-VRAM experts keeps spare RAM
-    // intact when full expert_banks exceeds available RAM.
-    const std::uint64_t non_vram = d.expert_banks / 2;
-    const auto unplaced_avail    = need - non_vram + 30 * kGiB;
-    require(clamp_auto_prefix_host_bytes(snapshot(unplaced_avail, 200 * kGiB), d, desired, min_bytes,
-                                         non_vram) == desired,
-            "unplaced expert_ram_target counts only non-VRAM experts");
-}
-
 } // namespace
 
 int main() {
@@ -350,13 +290,10 @@ int main() {
         test_commit_limit();
         test_starved_and_describe();
         test_expert_cap();
-        test_lean_auto_cap();
         test_graph_bound();
-        test_display_headroom();
         test_internal_reserve();
         test_sizing();
         test_frame_target();
-        test_clamp_auto_prefix_host_bytes();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL: %s\n", error.what());
         return 1;

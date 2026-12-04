@@ -160,6 +160,7 @@ infernix::EngineOptions engine_options(const Setup& setup, Drafter drafter, std:
     options.artifact_path = setup.artifact;
     if (setup.ngram != nullptr) { options.ngram_volume_path = setup.ngram; }
     options.max_context          = 4096;
+    options.kv_capacity          = options.max_context * concurrency;
     const char* kv               = std::getenv("INFERNIX_QWEN4_KV");
     options.kv_cache             = kv != nullptr ? infernix::test::parse_kv_cache_storage(kv) : infernix::KvCacheStorage::Int8Group64;
     options.max_concurrency      = concurrency;
@@ -252,11 +253,10 @@ Tokens synthetic_tokens(std::size_t count, std::uint32_t seed) {
 // so the counts must equal the first run's too.
 int zero_token_resume(const Setup& setup) {
     std::printf("== the zero-token resume with the prefix cache (512-token calls)\n");
-    infernix::EngineOptions options = engine_options(setup, Drafter::TextHead, 1);
-    options.kv_capacity   = infernix::KvCapacityPolicy::explicit_capacity(4608);
-    options.prefill_chunk = infernix::PolicyValue<std::uint32_t>::explicit_value(512);
-    options.context_cache.host_capacity =
-        infernix::PolicyValue<std::size_t>::explicit_value(2ULL << 30);
+    infernix::EngineOptions options           = engine_options(setup, Drafter::TextHead, 1);
+    options.kv_capacity                       = 4608;
+    options.prefill_chunk                     = 512;
+    options.context_cache.host_capacity_bytes = 2ULL << 30;
     infernix::Engine engine(std::move(options));
     const Tokens p = synthetic_tokens(1500, 41);
     const auto first  = engine.generate(engine.prepare_tokens(p), request(0.0F, 0, 96, true));
@@ -282,11 +282,10 @@ int zero_token_resume(const Setup& setup) {
 // The prefix cache's tap resume (test_prefix_cache_real's scenario) with the drafter's ring.
 int tap_resume(const Setup& setup) {
     std::printf("== tap resume with the prefix cache (512-token calls)\n");
-    infernix::EngineOptions options = engine_options(setup, Drafter::TextHead, 1);
-    options.kv_capacity   = infernix::KvCapacityPolicy::explicit_capacity(4608);
-    options.prefill_chunk = infernix::PolicyValue<std::uint32_t>::explicit_value(512);
-    options.context_cache.host_capacity =
-        infernix::PolicyValue<std::size_t>::explicit_value(2ULL << 30);
+    infernix::EngineOptions options           = engine_options(setup, Drafter::TextHead, 1);
+    options.kv_capacity                       = 4608;
+    options.prefill_chunk                     = 512;
+    options.context_cache.host_capacity_bytes = 2ULL << 30;
     infernix::Engine engine(std::move(options));
     // A leaves a tap at 1024; B shares 1,400 tokens, resumes at 1024 and prefills 1024..1536..1700.
     const Tokens a = synthetic_tokens(1500, 11);

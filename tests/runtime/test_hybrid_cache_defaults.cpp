@@ -1,7 +1,6 @@
 #include "models/registry.h"
 #include "runtime/engine/engine_options.h"
 
-#include <chrono>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -16,7 +15,6 @@ int check(bool condition, const char* message) {
 }
 
 using infernix::EngineOptions;
-using infernix::PolicyValue;
 using infernix::models::Architecture;
 
 EngineOptions normalize_engine_options(EngineOptions options,
@@ -30,166 +28,111 @@ EngineOptions normalize_engine_options(EngineOptions options,
 int main() {
     int failures = 0;
 
-    // The prefix cache derives every automatic tuning value from the rest of the configuration.
-    // With automatic Host tier at concurrency 2 and a 2048-token chunk: 8 taps, ladder
-    // max(4096, 2 * 2048) = 4096 and minimum gap max(1024, 2048) = 2048.
+    // Static defaults pass normalization untouched and retain their explicit values.
     {
         EngineOptions options;
         options.max_concurrency                  = 2;
-        options.prefill_chunk                    = PolicyValue<std::uint32_t>::explicit_value(2048);
+        options.prefill_chunk                    = 2048;
         const EngineOptions normalized           = normalize_engine_options(options);
         const infernix::ContextCacheOptions& out = normalized.context_cache;
-        failures +=
-            check(out.host_capacity.is_auto() &&
-                      out.host_capacity_bytes() > 0U &&
-                      out.hybrid.max_new_taps.resolved() == 8U &&
-                      out.hybrid.tap_ladder_tokens.resolved() == 4096U &&
-                      out.hybrid.tap_min_gap_tokens.resolved() == 2048U,
-                  "prefix cache defaults did not derive from concurrency, chunk and Host tier");
+        failures += check(out.host_capacity_bytes == (4ULL << 30) &&
+                              out.hybrid.disk_capacity_bytes == 0U &&
+                              out.hybrid.max_new_taps == 8U &&
+                              out.hybrid.tap_ladder_tokens == 8192U &&
+                              out.hybrid.tap_min_gap_tokens == 4096U &&
+                              normalized.prefill_chunk == 2048U,
+                          "static prefix cache defaults were not preserved");
     }
 
     // Explicit overrides are kept verbatim.
     {
         EngineOptions options;
-        options.max_concurrency = 4;
-        options.context_cache.hybrid.max_new_taps =
-            PolicyValue<std::uint32_t>::explicit_value(3);
-        options.context_cache.hybrid.tap_ladder_tokens =
-            PolicyValue<std::uint32_t>::explicit_value(8192);
-        options.context_cache.hybrid.tap_min_gap_tokens =
-            PolicyValue<std::uint32_t>::explicit_value(512);
+        options.max_concurrency                     = 4;
+        options.context_cache.host_capacity_bytes   = 8192ULL << 20;
+        options.context_cache.hybrid.max_new_taps   = 3;
+        options.context_cache.hybrid.tap_ladder_tokens = 16384;
+        options.context_cache.hybrid.tap_min_gap_tokens = 512;
         const infernix::ContextCacheOptions out = normalize_engine_options(options).context_cache;
-        failures += check(out.hybrid.max_new_taps.resolved() == 3U &&
-                              out.hybrid.tap_ladder_tokens.resolved() == 8192U &&
-                              out.hybrid.tap_min_gap_tokens.resolved() == 512U,
+        failures += check(out.host_capacity_bytes == (8192ULL << 20) &&
+                              out.hybrid.max_new_taps == 3U &&
+                              out.hybrid.tap_ladder_tokens == 16384U &&
+                              out.hybrid.tap_min_gap_tokens == 512U,
                           "explicit prefix cache overrides were not preserved");
     }
 
-    // A disabled cache keeps no Host tier, and refuses capacities for it.
+    // A disabled cache clears Host and Disk capacities and refuses a Disk directory.
     {
         EngineOptions options;
         options.context_cache.enabled           = false;
         const infernix::ContextCacheOptions out = normalize_engine_options(options).context_cache;
-        failures += check(out.host_capacity_bytes() == 0U,
-                          "a disabled prefix cache kept Host capacity");
+        failures += check(out.host_capacity_bytes == 0U && out.hybrid.disk_capacity_bytes == 0U,
+                          "a disabled prefix cache kept Host or Disk capacity");
     }
     {
         EngineOptions options;
-        options.context_cache.enabled = false;
-        options.context_cache.host_capacity =
-            PolicyValue<std::size_t>::explicit_value(1ULL << 30);
-        bool rejected = false;
+        options.context_cache.enabled               = false;
+        options.context_cache.hybrid.disk_directory = "disk-tier";
+        bool rejected                               = false;
         try {
             (void)normalize_engine_options(options);
         } catch (const std::invalid_argument&) { rejected = true; }
-        failures += check(rejected, "a disabled prefix cache accepted a capacity");
+        failures += check(rejected, "a disabled prefix cache accepted a Disk directory");
     }
 
-    // Unset policies must fail fast in validate_engine_options.
-    for (int variant = 0; variant < 10; ++variant) {
+    // Invalid core numeric/spec fields must fail fast in validate_engine_options.
+    for (int variant = 0; variant < 9; ++variant) {
         EngineOptions options;
         options.artifact_path = "model.ninfer";
         switch (variant) {
-        case 0: options.kv_capacity = infernix::KvCapacityPolicy::unset(); break;
-        case 1: options.vram_headroom_bytes = PolicyValue<std::size_t>::unset(); break;
-        case 2: options.prefill_chunk = PolicyValue<std::uint32_t>::unset(); break;
-        case 3: options.prefill_chunk_beside_decode = PolicyValue<std::uint32_t>::unset(); break;
-        case 4: options.experts = PolicyValue<std::string>::unset(); break;
-        case 5: options.cpu_expert_workers = PolicyValue<std::uint32_t>::unset(); break;
-        case 6: options.cpu_expert_jobs = PolicyValue<std::uint32_t>::unset(); break;
-        case 7: options.cpu_pcie_share = PolicyValue<std::string>::unset(); break;
-        case 8:
-            options.enable_vision  = true;
-            options.vision_offload = infernix::VisionOffload::Unset;
-            break;
-        case 9: options.context_cache.host_capacity = PolicyValue<std::size_t>::unset(); break;
+        case 0: options.kv_capacity = 0; break;
+        case 1: options.kv_capacity = options.max_context - 1; break;
+        case 2: options.prefill_chunk = 0; break;
+        case 3: options.prefill_chunk = 100; break;
+        case 4: options.prefill_chunk_beside_decode = 0; break;
+        case 5: options.experts.clear(); break;
+        case 6: options.experts = "auto"; break;
+        case 7: options.cpu_pcie_share = "auto"; break;
+        case 8: options.cpu_pcie_share.clear(); break;
         }
         bool rejected = false;
         try {
             infernix::runtime::validate_engine_options(
                 options, infernix::models::family_option_rules(Architecture::Qwen4));
         } catch (const std::invalid_argument&) { rejected = true; }
-        failures += check(rejected, "validate_engine_options accepted an Unset policy field");
+        failures += check(rejected, "validate_engine_options accepted an invalid static field");
     }
 
     // Out-of-range tuning is rejected.
     for (int variant = 0; variant < 2; ++variant) {
         EngineOptions options;
-        if (variant == 0) {
-            options.context_cache.hybrid.max_new_taps =
-                PolicyValue<std::uint32_t>::explicit_value(65);
-        }
-        if (variant == 1) {
-            options.context_cache.hybrid.tap_min_gap_tokens =
-                PolicyValue<std::uint32_t>::explicit_value(16);
-        }
+        if (variant == 0) { options.context_cache.hybrid.max_new_taps = 65; }
+        if (variant == 1) { options.context_cache.hybrid.tap_min_gap_tokens = 16; }
         bool rejected = false;
         try {
             (void)normalize_engine_options(options);
         } catch (const std::invalid_argument&) { rejected = true; }
-        failures += check(rejected, "prefix cache normalization accepted an invalid capacity");
+        failures += check(rejected, "prefix cache normalization accepted an invalid tuning value");
     }
 
-    // Qwen4 resolves its own automatic policies: auto Host tier computed from KV + 4 recurrent
-    // snapshots per lane (no hardcoded GiB floor), no Device snapshot slots, common tap budget.
-    {
-        EngineOptions options;
-        options.max_concurrency = 2;
-        const EngineOptions qwen4_options =
-            normalize_engine_options(options, infernix::models::Architecture::Qwen4);
-        const infernix::ContextCacheOptions& qwen4 = qwen4_options.context_cache;
-        // At default 4096 context, C=2, BF16: 1 line (~110 MiB KV) + 8 * 110 MiB = ~990 MiB -> 1024 MiB.
-        failures += check(qwen4.host_capacity.is_auto() &&
-                              qwen4.host_capacity_bytes() >= (960ULL << 20) &&
-                              qwen4.host_capacity_bytes() <= (1152ULL << 20) &&
-                              qwen4.hybrid.max_new_taps.resolved() == 8U,
-                          "Qwen4 prefix cache defaults are wrong");
-        failures += check(qwen4_options.prefill_chunk.resolved() == 16384U &&
-                              qwen4.hybrid.tap_ladder_tokens.resolved() == 8192U &&
-                              qwen4.hybrid.tap_min_gap_tokens.resolved() == 4096U,
-                          "Qwen4 prefill chunk or ladder defaults are wrong");
-
-        // Qwen4 auto Host tier scales with concurrency and KV oversubscription.
-        EngineOptions qwen4_fit;
-        qwen4_fit.max_context     = 262144;
-        qwen4_fit.max_concurrency = 6;
-        qwen4_fit.kv_capacity     = infernix::KvCapacityPolicy::automatic();
-        qwen4_fit.kv_cache        = infernix::KvCacheStorage::Int8Group64;
-        const EngineOptions qwen4_fit_out =
-            normalize_engine_options(qwen4_fit, Architecture::Qwen4);
-        // 1 line (3.65 GiB) + 24 * 110 MiB (2.58 GiB) -> 6.25 GiB (6400 MiB).
-        failures += check(qwen4_fit_out.context_cache.host_capacity.is_auto() &&
-                              qwen4_fit_out.context_cache.host_capacity_bytes() >= (6144ULL << 20) &&
-                              qwen4_fit_out.context_cache.host_capacity_bytes() <= (6656ULL << 20),
-                          "Qwen4 auto Host tier sizes 1 line + 4 snaps/lane without 8 GiB floor");
-
-        EngineOptions qwen4_over;
-        qwen4_over.max_context     = 262144;
-        qwen4_over.max_concurrency = 6;
-        qwen4_over.kv_capacity     = infernix::KvCapacityPolicy::explicit_capacity(524288);
-        qwen4_over.kv_cache        = infernix::KvCacheStorage::Int8Group64;
-        const EngineOptions qwen4_over_out =
-            normalize_engine_options(qwen4_over, Architecture::Qwen4);
-        // 3 lines (10.95 GiB) + 24 * 110 MiB (2.58 GiB) -> ~13.56 GiB.
-        failures += check(qwen4_over_out.context_cache.host_capacity.is_auto() &&
-                              qwen4_over_out.context_cache.host_capacity_bytes() >= (13ULL << 30) &&
-                              qwen4_over_out.context_cache.host_capacity_bytes() >
-                                  qwen4_fit_out.context_cache.host_capacity_bytes(),
-                          "Qwen4 auto Host tier scales with KV oversubscription");
-    }
-
-    // --draft-tokens auto takes the model's most drafts unless given a ceiling (Qwen4: 7).
+    // --draft-tokens auto is the sole runtime-adaptive policy: resolves to the family's ceiling
+    // (Qwen4: 7, Glm5Next: 5) unless given a ceiling.
     {
         EngineOptions options;
         options.speculative.backend           = infernix::SpeculativeBackend::Mtp;
         options.speculative.draft_tokens_auto = true;
-        failures += check(normalize_engine_options(options, infernix::models::Architecture::Qwen4)
+        failures += check(normalize_engine_options(options, Architecture::Qwen4)
                                       .speculative.draft_tokens == 7U,
-                          "--draft-tokens auto did not resolve to Qwen4's most drafts");
+                          "--draft-tokens auto did not resolve to Qwen4's ceiling");
         options.speculative.draft_tokens = 3;
-        failures += check(normalize_engine_options(options, infernix::models::Architecture::Qwen4)
+        failures += check(normalize_engine_options(options, Architecture::Qwen4)
                                       .speculative.draft_tokens == 3U,
                           "an automatic draft length lost its ceiling");
+        EngineOptions glm;
+        glm.speculative.backend           = infernix::SpeculativeBackend::DFlash2;
+        glm.speculative.draft_tokens_auto = true;
+        failures += check(normalize_engine_options(glm, Architecture::Glm5Next)
+                                      .speculative.draft_tokens == 5U,
+                          "--draft-tokens auto did not resolve to Glm5Next's ceiling");
         EngineOptions dflash       = options;
         dflash.speculative.backend = infernix::SpeculativeBackend::DFlash;
         bool rejected              = false;
@@ -208,60 +151,51 @@ int main() {
             (void)normalize_engine_options(options, Architecture::Glm5Next);
         } catch (const std::invalid_argument&) { rejected = true; }
         failures += check(rejected, "--expert-tail-skip was accepted on Glm5Next");
-        failures += check(normalize_engine_options(options, infernix::models::Architecture::Qwen4)
+        failures += check(normalize_engine_options(options, Architecture::Qwen4)
                                   .expert_tail_skip == 7U,
                           "--expert-tail-skip did not reach Qwen4");
     }
 
-    // Qwen4 refuses a cache with neither Host nor Disk tier.
-    {
+    // Both families refuse an enabled cache with neither Host nor Disk tier.
+    for (const Architecture architecture : {Architecture::Qwen4, Architecture::Glm5Next}) {
         EngineOptions options;
-        options.context_cache.host_capacity = PolicyValue<std::size_t>::explicit_value(0);
-        bool rejected                       = false;
+        options.context_cache.host_capacity_bytes = 0;
+        bool rejected                             = false;
         try {
-            (void)normalize_engine_options(options, infernix::models::Architecture::Qwen4);
+            (void)normalize_engine_options(options, architecture);
         } catch (const std::invalid_argument&) { rejected = true; }
-        failures += check(rejected, "Qwen4 normalization accepted an unservable cache");
+        failures += check(rejected, "normalization accepted an unservable cache");
     }
 
-    // The Disk tier: Qwen4 / GLM-5.3-Flash, where it may stand without a Host tier; a size needs
-    // its directory.
-    {
+    // The Disk tier: may stand without a Host tier; zero Disk capacity with a directory is refused.
+    for (const Architecture architecture : {Architecture::Qwen4, Architecture::Glm5Next}) {
         EngineOptions options;
-        options.context_cache.host_capacity         = PolicyValue<std::size_t>::explicit_value(0);
+        options.context_cache.host_capacity_bytes   = 0;
         options.context_cache.hybrid.disk_directory = "disk-tier";
         const infernix::ContextCacheOptions out =
-            normalize_engine_options(options, infernix::models::Architecture::Qwen4).context_cache;
-        failures += check(out.host_capacity_bytes() == 0U &&
-                              out.hybrid.disk_capacity_bytes.resolved() ==
-                                  infernix::kDefaultPrefixDiskCacheBytes,
+            normalize_engine_options(options, architecture).context_cache;
+        failures += check(out.host_capacity_bytes == 0U &&
+                              out.hybrid.disk_capacity_bytes ==
+                                  infernix::kDefaultPrefixDiskCacheBytes &&
+                              out.hybrid.max_new_taps == 8U,
                           "a Disk tier without a Host tier was not accepted with its default size");
-    }
-    for (int variant = 0; variant < 2; ++variant) {
-        EngineOptions options;
-        if (variant == 0) {
-            options.context_cache.hybrid.disk_capacity_bytes =
-                PolicyValue<std::uint64_t>::explicit_value(1ULL << 30);
-        }
-        if (variant == 1) {
-            options.context_cache.hybrid.disk_directory = "disk-tier";
-            options.context_cache.hybrid.disk_capacity_bytes =
-                PolicyValue<std::uint64_t>::explicit_value(0);
-        }
-        bool rejected = false;
+
+        EngineOptions zero_disk;
+        zero_disk.context_cache.hybrid.disk_directory      = "disk-tier";
+        zero_disk.context_cache.hybrid.disk_capacity_bytes = 0;
+        bool rejected                                      = false;
         try {
-            (void)normalize_engine_options(options, Architecture::Qwen4);
+            (void)normalize_engine_options(zero_disk, architecture);
         } catch (const std::invalid_argument&) { rejected = true; }
-        failures += check(rejected, "normalization accepted a Disk tier it cannot serve");
-    }
-    {
-        EngineOptions options;
-        options.context_cache.enabled = false;
-        bool accepted                 = true;
+        failures += check(rejected, "normalization accepted zero Disk capacity with a directory");
+
+        EngineOptions disabled;
+        disabled.context_cache.enabled = false;
+        bool accepted                  = true;
         try {
-            (void)normalize_engine_options(options, infernix::models::Architecture::Qwen4);
+            (void)normalize_engine_options(disabled, architecture);
         } catch (const std::invalid_argument&) { accepted = false; }
-        failures += check(accepted, "Qwen4 refused a disabled context cache");
+        failures += check(accepted, "normalization refused a disabled context cache");
     }
 
     // --spec-min-p: Qwen4's MTP/DFlash2 and GLM-5.3-Flash's DFlash2 have it.
@@ -269,13 +203,10 @@ int main() {
         EngineOptions options;
         options.speculative.backend      = infernix::SpeculativeBackend::Mtp;
         options.speculative.draft_tokens = 3;
-        options.speculative.draft_min_p =
-            PolicyValue<float>::explicit_value(variant == 2 ? 1.5F : 0.25F);
-        auto architecture = infernix::models::Architecture::Qwen4;
+        options.speculative.draft_min_p  = variant == 2 ? 1.5F : 0.25F;
+        auto architecture                = Architecture::Qwen4;
         if (variant == 1) { options.speculative.backend = infernix::SpeculativeBackend::DFlash; }
-        if (variant == 3) {
-            options.speculative.draft_min_p = PolicyValue<float>::explicit_value(0.0F);
-        }
+        if (variant == 3) { options.speculative.draft_min_p = 0.0F; }
         bool rejected = false;
         try {
             const EngineOptions out = normalize_engine_options(options, architecture);
@@ -286,14 +217,14 @@ int main() {
                           "--spec-min-p was misjudged for its model, backend or range");
     }
 
-    // --experts: every model refuses a malformed spec before the artifact is opened.
+    // --experts and CPU offload options: every model refuses malformed specs before opening the artifact.
     for (const Architecture architecture : {Architecture::Glm5Next, Architecture::Qwen4}) {
         const auto& rules = infernix::models::family_option_rules(architecture);
         for (const auto* bad :
-             {"vram", "ram=50%", "vram=0", "vram=all,ram=5", "vram=50,ram=25%", "disk=1"}) {
+             {"auto", "vram", "ram=50%", "vram=0", "vram=all,ram=5", "vram=50,ram=25%", "disk=1"}) {
             EngineOptions options;
             options.artifact_path = "model.ninfer";
-            options.experts       = PolicyValue<std::string>::explicit_value(bad);
+            options.experts       = bad;
             bool rejected         = false;
             try {
                 infernix::runtime::validate_engine_options(options, rules);
@@ -302,20 +233,20 @@ int main() {
         }
         EngineOptions options;
         options.artifact_path      = "model.ninfer";
-        options.experts            = PolicyValue<std::string>::explicit_value("vram=60%,ram=25%,ssd=15%");
-        options.cpu_expert_workers = PolicyValue<std::uint32_t>::explicit_value(14);
-        options.cpu_expert_jobs    = PolicyValue<std::uint32_t>::explicit_value(16);
-        options.cpu_pcie_share     = PolicyValue<std::string>::explicit_value("128,104@4");
+        options.experts            = "vram=60%,ram=25%,ssd=15%";
+        options.cpu_expert_workers = 14;
+        options.cpu_expert_jobs    = 16;
+        options.cpu_pcie_share     = "128,104@4";
         options.logits_dtype       = infernix::LogitsDtype::BF16;
         bool accepted              = true;
         try {
             infernix::runtime::validate_engine_options(options, rules);
         } catch (const std::invalid_argument&) { accepted = false; }
         failures += check(accepted, "--experts and CPU offload options refused a valid spec");
-        for (const auto* bad_share : {"257", "101%", "128@4", "128,104@1", "bad"}) {
+        for (const auto* bad_share : {"", "auto", "257", "101%", "128@4", "128,104@1", "bad"}) {
             EngineOptions bad_opts;
             bad_opts.artifact_path  = "model.ninfer";
-            bad_opts.cpu_pcie_share = PolicyValue<std::string>::explicit_value(bad_share);
+            bad_opts.cpu_pcie_share = bad_share;
             bool rejected           = false;
             try {
                 infernix::runtime::validate_engine_options(bad_opts, rules);
@@ -326,7 +257,7 @@ int main() {
         {
             EngineOptions bad_w;
             bad_w.artifact_path      = "model.ninfer";
-            bad_w.cpu_expert_workers = PolicyValue<std::uint32_t>::explicit_value(257);
+            bad_w.cpu_expert_workers = 257;
             bool rejected            = false;
             try {
                 infernix::runtime::validate_engine_options(bad_w, rules);
@@ -336,109 +267,13 @@ int main() {
         {
             EngineOptions bad_j;
             bad_j.artifact_path   = "model.ninfer";
-            bad_j.cpu_expert_jobs = PolicyValue<std::uint32_t>::explicit_value(513);
+            bad_j.cpu_expert_jobs = 513;
             bool rejected         = false;
             try {
                 infernix::runtime::validate_engine_options(bad_j, rules);
             } catch (const std::invalid_argument&) { rejected = true; }
             failures += check(rejected, "cpu_expert_jobs > 512 must be rejected");
         }
-    }
-
-    // GLM-5.3-Flash auto Host prefix tier sizing: >= 1 full max_context line when all lanes fit
-    // in the VRAM KV pool, 2-3 lines when oversubscribed, and explicit --host-context-mib overrides.
-    {
-        auto glm_default = [&](std::uint32_t max_context, std::uint32_t concurrency,
-                               infernix::KvCapacityPolicy kv_cap,
-                               infernix::KvCacheStorage kv_dtype =
-                                   infernix::KvCacheStorage::Int8Group64) {
-            EngineOptions o;
-            o.max_context     = max_context;
-            o.max_concurrency = concurrency;
-            o.kv_capacity     = kv_cap;
-            o.kv_cache        = kv_dtype;
-            return normalize_engine_options(o, Architecture::Glm5Next);
-        };
-        const EngineOptions fit_262k =
-            glm_default(262144, 4, infernix::KvCapacityPolicy::automatic());
-        const EngineOptions fit_524k =
-            glm_default(524288, 4, infernix::KvCapacityPolicy::automatic());
-        const EngineOptions over2_524k =
-            glm_default(524288, 4, infernix::KvCapacityPolicy::explicit_capacity(1048576));
-        const EngineOptions over3_524k =
-            glm_default(524288, 6, infernix::KvCapacityPolicy::explicit_capacity(1048576));
-        const EngineOptions over3_1m =
-            glm_default(1048576, 6, infernix::KvCapacityPolicy::explicit_capacity(1048576));
-        const EngineOptions bf16_524k =
-            glm_default(524288, 4, infernix::KvCapacityPolicy::automatic(),
-                        infernix::KvCacheStorage::BFloat16);
-        // Small single-lane context: 1 line (~26 MiB KV) + 4 * 144 MiB = ~602 MiB -> 640 MiB (no 2 GiB floor).
-        const EngineOptions small_c1 =
-            glm_default(4096, 1, infernix::KvCapacityPolicy::automatic());
-        failures += check(small_c1.context_cache.host_capacity.is_auto() &&
-                              small_c1.context_cache.host_capacity_bytes() >= (576ULL << 20) &&
-                              small_c1.context_cache.host_capacity_bytes() <= (704ULL << 20),
-                          "Glm5Next auto Host tier uses physical KV + 4 snaps/lane without 2 GiB floor");
-        // 262K C=4 fit: 1 line (1.59 GiB) + 16 * 144 MiB (2.25 GiB) = 3.84 GiB -> 3.875 GiB.
-        failures += check(fit_262k.context_cache.host_capacity.is_auto() &&
-                              fit_262k.context_cache.host_capacity_bytes() >= (3584ULL << 20) &&
-                              fit_262k.context_cache.host_capacity_bytes() <= (4352ULL << 20),
-                          "Glm5Next auto Host tier holds 1 full 262K INT8 line + 4 snaps/lane");
-        // 524K C=4 fit: 1 line (3.19 GiB) + 16 * 144 MiB (2.25 GiB) = 5.44 GiB -> 5.50 GiB.
-        failures += check(fit_524k.context_cache.host_capacity_bytes() >= (5120ULL << 20) &&
-                              fit_524k.context_cache.host_capacity_bytes() <= (6144ULL << 20),
-                          "Glm5Next auto Host tier scales to 1 full 524K INT8 line + 4 snaps/lane");
-        // 524K C=4 2x oversubscribed: 2 lines (6.375 GiB) + 2.25 GiB = 8.625 GiB.
-        failures += check(over2_524k.context_cache.host_capacity_bytes() >
-                              fit_524k.context_cache.host_capacity_bytes() &&
-                              over2_524k.context_cache.host_capacity_bytes() >= (8ULL << 30),
-                          "Glm5Next auto Host tier scales to 2 lines + 4 snaps/lane at 2x oversubscription");
-        // 524K C=6 3x oversubscribed: 3 lines (9.56 GiB) + 24 * 144 MiB (3.375 GiB) = 12.94 GiB -> 13.00 GiB.
-        failures += check(over3_524k.context_cache.host_capacity_bytes() >
-                              over2_524k.context_cache.host_capacity_bytes() &&
-                              over3_524k.context_cache.host_capacity_bytes() >= (12ULL << 30) &&
-                              over3_524k.context_cache.host_capacity_bytes() <= (14ULL << 30),
-                          "Glm5Next auto Host tier scales to 3 lines + 4 snaps/lane at >2x oversubscription");
-        failures += check(over3_1m.context_cache.host_capacity_bytes() >= (22ULL << 30),
-                          "Glm5Next auto Host tier scales to 3 lines + 4 snaps/lane at 1M oversubscribed context");
-        failures += check(bf16_524k.context_cache.host_capacity_bytes() >
-                              fit_524k.context_cache.host_capacity_bytes(),
-                          "Glm5Next auto Host tier accounts for larger BF16 KV pages");
-
-        EngineOptions explicit_host;
-        explicit_host.max_context     = 524288;
-        explicit_host.max_concurrency = 6;
-        explicit_host.kv_capacity     = infernix::KvCapacityPolicy::explicit_capacity(1048576);
-        explicit_host.kv_cache        = infernix::KvCacheStorage::Int8Group64;
-        explicit_host.context_cache.host_capacity =
-            PolicyValue<std::size_t>::explicit_value(4096ULL << 20);
-        const EngineOptions out_explicit =
-            normalize_engine_options(explicit_host, Architecture::Glm5Next);
-        failures += check(out_explicit.context_cache.host_capacity.is_explicit() &&
-                              out_explicit.context_cache.host_capacity_bytes() == (4096ULL << 20),
-                          "Glm5Next explicit --host-context-mib overrides automatic sizing");
-
-        // Glm5Next Disk tier: supports RAM+Disk and Disk-only (--host-context-mib 0).
-        EngineOptions glm_disk_only;
-        glm_disk_only.context_cache.host_capacity =
-            PolicyValue<std::size_t>::explicit_value(0);
-        glm_disk_only.context_cache.hybrid.disk_directory = "glm-disk-tier";
-        const infernix::ContextCacheOptions out_glm_disk =
-            normalize_engine_options(glm_disk_only, Architecture::Glm5Next).context_cache;
-        failures += check(out_glm_disk.host_capacity_bytes() == 0U &&
-                              out_glm_disk.hybrid.disk_capacity_bytes.resolved() ==
-                                  infernix::kDefaultPrefixDiskCacheBytes &&
-                              out_glm_disk.hybrid.max_new_taps.resolved() == 8U,
-                          "Glm5Next Disk-only tier was not accepted with default size");
-
-        EngineOptions glm_no_backing;
-        glm_no_backing.context_cache.host_capacity =
-            PolicyValue<std::size_t>::explicit_value(0);
-        bool glm_rejected = false;
-        try {
-            (void)normalize_engine_options(glm_no_backing, Architecture::Glm5Next);
-        } catch (const std::invalid_argument&) { glm_rejected = true; }
-        failures += check(glm_rejected, "Glm5Next accepted 0 Host and no Disk tier");
     }
 
     if (failures == 0) { std::cout << "ok\n"; }

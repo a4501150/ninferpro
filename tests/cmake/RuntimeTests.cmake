@@ -18,10 +18,6 @@ infernix_add_test(infernix_hybrid_cache_defaults_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_hybrid_cache_defaults.cpp"
   LIBRARIES infernix_engine infernix_model_runtime infernix_core infernix::json)
 
-infernix_add_test(infernix_kv_capacity_test
-  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_kv_capacity.cpp"
-  LIBRARIES infernix_runtime_support)
-
 infernix_add_test(infernix_sampling_defaults_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_sampling_defaults.cpp"
   LIBRARIES infernix_engine infernix_core)

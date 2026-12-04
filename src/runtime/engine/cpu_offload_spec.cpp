@@ -75,12 +75,11 @@ namespace {
 } // namespace
 
 CpuPcieShareSpec parse_cpu_pcie_share_spec(const std::string& text) {
-    if (text.empty()) { return CpuPcieShareSpec{.is_auto = true}; }
     const std::string trimmed = trim(text);
     if (trimmed.empty()) {
-        throw std::invalid_argument("--cpu-pcie-share must not be blank (use 'auto' for automatic selection)");
+        throw std::invalid_argument(
+            "--cpu-pcie-share must be explicit (e.g. 128, 50%, or 128,104@4)");
     }
-    if (trimmed == "auto") { return CpuPcieShareSpec{.is_auto = true}; }
 
     const std::size_t comma = trimmed.find(',');
     if (comma == std::string::npos) {
@@ -89,7 +88,6 @@ CpuPcieShareSpec parse_cpu_pcie_share_spec(const std::string& text) {
                 "--cpu-pcie-share: '@cols' requires both narrow and wide shares (e.g. 128,104@4)");
         }
         CpuPcieShareSpec spec;
-        spec.is_auto      = false;
         spec.narrow_share = parse_share_value(trimmed, "PCIe");
         return spec;
     }
@@ -104,7 +102,6 @@ CpuPcieShareSpec parse_cpu_pcie_share_spec(const std::string& text) {
     }
 
     CpuPcieShareSpec spec;
-    spec.is_auto      = false;
     spec.narrow_share = parse_share_value(first, "narrow");
     const std::size_t at = second.find('@');
     if (at == std::string::npos) {

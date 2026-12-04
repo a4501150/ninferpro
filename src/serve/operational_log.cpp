@@ -141,10 +141,6 @@ const char* kv_cache_name(infernix::KvCacheStorage storage) noexcept {
     return "unknown";
 }
 
-const char* kv_capacity_mode_name(infernix::KvCapacityMode mode) noexcept {
-    return mode == infernix::KvCapacityMode::Automatic ? "auto" : "explicit";
-}
-
 void append_clause(std::ostringstream& out, std::string_view clause) { out << " | " << clause; }
 
 void append_counted_clause(std::ostringstream& out, std::string_view label, std::uint64_t count) {
@@ -557,9 +553,8 @@ void OperationalLog::engine_capacity(const GenerationService& service) const {
 
     logger_->info("capacity | {} tokens of context across all requests ({} KV)",
                   product::format_pretty_count(memory.kv_capacity), kv_cache_name(memory.kv_cache));
-    logger_->debug("capacity | KV {} tokens, {}, {} | pages {}/{} | runtime {} | free {}",
+    logger_->debug("capacity | KV {} tokens, {} | pages {}/{} | runtime {} | free {}",
                    product::format_pretty_count(memory.kv_capacity), kv_cache_name(memory.kv_cache),
-                   kv_capacity_mode_name(memory.kv_capacity_mode),
                    product::format_pretty_count(memory.kv_capacity_page_groups),
                    product::format_pretty_count(memory.kv_capacity_max_page_groups),
                    product::format_pretty_bytes(memory.runtime_reservation_bytes),
@@ -567,7 +562,7 @@ void OperationalLog::engine_capacity(const GenerationService& service) const {
 
     if (cache.enabled) {
         const infernix::LoadSummary::PrefixCacheDisk& disk = service.load_summary().prefix_disk;
-        const std::size_t host_bytes                       = cache.host_capacity_bytes();
+        const std::size_t host_bytes                       = cache.host_capacity_bytes;
         std::string tiers = host_bytes != 0 ? product::format_pretty_bytes(host_bytes) + " in RAM"
                                             : std::string("RAM off");
         if (disk.attached) {
@@ -579,13 +574,7 @@ void OperationalLog::engine_capacity(const GenerationService& service) const {
     }
     logger_->debug("context | history {} | {} active lanes | host {}",
                    cache.enabled ? "on" : "off", engine.max_concurrency,
-                   product::format_pretty_bytes(cache.host_capacity_bytes()));
-
-    if (product::draft_tree_enabled(engine.speculative)) {
-        logger_->info("draft trees | {} | up to {} paths",
-                      product::draft_tree_nodes_text(engine.speculative),
-                      engine.speculative.draft_tree_paths);
-    }
+                   product::format_pretty_bytes(cache.host_capacity_bytes));
 
     if (service.options().enable_vision) {
         const infernix::MediaCacheSummary media = service.media_cache_summary();

@@ -109,10 +109,9 @@ public:
         std::vector<std::uint32_t> expert_pinned_keys;
         std::vector<std::uint32_t> expert_tier_order;
         bool expert_swap = true;
-        // The VRAM monitor thread (§4.9) and the headroom it reports pressure below; empty
-        // selects the headroom from the display state.
-        bool vram_monitor = true;
-        std::optional<std::uint64_t> vram_headroom;
+        // The VRAM monitor thread (§4.9) and the explicit headroom it reports pressure below.
+        bool vram_monitor          = true;
+        std::uint64_t vram_headroom = kDefaultVramHeadroomBytes;
         // The SSD tier's sizing inputs: the RAM ledger's page-locked expert share, host memory
         // a rebuilt tier must leave free (--ram-headroom-mib), and an expert stripe's path (its
         // tails on another drive) with the artifact identity it must match.

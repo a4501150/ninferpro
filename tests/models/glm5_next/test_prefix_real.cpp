@@ -53,9 +53,9 @@ infernix::EngineOptions engine_options(const char* artifact) {
     options.max_context          = 16384;
     options.max_concurrency      = 2;
     options.max_pending_requests = 4;
-    options.prefill_chunk        = infernix::PolicyValue<std::uint32_t>::explicit_value(1024);
-    options.kv_capacity          = infernix::KvCapacityPolicy::automatic();
-    options.experts              = infernix::PolicyValue<std::string>::explicit_value("vram=40%,ram=60%"); // production's split (no SSD-only experts)
+    options.prefill_chunk        = 1024;
+    options.kv_capacity          = options.max_context * options.max_concurrency;
+    options.experts              = "vram=40%,ram=60%"; // production's split (no SSD-only experts)
     options.diagnostic_observer.callback = [](const infernix::Diagnostic& d) {
         const bool walk = d.message.rfind("prefill layer walk:", 0) == 0;
         if (walk || d.level != infernix::DiagnosticLevel::Debug) {
@@ -143,8 +143,7 @@ int main() {
             options.speculative.draft_model  = draft;
             options.speculative.draft_tokens = 7;
             // About three snapshot images: the first prompt's taps evict each other.
-            options.context_cache.host_capacity =
-                infernix::PolicyValue<std::size_t>::explicit_value(512ULL << 20);
+            options.context_cache.host_capacity_bytes = 512ULL << 20;
             infernix::Engine engine(options);
             const Run cold = run(engine, kSecond, false, "drafting: second prompt, cold reference");
             const Run a    = run(engine, kFirst, true, "drafting: first prompt");
@@ -191,11 +190,10 @@ int main() {
             options.max_context             = 4096;
             options.max_concurrency         = 4;
             options.max_pending_requests    = 8;
-            options.prefill_chunk = infernix::PolicyValue<std::uint32_t>::explicit_value(1024);
-            options.kv_capacity   = infernix::KvCapacityPolicy::explicit_capacity(4096);
-            options.kv_cache      = infernix::KvCacheStorage::Int8Group64;
-            options.context_cache.host_capacity =
-                infernix::PolicyValue<std::size_t>::explicit_value(512ULL << 20);
+            options.prefill_chunk                     = 1024;
+            options.kv_capacity                       = 4096;
+            options.kv_cache                          = infernix::KvCacheStorage::Int8Group64;
+            options.context_cache.host_capacity_bytes = 512ULL << 20;
             infernix::Engine engine(options);
 
             // 1. Four concurrent requests whose combined prompt + requested_output_tokens exceeds
@@ -273,11 +271,9 @@ int main() {
             Tokens second_cold_tokens;
             {
                 infernix::EngineOptions options = engine_options(artifact);
-                options.context_cache.host_capacity =
-                    infernix::PolicyValue<std::size_t>::explicit_value(0);
-                options.context_cache.hybrid.disk_directory = disk_dir;
-                options.context_cache.hybrid.disk_capacity_bytes =
-                    infernix::PolicyValue<std::uint64_t>::explicit_value(4ULL << 30);
+                options.context_cache.host_capacity_bytes        = 0;
+                options.context_cache.hybrid.disk_directory      = disk_dir;
+                options.context_cache.hybrid.disk_capacity_bytes = 4ULL << 30;
                 options.context_cache.hybrid.persistent_identity = "glm5-prefix-real-test";
                 infernix::Engine engine(options);
                 const auto disk = engine.load_summary().prefix_disk;
@@ -310,11 +306,9 @@ int main() {
             }
             {
                 infernix::EngineOptions options = engine_options(artifact);
-                options.context_cache.host_capacity =
-                    infernix::PolicyValue<std::size_t>::explicit_value(512ULL << 20);
-                options.context_cache.hybrid.disk_directory = disk_dir;
-                options.context_cache.hybrid.disk_capacity_bytes =
-                    infernix::PolicyValue<std::uint64_t>::explicit_value(4ULL << 30);
+                options.context_cache.host_capacity_bytes        = 512ULL << 20;
+                options.context_cache.hybrid.disk_directory      = disk_dir;
+                options.context_cache.hybrid.disk_capacity_bytes = 4ULL << 30;
                 options.context_cache.hybrid.persistent_identity = "glm5-prefix-real-test";
                 infernix::Engine engine(options);
                 const auto disk = engine.load_summary().prefix_disk;

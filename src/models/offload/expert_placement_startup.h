@@ -28,13 +28,13 @@ struct StartupPlacementInputs {
     std::uint64_t stride = 0;
     // The experts' RAM bytes the ledger plans for (the resident probe skips when 0).
     std::uint64_t expert_banks = 0;
-    // --experts SPEC (empty: none) and --expert-placement FILE (empty: none). Both empty
-    // resolves to the resident probe or the family's default.
+    // --experts SPEC (empty: none) and --expert-placement FILE (empty: none). Exactly one of
+    // experts_spec, expert_placement, or expert_ram_bytes (> 0) must be supplied.
     std::string experts_spec;
     std::filesystem::path expert_placement;
-    // --expert-ram-mib (bytes): the RAM tier is sized by bytes; it cannot be combined with a
-    // spec or file (the resolver throws).
-    std::optional<std::uint64_t> expert_ram_bytes;
+    // --expert-ram-mib (bytes, 0: unused): the RAM tier is sized by bytes; mutually exclusive with
+    // experts_spec and expert_placement.
+    std::uint64_t expert_ram_bytes = 0;
     // The RAM ledger's lock-overhead fraction (the resident cap accounts for it).
     double lock_overhead = 0.0025;
     // The ranking the spec's counts resolve by: fills `counts` and `ranked` (the family's saved
@@ -81,8 +81,6 @@ struct StartupPlacement {
     // The RAM ledger's expert_cap for the named RAM set (the resident placement's floor, or the
     // tier lists beside the named residents); empty: the family's cap stands.
     std::optional<std::uint64_t> tier_expert_cap;
-    // The resident cap is not the RAM-lean default (the ledger's lean_auto_cap clears).
-    bool clear_lean_auto_cap = false;
 };
 
 [[nodiscard]] StartupPlacement resolve_startup_placement(const StartupPlacementInputs& inputs);

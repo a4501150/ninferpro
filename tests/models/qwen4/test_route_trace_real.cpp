@@ -99,11 +99,12 @@ infernix::EngineOptions engine_options(const char* artifact, const char* ngram_v
                                      std::size_t prompts) {
     infernix::EngineOptions options;
     options.artifact_path = artifact;
-    options.context_cache.enabled = false; // no prefix cache (Qwen4 has no Legacy cache)
+    options.context_cache.enabled             = false; // no prefix cache (Qwen4 has no Legacy cache)
+    options.context_cache.host_capacity_bytes = 0;
     if (ngram_volume != nullptr) { options.ngram_volume_path = ngram_volume; }
     options.max_context     = config.max_context;
-    options.kv_capacity     = infernix::KvCapacityPolicy::explicit_capacity(config.max_context);
-    options.prefill_chunk   = infernix::PolicyValue<std::uint32_t>::explicit_value(1024);
+    options.kv_capacity     = config.max_context;
+    options.prefill_chunk   = 1024;
     options.kv_cache        = infernix::KvCacheStorage::Int8Group64;
     options.max_concurrency = config.concurrency;
     // Every prompt is queued at once at C > 1: none may be refused or time out while it waits.

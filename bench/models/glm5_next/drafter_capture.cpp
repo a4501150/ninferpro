@@ -78,13 +78,13 @@ int main(int argc, char** argv) {
         options.purpose               = EnginePurpose::CausalScoring;
         options.artifact_path         = artifact;
         options.kv_cache              = KvCacheStorage::Int8Group64;
-        options.max_concurrency       = 1;
-        options.max_context           = max_context;
-        options.kv_capacity           = KvCapacityPolicy::automatic();
-        if (!experts.empty()) {
-            options.experts = PolicyValue<std::string>::explicit_value(experts);
-        }
-        options.context_cache.enabled = false;
+        options.max_concurrency                   = 1;
+        options.max_context                       = max_context;
+        options.kv_capacity                       = max_context;
+        if (!experts.empty()) { options.experts = experts; }
+        options.cpu_pcie_share                    = "128,120@4";
+        options.context_cache.enabled             = false;
+        options.context_cache.host_capacity_bytes = 0;
         const runtime::FamilyOptionRules& family = models::family_option_rules(models::Architecture::Glm5Next);
         runtime::validate_engine_options(options, family);
         options = runtime::normalize_engine_options(std::move(options), family);

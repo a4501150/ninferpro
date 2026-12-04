@@ -56,9 +56,8 @@ struct ServeOptions : product::EngineConfig {
     // `Keep-Alive: timeout=`; the close follows it by kKeepAliveBufferSec.
     std::uint32_t keep_alive_timeout_sec = 360;
     // Ceiling on simultaneous open HTTP connections.
-    std::uint32_t max_http_clients = 64;
-    PolicyValue<std::uint32_t> prefill_chunk_beside_decode =
-        PolicyValue<std::uint32_t>::unset();
+    std::uint32_t max_http_clients            = 64;
+    std::uint32_t prefill_chunk_beside_decode = 0;
     std::filesystem::path context_cost_presets;
     std::uint32_t log_stats_interval_ms    = 5000; // 0 disables periodic Engine throughput logs
     std::size_t max_request_bytes          = kDefaultMaxRequestBytes;
@@ -104,8 +103,8 @@ struct ServeOptions : product::EngineConfig {
 // argv[1] is the artifact path and the rest are options. `--config FILE` reads further options, and
 // the artifact path when the command line has none, from a TOML file keyed by their long names
 // without the dashes (product/config/config_file.h); options on the command line override the file.
-// All required core engine and server parameters must be supplied explicitly (or as `"auto"` where
-// supported); missing required parameters fail fast.
+// All required core engine and server parameters must be supplied explicitly (--draft-tokens auto
+// is the only adaptive policy); missing required parameters fail fast.
 ServeOptions parse_serve_options(int argc, char** argv);
 // "off", "stop" or "conclude".
 const char* reasoning_loop_name(infernix::ReasoningLoopAction action) noexcept;

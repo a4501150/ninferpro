@@ -129,6 +129,9 @@ infernix::EngineOptions production_options(const Setup& setup, bool with_drafter
     if (setup.ngram != nullptr && *setup.ngram != '\0') { options.ngram_volume_path = setup.ngram; }
     options.kv_cache                       = infernix::KvCacheStorage::Int8Group64;
     options.max_context                    = 262144;
+    options.kv_capacity                    = options.max_context * kLanes;
+    options.prefill_chunk                  = 16384;
+    options.cpu_pcie_share                 = "104";
     options.max_concurrency                = kLanes;
     options.max_pending_requests           = 2 * kLanes;
     if (with_drafter) {
@@ -142,10 +145,7 @@ infernix::EngineOptions production_options(const Setup& setup, bool with_drafter
         options.context_cache.hybrid.disk_directory      = setup.disk;
         options.context_cache.hybrid.persistent_identity = "smoke";
     }
-    if (setup.host_bytes) {
-        options.context_cache.host_capacity =
-            infernix::PolicyValue<std::size_t>::explicit_value(*setup.host_bytes);
-    }
+    options.context_cache.host_capacity_bytes = setup.host_bytes.value_or(8192ULL << 20);
     return options;
 }
 

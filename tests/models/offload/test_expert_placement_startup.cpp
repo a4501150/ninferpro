@@ -33,7 +33,7 @@ struct Fixture {
     std::vector<DiagnosticLevel> reported;
 
     StartupPlacement resolve(std::string spec = {}, const std::filesystem::path& file = {},
-                             std::optional<std::uint64_t> ram_bytes = {}) {
+                             std::uint64_t ram_bytes = 0) {
         StartupPlacementInputs in;
         in.layers = 48;
         in.experts = 512;
@@ -103,22 +103,21 @@ void test_counts_ranking_origin() {
             "a calibrated ranking is named in the origin");
 }
 
-// The resident probe: the family's device plan holds every expert beside the fully-mapped KV
-// pool, so the placement is resident and the tier holds only its floor.
+// The resident probe: explicit vram=all places every routed expert in VRAM beside the
+// fully-mapped KV pool, and the tier holds only its floor.
 void test_resident_probe() {
     Fixture f;
-    const auto out = f.resolve();
-    require(out.resident && !out.placed, "a fitting probe is resident");
+    const auto out = f.resolve("vram=all");
+    require(out.resident && out.all_in_vram && !out.placed, "vram=all fitting probe is resident");
     require(out.frame_target == f.max_frames, "the resident target is the plan's frame limit");
     require(!out.ram_target, "the resident placement leaves ram_target unset");
     require(out.tier_expert_cap && *out.tier_expert_cap == tier_cap(0),
             "the resident placement caps the tier at its floor");
-    require(out.clear_lean_auto_cap, "the resident cap is not the lean default");
     require(f.reported.size() == 1, "one report line");
 }
 
-// A probe that does not fit: vram=all fails the start; the default falls back to the upstream
-// maximal tier and names nothing.
+// A probe that does not fit fails fast; missing placement fails fast; --expert-ram-mib sets
+// the byte cap explicitly without a placement spec.
 void test_resident_probe_refusals() {
     Fixture f;
     f.fits = false;
@@ -130,9 +129,17 @@ void test_resident_probe_refusals() {
                 std::string::npos;
     }
     require(threw, "vram=all without room fails the start");
-    const auto out = f.resolve();
-    require(!out.resident && !out.placed && out.frame_target == 0 && !out.tier_expert_cap,
-            "a default start without room keeps the upstream tier");
+
+    bool rejected_empty = false;
+    try {
+        (void)f.resolve();
+    } catch (const std::invalid_argument&) { rejected_empty = true; }
+    require(rejected_empty, "missing placement must fail fast");
+
+    const auto ram_cap = f.resolve({}, {}, 32 * kGiB);
+    require(!ram_cap.resident && !ram_cap.placed && ram_cap.frame_target == 0 &&
+                ram_cap.tier_expert_cap == 32 * kGiB,
+            "explicit --expert-ram-mib sizes the RAM tier by bytes");
 }
 
 void test_file_form() {

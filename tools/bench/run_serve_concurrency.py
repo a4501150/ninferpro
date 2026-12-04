@@ -150,7 +150,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--kv-capacity",
         default="262144",
-        metavar="N|auto",
+        metavar="N",
         help="shared Main KV capacity passed to infernix-serve (default: 262144)",
     )
     parser.add_argument("--prefill-chunk", type=int, default=1024)
@@ -191,11 +191,10 @@ def validate_args(args: argparse.Namespace) -> None:
         raise corpus.CampaignError("--decode-tokens must be positive")
     if args.prefill_chunk <= 0 or args.prefill_chunk % 128 != 0:
         raise corpus.CampaignError("--prefill-chunk must be a positive multiple of 128")
-    if args.kv_capacity != "auto":
-        if not args.kv_capacity.isdigit() or int(args.kv_capacity) <= 0:
-            raise corpus.CampaignError("--kv-capacity must be a positive integer or auto")
-        if int(args.kv_capacity) < args.max_context:
-            raise corpus.CampaignError("--kv-capacity must be at least --max-context")
+    if not args.kv_capacity.isdigit() or int(args.kv_capacity) <= 0:
+        raise corpus.CampaignError("--kv-capacity must be a positive integer")
+    if int(args.kv_capacity) < args.max_context:
+        raise corpus.CampaignError("--kv-capacity must be at least --max-context")
     if len(args.concurrency) != len(set(args.concurrency)):
         raise corpus.CampaignError("duplicate --concurrency value")
     for concurrency in args.concurrency:
@@ -324,15 +323,15 @@ def server_command(
         "--prefill-chunk",
         str(args.prefill_chunk),
         "--prefill-chunk-beside-decode",
-        "auto",
+        "1024",
         "--experts",
-        "auto",
+        "vram=all",
         "--cpu-expert-workers",
-        "auto",
+        "14",
         "--cpu-expert-jobs",
-        "auto",
+        "16",
         "--cpu-pcie-share",
-        "auto",
+        "128",
         "--no-vision",
         "--log-stats-interval-ms",
         str(STATS_INTERVAL_MS),
@@ -388,7 +387,7 @@ def validate_server_start(
     expected = {
         "device": args.device,
         "max_context": args.max_context,
-        "kv_capacity_mode": "auto" if args.kv_capacity == "auto" else "explicit",
+        "kv_capacity": int(args.kv_capacity),
         "max_concurrency": point.concurrency,
         "max_pending_requests": 1,
         "pending_timeout_ms": PENDING_TIMEOUT_MS,

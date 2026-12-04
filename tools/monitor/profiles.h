@@ -37,8 +37,8 @@ struct ModelProfile {
     std::string spec;
     std::optional<std::uint64_t> max_context;
     std::optional<std::uint64_t> max_concurrency;
-    std::optional<std::uint64_t> kv_capacity;      // explicit --kv-capacity tokens; nullopt => auto
-    std::optional<std::uint64_t> host_context_mib; // explicit --host-context-mib; nullopt => auto
+    std::optional<std::uint64_t> kv_capacity;      // explicit --kv-capacity tokens
+    std::optional<std::uint64_t> host_context_mib; // explicit --host-context-mib
     std::filesystem::path request_log_jsonl;       // expanded if set in TOML
     std::string parse_error;                       // non-empty if TOML failed to parse
 };
@@ -47,7 +47,7 @@ struct ModelProfile {
 //   "shared"   : pool holds fewer tokens than max_concurrency * max_context (oversubscribed)
 //   "full_fit" : pool holds all concurrent lanes at max_context simultaneously
 //   "fixed"    : explicit capacity known, but context or concurrency is unknown
-//   "auto"     : capacity left automatic (sized at launch)
+//   "unset"    : capacity not present in profile or live metrics
 std::string kv_pool_mode(std::optional<std::uint64_t> kv_capacity_tokens,
                          std::optional<std::uint64_t> max_context,
                          std::optional<std::uint64_t> max_concurrency);

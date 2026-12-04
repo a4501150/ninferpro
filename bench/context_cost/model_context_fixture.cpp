@@ -491,18 +491,17 @@ PrefillSuiteResult measure_prefill(const ArtifactProfile& artifact,
     EngineOptions engine_options;
     engine_options.artifact_path         = artifact.path;
     engine_options.device                = options.device;
-    engine_options.max_context           = options.max_context;
-    engine_options.kv_capacity           = KvCapacityPolicy::explicit_capacity(options.max_context);
-    engine_options.max_concurrency       = 1;
-    engine_options.max_pending_requests  = 1;
-    engine_options.prefill_chunk =
-        PolicyValue<std::uint32_t>::explicit_value(options.prefill_chunk);
-    engine_options.kv_cache              = KvCacheStorage::BFloat16;
-    engine_options.speculative.backend   = SpeculativeBackend::None;
-    engine_options.enable_vision         = true;
-    engine_options.use_cuda_graph        = true;
-    engine_options.context_cache.enabled = false;
-    engine_options.context_cache.host_capacity = PolicyValue<std::size_t>::explicit_value(0);
+    engine_options.max_context                       = options.max_context;
+    engine_options.kv_capacity                       = options.max_context;
+    engine_options.max_concurrency                   = 1;
+    engine_options.max_pending_requests              = 1;
+    engine_options.prefill_chunk                     = options.prefill_chunk;
+    engine_options.kv_cache                          = KvCacheStorage::BFloat16;
+    engine_options.speculative.backend               = SpeculativeBackend::None;
+    engine_options.enable_vision                     = true;
+    engine_options.use_cuda_graph                    = true;
+    engine_options.context_cache.enabled             = false;
+    engine_options.context_cache.host_capacity_bytes = 0;
 
     Engine engine(engine_options);
     const auto run_root = [&](std::uint32_t tokens) {

@@ -22,10 +22,9 @@ Full architecture, mathematics, kernel details, and T3 benchmark tables live in
   pool (`6.36 GiB`), DFlash2 `auto`, and `--vision`. Full VRAM residency (`vram=100%`) exceeds
   96 GB and is refused.
 - **Host RAM.** Keeping every off-GPU expert in RAM needs ~115 GiB free for NVFP4 or ~82 GiB free
-  for GSQ-Q4 (including the auto-sized Host prefix tier, pinned embeddings, and streamed vision
-  tower). Smaller-RAM hosts can assign an SSD share (`--experts vram=...,ram=...,ssd=...`); the
-  auto Host prefix tier automatically clamps to spare RAM after RAM experts so it never forces
-  experts to SSD.
+  for GSQ-Q4 (including the configured 13,312 MiB Host prefix tier, pinned embeddings, and streamed
+  vision tower). Smaller-RAM hosts can assign an SSD share (`--experts vram=...,ram=...,ssd=...`)
+  and set `--host-context-mib` explicitly to match available RAM.
 
 ## Convert
 
@@ -71,33 +70,27 @@ Key options specific to GLM-5.3-Flash:
 - **KV cache and unified pool (`--kv-dtype`, `--max-context`, `--kv-capacity`).** Supports `bf16`
   and `int8` (INT8-G64 latent cache, recommended for serving: 3.18 GiB per 524,288-token line,
   6.36 GiB per 1,048,576 tokens); other KV formats are refused. Native context reaches 1,048,576
-  tokens. Setting an explicit `--kv-capacity` (such as `1048576` with `--max-context 524288` and
+  tokens. Setting `--kv-capacity` (such as `1048576` with `--max-context 524288` and
   `--max-concurrency 6`) allocates one fixed paged KV pool shared across lanes; requests reserve
   pages incrementally as they prefill and decode, evicting unpinned prefix-cache blocks or
-  pausing/Replaying a younger lane if active tokens exceed the pool. Passing `--kv-capacity auto`
-  allocates `max-concurrency * max-context`.
+  pausing/Replaying a younger lane if active tokens exceed the pool.
 - **Prefix cache (`--host-context-mib`, `--prefix-cache-disk`, `--prefix-cache-disk-gib`).**
   Uses the centralized 3-tier cache: VRAM KV pages and idle-lane GPU snapshot mirrors backed by
-  pinned Host RAM and/or a persistent cuFile Disk tier (`--host-context-mib 0` is allowed with
-  `--prefix-cache-disk`).
-  Taps land on the prefill chunk grid plus value-gated prompt-end zero-token resume. Passing
-  `--host-context-mib auto` computes `lines * KV_bytes(max-context) + 4 * max-concurrency * snapshot_bytes`
-  from the loaded model's exact KV slab and StateImage sizes (no hardcoded GiB floor): `1` line when
-  all lanes fit in the KV pool, `2` lines when `max-concurrency * max-context / kv-capacity <= 2`,
-  and `3` lines above 2× (`13.81 GiB` at 6 × 524K over a 1M INT8 pool with DFlash2), clamped against
-  half of spare Host RAM after RAM experts (failing fast if below one snapshot).
+  pinned Host RAM (`--host-context-mib 13312` in the checked-in profiles) and/or a persistent
+  cuFile Disk tier (`--host-context-mib 0` is allowed with `--prefix-cache-disk`).
+  Taps land on the prefill chunk grid plus value-gated prompt-end zero-token resume.
 - **Speculative decoding (`--spec dflash2 --draft-model FILE --draft-tokens auto`).** Uses a
   per-batch-size online `RoundCostModel` over calibrated draft probabilities: one-row rounds verify
   0..5 drafts (0 falls back to plain decode), and multi-row rounds (batch 2..4, capped at
   `batch * (k + 1) <= 8`; batch 5+ decode plainly) gate shared drafting on measured per-batch verify
   cost vs plain decode (disabling automatically when multi-row expert misses erase the gain). Fixed
   `--draft-tokens 1..7` and `--spec-min-p P` are supported.
-- **Prefill (`--prefill-chunk`, `--prefill-expert-stream`).** `--prefill-chunk auto` selects
-  2,048-token chunks (`--prefill-chunk-beside-decode auto` selects 1,024) with the streamed expert
-  ring on; layer-major walks activate automatically on long prompts to avoid re-reading cold experts
+- **Prefill (`--prefill-chunk`, `--prefill-expert-stream`).** The checked-in profiles set
+  `--prefill-chunk 4096` and `--prefill-chunk-beside-decode 1024` with the streamed expert
+  ring on; layer-major walks activate on long prompts to avoid re-reading cold experts
   per chunk. Wide prefill expert calls run `WideA16::kA4Residual` (NVFP4) and `WideA16::kGgmlBf16`
   (GSQ-Q4) unconditionally across KV formats.
-- **Vision (`--vision`, `--vision-offload auto|on|off`).** `auto` streams the 1.13 GB vision tower
+- **Vision (`--vision`, `--vision-offload on|off`).** `on` streams the 1.13 GB vision tower
   from pinned RAM through lent expert frames (~2.5 ms upload overhead over resident).
 - **Reasoning (`--reasoning-effort low|high|max`).** Defaults to `max`; individual requests may
   override.

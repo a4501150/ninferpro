@@ -6,7 +6,6 @@
 #include "core/paged_kv_cache.h"
 #include "core/startup.h"
 #include "core/vram_budget.h"
-#include "models/common/prefix/auto_host_budget.h"
 #include "models/glm5_next/load.h"
 #include "models/glm5_next/options.h"
 #include "models/glm5_next/sampling_defaults.h"
@@ -75,12 +74,6 @@ void validate(const EngineOptions& options) {
         throw std::invalid_argument(
             "GLM-5.3-Flash DFlash2 drafts 1-7 tokens per round (--draft-tokens) while generating");
     }
-    if (spec.draft_tree_auto ||
-        std::any_of(spec.draft_tree_nodes.begin(), spec.draft_tree_nodes.end(),
-                    [](std::uint32_t nodes) { return nodes != 0; })) {
-        throw std::invalid_argument(
-            "GLM-5.3-Flash verifies chains: --draft-tree-nodes is not supported");
-    }
     if (options.max_concurrency == 0 || options.max_concurrency > kMaximumConcurrency) {
         throw std::invalid_argument("Engine max_concurrency must be in [1,8]");
     }
@@ -106,10 +99,10 @@ offload::HostMemoryDemand host_demand(const EngineOptions& options, const glm::L
     demand.later_pinned = kProgramPinnedAllowance;
     demand.load_staging = kLoadStagingBytes;
     demand.expert_cap =
-        options.expert_ram_bytes.is_explicit() ? std::optional(options.expert_ram_bytes.resolved()) : std::nullopt;
+        options.expert_ram_bytes != 0 ? std::optional(options.expert_ram_bytes) : std::nullopt;
     // The prefix cache pins its whole Host tier at startup, beside the experts.
     if (options.context_cache.enabled) {
-        demand.prefix_cache = options.context_cache.host_capacity_bytes();
+        demand.prefix_cache = options.context_cache.host_capacity_bytes;
     }
     return demand;
 }
@@ -147,7 +140,7 @@ ConstructedGlm5Next construct_glm5_next(EngineOptions& options, DeviceContext& d
     const artifact::Reader reader(options.artifact_path);
     if (!glm::is_glm5_next(reader)) { throw std::invalid_argument("artifact is not Glm5NextForCausalLM"); }
     inspect.complete();
-    models::LoadOptions load         = models::load_options(options, glm::kVisionOffloadAuto);
+    models::LoadOptions load         = models::load_options(options);
     auto plan                        = glm::plan_load(reader, load);
     auto vram                        = open_vram_budget_source(device.device);
     offload::HostMemoryDemand demand = host_demand(options, plan);
@@ -156,8 +149,8 @@ ConstructedGlm5Next construct_glm5_next(EngineOptions& options, DeviceContext& d
     program_options.max_context                 = options.max_context;
     program_options.max_concurrency             = options.max_concurrency;
     program_options.causal_scoring              = options.purpose == EnginePurpose::CausalScoring;
-    program_options.prefill_chunk               = options.prefill_chunk.resolved();
-    program_options.prefill_chunk_beside_decode = options.prefill_chunk_beside_decode.resolved();
+    program_options.prefill_chunk               = options.prefill_chunk;
+    program_options.prefill_chunk_beside_decode = options.prefill_chunk_beside_decode;
     program_options.prefill_stream              = options.prefill_expert_stream;
     program_options.bf16_logits                 = options.logits_dtype == LogitsDtype::BF16;
     program_options.kv_cache                    = options.kv_cache;
@@ -165,26 +158,23 @@ ConstructedGlm5Next construct_glm5_next(EngineOptions& options, DeviceContext& d
     program_options.draft_tokens = options.speculative.backend == SpeculativeBackend::DFlash2
                                        ? options.speculative.draft_tokens
                                        : 0;
-    program_options.auto_draft_length = options.speculative.draft_tokens_auto;
-    program_options.draft_min_p       = options.speculative.draft_min_p.value_or(0.0F);
+    program_options.auto_draft_length           = options.speculative.draft_tokens_auto;
+    program_options.draft_min_p                 = options.speculative.draft_min_p;
     program_options.route_trace                 = options.route_trace_path;
     program_options.cpu_offload.workers         = options.cpu_expert_workers;
     program_options.cpu_offload.jobs            = options.cpu_expert_jobs;
     program_options.cpu_offload.pcie_share      = options.cpu_pcie_share;
     program_options.diagnostics                 = options.diagnostic_observer;
-    // The hybrid prefix cache (design §12). Snapshots are born in the pinned Host slab pool; the
-    // cost constants are filled below once the artifact's expert format and fast paths are known,
-    // and Program::measure_link() replaces h2d_bytes_per_second and rescales the DMA terms at startup.
     if (options.context_cache.enabled) {
         const ContextCacheOptions& cache           = options.context_cache;
         program_options.prefix_cache               = true;
-        program_options.prefix_host_bytes          = cache.host_capacity_bytes();
-        program_options.prefix_disk_bytes          = cache.hybrid.disk_capacity_bytes.resolved();
+        program_options.prefix_host_bytes          = cache.host_capacity_bytes;
+        program_options.prefix_disk_bytes          = cache.hybrid.disk_capacity_bytes;
         program_options.prefix_save                = cache.hybrid.persistent_save;
-        program_options.prefix_taps.max_new_taps   = cache.hybrid.max_new_taps.resolved();
-        program_options.prefix_taps.ladder_tokens  = cache.hybrid.tap_ladder_tokens.resolved();
-        program_options.prefix_taps.min_gap_tokens = cache.hybrid.tap_min_gap_tokens.resolved();
-        program_options.prefix_cost.chunk_tokens   = options.prefill_chunk.resolved();
+        program_options.prefix_taps.max_new_taps   = cache.hybrid.max_new_taps;
+        program_options.prefix_taps.ladder_tokens  = cache.hybrid.tap_ladder_tokens;
+        program_options.prefix_taps.min_gap_tokens = cache.hybrid.tap_min_gap_tokens;
+        program_options.prefix_cost.chunk_tokens   = options.prefill_chunk;
         program_options.prefix_cost.call_route_fraction =
             static_cast<double>(plan.config().text.moe.top_k) /
             static_cast<double>(plan.config().text.moe.experts);
@@ -192,16 +182,9 @@ ConstructedGlm5Next construct_glm5_next(EngineOptions& options, DeviceContext& d
         program_options.prefix_cost.h2d_bytes_per_second   = 57.5e9;  // PCIe 5.0 x16 reference until measured
         program_options.prefix_cost.transfer_batch_seconds = 20.0e-6;
     }
-    // In automatic mode, hold every lane at max_context; explicit --kv-capacity sets a fixed
-    // unified paged KV pool shared across concurrent lanes via incremental reservation and Replay.
-    program_options.kv_capacity_tokens = options.kv_capacity.mode == KvCapacityMode::Explicit
-                                             ? options.kv_capacity.explicit_tokens
-                                             : options.max_context * options.max_concurrency;
+    program_options.kv_capacity_tokens = options.kv_capacity;
     offload::ExpertPlacementRuntime::Options& experts_options = program_options.placement;
-    const std::optional<std::uint64_t> vram_headroom =
-        options.vram_headroom_bytes.is_explicit()
-            ? std::optional<std::uint64_t>(options.vram_headroom_bytes.resolved())
-            : std::nullopt;
+    const std::uint64_t vram_headroom                         = options.vram_headroom_bytes;
     experts_options.vram_headroom      = vram_headroom;
     experts_options.ram_headroom_bytes = options.ram_headroom_bytes;
     experts_options.expert_swap   = options.expert_swap;
@@ -237,11 +220,9 @@ ConstructedGlm5Next construct_glm5_next(EngineOptions& options, DeviceContext& d
         .experts          = experts,
         .stride           = device_plan.expert_frame_bytes, // an average record (the sizing unit)
         .expert_banks     = demand.expert_banks,
-        .experts_spec     = options.experts.is_explicit() ? options.experts.resolved() : std::string{},
+        .experts_spec     = options.experts,
         .expert_placement = options.expert_placement_path,
-        .expert_ram_bytes = options.expert_ram_bytes.is_explicit()
-                                ? std::optional<std::uint64_t>(options.expert_ram_bytes.resolved())
-                                : std::nullopt,
+        .expert_ram_bytes = options.expert_ram_bytes,
         .lock_overhead    = demand.lock_overhead,
         // The ranking the spec's shares resolve by: the saved session's, else spread across the
         // layers (this family has no calibrated order).
@@ -270,55 +251,16 @@ ConstructedGlm5Next construct_glm5_next(EngineOptions& options, DeviceContext& d
     experts_options.expert_pinned_keys   = placement.pinned_keys;
     experts_options.expert_tier_order    = placement.tier_order;
     if (placement.tier_expert_cap) { demand.expert_cap = *placement.tier_expert_cap; }
-    if (placement.clear_lean_auto_cap) { demand.lean_auto_cap = false; }
 
     const auto host_snapshot = host_memory_snapshot();
-    // Size and clamp an automatically sized Host prefix tier (`--host-context-mib auto`) from the
-    // loaded model's exact KV slab and StateImage sizes against spare Host RAM left after RAM
-    // experts; fails fast if half of spare RAM cannot hold one snapshot.
-    if (options.context_cache.enabled && options.context_cache.host_capacity.is_auto()) {
-        const std::uint64_t context_pages =
-            (static_cast<std::uint64_t>(options.max_context) + kPagedKVPageSize - 1U) / kPagedKVPageSize;
-        const std::uint64_t desired =
-            device_plan.prefix_slab_bytes != 0 && device_plan.prefix_image_bytes != 0
-                ? models::common::prefix::compute_auto_host_cache_bytes({
-                      .kv_bytes_per_context = context_pages * device_plan.prefix_slab_bytes,
-                      .snapshot_bytes       = device_plan.prefix_image_bytes,
-                      .max_context          = options.max_context,
-                      .max_concurrency      = options.max_concurrency,
-                      .kv_pool_tokens       = program_options.kv_capacity_tokens,
-                  })
-                : options.context_cache.host_capacity_bytes();
-        const std::uint64_t min_required = models::common::prefix::min_host_cache_bytes(
-            device_plan.prefix_slab_bytes, device_plan.prefix_image_bytes);
-        // When --experts auto falls back to the unplaced RAM tier, only non-VRAM experts need RAM.
-        std::optional<std::uint64_t> ram_expert_target;
-        if (!demand.expert_cap && !placement.resident) {
-            const std::uint64_t vram_experts = std::min<std::uint64_t>(keys, probe.frames);
-            ram_expert_target                = (keys - vram_experts) * device_plan.expert_frame_bytes;
-        }
-        const std::uint64_t resolved = offload::clamp_auto_prefix_host_bytes(
-            host_snapshot, demand, desired, min_required, ram_expert_target);
-        options.context_cache.host_capacity.resolve(static_cast<std::size_t>(resolved));
-        demand.prefix_cache               = resolved;
-        program_options.prefix_host_bytes = resolved;
-        char note[256];
-        std::snprintf(note, sizeof(note),
-                      "prefix cache Host tier: auto %.2f GiB%s (max_context=%u, kv_capacity=%u, lanes=%u)",
-                      static_cast<double>(resolved) / static_cast<double>(1ULL << 30),
-                      resolved < desired ? " (clamped by spare Host RAM)" : "",
-                      options.max_context, program_options.kv_capacity_tokens, options.max_concurrency);
-        report(options, DiagnosticLevel::Info, note);
-    }
-
-    const auto ledger = offload::plan_host_memory(host_snapshot, demand);
+    const auto ledger        = offload::plan_host_memory(host_snapshot, demand);
     report(options, DiagnosticLevel::Info, ledger.summary());
     report(options, DiagnosticLevel::Debug, ledger.describe());
     if (ledger.cap_too_large) {
         throw std::runtime_error("--expert-ram-mib " +
-                                 std::to_string(options.expert_ram_bytes.resolved() >> 20) +
+                                 std::to_string(options.expert_ram_bytes >> 20) +
                                  " asks for more Host RAM than is free or pinnable now (" + ledger.describe() +
-                                 "); lower it, use auto, or free Host memory");
+                                 "); lower it or free Host memory");
     }
     // The SSD tier: the banks stay in the artifact; the Program pins RAM slots for the experts the
     // ledger leaves room for (less their lock overhead) and reads the rest on use.
@@ -383,23 +325,21 @@ ConstructedGlm5Next construct_glm5_next(EngineOptions& options, DeviceContext& d
         char line[512];
         std::snprintf(line, sizeof(line),
                       "VRAM ledger: %llu MiB card, %llu in use before loading; %s; reserve %llu (%u graphs); headroom "
-                      "%llu (%s); expert frames %u; %llu free after startup",
+                      "%llu; expert frames %u; %llu free after startup",
                       mib(before.device_total), mib(before.device_total - before.device_free),
                       device_contributors(dense, device_plan).c_str(), mib(sizing.reserve), device_plan.graph_bound,
-                      mib(sizing.headroom), options.vram_headroom_bytes.is_explicit() ? "set" : "auto", sizing.frames,
-                      mib(after_startup));
+                      mib(sizing.headroom), sizing.frames, mib(after_startup));
         report(options, DiagnosticLevel::Debug, line);
     }
     const MemorySummary memory               = instance->program->memory_summary();
     auto& resolution                         = instance->kv_capacity_resolution;
-    resolution.mode                          = options.kv_capacity.mode;
     resolution.main_page_groups              = memory.kv_capacity_page_groups;
     resolution.maximum_main_page_groups      = memory.kv_capacity_max_page_groups;
     resolution.resolved_tokens               = memory.kv_capacity;
     resolution.runtime_reservation_bytes     = device_plan.fixed_bytes() + frames_bytes;
     resolution.available_after_weights_bytes = after_weights;
     resolution.available_after_startup_bytes = after_startup;
-    resolution.automatic_headroom_bytes      = sizing.headroom;
+    resolution.vram_headroom_bytes           = sizing.headroom;
     resolution.planned_slack_bytes =
         after_weights > resolution.runtime_reservation_bytes ? after_weights - resolution.runtime_reservation_bytes : 0;
     LoadSummary::PrefixCacheDisk disk;
@@ -422,7 +362,7 @@ ConstructedGlm5Next construct_glm5_next(EngineOptions& options, DeviceContext& d
             .mode              = opened.mode,
             .reset_reason      = opened.reset_reason,
             .damaged           = opened.damaged,
-            .capacity_bytes    = options.context_cache.hybrid.disk_capacity_bytes.resolved(),
+            .capacity_bytes    = options.context_cache.hybrid.disk_capacity_bytes,
             .blocks            = opened.blocks,
             .snapshots         = opened.snapshots,
             .dropped_blocks    = opened.dropped_blocks,
@@ -501,7 +441,7 @@ ExpertPlacementPreview Glm5NextInstance::preview_expert_placement(const std::str
 std::string Glm5NextInstance::prefix_cache_save_notice(const EngineOptions& options) const {
     const HybridPrefixCacheOptions& hybrid = options.context_cache.hybrid;
     if (!options.context_cache.enabled || hybrid.disk_directory.empty()) { return {}; }
-    return (options.context_cache.host_capacity_bytes() == 0
+    return (options.context_cache.host_capacity_bytes == 0
                 ? "finishing the prefix cache's writes to its Disk tier in "
                 : "spilling the prefix cache to its Disk tier in ") +
            hybrid.disk_directory.string();

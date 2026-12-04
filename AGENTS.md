@@ -26,7 +26,7 @@ commit from Infernix commit `accbd1e3` ([Wallawalla47/Infernix](https://github.c
   - **GLM-5.3-Flash (`glm5_next`, default)** (`docs/maintainer/glm5_3-flash-design.md`): KDA,
     sparse MLA + 1M pooled DSA indexer, mHC, NVFP4 / GGUF K-quant experts, online per-batch
     DFlash2 `auto`, incremental KV reservation with pause/Replay over a unified KV pool,
-    centralized 3-tier prefix cache (`src/models/common/prefix/`: idle-lane GPU + auto-sized Host
+    centralized 3-tier prefix cache (`src/models/common/prefix/`: idle-lane GPU + pinned Host
     RAM + optional cuFile Disk), decode-beside-prefill pacing with 1-chunk walk & stepped vision,
     and `--vision` (`--vision-offload` via `src/models/common/vision/`).
   - **Qwen4 family (`qwen4`)** (`docs/maintainer/qwen3_8-flash-next-design.md`): covers
@@ -150,9 +150,9 @@ GLM-5.3-Flash (default) and Qwen3.8-Flash-Next are the models served today, and 
 models at zero runtime cost. Prefer `int8` (`INT8-G64`) KV cache quantization for all serving
 profiles, benchmarks, and new model families: it is more accurate than `fp8` (`FP8-row256`) at
 minimal extra VRAM, while `infernix` and `infernix-serve` share one strict fail-fast configuration
-core (`src/product/config/engine_config.{h,cpp}`) requiring explicit values (or explicit `"auto"`
-where supported) via `--config` TOML or CLI flags (C++ `EngineOptions::kv_cache` keeps `bf16` for
-in-process callers). A new model family gets its own directory under `src/models/<family>/`,
+core (`src/product/config/engine_config.{h,cpp}`) requiring explicit static values via `--config`
+TOML or CLI flags (`--draft-tokens auto` is the only runtime-adaptive policy; C++
+`EngineOptions::kv_cache` keeps `bf16` for in-process callers). A new model family gets its own directory under `src/models/<family>/`,
 started by copying the closest existing family and then specialized: its own mathematics, binding,
 Program, kernels and tuning. Duplicated code between families is acceptable and preferred over
 shared abstractions that add indirection, branching or virtual dispatch on the hot path. Share code

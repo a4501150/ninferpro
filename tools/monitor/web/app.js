@@ -43,14 +43,6 @@ function kvMeta(mode, capTokens, ctx, lanes) {
       profileDetail: hasGeom ? `upfront · all ${laneWord(lanes)} fit` : "all lanes fit in pool"
     };
   }
-  if (mode === "auto") {
-    return {
-      label: "Auto",
-      side: logical != null ? `Auto · ${kt(logical)} (${fmt(lanes)} × ${kt(ctx)})` : "Auto · sized at launch",
-      detail: logical != null ? `sized at launch (${kt(logical)})` : "sized at launch",
-      profileDetail: "sized at launch"
-    };
-  }
   if (mode === "fixed") {
     return { label: "Fixed", side: "Fixed upfront", detail: "fixed upfront pool", profileDetail: "fixed upfront pool" };
   }
@@ -311,15 +303,15 @@ function enginePane(live, eng, ctl, pl) {
     const logical = num(ctx) && num(conc) ? ctx * conc : null;
     const pm = kvMeta(prof.kv_mode, prof.kv_capacity, ctx, conc);
     const ctxLines = num(prof.kv_capacity) && num(ctx) && ctx > 0 ? prof.kv_capacity / ctx : null;
-    const kvPoolVal = num(prof.kv_capacity) ? kt(prof.kv_capacity) : "auto";
+    const kvPoolVal = num(prof.kv_capacity) ? kt(prof.kv_capacity) : "-";
     const kvPoolNote = num(prof.kv_capacity)
       ? `explicit${ctxLines != null ? ` · ${fmtX(ctxLines)} ctx` : ""}`
-      : (logical != null ? `lanes × ctx (${kt(logical)})` : "sized at launch");
-    const kvPoolTip = num(prof.kv_capacity) ? `--kv-capacity ${fmt(prof.kv_capacity)} tokens` : "--kv-capacity auto (omitted)";
-    const hostVal = num(prof.host_context_mib) ? fmtMib(prof.host_context_mib) : "auto";
+      : "";
+    const kvPoolTip = num(prof.kv_capacity) ? `--kv-capacity ${fmt(prof.kv_capacity)} tokens` : "";
+    const hostVal = num(prof.host_context_mib) ? fmtMib(prof.host_context_mib) : "-";
     const hostNote = num(prof.host_context_mib)
       ? (prof.host_context_mib === 0 ? "disabled" : `${fmt(prof.host_context_mib)} MiB`)
-      : "auto RAM cache";
+      : "";
     profileTable = `<table><thead><tr><th>${label}</th><th class="r">${esc(prof.name)}</th><th></th></tr></thead><tbody>`
       + row("Served name", esc(prof.served_name || "-"))
       + row("KV / spec", `${esc(prof.kv_dtype || "-")} / ${esc(prof.spec || "none")}`)

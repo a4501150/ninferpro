@@ -23,15 +23,13 @@ Policies such as "leave 32 GB of VRAM and 24 GB of RAM free for a game" live in 
 
 ## Startup placement forms
 
-- **`--experts auto`.** Required unless `--expert-placement` or `--expert-ram-mib` is passed. The
-  engine probes whether every routed expert fits in VRAM beside the fully mapped KV pool and fixed
-  allocations. When it fits (for example, Qwen3.8-Flash-Next on a 96 GB card), every expert stays
-  resident in VRAM with no eviction or lending and the RAM tier sits at its startup floor.
-  Otherwise startup selects the maximal RAM tier (all remaining experts in pinned RAM, hot experts
-  cached in VRAM).
+Exactly one of `--experts SPEC`, `--expert-placement FILE`, or `--expert-ram-mib N` is required at
+startup:
+
 - **`--experts SPEC`.** Shares adding up to 100 % or explicit counts, ranked by usage: tiers left
   out take the remainder (`ssd`) or 0 (`ram`); `vram` is required; `vram=all` (`100%`) requires
-  full VRAM residency and fails startup if it does not fit; shares and counts cannot be mixed.
+  full VRAM residency (no eviction or lending; RAM tier sits at its startup floor) and fails
+  startup if it does not fit; shares and counts cannot be mixed.
 
   ```text
   --experts vram=59%,ram=41%
@@ -55,8 +53,8 @@ Policies such as "leave 32 GB of VRAM and 24 GB of RAM free for a game" live in 
   3,212,ram
   ```
 
-- **`--expert-ram-mib N|auto`.** Byte-level control of the pinned RAM tier. Cannot be combined
-  with `--experts` or `--expert-placement`.
+- **`--expert-ram-mib N`.** Byte-level control of the pinned RAM tier (positive MiB count). Cannot
+  be combined with `--experts` or `--expert-placement`.
 - **`--expert-swap off`.** Freezes pool contents at the startup seed (misses still read and
   compute).
 - **`--expert-state FILE|off`.** Saves per-expert usage counts to `<artifact>.expert-state` on
@@ -116,8 +114,7 @@ At startup, before reading the full expert weights, the engine plans both budget
 
 - **VRAM:** `free - fixed - headroom - reserve`, where `fixed` is dense weights + KV pool +
   workspaces + staging, `reserve` is `max(256 MiB, 128 MiB + 4 MiB * min(graphs, 32))`, and
-  `headroom` is `--vram-headroom-mib` (auto: 256 MiB headless, 512 MiB with a display and an
-  elastic KV pool, 1,024 MiB with a display and a fixed/resident pool). Startup logs a one-line
+  `headroom` is `--vram-headroom-mib` (default 1,024 MiB). Startup logs a one-line
   VRAM summary and prints the full ledger at `--log-level debug`. Fewer than 2,048 expert frames
   emits a warning.
   - Allocations are VRAM-or-fail (no silent host-memory spill).
@@ -135,17 +132,17 @@ During decode and verification, host-memory expert misses are split between GPU 
 the CPU worker team (`src/models/offload/cpu_offload_policy.*`). Outputs are bit-exact regardless
 of the split; SSD-only misses always go to CPU first up to `--cpu-expert-jobs`.
 
-All three knobs are required and accept `auto` or manual overrides on the command line or in
-`configs/*.toml`:
+All three knobs require explicit values on the command line or in `configs/*.toml`:
 
-| Option / TOML key | Accepted values | `auto` resolution |
+| Option / TOML key | Accepted values | Checked-in 96 GB profile values |
 |---|---|---|
-| `--cpu-expert-workers` (`cpu-expert-workers`) | `auto` or `0..256` (`0` disables CPU-served misses) | 14 (16 for Qwen3.8 GGUF), clamped to host hardware threads |
-| `--cpu-expert-jobs` (`cpu-expert-jobs`) | `auto` or `0..512` (`0` disables CPU-served misses) | 16 per layer call |
-| `--cpu-pcie-share` (`cpu-pcie-share`) | `auto`, `N` (`0..256`), `P%` (`0%..100%`), or `narrow,wide[@cols]` (e.g. `128,104@4` or `50%,40.6%@4`) | Link-tier (`>= 40 GB/s` vs `< 40 GB/s`) and format-aware defaults |
+| `--cpu-expert-workers` (`cpu-expert-workers`) | `0..256` (`0` disables CPU-served misses; clamped to host hardware threads) | `14` |
+| `--cpu-expert-jobs` (`cpu-expert-jobs`) | `0..512` (`0` disables CPU-served misses) | `16` |
+| `--cpu-pcie-share` (`cpu-pcie-share`) | `N` (`0..256`), `P%` (`0%..100%`), or `narrow,wide[@cols]` (e.g. `128,104@4` or `50%,40.6%@4`) | `"128,120@4"` (GLM NVFP4), `"128,104@4"` (GLM GSQ-Q4), `"104"` (Qwen3.8-Flash-Next) |
 
-Because CPU workers and PCIe DMA read from the same host DDR5 bus, `auto` selects coarse link-tier
-defaults (no runtime dynamic splitting or multi-second startup CPU probes). Keep the narrow share
+Because CPU workers and PCIe DMA read from the same host DDR5 bus, choose coarse link-tier shares
+explicitly in the profile rather than runtime dynamic splitting or multi-second startup CPU probes.
+Keep the narrow share
 at `128/256` (`50%`) or higher on partially resident placements where layers frequently see two
 misses: only PCIe-copied misses land into VRAM landing frames for free, and shares below `128/256`
 floor two-miss layers to zero PCIe copies. Startup logs the resolved worker count, job cap, and

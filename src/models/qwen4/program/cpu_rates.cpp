@@ -7,45 +7,9 @@
 #include <cstdio>
 
 namespace infernix::models::qwen4::detail {
-namespace {
-
-// Automatic CPU offload policy defaults for Qwen3.8-Flash-Next (docs/maintainer/qwen3_8-flash-next-design.md):
-// on fast PCIe x16 links (>= 40 GB/s), 104/256 (~40.6% PCIe) peaks on Ryzen 9 9950X3D2 under UCLK 1:1
-// (offloaded vram=25%,ram=75%: C=1 196.3 vs 188.6 tok/s at 85/256; C=6 326.6 tok/s); narrower PCIe x8
-// links keep upstream's 85/256 narrow and 51/256 wide from 8 columns.
-constexpr offload::CpuOffloadProfile kCpuOffloadProfile{
-    .default_workers      = 14,
-    .default_ggml_workers = 16,
-    .default_jobs         = 16,
-    .default_wide_from    = ops::offloaded_moe::kMaxColumns,
-    .fast_nvfp4_narrow    = 104,
-    .fast_nvfp4_wide      = 104,
-    .fast_ggml_narrow     = 104,
-    .fast_ggml_wide       = 85,
-    .slow_nvfp4_narrow    = 85,
-    .slow_nvfp4_wide      = 51,
-    .slow_ggml_narrow     = 85,
-    .slow_ggml_wide       = 64,
-};
-
-} // namespace
-
-offload::CpuExpertFormat ProgramImpl::cpu_expert_format() const noexcept {
-    const auto& bank = *parameters_.layers.front().moe.bank;
-    if (bank.planes.gate_up_format == QType::NVFP4_MUL) {
-        return bank.activation == ops::offloaded_moe::ExpertActivation::kA16
-                   ? offload::CpuExpertFormat::Nvfp4W4A16
-                   : offload::CpuExpertFormat::Nvfp4W4A4;
-    }
-    if (bank.planes.gate_up_format == QType::FP8_E4M3FN_B128) {
-        return offload::CpuExpertFormat::Fp8Block;
-    }
-    return offload::CpuExpertFormat::Ggml;
-}
 
 offload::ResolvedCpuOffload ProgramImpl::resolve_cpu_offload() const {
-    return offload::resolve_cpu_offload(options_.cpu_offload, kCpuOffloadProfile, cpu_expert_format(),
-                                        link_bytes_per_second_);
+    return offload::resolve_cpu_offload(options_.cpu_offload);
 }
 
 void ProgramImpl::measure_link() {

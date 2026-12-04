@@ -81,12 +81,11 @@ int main(int argc, char** argv) {
         options.artifact_path        = artifact;
         options.kv_cache             = infernix::KvCacheStorage::Int8Group64;
         options.max_context          = max_context;
-        options.kv_capacity          = infernix::KvCapacityPolicy::automatic();
+        options.kv_capacity          = max_context * concurrency;
         options.max_concurrency      = concurrency;
         options.max_pending_requests = 2 * concurrency;
-        if (!experts.empty()) {
-            options.experts = infernix::PolicyValue<std::string>::explicit_value(experts);
-        }
+        if (!experts.empty()) { options.experts = experts; }
+        options.cpu_pcie_share = "128,120@4";
         infernix::Engine engine(options);
         std::printf("engine up; %zu records to answer (%zu done)\n", records.size(), done.size());
         std::fflush(stdout);

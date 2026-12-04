@@ -137,45 +137,12 @@ M=\left\lceil K_{main}/P\right\rceil
 
 and requires \(K_{main}\ge S\) and \(M\in[M_{min},M_{max}]\).
 
-### 3.3 Automatic capacity
+### 3.3 Explicit pool sizing
 
-After the weights are loaded, the automatic policy resolves \(M\) once from the currently available
-device memory \(F\) and the required headroom \(R\).
-The model planner provides an affine `SequenceCapacityCurve` from the bound parameters and the selected
-execution domain:
-
-\[
-B(M)=B_{min}+(M-M_{min})B_{step}
-\]
-
-where \(B(M)\) is the complete runtime Device reservation for that Main capacity, including:
-
-- the Main and selected backend typed pools;
-- active and snapshot State storage;
-- block tables and fixed persistent state;
-- the unified workspace;
-- the CUDA Graph allowance.
-
-Automatic selects:
-
-\[
-M=
-\min\left(
-M_{max},
-M_{min}+
-\left\lfloor
-\frac{F-R-B_{min}}{B_{step}}
-\right\rfloor
-\right)
-\]
-
-and requires \(F\ge R+B_{min}\). When \(M_{min}=M_{max}\), that single point is taken directly. The target
-uses the same production layout builder to generate \(B_{min}\), \(B_{step}\) and the final layout, and
-validates the capacity curve; the resolver does not duplicate the model dimension formulas or guess
-capacity by allocation probing.
-
-The final public Main KV capacity is \(M\,P\) token-equivalents. Page rounding only adds physical
-padding and does not raise the logical ceiling \(S\) of a single sequence.
+KV capacity is always configured explicitly (`--kv-capacity N`, with `N >= max-context` for
+Generation and `N = max-context` for CausalScoring). The final public Main KV capacity is \(M\,P\)
+token-equivalents. Page rounding only adds physical padding and does not raise the logical ceiling
+\(S\) of a single sequence.
 
 ### 3.4 Backend capacity
 

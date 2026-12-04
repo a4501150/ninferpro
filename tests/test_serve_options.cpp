@@ -43,7 +43,8 @@ std::string parse_raw_error(std::vector<std::string> arguments) {
 
 // Complete explicit baseline required for serve option tests; later arguments override earlier ones.
 std::vector<std::string> base_serve_args(std::initializer_list<std::string> extra = {},
-                                         bool include_host_context                = true) {
+                                         bool include_host_context                = true,
+                                         bool include_experts                     = true) {
     std::vector<std::string> args{
         "infernix-serve",
         "model.ninfer",
@@ -58,26 +59,28 @@ std::vector<std::string> base_serve_args(std::initializer_list<std::string> extr
         "--max-context",
         "8192",
         "--kv-capacity",
-        "auto",
-        "--experts",
-        "auto",
+        "8192",
         "--prefill-chunk",
-        "auto",
+        "4096",
         "--prefill-chunk-beside-decode",
-        "auto",
+        "1024",
         "--cpu-expert-workers",
-        "auto",
+        "14",
         "--cpu-expert-jobs",
-        "auto",
+        "16",
         "--cpu-pcie-share",
-        "auto",
+        "128",
         "--spec",
         "none",
         "--no-vision",
     };
+    if (include_experts) {
+        args.emplace_back("--experts");
+        args.emplace_back("vram=all");
+    }
     if (include_host_context) {
         args.emplace_back("--host-context-mib");
-        args.emplace_back("auto");
+        args.emplace_back("4096");
     }
     args.insert(args.end(), extra.begin(), extra.end());
     return args;
@@ -103,20 +106,20 @@ std::string base_serve_toml() {
     return "model = \"from-file.infernix\"\n"
            "kv-dtype = \"int8\"\n"
            "max-context = 4096\n"
-           "kv-capacity = \"auto\"\n"
-           "experts = \"auto\"\n"
-           "prefill-chunk = \"auto\"\n"
-           "cpu-expert-workers = \"auto\"\n"
-           "cpu-expert-jobs = \"auto\"\n"
-           "cpu-pcie-share = \"auto\"\n"
+           "kv-capacity = 8192\n"
+           "experts = \"vram=all\"\n"
+           "prefill-chunk = 4096\n"
+           "cpu-expert-workers = 14\n"
+           "cpu-expert-jobs = 16\n"
+           "cpu-pcie-share = \"128\"\n"
            "spec = \"none\"\n"
            "vision = false\n"
            "[serve]\n"
            "host = \"127.0.0.1\"\n"
            "port = 9000\n"
            "max-concurrency = 1\n"
-           "prefill-chunk-beside-decode = \"auto\"\n"
-           "host-context-mib = \"auto\"\n";
+           "prefill-chunk-beside-decode = 1024\n"
+           "host-context-mib = 4096\n";
 }
 
 } // namespace
@@ -179,8 +182,8 @@ int main() {
     for (const auto* factor : {"1", "2.5", "4"}) {
         const auto yarn = parse({"--rope-yarn-factor", factor});
         failures += check(yarn.rope_yarn_factor == std::stof(factor) && yarn.max_context == 8192 &&
-                              yarn.kv_capacity.mode == infernix::KvCapacityMode::Automatic &&
-                              yarn.vram_headroom_bytes.is_auto(),
+                              yarn.kv_capacity == 8192 &&
+                              yarn.vram_headroom_bytes == infernix::kDefaultVramHeadroomBytes,
                           "YaRN must not grow serving context or KV settings");
     }
     for (const auto* factor : {"0", "0.99", "4.01", "-1", "nan", "inf", "-inf", "1e999", "2x", ""}) {
@@ -315,54 +318,30 @@ int main() {
                            .empty(),
                       "--draft-model admitted without --spec dflash2");
 
-    // DFlash2 tree table
-    using TreeTable  = std::array<std::uint32_t, infernix::kMaximumConcurrency>;
-    const auto table = parse({"--spec", "dflash2", "--draft-tokens", "7", "--draft-tree-nodes",
-                              "20,12,10,0", "--max-concurrency", "8"});
-    failures += check(table.speculative.draft_tree_nodes == TreeTable{20, 12, 10, 0, 0, 0, 0, 0} &&
-                          table.speculative.draft_tree_paths == 8,
-                      "tree table or default path cap changed");
-    const auto single = parse({"--spec", "dflash2", "--draft-tokens", "7", "--draft-tree-nodes",
-                               "9", "--draft-tree-paths", "2"});
-    failures += check(single.speculative.draft_tree_nodes == TreeTable{9, 9, 9, 9, 9, 9, 9, 9} &&
-                          single.speculative.draft_tree_paths == 2,
-                      "a single tree entry did not apply to every batch size");
-    const auto tree_auto =
-        parse({"--spec", "dflash2", "--draft-tokens", "7", "--draft-tree-nodes", "auto"});
-    failures += check(tree_auto.speculative.draft_tree_auto &&
-                          tree_auto.speculative.draft_tree_nodes == TreeTable{},
-                      "auto did not select automatic tree widths");
-    const auto replaced = parse({"--spec", "dflash2", "--draft-tokens", "7", "--draft-tree-nodes",
-                                 "auto", "--draft-tree-nodes", "12"});
-    failures += check(!replaced.speculative.draft_tree_auto &&
-                          replaced.speculative.draft_tree_nodes ==
-                              TreeTable{12, 12, 12, 12, 12, 12, 12, 12},
-                      "a later tree table did not replace auto");
-    for (const auto& tail : std::vector<std::vector<std::string>>{
-             {"--draft-tree-nodes", "8"},
-             {"--draft-tree-nodes", "33"},
-             {"--draft-tree-nodes", "12,,0"},
-             {"--draft-tree-nodes", "12,12,12,12,12,12,12,12,12"},
-             {"--draft-tree-nodes", "12x"},
-             {"--draft-tree-nodes", "12", "--draft-tree-paths", "1"},
-             {"--draft-tree-nodes", "12", "--draft-tree-paths", "9"},
-             {"--draft-tree-nodes", "12", "--spec", "dflash"},
-             {"--draft-tree-nodes", "auto", "--spec", "dflash"},
-             {"--draft-tree-nodes", "Auto"}}) {
-        std::vector<std::string> arguments =
-            base_serve_args({"--spec", "dflash2", "--draft-tokens", "7"});
-        arguments.insert(arguments.end(), tail.begin(), tail.end());
-        failures += check(!parse_raw_error(std::move(arguments)).empty(),
-                          "unsupported tree table admitted");
+    // Legacy "auto" rejected on every static option; --draft-tokens auto is the only exception.
+    for (const char* flag : {"--kv-capacity", "--prefill-chunk", "--prefill-chunk-beside-decode",
+                             "--experts", "--expert-ram-mib", "--cpu-expert-workers",
+                             "--cpu-expert-jobs", "--cpu-pcie-share", "--vram-headroom-mib",
+                             "--host-context-mib", "--prefix-cache-disk-gib",
+                             "--cache-taps-per-request", "--cache-tap-ladder",
+                             "--cache-tap-min-gap", "--spec-min-p"}) {
+        failures += check(!parse_error({flag, "auto"}).empty(),
+                          (std::string("serve accepted legacy 'auto' for ") + flag).c_str());
     }
+    failures += check(!parse_error({"--vision", "--vision-offload", "auto"}).empty(),
+                      "serve accepted legacy 'auto' for --vision-offload");
+    failures += check(!parse_error({"--ngram-volume", "m.ngram", "--ngram-residency", "auto"}).empty(),
+                      "serve accepted legacy 'auto' for --ngram-residency");
+    failures += check(!parse_error({"--draft-tree-nodes", "12"}).empty() &&
+                          !parse_error({"--draft-tree-paths", "4"}).empty(),
+                      "removed --draft-tree-* options were still accepted");
 
     const ServeOptions defaults = parse();
     failures += check(defaults.speculative.ngram_draft_tokens == 0,
                       "ngram is unexpectedly enabled by default");
     failures += check(defaults.allow_prefix_reuse, "prefix reuse is not enabled by default");
     failures += check(!defaults.preserve_thinking, "thinking history unexpectedly preserved");
-    failures += check(!defaults.enable_vision &&
-                          defaults.vision_offload == infernix::VisionOffload::Off,
+    failures += check(!defaults.enable_vision && !defaults.vision_offload,
                       "--no-vision did not disable Vision");
     failures += check(defaults.vision_max_merged_tokens == 32768,
                       "merged Vision token default mismatch");
@@ -374,11 +353,11 @@ int main() {
                           defaults.media_preprocess_threads == 0,
                       "media preparation resource defaults mismatch");
     failures += check(defaults.context_cache.enabled &&
-                          defaults.context_cache.host_capacity.is_auto(),
-                      "--host-context-mib auto did not stay automatic until Engine startup");
-    failures += check(defaults.kv_capacity.mode == infernix::KvCapacityMode::Automatic &&
-                          defaults.vram_headroom_bytes.is_auto(),
-                      "auto KV capacity and VRAM headroom mismatch");
+                          defaults.context_cache.host_capacity_bytes == (4096ULL << 20),
+                      "--host-context-mib explicit capacity mismatch");
+    failures += check(defaults.kv_capacity == 8192 &&
+                          defaults.vram_headroom_bytes == infernix::kDefaultVramHeadroomBytes,
+                      "explicit KV capacity and default VRAM headroom mismatch");
     failures += check(defaults.speculative.backend == infernix::SpeculativeBackend::None,
                       "--spec none mismatch");
     failures += check(defaults.response_store_max_records == kDefaultResponseStoreRecords &&
@@ -463,7 +442,7 @@ int main() {
 
     const ServeOptions offload =
         parse({"--vision", "--vision-offload", "on", "--vision-max-merged", "512"});
-    failures += check(offload.enable_vision && offload.vision_offload == infernix::VisionOffload::On &&
+    failures += check(offload.enable_vision && offload.vision_offload &&
                           offload.vision_max_merged_tokens == 512,
                       "--vision-offload on / --vision-max-merged did not reach serving options");
     failures += check(!parse_error({"--vision-offload", "on"}).empty(),
@@ -476,7 +455,7 @@ int main() {
     failures += check(!parse_error({"--draft-tokens", "3"}).empty(),
                       "--draft-tokens selected a backend implicitly");
 
-    // --no-prefix-reuse works without --host-context-mib and sets host_capacity = Explicit(0).
+    // --no-prefix-reuse works without --host-context-mib and sets host_capacity_bytes = 0.
     const ServeOptions configured = parse_raw(base_serve_args(
         {"--no-prefix-reuse", "--vision", "--vision-offload", "on", "--usage-chunk-choice",
          "--max-concurrency", "4", "--max-pending-requests", "12", "--pending-timeout-ms", "2500",
@@ -486,14 +465,11 @@ int main() {
          "--media-preprocess-threads", "6"},
         /*include_host_context=*/false));
     failures += check(!configured.allow_prefix_reuse && !configured.context_cache.enabled &&
-                          configured.context_cache.host_capacity.is_explicit() &&
-                          configured.context_cache.host_capacity_bytes() == 0,
+                          configured.context_cache.host_capacity_bytes == 0,
                       "--no-prefix-reuse did not disable prefix cache cleanly");
     failures += check(configured.enable_vision && configured.usage_chunk_choice &&
                           configured.preserve_thinking == true && configured.max_concurrency == 4 &&
-                          configured.max_context == 4096 &&
-                          configured.kv_capacity.mode == infernix::KvCapacityMode::Explicit &&
-                          configured.kv_capacity.explicit_tokens == 8192 &&
+                          configured.max_context == 4096 && configured.kv_capacity == 8192 &&
                           configured.max_pending_requests == 12 &&
                           configured.pending_timeout_ms == 2500 &&
                           configured.keep_alive_timeout_sec == 90 &&
@@ -533,11 +509,10 @@ int main() {
         failures += check(!parse_error({"--debug", bad}).empty(), "--debug accepted invalid value");
     }
 
-    // --host-context-mib: auto, 0, exact decimal MiB, max size_t, and rejections.
+    // --host-context-mib: 0, exact decimal MiB, max size_t, and rejections.
     const ServeOptions zero_host_context = parse({"--host-context-mib", "0"});
     failures += check(zero_host_context.context_cache.enabled &&
-                          zero_host_context.context_cache.host_capacity.is_explicit() &&
-                          zero_host_context.context_cache.host_capacity_bytes() == 0,
+                          zero_host_context.context_cache.host_capacity_bytes == 0,
                       "zero Host context capacity was not retained as an explicit budget");
     for (const auto& [mib, bytes] : std::vector<std::pair<std::string, std::size_t>>{
              {"146.822265625", 153954304},
@@ -550,12 +525,10 @@ int main() {
              {"000.0000", 0},
          }) {
         const ServeOptions exact = parse({"--host-context-mib", mib});
-        failures += check(exact.context_cache.host_capacity.is_explicit() &&
-                              exact.context_cache.host_capacity_bytes() == bytes,
+        failures += check(exact.context_cache.host_capacity_bytes == bytes,
                           ("Host context MiB did not preserve exact bytes: " + mib).c_str());
     }
-    failures += check(parse({"--vram-headroom-mib", "0"}).vram_headroom_bytes.is_explicit() &&
-                          parse({"--vram-headroom-mib", "0"}).vram_headroom_bytes.resolved() == 0,
+    failures += check(parse({"--vram-headroom-mib", "0"}).vram_headroom_bytes == 0,
                       "--vram-headroom-mib 0 must leave no sizing headroom");
 
     constexpr std::size_t bytes_per_mib  = 1ULL << 20;
@@ -569,7 +542,7 @@ int main() {
         fractional_bytes %= bytes_per_mib;
     }
     failures += check(parse({"--host-context-mib", maximum_host_mib})
-                              .context_cache.host_capacity_bytes() == max_host_bytes,
+                              .context_cache.host_capacity_bytes == max_host_bytes,
                       "maximum size_t Host context capacity was not accepted exactly");
     failures += check(!parse_error({"--host-context-mib",
                                     std::to_string(std::numeric_limits<std::size_t>::max() /
@@ -588,26 +561,25 @@ int main() {
         parse({"--host-context-mib", "4096", "--cache-taps-per-request", "5", "--cache-tap-ladder",
                "8192", "--cache-tap-min-gap", "512"});
     failures += check(hybrid.context_cache.enabled &&
-                          hybrid.context_cache.host_capacity_bytes() == (4096ULL << 20) &&
-                          hybrid.context_cache.hybrid.max_new_taps.resolved() == 5 &&
-                          hybrid.context_cache.hybrid.tap_ladder_tokens.resolved() == 8192 &&
-                          hybrid.context_cache.hybrid.tap_min_gap_tokens.resolved() == 512,
+                          hybrid.context_cache.host_capacity_bytes == (4096ULL << 20) &&
+                          hybrid.context_cache.hybrid.max_new_taps == 5 &&
+                          hybrid.context_cache.hybrid.tap_ladder_tokens == 8192 &&
+                          hybrid.context_cache.hybrid.tap_min_gap_tokens == 512,
                       "prefix-cache options did not reach serving options");
-    failures += check(defaults.context_cache.hybrid.max_new_taps.is_auto() &&
-                          defaults.context_cache.hybrid.tap_ladder_tokens.is_auto() &&
-                          defaults.context_cache.hybrid.tap_min_gap_tokens.is_auto() &&
+    failures += check(defaults.context_cache.hybrid.max_new_taps == 8 &&
+                          defaults.context_cache.hybrid.tap_ladder_tokens == 8192 &&
+                          defaults.context_cache.hybrid.tap_min_gap_tokens == 4096 &&
                           defaults.context_cache.hybrid.queue_holds,
                       "hybrid prefix tuning defaults mismatch");
     failures += check(!parse({"--no-queue-holds"}).context_cache.hybrid.queue_holds,
                       "--no-queue-holds did not turn queue holds off");
 
     // Offload and CPU offload options.
-    failures += check(parse({"--experts", "vram=60%,ram=25%,ssd=15%"}).experts.resolved() ==
-                          "vram=60%,ram=25%,ssd=15%" &&
-                          parse({"--experts", "auto"}).experts.is_auto(),
-                      "--experts must parse spec and auto");
+    failures += check(parse({"--experts", "vram=60%,ram=25%,ssd=15%"}).experts ==
+                          "vram=60%,ram=25%,ssd=15%",
+                      "--experts must parse spec");
     for (const auto* bad :
-         {"vram", "ram=50%", "vram=0", "vram=all,ram=5", "vram=50,ram=25%", "disk=1"}) {
+         {"auto", "vram", "ram=50%", "vram=0", "vram=all,ram=5", "vram=50,ram=25%", "disk=1"}) {
         failures += check(!parse_error({"--experts", bad}).empty(),
                           ("--experts must reject " + std::string(bad)).c_str());
     }
@@ -615,29 +587,19 @@ int main() {
                           parse({"--expert-swap", "on"}).expert_swap &&
                           !parse_error({"--expert-swap", "sometimes"}).empty(),
                       "--expert-swap validation failed");
-    failures += check(parse({"--expert-ram-mib", "32768"}).expert_ram_bytes.resolved() ==
-                          (32768ULL << 20) &&
-                          parse({"--expert-ram-mib", "32768", "--expert-ram-mib", "auto"})
-                              .expert_ram_bytes.is_auto(),
+    failures += check(parse_raw(base_serve_args({"--expert-ram-mib", "32768"},
+                                                /*include_host_context=*/true,
+                                                /*include_experts=*/false))
+                              .expert_ram_bytes == (32768ULL << 20),
                       "--expert-ram-mib mismatch");
+    failures += check(!parse_error({"--expert-ram-mib", "32768"}).empty(),
+                      "--expert-ram-mib must conflict with --experts");
     {
         const ServeOptions manual = parse({"--cpu-expert-workers", "14", "--cpu-expert-jobs", "24",
                                            "--cpu-pcie-share", "50%,40.6%@4"});
-        failures += check(manual.cpu_expert_workers.is_explicit() &&
-                              manual.cpu_expert_workers.resolved() == 14U &&
-                              manual.cpu_expert_jobs.is_explicit() &&
-                              manual.cpu_expert_jobs.resolved() == 24U &&
-                              manual.cpu_pcie_share.is_explicit() &&
-                              manual.cpu_pcie_share.resolved() == "50%,40.6%@4",
+        failures += check(manual.cpu_expert_workers == 14U && manual.cpu_expert_jobs == 24U &&
+                              manual.cpu_pcie_share == "50%,40.6%@4",
                           "CPU offload CLI options mismatch");
-        const ServeOptions reset_auto =
-            parse({"--cpu-expert-workers", "14", "--cpu-expert-workers", "auto",
-                   "--cpu-expert-jobs", "16", "--cpu-expert-jobs", "auto", "--cpu-pcie-share",
-                   "104", "--cpu-pcie-share", "auto"});
-        failures += check(reset_auto.cpu_expert_workers.is_auto() &&
-                              reset_auto.cpu_expert_jobs.is_auto() &&
-                              reset_auto.cpu_pcie_share.is_auto(),
-                          "CPU offload CLI options must reset back to auto");
     }
 
     // Prefix cache disk tier validation and --no-prefix-reuse conflicts.
@@ -646,13 +608,13 @@ int main() {
                                          "--prefix-cache-disk-gib", "32", "--host-context-mib", "0"});
         failures += check(disk.context_cache.hybrid.disk_directory ==
                                   (std::filesystem::current_path() / "disk-tier").lexically_normal() &&
-                              disk.context_cache.hybrid.disk_capacity_bytes.resolved() ==
-                                  (32ULL << 30U) &&
-                              disk.context_cache.host_capacity_bytes() == 0U,
+                              disk.context_cache.hybrid.disk_capacity_bytes == (32ULL << 30U) &&
+                              disk.context_cache.host_capacity_bytes == 0U,
                           "--prefix-cache-disk / --prefix-cache-disk-gib mismatch");
         failures += check(parse({"--prefix-cache-disk", "disk-tier"})
-                              .context_cache.hybrid.disk_capacity_bytes.is_auto(),
-                          "--prefix-cache-disk without size must stay automatic");
+                                  .context_cache.hybrid.disk_capacity_bytes ==
+                              infernix::kDefaultPrefixDiskCacheBytes,
+                          "--prefix-cache-disk without size must keep its static 64 GiB default");
         failures += check(!parse_error({"--prefix-cache-disk-gib", "8"}).empty(),
                           "--prefix-cache-disk-gib accepted without --prefix-cache-disk");
     }
@@ -718,11 +680,10 @@ int main() {
                       "--claude-code-prompt mismatch");
 
     // --spec-min-p
-    failures += check(defaults.speculative.draft_min_p.is_auto(), "--spec-min-p not auto by default");
+    failures += check(defaults.speculative.draft_min_p == 0.0F, "--spec-min-p not 0 by default");
     const ServeOptions selector = parse({"--spec", "dflash2", "--draft-tokens", "7", "--draft-model",
                                          "drafter.infernix", "--spec-min-p", "0.4"});
-    failures += check(selector.speculative.draft_min_p.is_explicit() &&
-                          selector.speculative.draft_min_p.resolved() == 0.4F,
+    failures += check(selector.speculative.draft_min_p == 0.4F,
                       "--spec-min-p was refused with dflash2");
 
     // --config FILE + checked-in configs/*.toml + infernix.example.toml
@@ -803,7 +764,7 @@ int main() {
                 failures += check(overridden.speculative.backend ==
                                       infernix::SpeculativeBackend::None &&
                                       !overridden.enable_vision &&
-                                      overridden.experts.resolved() == "vram=100%",
+                                      overridden.experts == "vram=100%",
                                   "CLI override over checked-in TOML failed");
                 ++checked;
             }

@@ -4,8 +4,8 @@
 //
 // Both binaries parse CLI flags and `--config FILE` TOML files through the exact same option
 // table, parsers, strict fail-fast required-parameter validation, and EngineOptions builder.
-// Core execution, memory, and offload parameters never fall back to hidden magic defaults:
-// callers must pass an explicit value or an explicit `"auto"` where an automatic policy exists.
+// Core execution, memory, and offload parameters are explicit static values (`--draft-tokens auto`
+// is the only runtime-adaptive policy).
 
 #include "infernix/types.h"
 #include "product/config/config_file.h"
@@ -34,52 +34,60 @@ struct EngineConfig {
     std::string artifact_path;
     std::filesystem::path chat_template_path;
     std::filesystem::path ngram_volume_path;
-    NgramResidency ngram_residency = NgramResidency::Unset;
+    NgramResidency ngram_residency = NgramResidency::Volume;
 
     ExpertStateMode expert_state_mode = ExpertStateMode::Default;
     std::filesystem::path expert_state_path;
     std::filesystem::path expert_stripe_path;
 
-    float rope_yarn_factor       = 1.0F;
-    std::uint32_t max_context    = 8192;
-    KvCapacityPolicy kv_capacity = KvCapacityPolicy::unset();
-    PolicyValue<std::size_t> vram_headroom_bytes = PolicyValue<std::size_t>::automatic();
-    std::uint32_t expert_tail_skip               = 0;
-    bool expert_swap                             = true;
-    bool prefill_expert_stream                   = true;
-    PolicyValue<std::uint32_t> prefill_chunk     = PolicyValue<std::uint32_t>::unset();
-    std::uint32_t prefill_split_workspace_mib    = kDefaultPrefillSplitWorkspaceMiB;
-    int device                                   = 0;
+    float rope_yarn_factor                 = 1.0F;
+    std::uint32_t max_context              = 8192;
+    std::uint32_t kv_capacity              = 0;
+    std::size_t vram_headroom_bytes        = kDefaultVramHeadroomBytes;
+    std::uint32_t expert_tail_skip         = 0;
+    bool expert_swap                       = true;
+    bool prefill_expert_stream             = true;
+    std::uint32_t prefill_chunk            = 0;
+    std::uint32_t prefill_split_workspace_mib = kDefaultPrefillSplitWorkspaceMiB;
+    int device                             = 0;
 
-    std::uint64_t ram_headroom_bytes            = kDefaultRamHeadroomBytes;
-    PolicyValue<std::uint64_t> expert_ram_bytes = PolicyValue<std::uint64_t>::automatic();
-    PolicyValue<std::string> experts            = PolicyValue<std::string>::unset();
+    std::uint64_t ram_headroom_bytes  = kDefaultRamHeadroomBytes;
+    std::uint64_t expert_ram_bytes    = 0;
+    std::string experts;
     std::filesystem::path expert_placement;
-    PolicyValue<std::uint32_t> cpu_expert_workers = PolicyValue<std::uint32_t>::unset();
-    PolicyValue<std::uint32_t> cpu_expert_jobs    = PolicyValue<std::uint32_t>::unset();
-    PolicyValue<std::string> cpu_pcie_share       = PolicyValue<std::string>::unset();
+    std::uint32_t cpu_expert_workers  = 0;
+    std::uint32_t cpu_expert_jobs     = 0;
+    std::string cpu_pcie_share;
 
     KvCacheStorage kv_cache  = KvCacheStorage::Int8Group64;
     LogitsDtype logits_dtype = LogitsDtype::FP32;
     SpeculativeOptions speculative;
     bool enable_vision                     = false;
-    VisionOffload vision_offload           = VisionOffload::Unset;
+    bool vision_offload                    = false;
     std::uint32_t vision_max_merged_tokens = 32768;
     bool use_cuda_graph                    = true;
 
     std::optional<bool> enable_thinking;
     ReasoningLoopAction reasoning_loop = ReasoningLoopAction::Off;
     SamplingOverrides sampling_overrides;
-    bool greedy            = false;
-    LogLevel log_level     = LogLevel::Info;
+    bool greedy        = false;
+    LogLevel log_level = LogLevel::Info;
 
-    // Tracks explicit caller presence for required scalar parameters (fail-fast validation).
+    // Tracks explicit caller presence for required parameters (fail-fast validation).
     struct RequiredPresence {
-        bool kv_dtype     = false;
-        bool max_context  = false;
-        bool spec         = false;
-        bool draft_tokens = false;
-        bool vision       = false;
+        bool kv_dtype           = false;
+        bool max_context        = false;
+        bool kv_capacity        = false;
+        bool prefill_chunk      = false;
+        bool experts            = false;
+        bool cpu_expert_workers = false;
+        bool cpu_expert_jobs    = false;
+        bool cpu_pcie_share     = false;
+        bool spec               = false;
+        bool draft_tokens       = false;
+        bool vision             = false;
+        bool vision_offload     = false;
+        bool ngram_residency    = false;
     } required;
 };
 
@@ -89,10 +97,11 @@ struct EngineConfig {
 [[nodiscard]] std::uint32_t parse_u32(const char* text, const char* label, bool allow_zero = false);
 [[nodiscard]] float parse_float_in(const char* text, const char* label, float minimum, float maximum);
 [[nodiscard]] KvCacheStorage parse_kv_dtype(std::string_view text);
-[[nodiscard]] KvCapacityPolicy parse_kv_capacity(const char* text);
-[[nodiscard]] PolicyValue<std::size_t> parse_vram_headroom(const char* text);
-[[nodiscard]] PolicyValue<std::uint32_t> parse_prefill_chunk_policy(const char* text, const char* flag);
-[[nodiscard]] PolicyValue<std::size_t> parse_host_context_mib_policy(const char* text);
+[[nodiscard]] std::uint32_t parse_kv_capacity(const char* text);
+[[nodiscard]] std::size_t parse_vram_headroom(const char* text);
+[[nodiscard]] std::uint32_t parse_prefill_chunk(const char* text, const char* flag);
+[[nodiscard]] std::size_t parse_host_context_mib(const char* text);
+[[nodiscard]] bool parse_vision_offload(std::string_view text);
 
 // Lookup in the shared engine option table (returns nullptr for binary-specific flags).
 [[nodiscard]] const ConfigOption* find_engine_config_option(std::string_view name) noexcept;

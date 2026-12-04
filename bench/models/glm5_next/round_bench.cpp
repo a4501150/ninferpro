@@ -239,23 +239,15 @@ EngineOptions engine_options(const Settings& settings, std::uint32_t lanes, std:
     options.max_concurrency = lanes;
     options.max_context =
         (settings.context + (settings.warm + settings.rounds) * 16 + 64 + 4095) / 4096 * 4096;
-    options.kv_capacity           = KvCapacityPolicy::automatic();
-    options.prefill_chunk =
-        settings.chunk != 0 ? PolicyValue<std::uint32_t>::explicit_value(settings.chunk)
-                            : PolicyValue<std::uint32_t>::automatic();
-    if (!settings.experts.empty()) {
-        options.experts = PolicyValue<std::string>::explicit_value(settings.experts);
-    }
-    if (settings.cpu_workers) {
-        options.cpu_expert_workers = PolicyValue<std::uint32_t>::explicit_value(*settings.cpu_workers);
-    }
-    if (settings.cpu_jobs) {
-        options.cpu_expert_jobs = PolicyValue<std::uint32_t>::explicit_value(*settings.cpu_jobs);
-    }
-    if (!settings.cpu_pcie_share.empty()) {
-        options.cpu_pcie_share = PolicyValue<std::string>::explicit_value(settings.cpu_pcie_share);
-    }
-    options.context_cache.enabled = false;
+    options.kv_capacity   = options.max_context * lanes;
+    options.prefill_chunk = settings.chunk != 0 ? settings.chunk : 4096U;
+    if (!settings.experts.empty()) { options.experts = settings.experts; }
+    if (settings.cpu_workers) { options.cpu_expert_workers = *settings.cpu_workers; }
+    if (settings.cpu_jobs) { options.cpu_expert_jobs = *settings.cpu_jobs; }
+    options.cpu_pcie_share =
+        !settings.cpu_pcie_share.empty() ? settings.cpu_pcie_share : "128,120@4";
+    options.context_cache.enabled             = false;
+    options.context_cache.host_capacity_bytes = 0;
     if (drafts > 0) {
         options.speculative.backend      = SpeculativeBackend::DFlash2;
         options.speculative.draft_model  = settings.draft;

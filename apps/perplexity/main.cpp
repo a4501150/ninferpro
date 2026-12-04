@@ -281,17 +281,12 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
     engine_options.device           = options.device;
     engine_options.max_context      = options.context;
     engine_options.rope_yarn_factor  = options.rope_yarn_factor;
-    if (options.prefill_chunk) {
-        engine_options.prefill_chunk =
-            infernix::PolicyValue<std::uint32_t>::explicit_value(*options.prefill_chunk);
-    }
-    engine_options.kv_cache         = options.kv;
-    engine_options.logits_dtype     = options.logits_dtype;
+    engine_options.prefill_chunk = options.prefill_chunk.value_or(1024U);
+    engine_options.kv_cache      = options.kv;
+    engine_options.logits_dtype  = options.logits_dtype;
     if (options.ngram_volume) { engine_options.ngram_volume_path = *options.ngram_volume; }
-    engine_options.expert_stripe_path   = options.expert_stripe;
-    if (!options.experts.empty()) {
-        engine_options.experts = infernix::PolicyValue<std::string>::explicit_value(options.experts);
-    }
+    engine_options.expert_stripe_path = options.expert_stripe;
+    if (!options.experts.empty()) { engine_options.experts = options.experts; }
     engine_options.startup_observer = startup_log.observer();
     engine_options.diagnostic_observer = infernix::product::engine_diagnostic_observer(logger);
     infernix::Engine engine(std::move(engine_options));
@@ -558,7 +553,7 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
          {"rope_yarn_factor", options.rope_yarn_factor},
          {"max_windows", options.max_windows},
          {"stride_tokens", options.stride},
-          {"prefill_chunk_tokens", engine.options().prefill_chunk.resolved()},
+          {"prefill_chunk_tokens", engine.options().prefill_chunk},
           {"score_tile_tokens", 1024},
           {"kv_dtype", kv_name(options.kv)},
           {"logits_dtype", infernix::product::logits_dtype_name(options.logits_dtype)}}},

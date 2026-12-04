@@ -34,13 +34,13 @@ One tier, owned by no family. What it is:
 | Placement spec, placement file, runtime switch request (`ExpertPlacementSpec`) | `src/models/offload/expert_placement.*` |
 | The `--experts` grammar and its tier counts (`ExpertsSpec`), checked for every model | `src/runtime/engine/experts_spec.*` |
 | The `--cpu-pcie-share` grammar and CPU offload bounds (`CpuPcieShareSpec`), checked for every model | `src/runtime/engine/cpu_offload_spec.*` |
-| Centralized CPU offload policy (`CpuOffloadConfig`, `CpuOffloadProfile`, `resolve_cpu_offload`) | `src/models/offload/cpu_offload_policy.*` |
+| Centralized CPU offload policy (`CpuOffloadConfig`, `resolve_cpu_offload`) | `src/models/offload/cpu_offload_policy.*` |
 | In-place expert records and the expert stripe (`ExpertStore`, `ExpertStripe`) | `src/models/offload/expert_store.*` |
 | RAM level: decayed-LFU ranking, pinned slots, pins, landings (`HostTier`); the read agent, tickets, stream slots (`HostExpertTier`) | `src/models/offload/host_tier.*`, `host_expert_tier.*` |
 | Saved cache state (a family may ship a calibrated order that seeds it, e.g. `src/models/qwen4/calibrated_order.*`) | `src/models/offload/expert_state.*` |
 | The orchestration a family composes (`ExpertPlacementRuntime`: the residency, the RAM tier and its fetch channel and stripe, the VRAM monitor, the warm start, the tier fills, the placement switches and their refill, the status and export; family hooks for diagnostics, the fallback seed order, the tier's consumers, the round-cost reset and the elastic KV interplay) | `src/models/offload/expert_placement_runtime.*` |
 | The startup placement resolution (`resolve_startup_placement`: the `--experts` spec or `--expert-placement` file to the frame target and ceiling, pinned keys, tier order and tier cap, over the family's ranking and device-plan probe hooks) | `src/models/offload/expert_placement_startup.*` |
-| The host RAM ledger and the VRAM sizing (`HostMemoryDemand`, `HostMemoryLedger`, `plan_host_memory`, `pin_room`, `size_expert_frames`, `frame_target`, `display_headroom`) | `src/models/offload/memory_plan.*` |
+| The host RAM ledger and the VRAM sizing (`HostMemoryDemand`, `HostMemoryLedger`, `plan_host_memory`, `pin_room`, `size_expert_frames`, `frame_target`) | `src/models/offload/memory_plan.*` |
 | The status's public conversions (the `GET` report, the switch's file form, the counts preview) | `src/models/offload/expert_placement_report.h` |
 | Route trace for offline replay | `src/models/offload/route_trace.*` |
 | Prefill expert streaming (`ExpertStream`: two-layer-ahead per-layer half-packed DMA ring, bounce staging, SSD stream reads, and gated per-layer copy mode) | `src/models/offload/expert_stream.*` |
@@ -312,8 +312,8 @@ leases do not leave decode a cache short of what it evicted. Each pool always ke
 of its frames; a lease is one contiguous run, so an earlier lease in the middle of a pool
 splits what remains. Under a resident placement (§4.8) `lend()` refuses.
 
-**Shared vision weight streaming (`src/models/common/vision/`).** With `--vision-offload auto|on`
-(default on for offloaded MoE families), the vision tower binds `HostPinned` and streams through
+**Shared vision weight streaming (`src/models/common/vision/`).** With `--vision-offload on`,
+the vision tower binds `HostPinned` and streams through
 lent expert frames (or a temporary device allocation when `lend()` refuses under `vram=100%`).
 `overlay_layout` groups weights into prelude, per-layer blocks, and merger; `VisionWeightStream`
 double-buffers layer uploads one layer ahead of compute into two staging slots while rebasing
@@ -597,19 +597,16 @@ hot-path overhead:
   from `128/256` to `64/256` dropped `1x1` hit rate 65.5 → 54.3 % and throughput 42.8 → 30.8 tok/s,
   −28 %). Families with small per-layer miss counts therefore keep `128/256` on narrow calls and
   step down on wider calls (`wide_share_from`).
-- **Auto defaults and manual TOML/CLI overrides.** Every family passes its `CpuOffloadProfile`
-  (workers, per-layer job cap, fast/narrow-link shares in 256ths, wide column threshold):
-  - **GLM-5.3-Flash** (its design §6.3): 14 workers, 16 jobs, `128/256` narrow, stepping at `T >= 4`
-    to `120/256` (NVFP4) or `104/256` (GGUF) on fast links (`>= 40 GB/s`), and `64/256` on narrower
-    links.
-  - **Qwen3.8-Flash-Next** (its design §10): 14 workers (NVFP4/FP8) / 16 (GGUF), 16 jobs, `104/256`
-    (NVFP4) or `104/256` narrow / `85/256` from `T >= 8` (GGUF) on fast links, and `85/256` narrow /
-    `51/256` (NVFP4) or `64/256` (GGUF) from `T >= 8` on narrower links.
-  - Users can override any of the three via CLI or `configs/*.toml` (`--cpu-expert-workers auto|N`,
-    `--cpu-expert-jobs auto|N`, `--cpu-pcie-share auto|N|P%|narrow,wide[@cols]`; validated up front
-    by `src/runtime/engine/cpu_offload_spec.*`). Setting workers or jobs to `0` disables CPU-served
-    misses (all host misses stage over PCIe). SSD-only misses bypass `pcie_share` and always go to
-    CPU first up to `cpu_expert_jobs` (§6.1).
+- **Explicit TOML/CLI configuration.** Workers, per-layer job cap, and PCIe share are supplied
+  explicitly via CLI or `configs/*.toml` (`--cpu-expert-workers N`, `--cpu-expert-jobs N`,
+  `--cpu-pcie-share N|P%|narrow,wide[@cols]`; validated up front by
+  `src/runtime/engine/cpu_offload_spec.*` and resolved by `resolve_cpu_offload`):
+  - **GLM-5.3-Flash** (`configs/GLM-5.3-Flash*.toml`, design §6.3): 14 workers, 16 jobs,
+    `"128,120@4"` (NVFP4) or `"128,104@4"` (GGUF) on PCIe Gen5 x16 (narrower links can pass `64`).
+  - **Qwen3.8-Flash-Next** (`configs/Qwen3.8-Flash-Next.toml`, design §10): 14 workers, 16 jobs,
+    `"104"` (NVFP4 on x16; GGUF can pass `"104,85@8"`).
+  - Setting workers or jobs to `0` disables CPU-served misses (all host misses stage over PCIe).
+    SSD-only misses bypass `pcie_share` and always go to CPU first up to `cpu_expert_jobs` (§6.1).
 
 ### 5.7 The prefill CPU split
 
@@ -856,9 +853,8 @@ Each entry names the option and the reason or measurement that decided it.
   graph/runtime complexity for negligible gain.
 - **Startup multi-reading CPU rate settle probe (`settle_cpu_rates`, `core/host_load`)** — removed
   (2026-12-03). Sleeping 4–8 s at every offloaded `qwen4_exp` boot added ~8 s to startup even
-  though NVFP4 decode already used fixed shares; the fast (<50 ms) PCIe link probe plus centralized
-  link-tier/format defaults and manual `--cpu-pcie-share` / `--cpu-expert-workers` /
-  `--cpu-expert-jobs` overrides replace it cleanly.
+  though NVFP4 decode already used fixed shares; explicit `--cpu-pcie-share` /
+  `--cpu-expert-workers` / `--cpu-expert-jobs` configuration replaces it cleanly.
 - **Lowering `kDefaultPrefetchBytes` from 2,048 to 1,024** — rejected (2026-12-03, Ryzen 9 9950X3D2
   UCLK 1:1). Although 1,024 B gained 2.5–3.9 % in isolated cold-DRAM microbenchmarks, under real
   concurrent PCIe DMA contention on GLM-5.3-Flash GSQ-Q4 (`vram=59%,ram=41%`) it regressed `4x1`

@@ -322,17 +322,14 @@ void append_timings_json(std::ostringstream& out, const GenerationTimings& timin
 
 const char* ngram_residency_name(NgramResidency residency) {
     switch (residency) {
-    case NgramResidency::Unset: return "unset";
     case NgramResidency::Ram: return "ram";
     case NgramResidency::Volume: return "volume";
-    case NgramResidency::Auto: break;
     }
-    return "auto";
+    return "volume";
 }
 
-// A MiB budget as the options spell it; "auto" when unset.
-std::string mib_or_auto(const std::optional<std::uint64_t>& bytes) {
-    return bytes ? std::to_string(*bytes >> 20) : std::string("auto");
+std::string mib_or_off(std::uint64_t bytes) {
+    return bytes != 0 ? std::to_string(bytes >> 20) : std::string("off");
 }
 
 } // namespace
@@ -362,16 +359,15 @@ std::string usage_text(std::string_view program) {
         << "  --corpus <path>             token-id corpus (default: " << kDefaultCorpusPath << ")\n"
         << "  --ngram-volume <path>       Qwen3.8-Flash-Next n-gram volume: the artifact's, or any FP8,\n"
         << "                              IQ4_NL or BF16 volume of the table (default: <weights>.ngram)\n"
-        << "  --ngram-residency <mode>    Qwen3.8-Flash-Next n-gram table: auto, ram (all of it in pinned\n"
-        << "                              RAM) or volume (rows read on demand) (default: auto)\n"
+        << "  --ngram-residency <mode>    Qwen3.8-Flash-Next n-gram table: ram (all of it in pinned\n"
+        << "                              RAM) or volume (rows read on demand) (default: volume)\n"
         << "  --expert-stripe <path>      Qwen3.8-Flash-Next expert stripe: the SSD tier reads each record's\n"
         << "                              tail from it (a second drive) beside its head in the artifact\n"
         << "  --ram-headroom-mib <N>      physical Host RAM pinned weights and caches leave free (default "
         << (infernix::kDefaultRamHeadroomBytes >> 20) << ")\n"
-        << "  --expert-ram-mib <N|auto>   Qwen3.8-Flash-Next: Host RAM for the routed experts (default auto);\n"
-        << "                              less than all of them need reads the rest from the artifact\n"
-        << "  --vram-headroom-mib <N|auto> Qwen3.8-Flash-Next: VRAM the expert cache leaves free for the\n"
-        << "                              display and other programs (default auto: 1024 with a display, else 256)\n"
+        << "  --expert-ram-mib <N>        Host RAM cap in MiB for routed experts (replaces vram=all)\n"
+        << "  --vram-headroom-mib <N>     VRAM in MiB startup sizing leaves free (default "
+        << (infernix::kDefaultVramHeadroomBytes >> 20) << ")\n"
         << "  --expert-tail-skip <1..9>   Qwen3.8-Flash-Next: skip a VRAM-missing expert every token of a decode\n"
         << "                              round routes at top-10 rank R or lower (faster, lower quality; changes\n"
         << "                              the output; default off, Strata's default 7)\n"
@@ -395,7 +391,7 @@ std::string usage_text(std::string_view program) {
            "only\n"
         << "  --max-ctx <tokens>          override auto-sized context capacity\n"
         << "  --prefill-chunk <tokens>    multiple of " << kPrefillChunkAlignment
-        << " (default: 16384 for Qwen3.8-Flash-Next, 1024 otherwise)\n"
+        << " (default: " << kDefaultPrefillChunk << ")\n"
         << "  --kv-dtype <bf16|int8|fp8|nvfp4|k8v4|vq2|k4v2>  KV cache storage (default: bf16)\n"
         << "  --logits-dtype <fp32|bf16>  the head's logits (default: fp32; bf16 rounds each once,\n"
         << "                              as Transformers returns them, for comparisons)\n"
@@ -403,21 +399,12 @@ std::string usage_text(std::string_view program) {
         << kDefaultPrefillSplitWorkspaceMiB << ";\n"
         << "                              128-384 recommended, 0 = no splitting)\n"
         << "  --spec <mtp|dflash|dflash2> speculative backend (default: none)\n"
-        << "  --draft-tokens <n>|auto    MTP 1..7 (Qwen3.5/3.6 1..5); DFlash/DFlash2 1..15\n"
-        << "                             (Qwen3.8-Flash-Next DFlash2 1..7); n drafts n every round,\n"
-        << "                             auto lets MTP (and Qwen3.8-Flash-Next DFlash2) pick each\n"
-        << "                             round's length (0..7; Qwen3.5/3.6 1..5)\n"
-        << "  --draft-model <path>       Qwen3.8-Flash-Next DFlash2: the drafter's companion artifact\n"
-        << "  --spec-min-p <p>           Qwen3.8-Flash-Next MTP draft-confidence gate 0..1\n"
-        << "                             (default 0.5 with --draft-tokens auto, else 0 (every draft))\n"
+        << "  --draft-tokens <n>|auto    MTP 1..7; DFlash/DFlash2 1..15; n drafts n every round,\n"
+        << "                             auto lets MTP/DFlash2 pick each round's length online\n"
+        << "  --draft-model <path>       DFlash2 companion artifact\n"
+        << "  --spec-min-p <p>           draft-confidence gate 0..1 (default: 0)\n"
         << "  --ngram-draft-tokens <n>   copy proposals 1..63; 0 disables (default: 0)\n"
         << "  --ngram-min-match <n>      copy admission 4..64 (default: 12)\n"
-        << "  --draft-tree-nodes <auto|list>  DFlash2 tree verification (default: off): auto\n"
-           "                             picks a tree or the single draft each round from\n"
-           "                             measured speed (recommended); a list fixes tree sizes\n"
-           "                             in tokens by batch size, e.g. 16,12,12,0 (last entry\n"
-           "                             repeats, 0 = single draft)\n"
-        << "  --draft-tree-paths <n>     most branches per tree 2..8 (default: 8)\n"
         << "  --lm-head-draft             use the optimized proposal head; requires a speculative "
            "backend\n"
         << "  --device <id>               CUDA device ordinal (default: 0)\n"
@@ -473,36 +460,28 @@ BenchOptions parse_args(int argc, char** argv) {
             options.expert_tail_skip = parse_u32(value("--expert-tail-skip"), "expert-tail-skip");
         } else if (arg == "--expert-ram-mib") {
             const std::string text = value("--expert-ram-mib");
-            if (text == "auto") {
-                options.expert_ram_bytes.reset();
-            } else {
-                std::size_t used       = 0;
-                unsigned long long mib = 0;
-                try {
-                    mib = std::stoull(text, &used);
-                } catch (const std::exception&) { used = 0; }
-                if (used != text.size() || text.empty() || text.front() == '-' || mib == 0 ||
-                    mib > (std::numeric_limits<std::uint64_t>::max() >> 20)) {
-                    throw std::invalid_argument("--expert-ram-mib must be a MiB count or auto");
-                }
-                options.expert_ram_bytes = static_cast<std::uint64_t>(mib) << 20;
+            std::size_t used       = 0;
+            unsigned long long mib = 0;
+            try {
+                mib = std::stoull(text, &used);
+            } catch (const std::exception&) { used = 0; }
+            if (used != text.size() || text.empty() || text.front() == '-' || mib == 0 ||
+                mib > (std::numeric_limits<std::uint64_t>::max() >> 20)) {
+                throw std::invalid_argument("--expert-ram-mib must be a positive MiB count");
             }
+            options.expert_ram_bytes = static_cast<std::uint64_t>(mib) << 20;
         } else if (arg == "--vram-headroom-mib") {
             const std::string text = value("--vram-headroom-mib");
-            if (text == "auto") {
-                options.vram_headroom_bytes.reset();
-            } else {
-                std::size_t used       = 0;
-                unsigned long long mib = 0;
-                try {
-                    mib = std::stoull(text, &used);
-                } catch (const std::exception&) { used = 0; }
-                if (used != text.size() || text.empty() || text.front() == '-' ||
-                    mib > (std::numeric_limits<std::size_t>::max() >> 20)) {
-                    throw std::invalid_argument("--vram-headroom-mib must be a MiB count or auto");
-                }
-                options.vram_headroom_bytes = static_cast<std::size_t>(mib) << 20;
+            std::size_t used       = 0;
+            unsigned long long mib = 0;
+            try {
+                mib = std::stoull(text, &used);
+            } catch (const std::exception&) { used = 0; }
+            if (used != text.size() || text.empty() || text.front() == '-' ||
+                mib > (std::numeric_limits<std::size_t>::max() >> 20)) {
+                throw std::invalid_argument("--vram-headroom-mib must be a nonnegative MiB count");
             }
+            options.vram_headroom_bytes = static_cast<std::size_t>(mib) << 20;
         } else if (arg == "--concurrency") {
             options.concurrency = parse_u32(value("--concurrency"), "concurrency");
         } else if (arg == "--grammar-file" || arg == "--json-schema-file" ||
@@ -560,8 +539,7 @@ BenchOptions parse_args(int argc, char** argv) {
         } else if (arg == "--draft-model") {
             options.speculative.draft_model = std::filesystem::path(std::string(value("--draft-model")));
         } else if (arg == "--spec-min-p") {
-            options.speculative.draft_min_p =
-                PolicyValue<float>::explicit_value(product::parse_draft_min_p(value("--spec-min-p")));
+            options.speculative.draft_min_p = product::parse_draft_min_p(value("--spec-min-p"));
         } else if (arg == "--ngram-draft-tokens") {
             options.speculative.ngram_draft_tokens =
                 parse_u32(value("--ngram-draft-tokens"), "ngram-draft-tokens", true);
@@ -570,11 +548,6 @@ BenchOptions parse_args(int argc, char** argv) {
                 parse_u32(value("--ngram-min-match"), "ngram-min-match");
         } else if (arg == "--lm-head-draft") {
             options.speculative.proposal_head = ProposalHead::Optimized;
-        } else if (arg == "--draft-tree-nodes") {
-            product::apply_draft_tree_nodes(options.speculative, value("--draft-tree-nodes"));
-        } else if (arg == "--draft-tree-paths") {
-            options.speculative.draft_tree_paths =
-                parse_u32(value("--draft-tree-paths"), "draft-tree-paths");
         } else if (arg == "--device") {
             options.device = parse_nonnegative(value("--device"), "device");
         } else if (arg == "--no-cuda-graph") {
@@ -839,15 +812,13 @@ std::string format_table(const BenchEnvironment& env, const std::vector<TestResu
         << " ngram_volume=" << (env.ngram_volume_path.empty() ? "default" : env.ngram_volume_path)
         << " ngram_residency=" << ngram_residency_name(env.ngram_residency)
         << " expert_stripe=" << (env.expert_stripe_path.empty() ? "none" : env.expert_stripe_path)
-        << " expert_ram_mib=" << mib_or_auto(env.expert_ram_bytes)
+        << " expert_ram_mib=" << mib_or_off(env.expert_ram_bytes)
         << " rope_yarn_factor=" << env.rope_yarn_factor
         << " kv_cache=" << kv_cache_name(env.kv_cache)
         << " logits_dtype=" << product::logits_dtype_name(env.logits_dtype)
         << " spec=" << product::speculative_backend_name(env.speculative.backend)
         << " draft_tokens=" << env.speculative.draft_tokens
         << " draft_auto=" << (env.speculative.draft_tokens_auto ? "on" : "off")
-        << " draft_tree=" << product::draft_tree_nodes_text(env.speculative) << '/'
-        << env.speculative.draft_tree_paths
         << " ngram_draft_tokens=" << env.speculative.ngram_draft_tokens
         << " ngram_min_match=" << env.speculative.ngram_min_match
         << " spec_min_p=" << product::draft_min_p_text(env.speculative)
@@ -941,9 +912,6 @@ std::string format_json(const BenchEnvironment& env, const std::string& command,
         << "  \"memory\": {\n"
         << "    \"device\": " << env.memory.device << ",\n"
         << "    \"max_context\": " << env.memory.max_context << ",\n"
-        << "    \"kv_capacity_mode\": \""
-        << (env.memory.kv_capacity_mode == KvCapacityMode::Automatic ? "auto" : "explicit")
-        << "\",\n"
         << "    \"kv_capacity\": " << env.memory.kv_capacity << ",\n"
         << "    \"kv_capacity_page_groups\": " << env.memory.kv_capacity_page_groups << ",\n"
         << "    \"kv_capacity_max_page_groups\": " << env.memory.kv_capacity_max_page_groups
@@ -984,7 +952,7 @@ std::string format_json(const BenchEnvironment& env, const std::string& command,
         << "    \"ngram_residency\": \"" << ngram_residency_name(env.ngram_residency) << "\",\n"
         << "    \"expert_stripe\": \"" << json_escape(env.expert_stripe_path) << "\",\n"
         << "    \"expert_ram_mib\": "
-        << (env.expert_ram_bytes ? std::to_string(*env.expert_ram_bytes >> 20) : "null") << ",\n"
+        << (env.expert_ram_bytes != 0 ? std::to_string(env.expert_ram_bytes >> 20) : "null") << ",\n"
         << "    \"kv_cache\": \"" << kv_cache_name(env.kv_cache) << "\",\n"
         << "    \"logits_dtype\": \"" << product::logits_dtype_name(env.logits_dtype) << "\",\n"
         << "    \"speculative_backend\": \""
@@ -993,9 +961,7 @@ std::string format_json(const BenchEnvironment& env, const std::string& command,
         << "    \"draft_tokens_auto\": " << (env.speculative.draft_tokens_auto ? "true" : "false") << ",\n"
         << "    \"ngram_draft_tokens\": " << env.speculative.ngram_draft_tokens << ",\n"
         << "    \"ngram_min_match\": " << env.speculative.ngram_min_match << ",\n"
-        << "    \"spec_min_p\": "
-        << (env.speculative.draft_min_p.is_explicit() ? product::draft_min_p_text(env.speculative) : "null")
-        << ",\n"
+        << "    \"spec_min_p\": " << product::draft_min_p_text(env.speculative) << ",\n"
         << "    \"proposal_head\": \"" << proposal_head_name(env.speculative.proposal_head)
         << "\",\n"
         << "    \"use_cuda_graph\": " << (env.use_cuda_graph ? "true" : "false") << ",\n"
@@ -1130,7 +1096,7 @@ std::string format_csv(const BenchEnvironment& env, const std::vector<TestResult
             << product::speculative_backend_name(env.speculative.backend) << ','
             << env.speculative.draft_tokens << ',' << env.speculative.ngram_draft_tokens << ','
             << env.speculative.ngram_min_match << ','
-            << (env.speculative.draft_min_p.is_explicit() ? product::draft_min_p_text(env.speculative) : "") << ','
+            << product::draft_min_p_text(env.speculative) << ','
             << proposal_head_name(env.speculative.proposal_head) << ','
             << decode_path_name(env.use_cuda_graph, env.speculative) << ','
             << kv_cache_name(env.kv_cache) << ',' << product::logits_dtype_name(env.logits_dtype)

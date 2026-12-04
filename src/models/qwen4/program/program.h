@@ -399,9 +399,8 @@ struct ProgramOptions {
     std::string expert_state_identity;
     // The SSD tier reads each record's tail from this expert stripe (EngineOptions::expert_stripe_path).
     std::filesystem::path expert_stripe;
-    // Device memory left free for the display and other programs once the fixed allocations and
-    // the expert frames are made (design §9.7); empty selects it from the display state.
-    std::optional<std::uint64_t> vram_headroom;
+    // Explicit device memory headroom left free for the display and other programs.
+    std::uint64_t vram_headroom = kDefaultVramHeadroomBytes;
     // EngineOptions::expert_tail_skip (approximate, 0: off): execution::ForwardExperts::tail_skip_rank.
     std::uint32_t expert_tail_skip = 0;
     bool expert_cache = true;

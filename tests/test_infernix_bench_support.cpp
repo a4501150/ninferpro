@@ -171,15 +171,18 @@ int test_cli_contract() {
     failures += expect(parse_for_test({"infernix_bench", "--weights", "model.ninfer"})
                                .speculative.ngram_draft_tokens == 0,
                        "ngram is disabled by default");
-    // --ngram-residency: the Engine's residency, auto unless set.
+    // --ngram-residency: volume unless set; accepts ram or volume, rejects auto/other.
     failures += expect(parse_for_test({"infernix_bench", "--weights", "model.ninfer"}).ngram_residency ==
-                           infernix::NgramResidency::Auto,
-                       "n-gram residency defaults to auto");
+                           infernix::NgramResidency::Volume,
+                       "n-gram residency defaults to volume");
     failures += expect(parse_for_test({"infernix_bench", "--weights", "model.ninfer", "--ngram-residency", "ram"})
                                    .ngram_residency == infernix::NgramResidency::Ram &&
                            parse_for_test({"infernix_bench", "--weights", "model.ninfer", "--ngram-residency", "volume"})
                                    .ngram_residency == infernix::NgramResidency::Volume,
                        "--ngram-residency ram and volume");
+    failures += expect_throws<std::invalid_argument>(
+        [] { (void)parse_for_test({"infernix_bench", "--weights", "model.ninfer", "--ngram-residency", "auto"}); },
+        "--ngram-residency rejects legacy auto");
     failures += expect_throws<std::invalid_argument>(
         [] { (void)parse_for_test({"infernix_bench", "--weights", "model.ninfer", "--ngram-residency", "disk"}); },
         "--ngram-residency rejects other values");
@@ -197,16 +200,15 @@ int test_cli_contract() {
             }
         }
     }
-    // --spec-min-p: automatic keeps the model default; a probability in [0,1] with MTP only.
+    // --spec-min-p: 0 by default; a probability in [0,1] with MTP or DFlash2.
     failures += expect(parse_for_test({"infernix_bench", "--weights", "model.ninfer", "--spec", "mtp",
                                        "--draft-tokens", "3"})
-                           .speculative.draft_min_p.is_auto(),
-                       "--spec-min-p defaults to the model's value");
+                           .speculative.draft_min_p == 0.0F,
+                       "--spec-min-p defaults to 0");
     for (const std::string p : {"0", "0.35", "1"}) {
         const auto gated = parse_for_test(
             {"infernix_bench", "--weights", "model.ninfer", "--spec", "mtp", "--draft-tokens", "3", "--spec-min-p", p});
-        failures += expect(gated.speculative.draft_min_p.is_explicit() &&
-                               gated.speculative.draft_min_p.resolved() == std::stof(p),
+        failures += expect(gated.speculative.draft_min_p == std::stof(p),
                            "--spec-min-p keeps its probability");
     }
     for (const auto& arguments : std::vector<std::vector<std::string>>{
@@ -511,9 +513,9 @@ int test_report_contract() {
     failures += expect(report.at("config").at("ngram_draft_tokens") == 31 &&
                            report.at("config").at("ngram_min_match") == 12,
                        "report identifies ngram configuration independently");
-    failures += expect(report.at("config").at("spec_min_p").is_null(), "unset --spec-min-p reports null");
+    failures += expect(report.at("config").at("spec_min_p") == 0, "default --spec-min-p reports 0");
     auto gated_env                    = env;
-    gated_env.speculative.draft_min_p = infernix::PolicyValue<float>::explicit_value(0.25F);
+    gated_env.speculative.draft_min_p = 0.25F;
     failures += expect(Json::parse(qb::format_json(gated_env, "infernix_bench", results))
                                .at("config")
                                .at("spec_min_p") == 0.25,
@@ -600,7 +602,7 @@ int test_human_and_csv_reports() {
         expect(table.find("decode eng t/s") != std::string::npos, "table engine throughput");
     failures += expect(table.find("work peak") != std::string::npos, "table workspace peak");
     failures +=
-        expect(table.find("ngram_draft_tokens=31 ngram_min_match=12 spec_min_p=default") != std::string::npos &&
+        expect(table.find("ngram_draft_tokens=31 ngram_min_match=12 spec_min_p=0") != std::string::npos &&
                    table.find("ngram acc/draft/round") != std::string::npos &&
                    table.find("5/5/1") != std::string::npos,
                "table separates ngram configuration and counters");

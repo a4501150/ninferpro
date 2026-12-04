@@ -5,7 +5,7 @@
 // Host RAM: what the experts may take once a reserve stays free for the system and every
 // other allocation the engine will make is planned; one reserve covers every pinned allocation.
 // Device memory: what the expert frames may take once the fixed allocations, a reserve for
-// Infernix's own later allocations and a headroom for the display and other programs are left.
+// Infernix's own later allocations and the explicit VRAM headroom are left.
 // The CUDA-graph executable bound (graph_bound) is family-specific and stays with the families.
 
 #include "core/host_memory.h"
@@ -41,10 +41,7 @@ struct HostMemoryDemand {
     double lock_overhead = 0.0025;
     // Full mode needs this much beyond the banks, so the system is not run at the reserve's edge.
     std::uint64_t full_margin = kLedgerGiB;
-    // Set with expert_cap when the cap is the RAM-lean default rather than --expert-ram-mib.
-    bool lean_auto_cap = false;
-    // --expert-ram-mib: at most this much RAM for the experts (less than full mode needs selects the
-    // SSD tier even when more is free). Empty: what the ledger leaves.
+    // Explicit Host RAM byte cap for the experts (from --expert-ram-mib or a named RAM expert tier).
     std::optional<std::uint64_t> expert_cap;
 };
 
@@ -66,11 +63,8 @@ struct HostMemoryLedger {
     // The commit limit, not physical memory, bounded expert_ram.
     bool commit_limited = false;
     // expert_cap bounded expert_ram; the cap asked for more than the ledger leaves (an error).
-    bool capped        = false;
-    bool cap_too_large = false;
-    // The cap came from the RAM-lean default (a card whose VRAM cache holds every expert), not
-    // --expert-ram-mib.
-    bool auto_capped          = false;
+    bool capped               = false;
+    bool cap_too_large        = false;
     ExpertPlacement placement = ExpertPlacement::Tier;
 
     // One log line: the inputs and the outcome.
@@ -81,21 +75,6 @@ struct HostMemoryLedger {
 
 [[nodiscard]] HostMemoryLedger plan_host_memory(const HostMemorySnapshot& snapshot, const HostMemoryDemand& demand);
 
-// Clamps an automatic Host prefix-cache tier (`--host-context-mib auto`) against spare Host RAM
-// left after RAM experts so it never spills experts to SSD on smaller-RAM hosts.
-// `min_required_bytes` is the structural minimum for one snapshot plus two slabs
-// ((image_slabs + 2) * slab_bytes). When `expert_ram_target` is set, it overrides the unplaced
-// `demand.expert_banks` fallback (used when `--experts auto` keeps part of the bank in VRAM).
-// Returns a byte capacity in [min_required_bytes, max(desired, min_required_bytes)] aligned down
-// to 64 MiB when clamped above `min_required_bytes`, or throws std::runtime_error if half of spare
-// Host RAM cannot fit `min_required_bytes`.
-[[nodiscard]] std::uint64_t clamp_auto_prefix_host_bytes(
-    const HostMemorySnapshot& snapshot,
-    const HostMemoryDemand& demand,
-    std::uint64_t desired,
-    std::uint64_t min_required_bytes,
-    std::optional<std::uint64_t> expert_ram_target = std::nullopt);
-
 // ---------------------------------------------------------------- device memory
 
 inline constexpr std::uint64_t kLedgerMiB = 1ULL << 20;
@@ -104,10 +83,9 @@ inline constexpr std::uint64_t kLedgerMiB = 1ULL << 20;
 inline constexpr std::uint64_t kGraphExecutableBytes = 4 * kLedgerMiB;
 
 struct VramDemand {
-    // --vram-headroom-mib; empty selects it from the display state.
-    std::optional<std::uint64_t> headroom;
-    // The frame pool shrinks at runtime when the display or another program needs memory. Without
-    // that nothing absorbs their growth, so the automatic headroom and the graph reserve are larger.
+    // Explicit headroom left free for the display and other programs (--vram-headroom-mib).
+    std::uint64_t headroom = kDefaultVramHeadroomBytes;
+    // The frame pool shrinks at runtime when the display or another program needs memory.
     bool elastic = false;
     // CUDA graph executables the Program may instantiate after sizing, and what each may take.
     std::uint32_t graphs      = 0;
@@ -132,18 +110,13 @@ struct VramSizing {
     [[nodiscard]] std::string describe() const;
 };
 
-// The headroom left for the display and other programs: the requested one, else 256 MiB without a
-// display and, with one (or when unknown), 512 MiB for an elastic pool or 1 GiB for a fixed one.
-[[nodiscard]] std::uint64_t display_headroom(DisplayState display, bool elastic, std::optional<std::uint64_t> requested);
 // The reserve for graph executables instantiated after sizing: max(256 MiB, 128 MiB + one
 // allowance per graph), the graph count capped at 32 for an elastic pool, which absorbs the rest.
 [[nodiscard]] std::uint64_t internal_reserve(std::uint32_t graphs, std::uint64_t graph_bytes, bool elastic);
 // frame_bytes = F - fixed - headroom - reserve; frames = clamp(frame_bytes / frame size, 0, max_frames).
 [[nodiscard]] VramSizing size_expert_frames(const VramSnapshot& snapshot, const VramDemand& demand);
 
-// The frame count the free memory beside the pool supports now, in whole chunks: the frames an
-// elastic pool holds beyond it sit on memory the sizing would not give them, so KV growth spends
-// that allowance before it takes frames. `pool_bytes` are the bytes the pool maps now.
+// The frame count the free memory beside the pool supports now, in whole chunks.
 [[nodiscard]] std::uint32_t frame_target(const VramDemand& demand, std::uint64_t chunk_bytes,
                                          const VramSnapshot& snapshot, std::uint64_t pool_bytes);
 

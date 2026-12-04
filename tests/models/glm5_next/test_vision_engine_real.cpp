@@ -72,20 +72,18 @@ infernix::RequestOptions greedy(std::uint32_t tokens, bool reuse) {
 }
 
 infernix::EngineOptions
-engine_options(const char* artifact, std::uint32_t chunk,
-               infernix::VisionOffload offload = infernix::VisionOffload::Auto) {
+engine_options(const char* artifact, std::uint32_t chunk, bool offload = true) {
     infernix::EngineOptions options;
     options.artifact_path                     = artifact;
     options.max_context                       = 8192;
     options.max_concurrency                   = 2;
     options.max_pending_requests              = 4;
-    options.prefill_chunk  = infernix::PolicyValue<std::uint32_t>::explicit_value(chunk);
-    options.enable_vision  = true;
-    options.vision_offload = offload;
-    options.kv_capacity    = infernix::KvCapacityPolicy::automatic();
-    options.experts        = infernix::PolicyValue<std::string>::explicit_value("vram=40%,ram=60%"); // production's split
-    options.context_cache.host_capacity =
-        infernix::PolicyValue<std::size_t>::explicit_value(512ULL << 20);
+    options.prefill_chunk                     = chunk;
+    options.enable_vision                     = true;
+    options.vision_offload                    = offload;
+    options.kv_capacity                       = options.max_context * options.max_concurrency;
+    options.experts                           = "vram=40%,ram=60%"; // production's split
+    options.context_cache.host_capacity_bytes = 512ULL << 20;
     return options;
 }
 
@@ -221,7 +219,7 @@ int main() {
                   "a follow-up after late media resumes past the image on the chunk grid");
         }
         {
-            infernix::Engine engine(engine_options(artifact, 4096, infernix::VisionOffload::Off));
+            infernix::Engine engine(engine_options(artifact, 4096, false));
             check(engine.generate(prompt_of(engine, chart()), greedy(16, false))
                           .generated_token_ids == chart_tokens,
                   "the tower in device memory gives the streamed tower's tokens");

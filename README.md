@@ -17,7 +17,7 @@ working. Binaries keep their Infernix names (`infernix-serve`, `infernix-monitor
   experts on the shared three-tier offload runtime, online per-batch DFlash2 drafting
   (`--draft-tokens auto`), incremental KV reservation with pause/Replay over a unified fixed KV
   pool (`6 × 524K` sharing a 1M-token INT8 pool), centralized 3-tier prefix cache (idle-lane GPU +
-  auto-sized Host RAM + optional cuFile Disk), stepped beside-decode prefill/vision, and `--vision`
+  pinned Host RAM + optional cuFile Disk), stepped beside-decode prefill/vision, and `--vision`
   image/video input.
 - **Qwen4 family (`qwen4`) — Qwen3.8-Flash-Next and Qwen4-35B-A3B** ([guide](docs/qwen3_8-flash-next.md),
   [design](docs/maintainer/qwen3_8-flash-next-design.md)): Qwen3.8-Flash-Next (`Qwen4ExpForCausalLM`:

@@ -65,14 +65,10 @@ struct LoadOptions {
     return backend == SpeculativeBackend::DFlash || backend == SpeculativeBackend::DFlash2;
 }
 
-// vision_offload_auto: the family's --vision-offload auto.
-[[nodiscard]] inline LoadOptions load_options(const EngineOptions& options,
-                                              bool vision_offload_auto) {
-    return {.purpose = options.purpose,
-            .vision  = options.enable_vision,
-            .vision_offload =
-                options.vision_offload == VisionOffload::On ||
-                (options.vision_offload == VisionOffload::Auto && vision_offload_auto),
+[[nodiscard]] inline LoadOptions load_options(const EngineOptions& options) {
+    return {.purpose                  = options.purpose,
+            .vision                   = options.enable_vision,
+            .vision_offload           = options.vision_offload,
             .vision_max_merged_tokens = options.vision_max_merged_tokens,
             .speculative              = options.speculative.backend,
             .proposal_head            = options.speculative.proposal_head,

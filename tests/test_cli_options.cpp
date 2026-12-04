@@ -31,7 +31,8 @@ infernix::cli::Options parse_raw(std::vector<std::string> arguments) {
 }
 
 // Complete explicit baseline required for CLI option tests; later arguments override earlier ones.
-std::vector<std::string> base_cli_args(std::initializer_list<std::string> extra = {}) {
+std::vector<std::string> base_cli_args(std::initializer_list<std::string> extra = {},
+                                       bool include_experts                     = true) {
     std::vector<std::string> args{
         "infernix",
         "model.ninfer",
@@ -43,20 +44,22 @@ std::vector<std::string> base_cli_args(std::initializer_list<std::string> extra 
         "2048",
         "--kv-capacity",
         "2048",
-        "--experts",
-        "auto",
         "--prefill-chunk",
-        "auto",
+        "4096",
         "--cpu-expert-workers",
-        "auto",
+        "14",
         "--cpu-expert-jobs",
-        "auto",
+        "16",
         "--cpu-pcie-share",
-        "auto",
+        "128",
         "--spec",
         "none",
         "--no-vision",
     };
+    if (include_experts) {
+        args.emplace_back("--experts");
+        args.emplace_back("vram=all");
+    }
     args.insert(args.end(), extra.begin(), extra.end());
     return args;
 }
@@ -90,11 +93,11 @@ std::string base_cli_toml() {
            "kv-dtype = \"int8\"\n"
            "max-context = 4096\n"
            "kv-capacity = 4096\n"
-           "experts = \"auto\"\n"
-           "prefill-chunk = \"auto\"\n"
-           "cpu-expert-workers = \"auto\"\n"
-           "cpu-expert-jobs = \"auto\"\n"
-           "cpu-pcie-share = \"auto\"\n"
+           "experts = \"vram=all\"\n"
+           "prefill-chunk = 4096\n"
+           "cpu-expert-workers = 14\n"
+           "cpu-expert-jobs = 16\n"
+           "cpu-pcie-share = \"128\"\n"
            "spec = \"none\"\n"
            "vision = false\n";
 }
@@ -159,25 +162,28 @@ int run_tests() {
                       "--expert-tail-skip did not parse");
     const auto cpu_offload = parse({"--cpu-expert-workers", "14", "--cpu-expert-jobs", "16",
                                     "--cpu-pcie-share", "128,104@4"});
-    failures += check(cpu_offload.cpu_expert_workers.is_explicit() &&
-                          cpu_offload.cpu_expert_workers.resolved() == 14U &&
-                          cpu_offload.cpu_expert_jobs.is_explicit() &&
-                          cpu_offload.cpu_expert_jobs.resolved() == 16U &&
-                          cpu_offload.cpu_pcie_share.is_explicit() &&
-                          cpu_offload.cpu_pcie_share.resolved() == "128,104@4",
+    failures += check(cpu_offload.cpu_expert_workers == 14U && cpu_offload.cpu_expert_jobs == 16U &&
+                          cpu_offload.cpu_pcie_share == "128,104@4",
                       "CPU offload CLI options did not parse");
     failures += check(rejects([] { (void)parse({"--cpu-pcie-share", "300"}); }),
                       "--cpu-pcie-share accepted an out-of-range value");
+    // Static options reject "auto" everywhere except --draft-tokens.
+    for (const char* flag : {"--kv-capacity", "--prefill-chunk", "--experts", "--expert-ram-mib",
+                             "--cpu-expert-workers", "--cpu-expert-jobs", "--cpu-pcie-share",
+                             "--vram-headroom-mib", "--spec-min-p"}) {
+        failures += check(rejects([&] { (void)parse({flag, "auto"}); }),
+                          (std::string("CLI accepted legacy 'auto' for ") + flag).c_str());
+    }
+    failures += check(rejects([] { (void)parse({"--ngram-volume", "m.ngram", "--ngram-residency", "auto"}); }),
+                      "CLI accepted legacy 'auto' for --ngram-residency");
     // Shared engine placement options now reach CLI identically to infernix-serve.
     const auto placement = parse({"--experts", "vram=60%,ram=25%,ssd=15%", "--expert-swap", "off",
                                   "--prefill-expert-stream", "off"});
-    failures += check(placement.experts.is_explicit() &&
-                          placement.experts.resolved() == "vram=60%,ram=25%,ssd=15%" &&
-                          !placement.expert_swap && !placement.prefill_expert_stream,
+    failures += check(placement.experts == "vram=60%,ram=25%,ssd=15%" && !placement.expert_swap &&
+                          !placement.prefill_expert_stream,
                       "shared expert placement flags did not reach CLI options");
     const auto gated = parse({"--spec", "mtp", "--draft-tokens", "3", "--spec-min-p", "0.7"});
-    failures += check(gated.speculative.draft_min_p.is_explicit() &&
-                          gated.speculative.draft_min_p.resolved() == 0.7F,
+    failures += check(gated.speculative.draft_min_p == 0.7F,
                       "--spec-min-p lost its probability");
     failures += check(
         rejects([] { (void)parse({"--spec", "dflash", "--draft-tokens", "3", "--spec-min-p", "0.5"}); }),
@@ -200,7 +206,7 @@ int run_tests() {
     for (const auto* factor : {"1", "2.5", "4"}) {
         const auto yarn = parse({"--rope-yarn-factor", factor});
         failures += check(yarn.rope_yarn_factor == std::stof(factor) && yarn.max_context == 2048 &&
-                              yarn.kv_capacity.explicit_tokens == 2048,
+                              yarn.kv_capacity == 2048,
                           "YaRN must preserve factor without growing context or KV");
     }
     for (const auto* factor : {"0", "0.99", "4.01", "-1", "nan", "inf", "-inf", "1e999", "2x", ""}) {
@@ -289,28 +295,27 @@ int run_tests() {
     failures += check(with_effort.thinking_budget == 8 && with_effort.reasoning_effort,
                       "thinking budget did not coexist with reasoning effort");
     const infernix::cli::Options dflash_vision = parse(
-        {"--vision", "--vision-offload", "auto", "--spec", "dflash", "--draft-tokens", "7"});
+        {"--vision", "--vision-offload", "on", "--spec", "dflash", "--draft-tokens", "7"});
     failures += check(dflash_vision.enable_vision &&
                           dflash_vision.speculative.backend == infernix::SpeculativeBackend::DFlash &&
                           dflash_vision.speculative.draft_tokens == 7,
                       "CLI did not preserve the combined DFlash and Vision startup features");
     const infernix::cli::Options offload =
         parse({"--vision", "--vision-offload", "on", "--vision-max-merged", "512"});
-    failures += check(offload.enable_vision && offload.vision_offload == infernix::VisionOffload::On,
+    failures += check(offload.enable_vision && offload.vision_offload,
                       "--vision-offload on did not reach CLI options");
     failures += check(offload.vision_max_merged_tokens == 512,
                       "--vision-max-merged did not preserve its value");
-    failures += check(parse({"--vision", "--vision-offload", "on", "--vision-offload", "off"})
-                              .vision_offload == infernix::VisionOffload::Off,
+    failures += check(!parse({"--vision", "--vision-offload", "on", "--vision-offload", "off"})
+                           .vision_offload,
                       "--vision-offload off did not reach CLI options");
-    failures += check(parse({"--vision", "--vision-offload", "off", "--vision-offload", "auto"})
-                              .vision_offload == infernix::VisionOffload::Auto,
-                      "--vision-offload auto did not reach CLI options");
+    failures += check(rejects([] { (void)parse({"--vision", "--vision-offload", "auto"}); }),
+                      "--vision-offload accepted legacy auto");
     failures += check(infernix::cli::usage_text("infernix-cli").find("--vision-offload") !=
                           std::string::npos,
                       "CLI help omits --vision-offload");
     failures += check(rejects([] { (void)parse({"--vision", "--vision-offload", "overlay"}); }),
-                      "--vision-offload accepted a value other than auto, on or off");
+                      "--vision-offload accepted a value other than on or off");
     failures += check(rejects([] { (void)parse({"--vision-max-merged", "33"}); }),
                       "--vision-max-merged below 64 was accepted");
     failures += check(rejects([] { (void)parse({"--vision-max-merged", "40000"}); }),
@@ -369,11 +374,12 @@ int run_tests() {
                       "CLI help omits the VRAM headroom control");
     failures += check(help.find("--expert-ram-mib") != std::string::npos,
                       "CLI help omits the expert RAM control");
-    failures += check(parse({"--expert-ram-mib", "40960"}).expert_ram_bytes.is_explicit() &&
-                          parse({"--expert-ram-mib", "40960"}).expert_ram_bytes.resolved() ==
-                              (40960ULL << 20) &&
-                          parse({"--expert-ram-mib", "auto"}).expert_ram_bytes.is_auto(),
-                      "--expert-ram-mib must parse a MiB count and auto");
+    failures += check(parse_raw(base_cli_args({"--expert-ram-mib", "40960"},
+                                              /*include_experts=*/false))
+                              .expert_ram_bytes == (40960ULL << 20),
+                      "--expert-ram-mib must parse a MiB count");
+    failures += check(rejects([] { (void)parse({"--expert-ram-mib", "40960"}); }),
+                      "--expert-ram-mib must conflict with --experts");
     failures += check(rejects([] { (void)parse({"--expert-ram-mib", "0"}); }),
                       "--expert-ram-mib must reject zero");
     const char* const cli_help_sections[] = {"CONTEXT", "KV CACHE", "SPECULATIVE DECODING",
@@ -469,11 +475,11 @@ int run_tests() {
                               "kv-dtype = \"int8\"\n"
                               "max-context = 2048\n"
                               "kv-capacity = 2048\n"
-                              "experts = \"auto\"\n"
-                              "prefill-chunk = \"auto\"\n"
-                              "cpu-expert-workers = \"auto\"\n"
-                              "cpu-expert-jobs = \"auto\"\n"
-                              "cpu-pcie-share = \"auto\"\n"
+                              "experts = \"vram=all\"\n"
+                              "prefill-chunk = 4096\n"
+                              "cpu-expert-workers = 14\n"
+                              "cpu-expert-jobs = 16\n"
+                              "cpu-pcie-share = \"128\"\n"
                               "spec = \"none\"\n"
                               "vision = false\n"
                               "[cli]\n"

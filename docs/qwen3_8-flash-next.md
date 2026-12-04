@@ -127,12 +127,12 @@ Or pass every required engine and serve flag directly on the command line:
 ```bash
 infernix-serve <artifact>.infernix --host 0.0.0.0 --port 8000 \
   --ngram-volume Qwen3.8-Flash-Next-BF16.ngram --ngram-residency volume \
-  --kv-dtype int8 --max-context 262144 --kv-capacity auto --max-concurrency 6 \
-  --experts auto --prefill-chunk auto --prefill-chunk-beside-decode auto \
-  --cpu-expert-workers auto --cpu-expert-jobs auto --cpu-pcie-share auto \
-  --host-context-mib auto \
+  --kv-dtype int8 --max-context 262144 --kv-capacity 1572864 --max-concurrency 6 \
+  --experts vram=100% --prefill-chunk 16384 --prefill-chunk-beside-decode 1024 \
+  --cpu-expert-workers 14 --cpu-expert-jobs 16 --cpu-pcie-share 104 \
+  --host-context-mib 8192 \
   --spec dflash2 --draft-model Qwen3.8-Flash-Next-DFlash2-Infernix.infernix \
-  --draft-tokens auto --lm-head-draft --vision --vision-offload auto
+  --draft-tokens auto --lm-head-draft --vision --vision-offload on
 ```
 
 Model-specific options:
@@ -145,17 +145,17 @@ Model-specific options:
 - **Elastic KV under partial VRAM placements.** When not all experts sit in VRAM, startup maps
   only the first 32K tokens of KV and grows into expert frames on demand, returning freed memory
   when requests finish (resident `vram=100%` maps the full KV pool upfront).
-- **Prefill chunking (`--prefill-chunk`, `--prefill-chunk-beside-decode`).** `--prefill-chunk auto`
-  resolves to 16,384 tokens. While another lane decodes, prompts split to
-  `--prefill-chunk-beside-decode` (`auto` resolves to 1,024) and ride inside the decode round's
+- **Prefill chunking (`--prefill-chunk`, `--prefill-chunk-beside-decode`).** Production uses
+  `--prefill-chunk 16384`. While another lane decodes, prompts split to
+  `--prefill-chunk-beside-decode` (`1024` in production) and ride inside the decode round's
   Forward (mixed rounds).
 - **Speculation (`--spec dflash2` or `--spec mtp`, `--ngram-draft-tokens`).** DFlash2
   (`--draft-tokens auto --lm-head-draft`, 776 MB companion artifact) is recommended and runs
   batched drafting at any concurrency with an online cost fit. MTP (`--spec mtp --draft-tokens
-  auto`) uses the bundled MTP layer (1.34 GB experts) with `--spec-min-p` (default 0.5). N-gram
+  auto`) uses the bundled MTP layer (1.34 GB experts) with `--spec-min-p` (0 by default). N-gram
   copy proposals (`--ngram-draft-tokens`) work alone or alongside either ([ngram](ngram.md)).
-- **Vision (`--vision`, `--vision-offload auto`).** Streams the 856 MiB vision tower from pinned
-  RAM through lent expert frames (or temporary device allocation under `vram=100%`).
+- **Vision (`--vision`, `--vision-offload on|off`).** `on` streams the 856 MiB vision tower from
+  pinned RAM through lent expert frames (or temporary device allocation under `vram=100%`).
 - **Chat template.** Older artifacts converted without `--resource chat_template.jinja=...` reject
   non-leading system messages; pass `--chat-template tools/chat_templates/qwen3_8.jinja`.
 - **Approximate tail skip (`--expert-tail-skip R`, `1..9`, off by default).** On decode/verify
@@ -181,18 +181,16 @@ python -m tools.convert.fetch_tensors --repo Qwen/Qwen3.8-Flash-Next --revision 
 python -m tools.flash_next.ngram_bf16 --model <dir> --out <nvme>/Qwen3.8-Flash-Next-BF16.ngram --verify
 ```
 
-`--ngram-residency auto|ram|volume` chooses residency: `volume` reads on demand through a `2^20`-row
-host cache; `ram` pins the whole table in RAM (fails if it does not fit the RAM ledger); `auto`
-uses RAM only when every routed expert also fits in RAM alongside it (BF16 stays on volume).
+`--ngram-residency ram|volume` chooses residency: `volume` reads on demand through a `2^20`-row
+host cache (recommended for the 109 GB BF16 table); `ram` pins the whole table in RAM (fails if it
+does not fit the RAM ledger).
 
 ## Prefix cache and Disk tier
 
 `infernix-serve` enables the hybrid prefix cache unless `--no-prefix-reuse` is passed
 ([design §15](maintainer/qwen3_8-flash-next-design.md#15-prefix-cache-preemption-and-scheduling)).
-Pass `--host-context-mib N` (production profile uses `8192`, ~110 MiB per snapshot) or
-`--host-context-mib auto` (computes `lines * KV_bytes(max-context) + 4 * max-concurrency * snapshot_bytes`
-from the loaded model's exact KV slab and snapshot sizes with no hardcoded GiB floor, clamped to
-half of spare Host RAM after RAM experts and failing fast if below one snapshot).
+Pass `--host-context-mib N` explicitly (production profile uses `8192`, ~110 MiB per snapshot;
+`0` is allowed when `--prefix-cache-disk` is set).
 
 **Optional SSD tier:** `--prefix-cache-disk DIR` (`--prefix-cache-disk-gib N`,
 default 64 GiB) adds a persistent cuFile-backed SSD tier (GPUDirect Storage with `nvidia_fs`,

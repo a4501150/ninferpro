@@ -23,7 +23,7 @@ command-line spelling and defaults.
 
 | Document | Purpose |
 |---|---|
-| [GLM-5.3-Flash](glm5_3-flash.md) | **default model**: NVFP4 and GSQ-Q4 GGUF conversion, 6 × 524K over 1M unified INT8 KV, centralized 3-tier prefix cache (GPU idle-lane + auto Host + optional Disk), online multi-row DFlash2, vision, and T3/frontier performance |
+| [GLM-5.3-Flash](glm5_3-flash.md) | **default model**: NVFP4 and GSQ-Q4 GGUF conversion, 6 × 524K over 1M unified INT8 KV, centralized 3-tier prefix cache (GPU idle-lane + Host RAM + optional Disk), online multi-row DFlash2, vision, and T3/frontier performance |
 | [Qwen3.8-Flash-Next](qwen3_8-flash-next.md) | NVFP4 (recipes A–C), IQ3_S GGUF, and FP8 conversion; PLE n-gram volumes; YaRN; centralized 3-tier prefix cache with optional Disk tier; DFlash2/MTP |
 
 ## Repository-local guides
@@ -67,7 +67,7 @@ top-level authority.
 
 | Document | Responsibility |
 |---|---|
-| [GLM-5.3-Flash design](maintainer/glm5_3-flash-design.md) | `glm5_next` (`configs/GLM-5.3-Flash*.toml`): KDA, sparse MLA + 1M pooled DSA indexer, mHC, NVFP4/GGUF K-quant experts, online multi-row DFlash2 `auto`, incremental KV + pause/Replay, centralized 3-tier prefix cache (idle-lane GPU + auto Host + optional Disk), stepped vision/prefill, and T3/frontier results |
+| [GLM-5.3-Flash design](maintainer/glm5_3-flash-design.md) | `glm5_next` (`configs/GLM-5.3-Flash*.toml`): KDA, sparse MLA + 1M pooled DSA indexer, mHC, NVFP4/GGUF K-quant experts, online multi-row DFlash2 `auto`, incremental KV + pause/Replay, centralized 3-tier prefix cache (idle-lane GPU + Host RAM + optional Disk), stepped vision/prefill, and T3/frontier results |
 | [Qwen4 family design](maintainer/qwen3_8-flash-next-design.md) | `qwen4` (`configs/Qwen3.8-Flash-Next.toml`, Qwen3.8-Flash-Next and Qwen4-35B-A3B): NVFP4 W4A4/W4A16, Q8 (`GGML_Q8_0`), IQ3_S GGUF, FP8 experts, PLE n-gram volume, QSA + YaRN, unified production route with INT8 KV, MTP/DFlash2 (including causal DFlash2), mixed rounds, Disk prefix tier, and vision |
 
 [`model-cards/`](../model-cards/) holds versioned Hugging Face model card sources.

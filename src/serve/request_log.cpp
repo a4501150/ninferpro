@@ -138,10 +138,6 @@ const char* kv_cache_name(infernix::KvCacheStorage storage) {
     return "unknown";
 }
 
-const char* kv_capacity_mode_name(infernix::KvCapacityMode mode) {
-    return mode == infernix::KvCapacityMode::Automatic ? "auto" : "explicit";
-}
-
 const char* proposal_head_name(infernix::ProposalHead proposal) {
     return proposal == infernix::ProposalHead::Optimized ? "optimized" : "full";
 }
@@ -537,14 +533,13 @@ std::string format_server_start_json(
     record["engine"] =
         Json{{"device", engine_options.device},
              {"max_context", engine_options.max_context},
-             {"kv_capacity_mode", kv_capacity_mode_name(memory.kv_capacity_mode)},
              {"kv_capacity", memory.kv_capacity},
              {"kv_capacity_page_groups", memory.kv_capacity_page_groups},
              {"kv_capacity_max_page_groups", memory.kv_capacity_max_page_groups},
              {"max_concurrency", engine_options.max_concurrency},
              {"max_pending_requests", engine_options.max_pending_requests},
              {"pending_timeout_ms", engine_options.pending_timeout_ms},
-             {"prefill_chunk", engine_options.prefill_chunk.resolved()},
+             {"prefill_chunk", engine_options.prefill_chunk},
              {"prefill_split_workspace_mib", engine_options.prefill_split_workspace_mib},
              {"log_stats_interval_ms", options.log_stats_interval_ms},
              {"kv_cache", kv_cache_name(engine_options.kv_cache)},
@@ -557,21 +552,10 @@ std::string format_server_start_json(
              {"speculative_draft_window", engine_options.speculative.draft_tokens},
              {"speculative_draft_auto", engine_options.speculative.draft_tokens_auto},
              {"expert_tail_skip", engine_options.expert_tail_skip},
-             {"cpu_expert_workers", engine_options.cpu_expert_workers.is_explicit()
-                                        ? Json(engine_options.cpu_expert_workers.resolved())
-                                        : Json("auto")},
-             {"cpu_expert_jobs", engine_options.cpu_expert_jobs.is_explicit()
-                                     ? Json(engine_options.cpu_expert_jobs.resolved())
-                                     : Json("auto")},
-             {"cpu_pcie_share", engine_options.cpu_pcie_share.is_explicit()
-                                    ? Json(engine_options.cpu_pcie_share.resolved())
-                                    : Json("auto")},
-             {"spec_min_p", engine_options.speculative.draft_min_p.is_explicit()
-                                ? Json(static_cast<double>(engine_options.speculative.draft_min_p.resolved()))
-                                : Json(nullptr)},
-             {"draft_tree_nodes", engine_options.speculative.draft_tree_nodes},
-             {"draft_tree_auto", engine_options.speculative.draft_tree_auto},
-             {"draft_tree_paths", engine_options.speculative.draft_tree_paths},
+             {"cpu_expert_workers", engine_options.cpu_expert_workers},
+             {"cpu_expert_jobs", engine_options.cpu_expert_jobs},
+             {"cpu_pcie_share", engine_options.cpu_pcie_share},
+             {"spec_min_p", static_cast<double>(engine_options.speculative.draft_min_p)},
              {"ngram_draft_window", engine_options.speculative.ngram_draft_tokens},
              {"ngram_min_match", engine_options.speculative.ngram_min_match},
              {"ngram_archive_bytes", engine_options.speculative.ngram_archive_bytes},
@@ -587,7 +571,7 @@ std::string format_server_start_json(
                                    {"preset_path", context_cost.preset_path.string()}}},
             {"context_cache", Json{{"enabled", cache.enabled},
                                    {"total_device_state_slots", total_device_state_slots},
-                                   {"host_capacity_bytes", cache.host_capacity_bytes()}}}};
+                                   {"host_capacity_bytes", cache.host_capacity_bytes}}}};
     record["sampling_defaults"] =
         Json{{"thinking", preset_json(sampling_defaults.thinking)},
              {"non_thinking", preset_json(sampling_defaults.non_thinking)},

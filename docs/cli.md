@@ -21,17 +21,17 @@ command line (missing required options fail startup immediately).
 Or without a config file, passing every required engine flag explicitly:
 
 ```bash
-./build/apps/infernix models/qwen3_8_27b_nvfp4.ninfer \
+./build/apps/infernix models/qwen3_8_flash_next.infernix \
   --prompt "Summarize the difference between prefill and decode." \
-  --max-context 32768 --kv-capacity auto --kv-dtype int8 \
-  --experts auto --prefill-chunk auto \
-  --cpu-expert-workers auto --cpu-expert-jobs auto --cpu-pcie-share auto \
+  --max-context 32768 --kv-capacity 32768 --kv-dtype int8 \
+  --experts vram=all --prefill-chunk 16384 \
+  --cpu-expert-workers 14 --cpu-expert-jobs 16 --cpu-pcie-share 104 \
   --spec mtp --draft-tokens 3 --lm-head-draft --no-vision \
   --max-new 8192
 ```
 
-Exactly one of `--prompt` and `--messages` is required. With `--kv-capacity auto`, the shared Main
-Text KV pool sizes itself from remaining GPU memory (or `max-context` on offloaded MoE models).
+Exactly one of `--prompt` and `--messages` is required. `--kv-capacity N` sizes the shared Main
+Text KV pool explicitly (at least `--max-context`).
 
 Answer content is streamed to stdout. Human-readable startup milestones and runtime errors are
 written to stderr without service timestamps. Reasoning and the CLI result report (timings,
@@ -272,43 +272,42 @@ block length eight, while fifteen uses the maximum supported block length sixtee
 
 `infernix` and `infernix-serve` share one strict configuration core (`src/product/config/engine_config.h`).
 Core execution, memory, and offload parameters are **required** and fail fast when omitted — pass
-explicit values or explicit `"auto"` (where supported) through `--config FILE` or CLI flags.
+explicit static values through `--config FILE` or CLI flags (`--draft-tokens auto` is the only
+runtime-adaptive policy).
 
 | Option | Meaning | Default / Required |
 |---|---|---:|
 | `--config FILE` | read options, and the model path, from a TOML file ([Configuration file](#configuration-file)); command-line options override it | optional |
 | `--rope-yarn-factor F` | startup-fixed runtime YaRN factor, finite `[1,4]`; extends allowed ceiling only | `1` |
 | `--max-context N` | per-sequence logical context ceiling | **required** |
-| `--kv-capacity N\|auto` | explicit shared Main Text KV capacity, or maximize it from remaining GPU memory (`auto`) | **required** |
-| `--vram-headroom-mib N\|auto` | VRAM in MiB that startup sizing leaves free for the display and other programs; the per-family sizing rules are [serving](serving.md#server-options)'s ([details](expert-placement.md#vram-and-host-ram-budgets)) | `auto` |
+| `--kv-capacity N` | explicit shared Main Text KV capacity in tokens (at least `--max-context`) | **required** |
+| `--vram-headroom-mib N` | VRAM in MiB that startup sizing leaves free for the display and other programs ([details](expert-placement.md#vram-and-host-ram-budgets)) | `1024` |
 | `--expert-tail-skip R` | Qwen3.8-Flash-Next, approximate: trades quality for decode speed by not copying or computing a routed expert missing from VRAM that every token of the round routes at top-10 rank `R` or lower (`1..9`, 0-based; [details](qwen3_8-flash-next.md#run)) | off |
-| `--prefill-chunk N\|auto` | positive text-prefill chunk in multiples of 128, or `auto` (`16384` for Qwen3.8-Flash-Next, `2048` for GLM-5.3-Flash, `1024` otherwise) | **required** |
+| `--prefill-chunk N` | positive text-prefill chunk in multiples of 128 (`16384` typical for Qwen3.8-Flash-Next, `4096` for GLM-5.3-Flash) | **required** |
 | `--max-new N` | requested output-token limit | `128` |
 | `--device N` | CUDA device index | `0` |
 | `--ram-headroom-mib N` | physical Host RAM in MiB that pinned weights and caches leave free for the system; startup refuses a lock that would take it ([Expert placement](expert-placement.md#vram-and-host-ram-budgets)) | `2048` |
-| `--experts SPEC\|auto` | offloaded MoE three-tier placement (`auto`, `vram=all`, or shares/counts; [Expert placement](expert-placement.md#startup-placement-forms)) | **required** (unless `--expert-placement` or `--expert-ram-mib`) |
+| `--experts SPEC` | offloaded MoE three-tier placement (`vram=all`, or shares/counts; [Expert placement](expert-placement.md#startup-placement-forms)) | **required** (unless `--expert-placement` or `--expert-ram-mib`) |
 | `--expert-placement FILE` | explicit `(layer, expert)` -> `vram\|ram\|ssd` placement file | optional |
 | `--expert-swap on\|off` | adaptive LFRU-Blend expert swapping | `on` |
 | `--prefill-expert-stream on\|off` | stream non-resident prefill experts over CE DMA | `on` |
-| `--expert-ram-mib N\|auto` | offloaded MoE Host RAM in MiB for the routed experts; less than all of them need keeps that many in RAM and reads the rest from the artifact ([Expert placement](expert-placement.md#startup-placement-forms)) | `auto` |
-| `--ngram-residency auto\|ram\|volume` | Qwen3.8-Flash-Next: where the PLE n-gram table lives ([details](qwen3_8-flash-next.md#ple-n-gram-table)) | **required** when `--ngram-volume` is set |
-| `--cpu-expert-workers N\|auto` | offloaded MoE: CPU expert worker threads (`0..256`; `0` disables CPU-served misses; [CPU offload tuning](expert-placement.md#cpu-expert-offload-tuning)) | **required** |
-| `--cpu-expert-jobs N\|auto` | offloaded MoE: maximum CPU-served misses per layer call (`0..512`; `0` disables) | **required** |
-| `--cpu-pcie-share SPEC\|auto` | offloaded MoE: host-memory misses kept on PCIe staging (`auto`, `N` in `0..256`, `P%`, or `narrow,wide[@cols]`) | **required** |
+| `--expert-ram-mib N` | offloaded MoE Host RAM in MiB for the routed experts; mutually exclusive with `--experts` / `--expert-placement` ([Expert placement](expert-placement.md#startup-placement-forms)) | optional |
+| `--ngram-residency ram\|volume` | Qwen3.8-Flash-Next: where the PLE n-gram table lives ([details](qwen3_8-flash-next.md#ple-n-gram-table)) | **required** when `--ngram-volume` is set |
+| `--cpu-expert-workers N` | offloaded MoE: CPU expert worker threads (`0..256`; `0` disables CPU-served misses; [CPU offload tuning](expert-placement.md#cpu-expert-offload-tuning)) | **required** |
+| `--cpu-expert-jobs N` | offloaded MoE: maximum CPU-served misses per layer call (`0..512`; `0` disables) | **required** |
+| `--cpu-pcie-share SPEC` | offloaded MoE: host-memory misses kept on PCIe staging (`N` in `0..256`, `P%`, or `narrow,wide[@cols]`) | **required** |
 | `--kv-dtype bf16\|int8\|fp8\|nvfp4\|k8v4\|vq2\|k4v2` | KV-cache storage | **required** |
-| `--logits-dtype fp32\|bf16` | the vocabulary head's logits, which the sampler, greedy selection, draft acceptance, constraints and scoring read (Qwen3.8-Flash-Next and GLM-5.3-Flash): `fp32`, the head's sums without a final rounding, or `bf16`, each logit rounded once to BF16 as Hugging Face Transformers returns them (near-equal logits then become exact ties, which selection breaks by token id); for comparisons with engines and references that round them. The Qwen3.5 family's head writes BF16 only and refuses `fp32` | `fp32` |
+| `--logits-dtype fp32\|bf16` | the vocabulary head's logits, which the sampler, greedy selection, draft acceptance, constraints and scoring read: `fp32`, the head's sums without a final rounding, or `bf16`, each logit rounded once to BF16 as Hugging Face Transformers returns them | `fp32` |
 | `--prefill-split-workspace-mib N` | workspace in MiB, `0..16384`, for splitting one prompt-attention launch's keys across SMs; less frees KV cache but slows 1-2K-token chunks over long context. The measured costs and kernel coverage are [serving](serving.md#server-options)'s | `256` |
 | `--spec none\|mtp\|dflash\|dflash2` | speculative backend (`none` disables speculative decoding explicitly) | **required** |
-| `--draft-tokens N\|auto` | MTP `1..7` (Qwen3.5/3.6 `1..5`); DFlash/DFlash2 `1..15` (Qwen3.8-Flash-Next and GLM-5.3-Flash DFlash2 `1..7`); `N` drafts and verifies N tokens every round (fewer only near the output limit). What `auto` drafts per backend and model is [serving](serving.md#server-options)'s `--draft-tokens` and the [guide](qwen3_8-flash-next.md#run) for DFlash2 (GLM-5.3-Flash: [design §10.2](maintainer/glm5_3-flash-design.md#102-draft-policy)) | **required** when `--spec != none` |
+| `--draft-tokens N\|auto` | MTP `1..7`; DFlash/DFlash2 `1..15` (`qwen4` DFlash2 `1..7`, `glm5_next` DFlash2 `1..7`); `N` drafts and verifies N tokens every round (fewer only near the output limit). `auto` adapts round draft length online from measured cost and acceptance | **required** when `--spec != none` |
 | `--lm-head-draft` | optimized proposal head | off |
-| `--draft-model FILE` | Qwen3.8-Flash-Next and GLM-5.3-Flash with `--spec dflash2`: the DFlash2 drafter's companion artifact (`tools.convert --components dflash2`); Qwen3.5/3.6 artifacts bundle their drafters and refuse it | unset |
-| `--spec-min-p P\|auto` | Qwen3.8-Flash-Next with `--spec mtp` or `--spec dflash2`, and GLM-5.3-Flash with `--spec dflash2`, only: a one-request round verifies its drafts up to the first whose drafter probability is below `P`, `0..1`; `0` verifies every draft; greedy output still equals plain decoding. The measured default is [serving](serving.md#server-options)'s | `auto` (`0.5` with MTP `--draft-tokens auto`, else `0`) |
-| `--draft-tree-nodes auto\|N[,N...]` | DFlash2 tree verification: each round verifies a tree of alternative drafts, built on the device from the drafter's candidate lattice, instead of a single draft, so more drafted tokens are accepted with the same output distribution; any `--kv-dtype`. `auto` (recommended) chooses per round from measured speed and acceptance; a comma-separated LIST fixes the column count by batch size (1-8 entries, the last repeating for larger batches, `0` keeping chain verification) and keeps seeded runs reproducible, which `auto` does not. The full contract is [serving](serving.md#server-options)'s `--draft-tree-nodes`; see [tree verification](maintainer/tree-verification.md) | off |
-| `--draft-tree-paths N` | most branches (root-to-leaf paths) per tree, `2..8` | `8` |
+| `--draft-model FILE` | Qwen3.8-Flash-Next and GLM-5.3-Flash with `--spec dflash2`: the DFlash2 drafter's companion artifact (`tools.convert --components dflash2`) | unset |
+| `--spec-min-p P` | Qwen3.8-Flash-Next with `--spec mtp` or `--spec dflash2`, and GLM-5.3-Flash with `--spec dflash2`: a one-request round verifies its drafts up to the first whose drafter probability is below `P`, `0..1`; `0` verifies every draft | `0` |
 | `--ngram-draft-tokens N` | verified n-gram copy proposals per round beside the `--spec` drafter (Qwen3.8-Flash-Next: also alone, `1..15`), `1..63`; `0` disables; see [ngram copy proposals](ngram.md) | `0` |
 | `--ngram-min-match N` | minimum matched tokens for an n-gram proposal, `4..64` | `12` |
 | `--vision` / `--no-vision` | explicitly enable or disable image/video input (in TOML: `vision = true \| false`) | **required** |
-| `--vision-offload auto\|on\|off` | keep the vision tower in pinned system RAM and borrow Device memory only while encoding; `on` requires `--vision`. `auto` is on for Qwen3.8-Flash-Next and GLM-5.3-Flash and off for Qwen3.5 | **required** when `--vision` is set |
+| `--vision-offload on\|off` | keep the vision tower in pinned system RAM and borrow Device memory only while encoding; `on` requires `--vision` | **required** when `--vision` is set |
 | `--vision-max-merged N` | merged vision tokens per image or video, `64..32768`; larger media is downscaled during preprocessing | `32768` |
 | `--no-cuda-graph` | disable CUDA Graph decode | graphs on |
 | `--expert-state FILE\|off` | offloaded MoE: the expert cache's saved state, seeded from at startup and rewritten at stop and every 10 minutes between requests; `off` starts cold and saves nothing ([Expert placement](expert-placement.md#startup-placement-forms)) | `<artifact>.expert-state` |
@@ -360,16 +359,16 @@ the top level's; a `[serve]` table is `infernix-serve`'s and is skipped. `model`
 when the command line does not, and repeatable options take arrays:
 
 ```toml
-model = "models/qwen3_8_27b_nvfp4.ninfer"
+model = "models/Qwen3.8-Flash-Next-Uncensored-NVFP4-Infernix.infernix"
 kv-dtype = "int8"
-kv-capacity = "auto"
-experts = "auto"
-prefill-chunk = "auto"
-cpu-expert-workers = "auto"
-cpu-expert-jobs = "auto"
-cpu-pcie-share = "auto"
+kv-capacity = 32768
+experts = "vram=all"
+prefill-chunk = 16384
+cpu-expert-workers = 14
+cpu-expert-jobs = 16
+cpu-pcie-share = "104"
 spec = "dflash2"
-draft-tokens = 7
+draft-tokens = "auto"
 vision = false
 
 [cli]
@@ -424,14 +423,10 @@ per-token and per-KV-head payload bytes of every format are tabulated in the
 [paged KV context store](maintainer/paged-kv-cache.md#43-closed-device-plane-orders), which also
 defines the [exact recent-key window](maintainer/paged-kv-cache.md#93-vq2k4v2-exact-recent-key-window)
 `vq2` and `k4v2` keep.
-`--kv-capacity N` controls the shared physical Main Text KV pool independently and is rounded up to
-the 64-token page size. `--kv-capacity auto` loads the selected weights, measures the remaining GPU
-memory, and directly chooses the largest legal page capacity for the complete enabled runtime
-layout. This includes the selected speculative backend, fixed sequence state, unified workspace,
-and CUDA Graph allowance, while leaving the default 1 GiB automatic headroom
-unallocated. It does not probe allocations or resize the pool at request time. The single-request
-CLI normally leaves the option omitted so it follows
-`--max-context`; the distinction matters primarily to a concurrent Engine or server.
+`--kv-capacity N` controls the shared physical Main Text KV pool independently (at least
+`--max-context`) and is rounded up to the 64-token page size. Startup allocates the exact pool size
+alongside the enabled runtime layout and leaves `--vram-headroom-mib` (default 1024 MiB) free for
+the display and other programs. It does not probe allocations or resize the pool at request time.
 
 At Engine startup the engine reserves model weights, persistent sequence state, one phase-reused
 Program workspace, and a separate CUDA Graph driver allowance. With Vision enabled, that one

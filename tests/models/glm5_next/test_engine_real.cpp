@@ -63,12 +63,14 @@ infernix::EngineOptions engine_options(const char* artifact) {
     options.artifact_path         = artifact;
     options.max_context           = 4096;
     options.max_concurrency       = 4;
-    options.max_pending_requests  = 8;
-    options.context_cache.enabled = false;
-    options.kv_capacity           = infernix::KvCapacityPolicy::automatic();
+    options.max_pending_requests              = 8;
+    options.context_cache.enabled             = false;
+    options.context_cache.host_capacity_bytes = 0;
+    options.kv_capacity                       = options.max_context * options.max_concurrency;
     // A RAM tier of 24 GiB: the rest of the experts are read from the artifact (and the test
     // fits its memory cap; every expert pinned would take 160 GiB).
-    options.expert_ram_bytes = infernix::PolicyValue<std::uint64_t>::explicit_value(24ULL << 30);
+    options.experts.clear();
+    options.expert_ram_bytes = 24ULL << 30;
     return options;
 }
 

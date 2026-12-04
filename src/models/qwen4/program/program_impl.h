@@ -1092,10 +1092,7 @@ private:
     void measure_link();
     void update_prefix_cost();
 
-    // Centralized CPU offload policy resolution (models/offload/cpu_offload_policy.h): selects
-    // workers, per-layer job cap and narrow/wide PCIe link shares from link_bytes_per_second_,
-    // bank format and any manual overrides in ProgramOptions::cpu_offload.
-    [[nodiscard]] offload::CpuExpertFormat cpu_expert_format() const noexcept;
+    // Explicit CPU offload resolution (models/offload/cpu_offload_policy.h).
     [[nodiscard]] offload::ResolvedCpuOffload resolve_cpu_offload() const;
 
     [[nodiscard]] double cpu_expert_rate() const noexcept { return options_.cpu_split_expert_rate; }

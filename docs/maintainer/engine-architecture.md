@@ -81,12 +81,12 @@ Current and future model families share six design cores established from the gr
    residency tier never changes output bits). The engine owns mechanism; clients (`infernix-monitor`)
    own memory-reserve policy ([MoE offload design](moe-offload-design.md)).
 4. **Centralized 3-tier prefix cache (`src/models/common/prefix/`) and decode-beside-prefill pacing.**
-   Idle-lane GPU residency, auto-sized Host RAM, and optional cuFile Disk storage share one prefix
+   Idle-lane GPU residency, explicitly sized pinned Host RAM, and optional cuFile Disk storage share one prefix
    index ([hybrid prefix cache](hybrid-prefix-cache-spec.md)). Long prefills interleave smoothly
    beside active decode rounds via 1-chunk walk spans (or mixed rounds on `qwen4`) and stepped
    vision encoding.
 5. **Shared vision weight streaming (`src/models/common/vision/`).** Vision towers stream from pinned
-   RAM into temporary frame leases (`--vision-offload auto|on|off`), adding zero permanent VRAM when
+   RAM into temporary frame leases (`--vision-offload on|off`), adding zero permanent VRAM when
    multimodal requests are idle.
 6. **Online per-batch speculative decoding (`dflash.md`).** DFlash2 `--draft-tokens auto` fits round
    cost online across active batch sizes and adapts draft verification depth per round without

@@ -48,8 +48,6 @@ constexpr std::array kEngineConfigOptions{
     ConfigOption{"--draft-tokens"},
     ConfigOption{"--draft-model"},
     ConfigOption{"--spec-min-p"},
-    ConfigOption{"--draft-tree-nodes"},
-    ConfigOption{"--draft-tree-paths"},
     ConfigOption{"--ngram-draft-tokens"},
     ConfigOption{"--ngram-min-match"},
     ConfigOption{"--lm-head-draft", false},
@@ -129,45 +127,46 @@ KvCacheStorage parse_kv_dtype(std::string_view text) {
                                 " (expected bf16, int8, fp8, nvfp4, k8v4, vq2, or k4v2)");
 }
 
-KvCapacityPolicy parse_kv_capacity(const char* text) {
-    if (std::string_view(text) == "auto") { return KvCapacityPolicy::automatic(); }
+std::uint32_t parse_kv_capacity(const char* text) {
     const int tokens = parse_nonnegative_int(text, "kv-capacity");
-    if (tokens <= 0) { throw std::invalid_argument("--kv-capacity must be positive or auto"); }
-    return KvCapacityPolicy::explicit_capacity(static_cast<std::uint32_t>(tokens));
+    if (tokens <= 0) { throw std::invalid_argument("--kv-capacity must be positive"); }
+    return static_cast<std::uint32_t>(tokens);
 }
 
-PolicyValue<std::size_t> parse_vram_headroom(const char* text) {
-    if (std::string_view(text) == "auto") { return PolicyValue<std::size_t>::automatic(); }
+std::size_t parse_vram_headroom(const char* text) {
     const std::uint64_t mib = parse_u64(text, "vram-headroom-mib");
     if (mib > std::numeric_limits<std::size_t>::max() / (1ULL << 20)) {
         throw std::invalid_argument("--vram-headroom-mib is out of range");
     }
-    return PolicyValue<std::size_t>::explicit_value(static_cast<std::size_t>(mib << 20));
+    return static_cast<std::size_t>(mib << 20);
 }
 
-PolicyValue<std::uint32_t> parse_prefill_chunk_policy(const char* text, const char* flag) {
-    if (std::string_view(text) == "auto") { return PolicyValue<std::uint32_t>::automatic(); }
+std::uint32_t parse_prefill_chunk(const char* text, const char* flag) {
     const std::uint32_t tokens = parse_u32(text, flag);
     if (tokens == 0 || tokens % 128U != 0U) {
-        throw std::invalid_argument(std::string(flag) +
-                                    " must be a positive multiple of 128 or auto");
+        throw std::invalid_argument(std::string(flag) + " must be a positive multiple of 128");
     }
-    return PolicyValue<std::uint32_t>::explicit_value(tokens);
+    return tokens;
 }
 
-PolicyValue<std::size_t> parse_host_context_mib_policy(const char* text) {
+bool parse_vision_offload(std::string_view text) {
+    if (text == "on") { return true; }
+    if (text == "off") { return false; }
+    throw std::invalid_argument("--vision-offload must be on or off");
+}
+
+std::size_t parse_host_context_mib(const char* text) {
     const std::string_view raw(text == nullptr ? "" : text);
-    if (raw == "auto") { return PolicyValue<std::size_t>::automatic(); }
     constexpr std::size_t bytes_per_mib = std::size_t{1} << 20;
     constexpr std::size_t maximum       = std::numeric_limits<std::size_t>::max();
     if (raw.empty()) {
         throw std::invalid_argument(
-            "--host-context-mib requires auto or a nonnegative decimal MiB value");
+            "--host-context-mib requires a nonnegative decimal MiB value");
     }
     const std::size_t dot = raw.find('.');
     if (dot != std::string_view::npos && raw.find('.', dot + 1) != std::string_view::npos) {
         throw std::invalid_argument(
-            "--host-context-mib requires auto or a nonnegative decimal MiB value");
+            "--host-context-mib requires a nonnegative decimal MiB value");
     }
     const std::string_view whole = dot == std::string_view::npos ? raw : raw.substr(0, dot);
     std::string_view fraction =
@@ -179,7 +178,7 @@ PolicyValue<std::size_t> parse_host_context_mib_policy(const char* text) {
     };
     if (!all_digits(whole) || (dot != std::string_view::npos && !all_digits(fraction))) {
         throw std::invalid_argument(
-            "--host-context-mib requires auto or a nonnegative decimal MiB value");
+            "--host-context-mib requires a nonnegative decimal MiB value");
     }
 
     std::size_t whole_mib = 0;
@@ -208,7 +207,7 @@ PolicyValue<std::size_t> parse_host_context_mib_policy(const char* text) {
     if (fractional_bytes > maximum - whole_bytes) {
         throw std::invalid_argument("--host-context-mib is out of range");
     }
-    return PolicyValue<std::size_t>::explicit_value(whole_bytes + fractional_bytes);
+    return whole_bytes + fractional_bytes;
 }
 
 const ConfigOption* find_engine_config_option(std::string_view name) noexcept {
@@ -230,7 +229,8 @@ bool parse_engine_config_option(EngineConfig& config, std::string_view arg,
             throw std::invalid_argument("--ngram-volume must not be empty");
         }
     } else if (arg == "--ngram-residency") {
-        config.ngram_residency = parse_ngram_residency(require_value("--ngram-residency"));
+        config.ngram_residency          = parse_ngram_residency(require_value("--ngram-residency"));
+        config.required.ngram_residency = true;
     } else if (arg == "--expert-state") {
         const std::string path = require_value("--expert-state");
         if (path == "off") {
@@ -250,7 +250,8 @@ bool parse_engine_config_option(EngineConfig& config, std::string_view arg,
             parse_nonnegative_int(require_value("--max-context"), "max-context"));
         config.required.max_context = true;
     } else if (arg == "--kv-capacity") {
-        config.kv_capacity = parse_kv_capacity(require_value("--kv-capacity"));
+        config.kv_capacity          = parse_kv_capacity(require_value("--kv-capacity"));
+        config.required.kv_capacity = true;
     } else if (arg == "--vram-headroom-mib") {
         config.vram_headroom_bytes = parse_vram_headroom(require_value("--vram-headroom-mib"));
     } else if (arg == "--expert-tail-skip") {
@@ -276,7 +277,8 @@ bool parse_engine_config_option(EngineConfig& config, std::string_view arg,
         }
     } else if (arg == "--prefill-chunk") {
         config.prefill_chunk =
-            parse_prefill_chunk_policy(require_value("--prefill-chunk"), "--prefill-chunk");
+            parse_prefill_chunk(require_value("--prefill-chunk"), "--prefill-chunk");
+        config.required.prefill_chunk = true;
     } else if (arg == "--prefill-split-workspace-mib") {
         config.prefill_split_workspace_mib = static_cast<std::uint32_t>(parse_nonnegative_int(
             require_value("--prefill-split-workspace-mib"), "prefill-split-workspace-mib"));
@@ -289,24 +291,16 @@ bool parse_engine_config_option(EngineConfig& config, std::string_view arg,
         }
         config.ram_headroom_bytes = mib << 20;
     } else if (arg == "--expert-ram-mib") {
-        const std::string text = require_value("--expert-ram-mib");
-        if (text == "auto") {
-            config.expert_ram_bytes = PolicyValue<std::uint64_t>::automatic();
-        } else {
-            const std::uint64_t mib = parse_u64(text.c_str(), "expert-ram-mib");
-            if (mib == 0 || mib > (std::numeric_limits<std::uint64_t>::max() >> 20)) {
-                throw std::invalid_argument("--expert-ram-mib is out of range");
-            }
-            config.expert_ram_bytes = PolicyValue<std::uint64_t>::explicit_value(mib << 20);
+        const std::uint64_t mib = parse_u64(require_value("--expert-ram-mib"), "expert-ram-mib");
+        if (mib == 0 || mib > (std::numeric_limits<std::uint64_t>::max() >> 20)) {
+            throw std::invalid_argument("--expert-ram-mib is out of range");
         }
+        config.expert_ram_bytes = mib << 20;
     } else if (arg == "--experts") {
         const std::string text = require_value("--experts");
-        if (text == "auto") {
-            config.experts = PolicyValue<std::string>::automatic();
-        } else {
-            static_cast<void>(runtime::parse_experts_spec(text));
-            config.experts = PolicyValue<std::string>::explicit_value(text);
-        }
+        static_cast<void>(runtime::parse_experts_spec(text));
+        config.experts          = text;
+        config.required.experts = true;
     } else if (arg == "--expert-placement") {
         config.expert_placement =
             std::filesystem::path(expand_user_path(require_value("--expert-placement")));
@@ -314,34 +308,25 @@ bool parse_engine_config_option(EngineConfig& config, std::string_view arg,
             throw std::invalid_argument("--expert-placement must not be empty");
         }
     } else if (arg == "--cpu-expert-workers") {
-        const std::string text = require_value("--cpu-expert-workers");
-        if (text == "auto") {
-            config.cpu_expert_workers = PolicyValue<std::uint32_t>::automatic();
-        } else {
-            const std::uint64_t n = parse_u64(text.c_str(), "cpu-expert-workers");
-            if (n > runtime::kMaxCpuExpertWorkers) {
-                throw std::invalid_argument("--cpu-expert-workers must be in [0,256]");
-            }
-            config.cpu_expert_workers =
-                PolicyValue<std::uint32_t>::explicit_value(static_cast<std::uint32_t>(n));
+        const std::uint64_t n =
+            parse_u64(require_value("--cpu-expert-workers"), "cpu-expert-workers");
+        if (n > runtime::kMaxCpuExpertWorkers) {
+            throw std::invalid_argument("--cpu-expert-workers must be in [0,256]");
         }
+        config.cpu_expert_workers          = static_cast<std::uint32_t>(n);
+        config.required.cpu_expert_workers = true;
     } else if (arg == "--cpu-expert-jobs") {
-        const std::string text = require_value("--cpu-expert-jobs");
-        if (text == "auto") {
-            config.cpu_expert_jobs = PolicyValue<std::uint32_t>::automatic();
-        } else {
-            const std::uint64_t n = parse_u64(text.c_str(), "cpu-expert-jobs");
-            if (n > runtime::kMaxCpuExpertJobs) {
-                throw std::invalid_argument("--cpu-expert-jobs must be in [0,512]");
-            }
-            config.cpu_expert_jobs =
-                PolicyValue<std::uint32_t>::explicit_value(static_cast<std::uint32_t>(n));
+        const std::uint64_t n = parse_u64(require_value("--cpu-expert-jobs"), "cpu-expert-jobs");
+        if (n > runtime::kMaxCpuExpertJobs) {
+            throw std::invalid_argument("--cpu-expert-jobs must be in [0,512]");
         }
+        config.cpu_expert_jobs          = static_cast<std::uint32_t>(n);
+        config.required.cpu_expert_jobs = true;
     } else if (arg == "--cpu-pcie-share") {
-        const std::string text               = require_value("--cpu-pcie-share");
-        const runtime::CpuPcieShareSpec spec = runtime::parse_cpu_pcie_share_spec(text);
-        config.cpu_pcie_share = spec.is_auto ? PolicyValue<std::string>::automatic()
-                                             : PolicyValue<std::string>::explicit_value(text);
+        const std::string text = require_value("--cpu-pcie-share");
+        static_cast<void>(runtime::parse_cpu_pcie_share_spec(text));
+        config.cpu_pcie_share          = text;
+        config.required.cpu_pcie_share = true;
     } else if (arg == "--kv-dtype") {
         config.kv_cache          = parse_kv_dtype(require_value("--kv-dtype"));
         config.required.kv_dtype = true;
@@ -353,14 +338,12 @@ bool parse_engine_config_option(EngineConfig& config, std::string_view arg,
         config.required.spec              = true;
         if (config.speculative.backend == SpeculativeBackend::None &&
             previous != SpeculativeBackend::None) {
-            config.speculative.draft_tokens       = 0;
-            config.speculative.draft_tokens_auto  = false;
+            config.speculative.draft_tokens      = 0;
+            config.speculative.draft_tokens_auto = false;
             config.speculative.draft_model.clear();
-            config.speculative.draft_min_p        = PolicyValue<float>::automatic();
-            config.speculative.proposal_head      = ProposalHead::Full;
-            config.speculative.draft_tree_auto    = false;
-            config.speculative.draft_tree_nodes   = {};
-            config.required.draft_tokens          = false;
+            config.speculative.draft_min_p   = 0.0F;
+            config.speculative.proposal_head = ProposalHead::Full;
+            config.required.draft_tokens     = false;
         }
     } else if (arg == "--draft-tokens") {
         apply_draft_tokens(config.speculative, require_value("--draft-tokens"));
@@ -369,16 +352,7 @@ bool parse_engine_config_option(EngineConfig& config, std::string_view arg,
         config.speculative.draft_model =
             std::filesystem::path(expand_user_path(require_value("--draft-model")));
     } else if (arg == "--spec-min-p") {
-        const char* raw = require_value("--spec-min-p");
-        config.speculative.draft_min_p =
-            std::string_view(raw) == "auto"
-                ? PolicyValue<float>::automatic()
-                : PolicyValue<float>::explicit_value(parse_draft_min_p(raw));
-    } else if (arg == "--draft-tree-nodes") {
-        apply_draft_tree_nodes(config.speculative, require_value("--draft-tree-nodes"));
-    } else if (arg == "--draft-tree-paths") {
-        config.speculative.draft_tree_paths = static_cast<std::uint32_t>(
-            parse_nonnegative_int(require_value("--draft-tree-paths"), "draft-tree-paths"));
+        config.speculative.draft_min_p = parse_draft_min_p(require_value("--spec-min-p"));
     } else if (arg == "--ngram-draft-tokens") {
         config.speculative.ngram_draft_tokens = static_cast<std::uint32_t>(
             parse_nonnegative_int(require_value("--ngram-draft-tokens"), "ngram-draft-tokens"));
@@ -391,11 +365,13 @@ bool parse_engine_config_option(EngineConfig& config, std::string_view arg,
         config.enable_vision   = true;
         config.required.vision = true;
     } else if (arg == "--no-vision") {
-        if (config.enable_vision) { config.vision_offload = VisionOffload::Off; }
-        config.enable_vision   = false;
-        config.required.vision = true;
+        config.enable_vision          = false;
+        config.vision_offload         = false;
+        config.required.vision        = true;
+        config.required.vision_offload = false;
     } else if (arg == "--vision-offload") {
-        config.vision_offload = parse_vision_offload(require_value("--vision-offload"));
+        config.vision_offload          = parse_vision_offload(require_value("--vision-offload"));
+        config.required.vision_offload = true;
     } else if (arg == "--vision-max-merged") {
         const std::uint32_t merged = static_cast<std::uint32_t>(
             parse_nonnegative_int(require_value("--vision-max-merged"), "vision-max-merged"));
@@ -452,15 +428,15 @@ bool parse_engine_config_option(EngineConfig& config, std::string_view arg,
 void collect_missing_engine_config(const EngineConfig& config, std::vector<std::string>& missing) {
     if (!config.required.kv_dtype) { missing.emplace_back("--kv-dtype"); }
     if (!config.required.max_context) { missing.emplace_back("--max-context"); }
-    if (config.kv_capacity.is_unset()) { missing.emplace_back("--kv-capacity"); }
+    if (!config.required.kv_capacity) { missing.emplace_back("--kv-capacity"); }
     const bool placement_specified =
-        !config.experts.is_unset() || !config.expert_placement.empty() ||
-        config.expert_ram_bytes.is_explicit();
+        config.required.experts || !config.expert_placement.empty() ||
+        config.expert_ram_bytes != 0;
     if (!placement_specified) { missing.emplace_back("--experts"); }
-    if (config.prefill_chunk.is_unset()) { missing.emplace_back("--prefill-chunk"); }
-    if (config.cpu_expert_workers.is_unset()) { missing.emplace_back("--cpu-expert-workers"); }
-    if (config.cpu_expert_jobs.is_unset()) { missing.emplace_back("--cpu-expert-jobs"); }
-    if (config.cpu_pcie_share.is_unset()) { missing.emplace_back("--cpu-pcie-share"); }
+    if (!config.required.prefill_chunk) { missing.emplace_back("--prefill-chunk"); }
+    if (!config.required.cpu_expert_workers) { missing.emplace_back("--cpu-expert-workers"); }
+    if (!config.required.cpu_expert_jobs) { missing.emplace_back("--cpu-expert-jobs"); }
+    if (!config.required.cpu_pcie_share) { missing.emplace_back("--cpu-pcie-share"); }
     if (!config.required.spec) {
         missing.emplace_back("--spec");
     } else if (config.speculative.backend != SpeculativeBackend::None &&
@@ -469,10 +445,10 @@ void collect_missing_engine_config(const EngineConfig& config, std::vector<std::
     }
     if (!config.required.vision) {
         missing.emplace_back("--vision/--no-vision");
-    } else if (config.enable_vision && config.vision_offload == VisionOffload::Unset) {
+    } else if (config.enable_vision && !config.required.vision_offload) {
         missing.emplace_back("--vision-offload");
     }
-    if (!config.ngram_volume_path.empty() && config.ngram_residency == NgramResidency::Unset) {
+    if (!config.ngram_volume_path.empty() && !config.required.ngram_residency) {
         missing.emplace_back("--ngram-residency");
     }
 }
@@ -484,32 +460,26 @@ void throw_if_missing_required(const std::vector<std::string>& missing) {
         if (i != 0) { message += ", "; }
         message += missing[i];
     }
-    message += " (pass explicit values or explicit \"auto\" via --config TOML or CLI flags)";
+    message += " (pass explicit values via --config TOML or CLI flags)";
     throw std::invalid_argument(message);
 }
 
 void validate_engine_config_constraints(EngineConfig& config) {
     if (config.max_context == 0) { throw std::invalid_argument("--max-context must be positive"); }
-    if (config.kv_capacity.mode == KvCapacityMode::Explicit &&
-        config.kv_capacity.explicit_tokens < config.max_context) {
+    if (config.kv_capacity < config.max_context) {
         throw std::invalid_argument("--kv-capacity must be at least --max-context");
     }
-    if (config.experts.is_unset()) {
-        // Allowed only when --expert-placement or explicit --expert-ram-mib was given instead.
-        config.experts = PolicyValue<std::string>::automatic();
+    if (config.expert_ram_bytes != 0 &&
+        (!config.experts.empty() || !config.expert_placement.empty())) {
+        throw std::invalid_argument(
+            "--expert-ram-mib sizes the RAM tier by bytes; --experts and --expert-placement name it by experts");
     }
     if (config.prefill_split_workspace_mib > kMaximumPrefillSplitWorkspaceMiB) {
         throw std::invalid_argument("--prefill-split-workspace-mib must be in [0,16384]");
     }
     validate_speculative_cli_options(config.speculative);
-    if (config.vision_offload == VisionOffload::On && !config.enable_vision) {
+    if (config.vision_offload && !config.enable_vision) {
         throw std::invalid_argument("--vision-offload on requires --vision");
-    }
-    if (!config.enable_vision && config.vision_offload == VisionOffload::Unset) {
-        config.vision_offload = VisionOffload::Off;
-    }
-    if (config.ngram_volume_path.empty() && config.ngram_residency == NgramResidency::Unset) {
-        config.ngram_residency = NgramResidency::Auto;
     }
 }
 

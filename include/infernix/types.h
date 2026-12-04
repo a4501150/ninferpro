@@ -60,92 +60,12 @@ enum class EnginePurpose : std::uint8_t {
     CausalScoring,
 };
 
-enum class PolicyMode : std::uint8_t {
-    Unset,
-    Automatic,
-    Explicit,
-};
-
-// Non-nullable configuration policy distinguishing an omitted/unset parameter (rejected by
-// fail-fast validation), an explicit "auto" policy, and an explicit caller-supplied value.
-// After Engine normalization, `value` always holds the effective resolved value even when
-// `mode == PolicyMode::Automatic`.
-template <typename T>
-struct PolicyValue {
-    PolicyMode mode = PolicyMode::Automatic;
-    T value{};
-
-    [[nodiscard]] static constexpr PolicyValue unset() noexcept {
-        return PolicyValue{PolicyMode::Unset, T{}};
-    }
-
-    [[nodiscard]] static constexpr PolicyValue automatic() noexcept {
-        return PolicyValue{PolicyMode::Automatic, T{}};
-    }
-
-    [[nodiscard]] static constexpr PolicyValue explicit_value(T v) {
-        return PolicyValue{PolicyMode::Explicit, std::move(v)};
-    }
-
-    [[nodiscard]] constexpr bool is_unset() const noexcept { return mode == PolicyMode::Unset; }
-    [[nodiscard]] constexpr bool is_auto() const noexcept { return mode == PolicyMode::Automatic; }
-    [[nodiscard]] constexpr bool is_explicit() const noexcept { return mode == PolicyMode::Explicit; }
-
-    [[nodiscard]] constexpr const T& resolved() const noexcept { return value; }
-    [[nodiscard]] constexpr T value_or(const T& fallback) const {
-        return mode == PolicyMode::Explicit ? value : fallback;
-    }
-
-    void resolve(T resolved_value) { value = std::move(resolved_value); }
-
-    bool operator==(const PolicyValue&) const = default;
-};
-
-enum class KvCapacityMode : std::uint8_t {
-    Unset,
-    Explicit,
-    Automatic,
-};
-
-// Qwen3.5's automatic KV capacity leaves this much device memory free unless
-// EngineOptions::vram_headroom_bytes says otherwise.
-inline constexpr std::size_t kDefaultKvCapacityHeadroomBytes = 1024ULL * 1024ULL * 1024ULL;
-
-struct KvCapacityPolicy {
-    KvCapacityMode mode           = KvCapacityMode::Explicit;
-    std::uint32_t explicit_tokens = 2048;
-
-    [[nodiscard]] static constexpr KvCapacityPolicy unset() noexcept {
-        return KvCapacityPolicy{KvCapacityMode::Unset, 0};
-    }
-
-    [[nodiscard]] static constexpr KvCapacityPolicy
-    explicit_capacity(std::uint32_t tokens) noexcept {
-        return KvCapacityPolicy{KvCapacityMode::Explicit, tokens};
-    }
-
-    [[nodiscard]] static constexpr KvCapacityPolicy automatic() noexcept {
-        return KvCapacityPolicy{KvCapacityMode::Automatic, 0};
-    }
-
-    [[nodiscard]] constexpr bool is_unset() const noexcept { return mode == KvCapacityMode::Unset; }
-    bool operator==(const KvCapacityPolicy&) const = default;
-};
+inline constexpr std::size_t kDefaultVramHeadroomBytes = 1024ULL * 1024ULL * 1024ULL;
 
 enum class ProposalHead : std::uint8_t {
     Full,
     Optimized,
 };
-
-// Where the Vision tower's weights live between encodes (--vision-offload).
-enum class VisionOffload : std::uint8_t { Unset, Auto, On, Off };
-
-inline VisionOffload parse_vision_offload(std::string_view value) {
-    if (value == "auto") { return VisionOffload::Auto; }
-    if (value == "on") { return VisionOffload::On; }
-    if (value == "off") { return VisionOffload::Off; }
-    throw std::invalid_argument("--vision-offload accepts auto, on or off");
-}
 
 enum class SpeculativeBackend : std::uint8_t {
     None,
@@ -154,54 +74,25 @@ enum class SpeculativeBackend : std::uint8_t {
     DFlash2,
 };
 
-// Automatic DFlash2 tree verification considers, besides the chain, trees of these many columns
-// (anchor included) for all-neural rounds of at most kDraftTreeAutoMaxBatch rows.
-inline constexpr std::uint32_t kDraftTreeAutoMaxBatch = 4;
-
-[[nodiscard]] constexpr std::array<std::uint32_t, 2>
-draft_tree_auto_widths(std::uint32_t draft_tokens) noexcept {
-    return {draft_tokens + 5U, draft_tokens + 9U};
-}
-
 struct SpeculativeOptions {
     SpeculativeBackend backend = SpeculativeBackend::None;
-    // Startup-fixed K: MTP 1..7 (Qwen3.5/3.6 1..5); DFlash and DFlash2 1..15 (query width K+1).
-    // With draft_tokens_auto it is the most a round may draft; 0 there takes the model's most
-    // (Qwen3.8-Flash-Next 7, Qwen3.5/3.6 5), which Engine::options() reports.
+    // Startup-fixed K: MTP 1..7; DFlash2 1..15 (query width K+1).
+    // With draft_tokens_auto it is the ceiling a round may draft; 0 takes the family ceiling
+    // (qwen4: 7, glm5_next: 5), which Engine::options() reports.
     std::uint32_t draft_tokens = 0;
-    // MTP (--draft-tokens auto): each round chooses its draft length, 0..draft_tokens, from the
-    // request's learned acceptance; Qwen3.8-Flash-Next's one-row rounds also verify only the drafts
-    // above draft_min_p (default 0.5). On Qwen3.5/3.6 it is the adaptive-mtp fast path; where that
-    // path does not run, startup makes it the configuration's fastest fixed length (Engine::options()
-    // then reports false and that length). False: every round drafts and verifies draft_tokens
-    // (fewer only near the output limit; draft_min_p defaults to 0).
-    bool draft_tokens_auto = false;
+    // Online adaptive draft length (--draft-tokens auto): each round chooses 0..draft_tokens from
+    // the request's learned acceptance and online RoundCostModel. False drafts a fixed K tokens.
+    bool draft_tokens_auto     = false;
     ProposalHead proposal_head = ProposalHead::Full;
-    // Qwen3.8-Flash-Next DFlash2 (--draft-model): the companion artifact holding the drafter
-    // (tools.convert --components dflash2), loaded beside the main artifact. Qwen3.5/3.6 artifacts
-    // bundle their DFlash and DFlash2 drafters and refuse it.
+    // Companion artifact holding the DFlash2 drafter (--draft-model, tools.convert --components dflash2).
     std::filesystem::path draft_model;
-    // Optional target-verified copy proposals with MTP, DFlash or DFlash2 (Qwen3.8-Flash-Next proposes
-    // on every row of a speculating round).
+    // Optional target-verified copy proposals with MTP or DFlash2.
     // Zero disables the proposer; enabled draft width is 1..63 and minimum match 4..64.
     std::uint32_t ngram_draft_tokens = 0;
     std::uint32_t ngram_min_match    = 12;
-    // Qwen3.8-Flash-Next MTP (--spec-min-p): a one-row round verifies its drafts up to the first
-    // whose draft-head probability is below this value; 0 verifies every draft. In [0, 1];
-    // Automatic resolves to 0.5 with draft_tokens_auto on MTP and 0 otherwise. Other models
-    // refuse an explicit value.
-    PolicyValue<float> draft_min_p = PolicyValue<float>::automatic();
-    // DFlash2 tree verification by batch size: entry c-1 is the column count (anchor included,
-    // draft_tokens+2..32) a neural round of c rows verifies per row as a draft tree built from the
-    // drafter's lattice; zero keeps that batch size on chain verification. All zero disables trees.
-    std::array<std::uint32_t, kMaximumConcurrency> draft_tree_nodes{};
-    // Automatic DFlash2 tree verification (draft_tree_nodes all zero): each all-neural round
-    // verifies a chain or one of draft_tree_auto_widths, whichever measured round time and
-    // same-text acceptance favour at its batch size and context length. A target whose GDN input
-    // projections cannot verify trees resolves this to false (chain verification).
-    bool draft_tree_auto = false;
-    // Most root-to-leaf paths a tree row may hold, 2..8.
-    std::uint32_t draft_tree_paths = 8;
+    // Minimum draft probability gate (--spec-min-p, in [0, 1]): a one-row round stops verifying
+    // before the first draft below this probability; 0 disables the gate.
+    float draft_min_p = 0.0F;
     // CPU-only retention, separate from KV. Zero keeps request-local drafting.
     std::size_t ngram_archive_bytes = 0;
     std::size_t ngram_session_bytes = 128ULL << 20;
@@ -328,36 +219,25 @@ private:
     std::shared_ptr<State> state_;
 };
 
-// Prefix-cache tuning. Automatic fields derive their resolved values from max_concurrency,
-// prefill_chunk and whether a Host or Disk tier exists, and Engine::options() reports the resolved
-// values.
+// Prefix-cache tuning.
 struct HybridPrefixCacheOptions {
-    // New prefill state snapshots one request may create. Automatic: 8 with a Host or Disk tier, 2
-    // without.
-    PolicyValue<std::uint32_t> max_new_taps = PolicyValue<std::uint32_t>::automatic();
-    // Geometric ladder base G: ladder taps target prompt_tokens - G * 2^k. Automatic:
-    // max(4096, 2 * prefill_chunk): ladder taps land on prefill chunk boundaries.
-    PolicyValue<std::uint32_t> tap_ladder_tokens = PolicyValue<std::uint32_t>::automatic();
-    // Ladder taps closer than this to another snapshot on the same path are skipped. Automatic:
-    // max(1024, prefill_chunk).
-    PolicyValue<std::uint32_t> tap_min_gap_tokens = PolicyValue<std::uint32_t>::automatic();
+    // New prefill state snapshots one request may create (0..64).
+    std::uint32_t max_new_taps = 8;
+    // Geometric ladder base G (>= 64): ladder taps target prompt_tokens - G * 2^k.
+    std::uint32_t tap_ladder_tokens = 8192;
+    // Minimum token spacing (>= 64) between ladder taps on the same path.
+    std::uint32_t tap_min_gap_tokens = 4096;
     // Product binary build identity folded into the Disk tier's journal fingerprint.
     std::string persistent_identity;
     // Lets the product abandon the shutdown spill to the Disk tier (infernix-serve: Ctrl+C during
     // the stop).
     PrefixCacheSaveControl persistent_save;
-    // The Disk tier, in this directory (empty: none), of disk_capacity_bytes (Automatic:
-    // kDefaultPrefixDiskCacheBytes when disk_directory is set, else 0). It holds blocks and
-    // snapshots across restarts: with a Host tier, the snapshots the Host tier would evict next are
-    // written to it once, and every other one at shutdown; without one (host_capacity 0), every
-    // snapshot is written to it when captured. A restart rebuilds its entries from its journal
-    // without reading their data (cuFile).
+    // Optional Disk tier directory (empty disables Disk tier) and byte capacity (positive when
+    // disk_directory is set, normalized to 0 when empty).
     std::filesystem::path disk_directory;
-    PolicyValue<std::uint64_t> disk_capacity_bytes = PolicyValue<std::uint64_t>::automatic();
+    std::uint64_t disk_capacity_bytes = kDefaultPrefixDiskCacheBytes;
     // Queue holds: the snapshot each queued request would resume from, and its path, are evicted
-    // after every other cache entry, the request furthest back in the queue first; new snapshots
-    // and Host block writes that would need a held snapshot's slabs are skipped instead. False
-    // restores plain LRU/GDSF eviction.
+    // after every other cache entry, the request furthest back in the queue first.
     bool queue_holds = true;
 };
 
@@ -368,12 +248,9 @@ struct ContextCacheOptions {
     // root and a preempted request recovers by Replay, as it does with the cache on.
     bool enabled = true;
     HybridPrefixCacheOptions hybrid;
-    // The pinned Host slab pool that cached KV blocks and state snapshots share (Automatic uses
-    // the family's formula clamped to spare Host RAM, Explicit(0) disables the Host tier, and 0
-    // when the cache is disabled). Engine::options() returns the resolved capacity in `value`.
-    PolicyValue<std::size_t> host_capacity = PolicyValue<std::size_t>::automatic();
-
-    [[nodiscard]] std::size_t host_capacity_bytes() const noexcept { return host_capacity.resolved(); }
+    // Pinned Host slab pool bytes shared by cached KV blocks and state snapshots (0 disables the
+    // Host tier and requires disk_directory when enabled; normalized to 0 when disabled).
+    std::size_t host_capacity_bytes = 4ULL << 30;
 };
 
 struct ContextCostOptions {
@@ -383,28 +260,25 @@ struct ContextCostOptions {
     std::filesystem::path preset_path;
 };
 
-// Where Qwen3.8-Flash-Next's n-gram table lives while serving.
+// Where Qwen4's n-gram table lives while serving.
 enum class NgramResidency : std::uint8_t {
-    Unset,
-    Auto,   // the whole table in RAM when the RAM ledger still keeps every expert resident, else Volume
     Ram,    // the whole table read into pinned RAM at startup
     Volume, // rows read from the volume on demand through a small row cache
 };
 
-// The CLI spelling: auto, ram or volume.
+// The CLI spelling: ram or volume.
 inline NgramResidency parse_ngram_residency(std::string_view value) {
-    if (value == "auto") { return NgramResidency::Auto; }
     if (value == "ram") { return NgramResidency::Ram; }
     if (value == "volume") { return NgramResidency::Volume; }
-    throw std::invalid_argument("--ngram-residency must be auto, ram or volume");
+    throw std::invalid_argument("--ngram-residency must be ram or volume");
 }
 
 struct EngineOptions {
     std::filesystem::path artifact_path;
     std::filesystem::path chat_template_path;
-    // Qwen3.8-Flash-Next's per-layer n-gram embedding volume. Empty uses `<artifact>.ngram`.
+    // Qwen4 per-layer n-gram embedding volume. Empty uses `<artifact>.ngram`.
     std::filesystem::path ngram_volume_path;
-    NgramResidency ngram_residency = NgramResidency::Auto;
+    NgramResidency ngram_residency = NgramResidency::Volume;
     // Saved expert-cache state: read at startup to fill the VRAM expert cache before the first
     // request (warm start), written at stop and every 10 minutes between requests.
     // Empty: no warm start (the cache starts empty and nothing is saved).
@@ -416,84 +290,65 @@ struct EngineOptions {
     // Writes the internal per-round route trace (route_trace.h) to this file, truncating it at
     // startup. Empty: no trace is written and the run is numerically unchanged.
     std::filesystem::path route_trace_path;
-    std::size_t grammar_cache_bytes    = 256ULL * 1024 * 1024;
+    std::size_t grammar_cache_bytes = 256ULL * 1024 * 1024;
     // Message the model receives when it hits its thinking budget, before the canonical
     // </think> close the frontend appends when the message lacks it. Empty preserves the
     // model's built-in end-of-thinking control suffix.
     std::string thinking_budget_message;
-    EnginePurpose purpose              = EnginePurpose::Generation;
-    int device                         = 0;
-    std::uint32_t max_context          = 2048; // Logical ceiling of one request or score window.
+    EnginePurpose purpose     = EnginePurpose::Generation;
+    int device                = 0;
+    std::uint32_t max_context = 2048; // Logical ceiling of one request or score window.
     // Startup-fixed runtime YaRN override, finite [1,4]; 1 preserves native RoPE.
     // Extends only the allowed ceiling, never max_context itself or artifact metadata.
-    float rope_yarn_factor             = 1.0F;
-    KvCapacityPolicy kv_capacity       = KvCapacityPolicy::explicit_capacity(2048);
-    // Device memory startup sizing leaves free; Automatic selects the model's display-aware value.
-    // Qwen3.5: what --kv-capacity auto leaves after the KV cache (requires it; automatic 1 GiB).
-    // Offloaded MoE: what the expert cache leaves for the display and other programs once every
-    // fixed allocation is made (automatic: 1 GiB with a display attached, 256 MiB headless).
-    PolicyValue<std::size_t> vram_headroom_bytes = PolicyValue<std::size_t>::automatic();
-    // Qwen3.8-Flash-Next, approximate (--expert-tail-skip R, 1..9; 0 off): in decode and verification
-    // rounds, a routed expert not resident in VRAM that every token of the round routes at top-10
-    // rank R or lower (0-based, the smallest router weights) is neither copied nor computed; it adds
-    // zero and the other experts keep their weights.
+    float rope_yarn_factor    = 1.0F;
+    // Fixed unified KV-cache token capacity (must be >= max_context for Generation).
+    std::uint32_t kv_capacity = 2048;
+    // Device memory startup sizing leaves free for the display and other programs.
+    std::size_t vram_headroom_bytes = kDefaultVramHeadroomBytes;
+    // Qwen4 approximate expert tail skip (--expert-tail-skip R, 1..9; 0 off).
     std::uint32_t expert_tail_skip = 0;
     bool expert_swap = true; // --expert-swap off: the per-round expert policy never moves keys
-    // --prefill-expert-stream off: a prefill chunk's non-resident experts are staged with the MoE's
-    // SM kernel instead of being streamed to the device by copy-engine DMA ahead of compute. The
-    // records are the same bytes either way, so the outputs do not change.
+    // --prefill-expert-stream off: stage non-resident experts with the SM kernel instead of DMA.
     bool prefill_expert_stream         = true;
     std::uint32_t max_concurrency      = 1;
     std::uint32_t max_pending_requests = 16;
     std::uint32_t pending_timeout_ms   = 30000;
-    // Prompt tokens per prefill call, a multiple of 128; Automatic selects the model's tuned chunk
-    // (resolved into `value` during normalize_engine_options).
-    PolicyValue<std::uint32_t> prefill_chunk = PolicyValue<std::uint32_t>::automatic();
-    // Prompt tokens per prefill call while another request decodes, a multiple of 128; Automatic
-    // selects the model's tuned beside-decode chunk (resolved into `value` during normalization).
-    PolicyValue<std::uint32_t> prefill_chunk_beside_decode =
-        PolicyValue<std::uint32_t>::automatic();
-    // Workspace (MiB, [0,16384]) the FP32 partials of one prompt-attention launch may take when
-    // it splits its keys across SMs (INT8, NVFP4, FP8, and K8V4 prompt kernels).
+    // Prompt tokens per prefill call, a positive multiple of 128.
+    std::uint32_t prefill_chunk = 4096;
+    // Prompt tokens per prefill call while another request decodes, a positive multiple of 128.
+    std::uint32_t prefill_chunk_beside_decode = 1024;
+    // Workspace (MiB, [0,16384]) for FP32 prompt-attention key splits.
     std::uint32_t prefill_split_workspace_mib = kDefaultPrefillSplitWorkspaceMiB;
     KvCacheStorage kv_cache                   = KvCacheStorage::BFloat16;
-    // The head's logits on every route (--logits-dtype): FP32, or BF16 for comparisons with engines
-    // and references that round them; a startup choice (the round buffers and CUDA Graphs are planned
-    // for it).
-    LogitsDtype logits_dtype            = LogitsDtype::FP32;
+    // Vocabulary head logits dtype (--logits-dtype fp32|bf16).
+    LogitsDtype logits_dtype = LogitsDtype::FP32;
     SpeculativeOptions speculative;
     std::size_t media_cache_bytes = kDefaultMediaCacheBytes;
     std::size_t media_live_bytes  = kDefaultMediaLiveBytes;
-    // Physical Host memory every pinned allocation (weights, caches, buffers) must leave free for
-    // the OS and other programs; startup refuses a lock that would take it.
+    // Physical Host memory every pinned allocation must leave free for the OS and other programs.
     std::uint64_t ram_headroom_bytes = kDefaultRamHeadroomBytes;
-    // --expert-ram-mib: at most this much Host RAM for the routed experts; Automatic uses what the
-    // RAM ledger leaves after the reserve and every other pin.
-    PolicyValue<std::uint64_t> expert_ram_bytes = PolicyValue<std::uint64_t>::automatic();
-    // --experts: the exclusive three-tier expert placement as shares of the routed experts or
-    // counts, by usage rank -- "vram=60%,ram=25%,ssd=15%", "vram=14745,ram=6144" or "vram=all".
-    // Automatic: every expert resident in VRAM when the card holds them beside the fully-mapped
-    // KV pool, else the RAM tier the ledger leaves.
-    PolicyValue<std::string> experts = PolicyValue<std::string>::automatic();
-    // Offloaded MoE models (--expert-placement): a placement file assigning (layer, expert) pairs
-    // to vram, ram or ssd (docs/expert-placement.md). Empty: use `experts`.
+    // --expert-ram-mib: explicit Host RAM byte cap for routed experts (0: unused; mutually
+    // exclusive with `experts` and `expert_placement_path`).
+    std::uint64_t expert_ram_bytes = 0;
+    // --experts: explicit three-tier expert placement as shares or counts by usage rank, e.g.
+    // "vram=all", "vram=100%", "vram=39%,ram=61%", "vram=14745,ram=6144". Empty only when
+    // `expert_placement_path` or `expert_ram_bytes` is set instead.
+    std::string experts = "vram=all";
+    // Offloaded MoE models (--expert-placement): placement file assigning (layer, expert) pairs
+    // to vram, ram or ssd (docs/expert-placement.md). Empty: use `experts` or `expert_ram_bytes`.
     std::filesystem::path expert_placement_path;
     // Offloaded MoE CPU miss service (--cpu-expert-workers, --cpu-expert-jobs, --cpu-pcie-share):
-    // Automatic uses the centralized offload policy's link-tier and format-aware defaults.
-    // Explicit values override directly:
-    //   cpu_expert_workers: 0 disables CPU-served misses; positive sets worker threads.
+    //   cpu_expert_workers: 0 disables CPU-served misses; positive sets worker threads (clamped to HW).
     //   cpu_expert_jobs:    0 disables CPU-served misses; positive sets max CPU misses/layer.
     //   cpu_pcie_share:     "N" (0..256), "P%", or "narrow,wide[@cols]" (e.g. "128,104@4").
-    PolicyValue<std::uint32_t> cpu_expert_workers = PolicyValue<std::uint32_t>::automatic();
-    PolicyValue<std::uint32_t> cpu_expert_jobs    = PolicyValue<std::uint32_t>::automatic();
-    PolicyValue<std::string> cpu_pcie_share       = PolicyValue<std::string>::automatic();
+    std::uint32_t cpu_expert_workers = 14;
+    std::uint32_t cpu_expert_jobs    = 16;
+    std::string cpu_pcie_share       = "128";
     // Zero selects a bounded worker count from the detected host concurrency.
     std::uint32_t media_preprocess_threads = 0;
     bool enable_vision                     = false;
-    // Vision offload keeps the vision tower in pinned system RAM instead of device memory and
-    // streams it through borrowed device memory per encode window. Auto: on for offloaded MoE
-    // families, off for Qwen3.5.
-    VisionOffload vision_offload = VisionOffload::Auto;
+    // Keeps the vision tower in pinned RAM and streams it through borrowed device frames per encode.
+    bool vision_offload = true;
     // Upper bound on merged tokens per vision item; zero leaves the compiled limit.
     std::uint32_t vision_max_merged_tokens = 32768;
     bool use_cuda_graph                    = true;
@@ -1536,7 +1391,6 @@ struct ScoreResult {
 struct MemorySummary {
     int device                                = 0;
     std::uint32_t max_context                 = 0;
-    KvCapacityMode kv_capacity_mode           = KvCapacityMode::Explicit;
     std::uint32_t kv_capacity                 = 0; // Resolved page-aligned Main KV capacity.
     std::uint32_t kv_capacity_page_groups     = 0;
     std::uint32_t kv_capacity_max_page_groups = 0;

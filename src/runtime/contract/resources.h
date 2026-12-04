@@ -35,19 +35,7 @@ struct ContextOperationCounts {
     std::uint64_t partial_tail_cow_pages = 0;
 };
 
-struct SequenceCapacityCurve {
-    std::uint32_t main_page_tokens                   = 0;
-    std::uint32_t minimum_main_page_groups           = 0;
-    std::uint32_t maximum_main_page_groups           = 0;
-    std::size_t minimum_device_reservation_bytes     = 0;
-    std::size_t bytes_per_additional_main_page_group = 0;
-
-    [[nodiscard]] std::size_t reservation_bytes(std::uint32_t main_page_groups) const;
-    [[nodiscard]] std::uint32_t resolved_tokens(std::uint32_t main_page_groups) const;
-};
-
 struct KvCapacityResolution {
-    KvCapacityMode mode                              = KvCapacityMode::Explicit;
     std::uint32_t main_page_groups                   = 0;
     std::uint32_t maximum_main_page_groups           = 0;
     std::uint32_t resolved_tokens                    = 0;
@@ -56,7 +44,7 @@ struct KvCapacityResolution {
     std::size_t runtime_reservation_bytes            = 0;
     std::size_t available_after_weights_bytes        = 0;
     std::size_t available_after_startup_bytes        = 0;
-    std::size_t automatic_headroom_bytes             = 0;
+    std::size_t vram_headroom_bytes                  = 0;
     std::size_t planned_slack_bytes                  = 0;
 };
 

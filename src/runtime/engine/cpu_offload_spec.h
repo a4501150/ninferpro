@@ -19,10 +19,9 @@ inline constexpr std::int32_t kMaxCpuWideShareFrom  = 64;
 // The --cpu-pcie-share spec: the share of a decode/verify call's host-memory misses kept on PCIe
 // staging (the rest go to the CPU expert team, up to --cpu-expert-jobs):
 //
-//     --cpu-pcie-share auto            centralized link-tier and format-aware default
 //     --cpu-pcie-share 104             104/256 (~40.6 %) on PCIe at every decode width
 //     --cpu-pcie-share 41%             41 % (rounded to nearest 256th) at every decode width
-//     --cpu-pcie-share 128,104         128/256 narrow, 104/256 wide (family default threshold)
+//     --cpu-pcie-share 128,104         128/256 narrow, 104/256 wide (default threshold 4 cols)
 //     --cpu-pcie-share 128,104@4       128/256 for T < 4 columns, 104/256 for T >= 4 columns
 //     --cpu-pcie-share 50%,40.6%@4     percentage form of the same narrow/wide split
 //     --cpu-pcie-share 0  /  0%        0 on PCIe (all misses to CPU up to --cpu-expert-jobs)
@@ -30,8 +29,7 @@ inline constexpr std::int32_t kMaxCpuWideShareFrom  = 64;
 //
 // Throws std::invalid_argument with the reason on malformed inputs.
 struct CpuPcieShareSpec {
-    bool is_auto                   = true;
-    std::int32_t narrow_share      = 0; // 0..256 (256ths of misses kept on PCIe)
+    std::int32_t narrow_share = 0;               // 0..256 (256ths of misses kept on PCIe)
     std::optional<std::int32_t> wide_share;      // 0..256 when narrow,wide[@from] is given
     std::optional<std::int32_t> wide_share_from; // [2, 64] when @from is given
 };

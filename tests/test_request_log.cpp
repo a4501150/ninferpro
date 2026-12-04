@@ -57,8 +57,8 @@ int main() {
     options.model_id_override              = "deployment-alias";
     options.request_log_jsonl              = "requests.jsonl";
     options.max_context                    = 262144;
-    options.kv_capacity                    = infernix::KvCapacityPolicy::explicit_capacity(524288);
-    options.prefill_chunk = infernix::PolicyValue<std::uint32_t>::explicit_value(1024);
+    options.kv_capacity                    = 524288;
+    options.prefill_chunk                  = 1024;
     options.log_stats_interval_ms          = 2500;
     options.kv_cache                       = infernix::KvCacheStorage::Fp8E4M3Row256;
     options.speculative.backend            = infernix::SpeculativeBackend::Mtp;
@@ -82,9 +82,8 @@ int main() {
     engine_options.kv_cache             = options.kv_cache;
     engine_options.speculative          = options.speculative;
     engine_options.enable_vision        = options.enable_vision;
-    engine_options.use_cuda_graph       = options.use_cuda_graph;
-    engine_options.context_cache.host_capacity =
-        infernix::PolicyValue<std::size_t>::explicit_value(64ULL << 20);
+    engine_options.use_cuda_graph                      = options.use_cuda_graph;
+    engine_options.context_cache.host_capacity_bytes   = 64ULL << 20;
 
     const infernix::ModelSamplingDefaults sampling_defaults{
         .thinking     = {.temperature = 1.0F, .top_k = 20, .top_p = 0.95F},
@@ -112,7 +111,6 @@ int main() {
 
     infernix::MemorySummary memory;
     memory.max_context                 = 262144;
-    memory.kv_capacity_mode            = infernix::KvCapacityMode::Explicit;
     memory.kv_capacity                 = 524288;
     memory.kv_capacity_page_groups     = 8192;
     memory.kv_capacity_max_page_groups = 16384;
@@ -169,8 +167,7 @@ int main() {
     failures += check(server.at("artifact").at("size_bytes") == 123456, "artifact size missing");
     failures += check(server.at("engine").at("max_context") == 262144, "max context missing");
     failures += check(server.at("engine").at("kv_capacity") == 524288, "KV capacity missing");
-    failures += check(server.at("engine").at("kv_capacity_mode") == "explicit" &&
-                          server.at("engine").at("kv_capacity_page_groups") == 8192 &&
+    failures += check(server.at("engine").at("kv_capacity_page_groups") == 8192 &&
                           server.at("engine").at("kv_capacity_max_page_groups") == 16384,
                       "KV capacity resolution metadata missing");
     failures +=
@@ -181,11 +178,6 @@ int main() {
                       "server thinking budget missing");
     failures += check(server.at("engine").at("kv_cache") == "fp8-e4m3-row256", "KV type missing");
     failures += check(server.at("engine").at("logits_dtype") == "fp32", "logits dtype missing");
-    failures +=
-        check(server.at("engine").at("draft_tree_nodes") == Json::array({0, 0, 0, 0, 0, 0, 0, 0}) &&
-                  server.at("engine").at("draft_tree_auto") == false &&
-                  server.at("engine").at("draft_tree_paths") == 8,
-              "tree verification table missing");
     options.kv_cache        = infernix::KvCacheStorage::Nvfp4Group16;
     engine_options.kv_cache = options.kv_cache;
     memory.kv_cache         = options.kv_cache;

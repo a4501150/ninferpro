@@ -23,7 +23,7 @@ inline constexpr int kDefaultNPrompt                  = 512;
 inline constexpr int kDefaultNGen                     = 128;
 inline constexpr int kDefaultRepetitions              = 5;
 inline constexpr int kDefaultWarmup                   = 1;
-inline constexpr std::uint32_t kDefaultPrefillChunk   = 0; // the model's default
+inline constexpr std::uint32_t kDefaultPrefillChunk   = 4096;
 inline constexpr std::uint32_t kPrefillChunkAlignment = 128;
 
 enum class TestKind { Prefill, Decode, PrefillDecode };
@@ -54,12 +54,12 @@ enum class OutputFormat { Table, Json, Csv };
 struct BenchOptions {
     std::string artifact_path;
     std::string ngram_volume_path;
-    infernix::NgramResidency ngram_residency = infernix::NgramResidency::Auto;
+    infernix::NgramResidency ngram_residency = infernix::NgramResidency::Volume;
     std::string expert_stripe_path;
     std::uint64_t ram_headroom_bytes = infernix::kDefaultRamHeadroomBytes;
-    std::optional<std::uint64_t> expert_ram_bytes; // --expert-ram-mib; empty: the RAM ledger's share
-    std::optional<std::size_t> vram_headroom_bytes; // empty: the model's automatic headroom
-    std::uint32_t expert_tail_skip = 0; // EngineOptions::expert_tail_skip
+    std::uint64_t expert_ram_bytes   = 0; // --expert-ram-mib (0: unused, vram=all)
+    std::size_t vram_headroom_bytes  = infernix::kDefaultVramHeadroomBytes;
+    std::uint32_t expert_tail_skip   = 0; // EngineOptions::expert_tail_skip
     std::string corpus_path{kDefaultCorpusPath};
     std::string constraint_file;
     std::optional<OutputConstraint> constraint;
@@ -125,11 +125,11 @@ struct BenchEnvironment {
     std::uint32_t prefill_chunk               = kDefaultPrefillChunk;
     std::uint32_t prefill_split_workspace_mib = kDefaultPrefillSplitWorkspaceMiB;
     std::uint32_t expert_tail_skip            = 0; // approximate: changes the output when set
-    // Qwen3.8-Flash-Next placement (they move its throughput): empty paths and budgets are the defaults.
+    // Qwen3.8-Flash-Next placement (they move its throughput): empty paths and zero budgets are defaults.
     std::string ngram_volume_path;
-    NgramResidency ngram_residency = NgramResidency::Auto;
+    NgramResidency ngram_residency = NgramResidency::Volume;
     std::string expert_stripe_path;
-    std::optional<std::uint64_t> expert_ram_bytes;
+    std::uint64_t expert_ram_bytes = 0;
     KvCacheStorage kv_cache           = KvCacheStorage::BFloat16;
     LogitsDtype logits_dtype          = LogitsDtype::FP32;
     SpeculativeOptions speculative;

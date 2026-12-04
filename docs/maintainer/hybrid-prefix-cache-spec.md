@@ -1053,37 +1053,36 @@ the page-prefix fork on `KVAddressSpaceStore` and copied-destination activation 
 
 ```cpp
 struct HybridPrefixCacheOptions {
-    PolicyValue<std::uint32_t> max_new_taps;                // --cache-taps-per-request
-    PolicyValue<std::uint32_t> tap_ladder_tokens;           // --cache-tap-ladder (G)
-    PolicyValue<std::uint32_t> tap_min_gap_tokens;          // --cache-tap-min-gap
+    std::uint32_t max_new_taps = 8;                         // --cache-taps-per-request
+    std::uint32_t tap_ladder_tokens = 8192;                 // --cache-tap-ladder (G)
+    std::uint32_t tap_min_gap_tokens = 4096;                // --cache-tap-min-gap
     std::string persistent_identity;                        // set by the product binary
     PrefixCacheSaveControl persistent_save;                 // abandons Disk shutdown spill (§17.1)
     std::filesystem::path disk_directory;                   // --prefix-cache-disk (§17.1)
-    PolicyValue<std::uint64_t> disk_capacity_bytes;         // --prefix-cache-disk-gib (§17.1)
+    std::uint64_t disk_capacity_bytes =
+        kDefaultPrefixDiskCacheBytes;                       // --prefix-cache-disk-gib (§17.1)
     bool queue_holds = true;                                // --no-queue-holds turns off (§9.6)
 };
 
 struct ContextCacheOptions {
-    bool enabled;                                           // --no-prefix-reuse disables
+    bool enabled = false;                                   // --no-prefix-reuse disables
     HybridPrefixCacheOptions hybrid;
-    PolicyValue<std::size_t> host_capacity;                 // --host-context-mib: Host slab pool (auto or explicit)
+    std::size_t host_capacity_bytes = 4ULL << 30;           // --host-context-mib: explicit Host slab pool
 };
 ```
 
-Engine construction (`normalize_engine_options`) rejects `PolicyMode::Unset` and resolves every
-`PolicyMode::Automatic` value into `.value`, so `Engine::options()` reports the effective values
-while keeping `is_auto()` observable. With `C = max_concurrency`, `chunk = prefill_chunk` and a
-Host tier present when the budget is nonzero:
+Engine construction (`normalize_engine_options`) validates explicit static values directly — there
+are no `PolicyValue` wrappers or startup RAM auto-sizing formulas:
 
-| value | automatic resolution | reason |
+| value | default / contract | reason |
 |---|---|---|
-| `host_capacity` | all families: `lines * KV_bytes(max-context) + 4 * max-concurrency * snapshot_bytes` (64 MiB grid, no hardcoded GiB floor; `lines = 1..3` from KV oversubscription), clamped to half of spare Host RAM after RAM experts and failing fast if below one snapshot; `0` disables Host tier | adapts Host tier directly to physical KV and recurrent state sizes without spilling experts to SSD |
-| `max_new_taps` | 8 with a Host or Disk tier, 2 without | without backing storage, taps would evict other conversations' snapshots |
-| `tap_ladder_tokens` | `max(4096, 2·chunk)` | ladder taps land on chunk boundaries; a finer ladder only duplicates them |
-| `tap_min_gap_tokens` | `max(1024, chunk)` | the same |
-| KV capacity (`infernix-serve`) | explicit `--kv-capacity N\|auto` required | free VRAM becomes Device block cache (`auto`) or explicit token pool |
+| `host_capacity_bytes` | explicit `--host-context-mib` required in `infernix-serve` (in-process default 4 GiB); `0` disables Host tier (requires `--prefix-cache-disk` on `qwen4`/`glm5_next`) | keeps Host RAM budget explicit and deterministic alongside RAM-tier experts |
+| `max_new_taps` | `8` (`--cache-taps-per-request`) | bounds new prefill snapshots per request |
+| `tap_ladder_tokens` | `8192` (`--cache-tap-ladder`) | history-snapshot ladder base |
+| `tap_min_gap_tokens` | `4096` (`--cache-tap-min-gap`) | minimum spacing between ladder snapshots |
+| KV capacity (`infernix-serve`) | explicit `--kv-capacity N` required (`>= max-context`) | fixes the shared Main Text KV pool explicitly |
 
-With the cache disabled, `host_capacity` and `disk_capacity_bytes` resolve to 0 and a nonzero
+With the cache disabled, `host_capacity_bytes` and `disk_capacity_bytes` must be 0 and a nonzero
 explicit value is rejected.
 
 ---
@@ -1206,5 +1205,5 @@ rules and measurements live in the family's design doc:
 
 | Family | Tiers & Host default | Snapshot & tap rules | Preemption & special rules | Authority |
 |---|---|---|---|---|
-| **Qwen4 (`qwen4`)** | Centralized 3-tier (`common/prefix/tiered_cache`): VRAM KV + idle-lane GPU slots → Host (`--host-context-mib auto` computes `lines * KV_bytes + 4 * C * snapshot_bytes` from exact slab/snapshot sizes, no hardcoded GiB floor, clamped to half of spare Host RAM with fail-fast below one snapshot; `0` allowed with Disk) and/or cuFile Disk (`--prefix-cache-disk`) | Shared `runtime/prefix_cache` index + `call_plan` (§17.1); branch taps (`>= 1024`), fresh one-call tail tap, prompt-end zero-token resume (§17.2), finish endpoints; captures do not supersede earlier taps of the same prompt | Pause snapshots (§17.1 rule 7); MTP cell rules MR1–MR9 | [Qwen4 §15](qwen3_8-flash-next-design.md#15-prefix-cache-preemption-and-scheduling) |
-| **GLM-5.3-Flash (`glm5_next`)** | Centralized 3-tier (`common/prefix/tiered_cache`): VRAM KV + idle-lane GPU slots → Host (`--host-context-mib auto` computes `lines * KV_bytes + 4 * C * snapshot_bytes` from exact slab/snapshot sizes, no hardcoded GiB floor, clamped to half of spare Host RAM with fail-fast below one snapshot; `0` allowed with Disk) and/or cuFile Disk (`--prefix-cache-disk`) | Shared `runtime/prefix_cache` index + `call_plan`; chunk-grid taps only (projection routes are width-keyed); no finish endpoints; off-grid prompt-end captures are `exact_only` (§17.2); mixed rounds refused when publishing | Incremental KV reservation with pause/Replay recovery (reuses snapshots up to paused frontier) | [GLM-5.3-Flash §12](glm5_3-flash-design.md#12-prefix-cache) |
+| **Qwen4 (`qwen4`)** | Centralized 3-tier (`common/prefix/tiered_cache`): VRAM KV + idle-lane GPU slots → explicit pinned Host (`--host-context-mib N`; `0` allowed with Disk) and/or cuFile Disk (`--prefix-cache-disk`) | Shared `runtime/prefix_cache` index + `call_plan` (§17.1); branch taps (`>= 1024`), fresh one-call tail tap, prompt-end zero-token resume (§17.2), finish endpoints; captures do not supersede earlier taps of the same prompt | Pause snapshots (§17.1 rule 7); MTP cell rules MR1–MR9 | [Qwen4 §15](qwen3_8-flash-next-design.md#15-prefix-cache-preemption-and-scheduling) |
+| **GLM-5.3-Flash (`glm5_next`)** | Centralized 3-tier (`common/prefix/tiered_cache`): VRAM KV + idle-lane GPU slots → explicit pinned Host (`--host-context-mib N`; `0` allowed with Disk) and/or cuFile Disk (`--prefix-cache-disk`) | Shared `runtime/prefix_cache` index + `call_plan`; chunk-grid taps only (projection routes are width-keyed); no finish endpoints; off-grid prompt-end captures are `exact_only` (§17.2); mixed rounds refused when publishing | Incremental KV reservation with pause/Replay recovery (reuses snapshots up to paused frontier) | [GLM-5.3-Flash §12](glm5_3-flash-design.md#12-prefix-cache) |

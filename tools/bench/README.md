@@ -195,8 +195,8 @@ python3 tools/bench/run_serve_concurrency.py \
   --output profiles/bench/concurrent-corpus
 ```
 
-Use `--kv-capacity auto` when the fixed corpus needs more shared KV than the default 262,144-token
-pool, or when the device cannot hold that pool beside the weights. A point is intentionally not
+Use `--kv-capacity N` to size the shared KV pool explicitly when the fixed corpus needs more or
+fewer tokens than the default 262,144-token pool. A point is intentionally not
 resumable: combining fragments from separate server processes would not preserve either a steady
 interval or one continuous makespan. `--serve-arg` appends one token to every point's server
 command; repeat it for a flag and its value, for example
