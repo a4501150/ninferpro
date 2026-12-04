@@ -14,11 +14,36 @@
 #include <filesystem>
 #include <nlohmann/json.hpp>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace infernix::probe {
+
+struct ActiveGpuProcess {
+    std::uint32_t pid             = 0;
+    std::string name;
+    std::uint64_t used_vram_bytes = 0; // 0 when unavailable
+    bool vram_known               = false;
+    bool has_graphics             = false; // true when process also holds a graphics context (C+G)
+};
+
+class DeviceBusyError : public std::runtime_error {
+public:
+    DeviceBusyError(int device, std::vector<ActiveGpuProcess> processes, std::string message)
+        : std::runtime_error(std::move(message)), device_(device),
+          processes_(std::move(processes)) {}
+
+    [[nodiscard]] int device() const noexcept { return device_; }
+    [[nodiscard]] const std::vector<ActiveGpuProcess>& processes() const noexcept {
+        return processes_;
+    }
+
+private:
+    int device_ = 0;
+    std::vector<ActiveGpuProcess> processes_;
+};
 
 struct HardwareProbe {
     int device_index            = 0;
@@ -69,6 +94,7 @@ struct ProbeRequest {
     std::string served_model_name;
 
     bool measure_pcie = true;
+    bool allow_busy   = false; // allow probing when another compute workload holds the GPU
 };
 
 struct ArtifactSummary {
@@ -176,9 +202,24 @@ struct ProbeResult {
     std::vector<std::string> notes;
 };
 
+// Queries NVML for active blocking compute processes on `device` without creating a CUDA context
+// (excludes lightweight < 1 GiB C+G desktop GUI apps such as browsers and terminals).
+[[nodiscard]] std::vector<ActiveGpuProcess> query_active_compute_processes(int device = 0);
+
+// Keeps pure compute (C) processes and heavy C+G processes (>= 1 GiB VRAM).
+[[nodiscard]] std::vector<ActiveGpuProcess> filter_blocking_compute_processes(
+    const std::vector<ActiveGpuProcess>& processes);
+
+// Formats the user-facing busy-GPU error listing active compute processes and unload guidance.
+[[nodiscard]] std::string format_device_busy_message(
+    int device, const std::vector<ActiveGpuProcess>& processes);
+
 // Queries live GPU (CUDA + NVML), host RAM, CPU threads, and optionally measures pinned H2D PCIe
 // bandwidth (allocates 64 MiB pinned host + 64 MiB device temporarily and frees before returning).
-[[nodiscard]] HardwareProbe probe_hardware(int device = 0, bool measure_pcie = true);
+// Throws DeviceBusyError before initializing CUDA if another compute workload is active on
+// `device` unless `allow_busy` is true.
+[[nodiscard]] HardwareProbe probe_hardware(int device = 0, bool measure_pcie = true,
+                                           bool allow_busy = false);
 
 // Runs hardware probe + (when artifact_path is non-empty) exact dry-run artifact planning and
 // static profile recommendation.

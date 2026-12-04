@@ -998,6 +998,10 @@ int run_server(const ServerCliOptions& options, int ready_write_fd) {
             !body["measure_pcie"].get<bool>()) {
             args.push_back("--no-pcie-bench");
         }
+        if (body.contains("allow_busy") && body["allow_busy"].is_boolean() &&
+            body["allow_busy"].get<bool>()) {
+            args.push_back("--allow-busy");
+        }
 
         const SubprocessOutput sub = run_probe_subprocess(self_exe, args);
         const Json parsed          = Json::parse(sub.stdout_text, nullptr, false);
@@ -1008,7 +1012,8 @@ int run_server(const ServerCliOptions& options, int ready_write_fd) {
         std::string err = sub.stderr_text;
         while (!err.empty() && (err.back() == '\n' || err.back() == '\r')) { err.pop_back(); }
         if (err.empty()) { err = "probe exited with status " + std::to_string(sub.exit_code); }
-        reply(res, sub.exit_code == 2 ? 400 : 500, {{"error", err}});
+        const int http_status = sub.exit_code == 3 ? 409 : (sub.exit_code == 2 ? 400 : 500);
+        reply(res, http_status, {{"error", err}});
     });
 
     server.Get("/api/logs", [&](const httplib::Request& req, httplib::Response& res) {

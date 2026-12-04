@@ -45,6 +45,7 @@ void print_probe_usage(std::ostream& out, std::string_view program_name) {
         << "  --port N                         [serve] listen port (default: 8000)\n"
         << "  --served-model-name NAME         optional [serve] model alias\n"
         << "  --no-pcie-bench                  skip the 64 MiB pinned H2D PCIe bandwidth probe\n"
+        << "  --allow-busy                     allow probing when another compute workload holds the GPU\n"
         << "  --toml-only                      print only the recommended TOML to stdout\n"
         << "  --json                           print structured JSON to stdout\n"
         << "  --out FILE                       write recommended TOML to FILE\n"
@@ -146,6 +147,8 @@ int run_probe_cli(int argc, char** argv, std::string_view program_name) {
                 req.served_model_name = need("--served-model-name");
             } else if (arg == "--no-pcie-bench") {
                 req.measure_pcie = false;
+            } else if (arg == "--allow-busy") {
+                req.allow_busy = true;
             } else if (arg == "--toml-only") {
                 toml_only = true;
             } else if (arg == "--json") {
@@ -202,6 +205,9 @@ int run_probe_cli(int argc, char** argv, std::string_view program_name) {
             }
         }
         return result.fits ? 0 : 2;
+    } catch (const DeviceBusyError& e) {
+        std::cerr << program_name << ": " << e.what() << '\n';
+        return 3;
     } catch (const std::invalid_argument& e) {
         std::cerr << program_name << ": " << e.what() << '\n';
         return 2;

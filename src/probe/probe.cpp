@@ -57,7 +57,8 @@ std::string fmt_mib_exact(std::uint64_t bytes) {
 } // namespace
 
 ProbeResult run_probe(const ProbeRequest& request) {
-    const HardwareProbe hw = probe_hardware(request.device, request.measure_pcie);
+    const HardwareProbe hw =
+        probe_hardware(request.device, request.measure_pcie, request.allow_busy);
     if (request.artifact_path.empty()) {
         ProbeResult result;
         result.hardware     = hw;

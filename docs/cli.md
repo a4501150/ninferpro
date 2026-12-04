@@ -30,7 +30,9 @@ profile:
 Use `--toml-only` to pipe clean TOML to stdout, `--json` for structured machine output, `--force`
 to allow `--out FILE` to overwrite an existing file, `--reserve-vram-gb` / `--reserve-ram-gb` to
 keep headroom free for other applications, and `--no-pcie-bench` to skip the H2D PCIe measurement.
-Run `./build/apps/infernix probe --help` for the full flag list.
+Before initializing CUDA, `probe` checks NVML for active compute workloads on the target GPU and
+exits with status `3` asking you to unload first (for example `infernix-monitor unload`); pass
+`--allow-busy` to probe anyway. Run `./build/apps/infernix probe --help` for the full flag list.
 
 ```bash
 ./build/apps/infernix --config configs/GLM-5.3-Flash.toml \

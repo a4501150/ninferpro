@@ -407,6 +407,60 @@ void test_cap_explanations_and_uncapped_values() {
     (void)parse_generated_toml(q4_res.toml, "q4_stepped_note");
 }
 
+void test_device_busy_message_formatting() {
+    const std::vector<ActiveGpuProcess> procs = {
+        ActiveGpuProcess{
+            .pid             = 4242,
+            .name            = "infernix-serve",
+            .used_vram_bytes = 89ULL * kGiB + 400ULL * kMiB,
+            .vram_known      = true,
+        },
+        ActiveGpuProcess{
+            .pid             = 5151,
+            .name            = "python3",
+            .used_vram_bytes = 512ULL * kMiB,
+            .vram_known      = true,
+        },
+        ActiveGpuProcess{
+            .pid             = 6161,
+            .name            = "",
+            .used_vram_bytes = 0,
+            .vram_known      = false,
+        },
+    };
+    const std::string msg = format_device_busy_message(0, procs);
+    require(msg.find("GPU 0 already has active compute workload(s)") != std::string::npos,
+            "busy message names GPU");
+    require(msg.find("infernix-serve (PID 4242, 89.39 GiB VRAM)") != std::string::npos,
+            "busy message formats GiB process");
+    require(msg.find("python3 (PID 5151, 512 MiB VRAM)") != std::string::npos,
+            "busy message formats MiB process");
+    require(msg.find("unknown (PID 6161, VRAM unknown)") != std::string::npos,
+            "busy message handles empty name and unknown VRAM");
+    require(msg.find("infernix-monitor unload") != std::string::npos,
+            "busy message guides user to unload");
+    require(msg.find("--allow-busy") != std::string::npos,
+            "busy message mentions --allow-busy override");
+
+    // Lightweight C+G desktop GUI apps (< 1 GiB) are filtered out; pure C and heavy C+G stay.
+    const std::vector<ActiveGpuProcess> mixed = {
+        ActiveGpuProcess{.pid = 100, .name = "chrome", .used_vram_bytes = 140ULL * kMiB,
+                         .vram_known = true, .has_graphics = true},
+        ActiveGpuProcess{.pid = 101, .name = "ptyxis", .used_vram_bytes = 48ULL * kMiB,
+                         .vram_known = true, .has_graphics = true},
+        ActiveGpuProcess{.pid = 102, .name = "game", .used_vram_bytes = 6ULL * kGiB,
+                         .vram_known = true, .has_graphics = true},
+        ActiveGpuProcess{.pid = 103, .name = "infernix-serve", .used_vram_bytes = 90ULL * kGiB,
+                         .vram_known = true, .has_graphics = false},
+        ActiveGpuProcess{.pid = 104, .name = "cuda-init", .used_vram_bytes = 300ULL * kMiB,
+                         .vram_known = true, .has_graphics = false},
+    };
+    const auto filtered = filter_blocking_compute_processes(mixed);
+    require(filtered.size() == 3, "filters out lightweight C+G desktop apps");
+    require(filtered[0].pid == 102 && filtered[1].pid == 103 && filtered[2].pid == 104,
+            "retains heavy C+G and all pure C processes");
+}
+
 } // namespace
 
 int main() {
@@ -417,6 +471,7 @@ int main() {
     test_unfit_impossible_vram();
     test_cli_out_refuses_overwrite_without_force();
     test_cap_explanations_and_uncapped_values();
+    test_device_busy_message_formatting();
     std::cout << "all probe tests passed\n";
     return 0;
 }

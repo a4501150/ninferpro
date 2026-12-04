@@ -12,5 +12,5 @@ target_include_directories(infernix_probe
 )
 target_link_libraries(infernix_probe
   PUBLIC infernix_core infernix_product_config infernix::json
-  PRIVATE infernix_model_runtime infernix_artifact infernix_cuda_runtime
+  PRIVATE infernix_model_runtime infernix_artifact infernix_cuda_runtime ${CMAKE_DL_LIBS}
 )
