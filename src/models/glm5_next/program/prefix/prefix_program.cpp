@@ -577,7 +577,7 @@ runtime::prefix_cache::CallPlan ProgramImpl::plan_prefill(const PreparedPromptDa
     const auto n = static_cast<std::uint32_t>(prompt.token_ids.size());
     const std::uint32_t chunk = static_cast<std::uint32_t>(chunk_);
     std::vector<pc::PlannedTap> planned;
-    if (taps && prefix_) {
+    if (taps && prefix_ && prefix_->taps().max_new_taps > 0) {
         planned = pc::plan_taps(n, frontier, prompt.tap_hints.hints, existing, {}, prefix_->taps());
         if (branch > frontier && branch < n) {
             const auto at = std::lower_bound(planned.begin(), planned.end(), branch,
