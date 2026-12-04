@@ -22,12 +22,6 @@
 // Gated chunks (a short prompt's CPU share) copy nothing ahead: once a layer's routing is known,
 // plan_layer copies only the experts the call routes that are neither resident nor left to the CPU,
 // and uploads the layer's slot table with them.
-//
-// Staging (set_staging; the SSD tier's unpinned records, which the copy engine cannot read without
-// the driver holding the host thread): up to per_part of a layer's streamed records may be unpinned.
-// When the layer's copies are enqueued, the host copies them into pinned bounce slots (part l % 4,
-// whose previous DMA, layer l - 4's, finished long before) and the DMA reads the bounce, still two
-// layers ahead.
 
 #include "core/arena.h"
 
@@ -76,21 +70,10 @@ public:
     ExpertStream(const ExpertStream&)            = delete;
     ExpertStream& operator=(const ExpertStream&) = delete;
 
-    // Host-only records streamed through pinned bounce slots.
-    struct Staging {
-        RecordOf unpinned;                                // a non-resident expert's unpinned record, or null
-        std::function<std::uint8_t*(std::uint32_t)> slot; // bounce slot i of kBounceParts * per_part (pinned)
-        // Copies whole records (destination, source) and returns once they have landed.
-        std::function<void(std::span<const std::pair<std::uint8_t*, const std::uint8_t*>>)> copy;
-        std::uint32_t per_part = 0;
-    };
-    static constexpr std::uint32_t kBounceParts = 4;
-    void set_staging(Staging staging);
-
     // A tier rebuild (an expert placement switch) rebinds every record source and slot channel to
     // the new tier: the callbacks capture the tier object, which a rebuild replaces. The ring, the
     // events and the stats stay. No chunk is active at the maintenance boundary a rebuild runs at.
-    void retarget(RecordOf record_of, bool one_allocation, Hold hold, SsdReads ssd, Staging staging);
+    void retarget(RecordOf record_of, bool one_allocation, Hold hold, SsdReads ssd);
 
     // The stream that writes the ring (a writer for the lender to order after its promotions).
     [[nodiscard]] cudaStream_t stream() const noexcept { return stream_; }
@@ -135,7 +118,6 @@ public:
         std::uint64_t bytes    = 0; // bytes copied
         std::uint64_t copies   = 0; // DMA calls (runs of consecutive experts)
         std::uint64_t ssd      = 0; // of the records, those read into stream slots
-        std::uint64_t staged   = 0; // of the streamed records, unpinned ones bounced
     };
     [[nodiscard]] const Stats& stats() const noexcept { return stats_; }
 
@@ -143,8 +125,6 @@ private:
     void enqueue(std::uint32_t layer);
     void request_reads(std::uint32_t layer);
     bool release_landed(bool wait);
-    bool takes(std::uint32_t layer, std::uint32_t e, std::uint32_t taken, std::uint32_t cap,
-               std::uint32_t& staged) const;
     [[nodiscard]] std::uint8_t* half_base(std::uint32_t layer) const noexcept {
         return records_ + static_cast<std::size_t>(layer % 2) * half_bytes_;
     }
@@ -175,11 +155,6 @@ private:
     std::vector<std::vector<std::int32_t>> ssd_slots_;
     std::vector<std::uint8_t> ssd_requested_;
     std::vector<std::uint32_t> ssd_held_;
-    Staging staging_;
-    cudaEvent_t bounced_[kBounceParts] = {}; // each bounce part's last DMA
-    bool bounce_used_[kBounceParts]    = {};
-    std::vector<std::pair<std::uint8_t*, const std::uint8_t*>> staged_; // (ring slot, unpinned record)
-    std::vector<std::pair<std::uint8_t*, const std::uint8_t*>> fill_;
     Stats stats_;
 };
 

@@ -157,4 +157,4 @@ records provenance and changes made here.
 
 Licensed under the Apache License, Version 2.0 ([LICENSE](LICENSE)). Third-party components keep
 their own licenses ([third_party](third_party),
-[third-party notices](packaging/windows/THIRD_PARTY_NOTICES.md)).
+[third-party notices](third_party/THIRD_PARTY_NOTICES.md)).

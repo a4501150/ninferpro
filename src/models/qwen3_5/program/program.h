@@ -148,21 +148,6 @@ struct BindingReservation {
     explicit operator bool() const noexcept { return reserved; }
 };
 
-// Outcome of saving or restoring the hybrid prefix cache's Host tier.
-struct HybridCachePersistence {
-    bool ok = false;
-    std::string message;
-    std::uint64_t blocks    = 0;
-    std::uint64_t snapshots = 0;
-    std::uint64_t bytes     = 0;
-    double seconds          = 0.0;
-    // Load only: what the file holds and needs, against this Host tier.
-    std::uint64_t saved_blocks        = 0;
-    std::uint64_t saved_snapshots     = 0;
-    std::uint64_t required_host_bytes = 0;
-    std::uint64_t host_bytes          = 0;
-};
-
 struct HybridPrefixCacheStats {
     std::uint32_t nodes                      = 0;
     std::uint32_t snapshots                  = 0;
@@ -205,7 +190,6 @@ struct HybridPrefixCacheStats {
     std::uint64_t held_device_evictions      = 0;
     std::uint64_t held_snapshot_losses       = 0;
     std::uint64_t held_host_refusals         = 0;
-    std::uint64_t tool_call_holds            = 0;
 };
 
 class ResumeState {
@@ -415,9 +399,7 @@ public:
     // unsafe; the Engine then fails everything.
     [[nodiscard]] bool recover_after_failure() noexcept;
     void fail_all_cleanup() noexcept;
-    // fail_all_cleanup for the Engine's orderly stop. With a hybrid cache file attached, the Host
-    // tier is saved once every lane has written its blocks through and before the cleanup drops
-    // it; hybrid_shutdown_save() reports the result.
+    // fail_all_cleanup for the Engine's orderly stop.
     void shutdown_cleanup() noexcept;
     [[nodiscard]] PhysicalUsageSnapshot physical_usage() const noexcept;
 
@@ -441,11 +423,6 @@ public:
     // Holds the snapshot each queued request would resume from now, in admission order
     // (hybrid-prefix-cache-spec §9.6); an empty queue releases every hold.
     void hybrid_hold_queue(std::span<const RequestBasePlan* const> queue);
-    // Tool-call hold: what the request finished last resumes its next turn from is held after
-    // every queued request's source until `deadline`.
-    void hybrid_hold_continuation(std::chrono::steady_clock::time_point deadline);
-    // Whether hybrid_hold_queue must run again for a tool-call hold added, served or expired.
-    [[nodiscard]] bool hybrid_holds_stale() const noexcept;
     // Changes when a queued request's choice of snapshot may have changed.
     [[nodiscard]] std::uint64_t hybrid_cache_epoch() const noexcept;
     [[nodiscard]] HybridPrefixCacheStats hybrid_stats() const noexcept;
@@ -454,17 +431,6 @@ public:
     // Longest predicted wait for a prefilling sibling's snapshot that admission may choose over
     // prefilling the shared prefix again. Zero disables coalescing.
     void set_hybrid_coalesce_wait_limit(double seconds);
-    // Restores a saved Host tier before the first request and attaches the file, so
-    // shutdown_cleanup saves the tier back to it. `fingerprint` names everything the saved bytes
-    // depend on; `observer` receives the file read as StartupPhase::PrefixCacheLoad.
-    [[nodiscard]] HybridCachePersistence attach_hybrid_cache_file(const std::filesystem::path& path,
-                                                                  std::string fingerprint,
-                                                                  const StartupObserver& observer);
-    [[nodiscard]] std::optional<HybridCachePersistence> hybrid_shutdown_save() const;
-    // Between units (no unit's Device work in flight): writes the Host tier to the attached file
-    // when it has been written since the last save or load (Engine periodic save,
-    // HybridPrefixCacheOptions::persistent_save_interval). Absent without a file or a change.
-    [[nodiscard]] std::optional<HybridCachePersistence> save_prefix_cache_now(const CancellationView& abandoned);
     [[nodiscard]] MemorySummary memory_summary() const noexcept;
     void reset_memory_peaks() noexcept;
 private:

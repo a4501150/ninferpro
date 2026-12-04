@@ -91,13 +91,7 @@ void ExpertPlacementRuntime::create_tier(const ExpertStore& store) {
         }
     }
     const std::uint32_t lists = tier.ring + tier.prefetch + tier.demotion;
-    // Pinned slots up to every key besides the lists (or the named placement's resident target);
-    // unpinned records for the keys they leave.
-    // With unpinned records, tier.bounce of the pinned slots stage their promotions and
-    // tier.stream_bounce the prefill stream's copies of them.
-    if (options_.prefill_stream && options_.expert_cache && options_.stream_bounce_per_part > 0) {
-        tier.stream_bounce = options_.stream_bounce_parts * options_.stream_bounce_per_part;
-    }
+    // Pinned slots up to every key besides the lists (or the named placement's resident target).
     std::uint64_t max_slots = keys + lists;
     const bool capped_named = named_residents.has_value() && *named_residents >= options_.min_tier_slots;
     if (capped_named) {
@@ -107,23 +101,13 @@ void ExpertPlacementRuntime::create_tier(const ExpertStore& store) {
     // The prefill stream's reads of SSD-only experts (one per layer walk span instead of one
     // per call) borrow RAM slots for the span (the lowest-ranked residents leave RAM).
     if (options_.prefill_stream && options_.expert_cache) { tier.stream = std::min(options_.stream_read_slots, tier.slots / 8); }
-    const std::uint32_t reserved =
-        options_.expert_unpinned_bytes >= record_stride_ ? lists + tier.bounce + tier.stream_bounce : lists;
-    tier.unpinned = capped_named && tier.slots >= *named_residents + lists
-                        ? 0U
-                        : static_cast<std::uint32_t>(std::min<std::uint64_t>(
-                              options_.expert_unpinned_bytes / record_stride_,
-                              keys - std::min<std::uint64_t>(keys, tier.slots - std::min(tier.slots, reserved))));
-    tier.min_slots    = std::max<std::uint32_t>(options_.min_tier_slots, lists + options_.min_tier_slots / 2);
-    tier.pin_reserve  = options_.later_pinned_bytes;
-    const std::uint32_t needed = tier.min_slots + (tier.unpinned > 0 ? tier.bounce + tier.stream_bounce : 0U);
-    if (tier.slots < needed) {
+    tier.min_slots = std::max<std::uint32_t>(options_.min_tier_slots, lists + options_.min_tier_slots / 2);
+    if (tier.slots < tier.min_slots) {
         throw std::runtime_error(
             (options_.label.empty() ? std::string() : options_.label + ": ") +
-            "the SSD expert tier needs RAM for at least " + std::to_string(needed) +
+            "the SSD expert tier needs RAM for at least " + std::to_string(tier.min_slots) +
             " pinned expert slots (" + std::to_string(tier.slots) +
-            " fit in the RAM ledger's page-locked expert share; on Windows page-locked memory is limited to "
-            "the GPU's shared memory, so lower --host-context-mib or close programs that use it)");
+            " fit in the RAM ledger's expert share; lower --host-context-mib or --ram-headroom-mib)");
     }
     fetch_channel_ = std::make_unique<ops::offloaded_moe::FetchChannel>();
     tier.fetch     = fetch_channel_.get();
@@ -147,20 +131,8 @@ void ExpertPlacementRuntime::create_tier(const ExpertStore& store) {
     residency_->attach_tier(tier_.get());
     // A placement switch rebuilds the tier from the boot options (the rebuild's clone):
     // the store (with its stripe), the queue depths, the ring sizing.
-    tier_store_  = records;
+    tier_store_   = records;
     tier_options_ = tier_->options();
-    if (tier_->refused_slots() > 0) {
-        diagnostic("SSD expert tier: Windows refused to page-lock " + std::to_string(tier_->refused_slots()) +
-                       " of the planned expert slots (its limit is the GPU's shared memory); they are kept as "
-                       "unpinned records the CPU serves",
-                   DiagnosticLevel::Warning);
-    }
-    if (!tier_->unpinned_lock_failure().empty()) {
-        diagnostic("SSD expert tier: the OS would not lock the " + std::to_string(tier_->unpinned_records()) +
-                       " unpinned expert records in RAM (" + tier_->unpinned_lock_failure() +
-                       "); they still work, but under memory pressure the OS may page them out and responses slow down",
-                   DiagnosticLevel::Warning);
-    }
 }
 
 ExpertPlacementRuntime::FrameStart ExpertPlacementRuntime::start_expert_frames(const VramDemand& demand) {
@@ -180,15 +152,11 @@ ExpertPlacementRuntime::FrameStart ExpertPlacementRuntime::start_expert_frames(c
         }
         out.sizing.frames = std::min(options_.expert_frame_target, out.sizing.frames);
     }
-    out.resized = residency_->resize(out.sizing.frames, device_.stream, vram_);
-    if (out.resized.spilled != 0) {
-        diagnostic(std::to_string(out.resized.spilled >> 20) + " MiB of the expert frames were placed in system memory "
-               "and given back; the expert cache starts with " + std::to_string(out.resized.frames) + " of " +
-               std::to_string(out.sizing.frames) + " frames", DiagnosticLevel::Warning);
-    } else if (out.resized.refused) {
+    out.resized = residency_->resize(out.sizing.frames, device_.stream);
+    if (out.resized.refused) {
         diagnostic("the GPU refused expert-cache memory; the cache starts with " +
-                                             std::to_string(out.resized.frames) + " of " +
-                                             std::to_string(out.sizing.frames) + " frames", DiagnosticLevel::Warning);
+                       std::to_string(out.resized.frames) + " of " +
+                       std::to_string(out.sizing.frames) + " frames", DiagnosticLevel::Warning);
     }
     out.sizing.frames = out.resized.frames;
     // An explicit placement names the pool's size: the VRAM monitor's pressure-driven
@@ -200,12 +168,7 @@ ExpertPlacementRuntime::FrameStart ExpertPlacementRuntime::start_expert_frames(c
 
 void ExpertPlacementRuntime::start_vram_monitor(const VramDemand& demand) {
     if (!options_.vram_monitor || options_.expert_frame_ceiling != 0) { return; }
-    const VramSnapshot now = vram_.query();
-    if (residency_->elastic()) {
-        // The sizing law's inputs for the family's grow_kv spare allowance: handed to the
-        // family, whose elastic KV pool's later mappings move the usage baseline.
-        if (hooks_.capture_sizing) { hooks_.capture_sizing(demand, now); }
-    }
+    if (residency_->elastic() && hooks_.capture_sizing) { hooks_.capture_sizing(demand); }
     placement_ceiling_ = options_.expert_frame_ceiling;
     monitor_ = std::make_unique<VramMonitor>(device_.device, vram_,
                                              [this](const VramSnapshot& snapshot) { on_vram_snapshot(snapshot); });
@@ -215,8 +178,7 @@ void ExpertPlacementRuntime::on_vram_snapshot(const VramSnapshot& snapshot) {
     const std::lock_guard<std::recursive_mutex> lock(vram_mutex_);
     if (hooks_.kv_idle_due && hooks_.kv_idle_due() && waker_) { waker_(); }
     const std::uint64_t headroom = display_headroom(snapshot.display, false, options_.vram_headroom);
-    const bool pressure = snapshot.device_free < headroom / 2 ||
-                          (snapshot.has_budget && snapshot.local_usage > snapshot.local_budget);
+    const bool pressure = snapshot.device_free < headroom / 2;
     if (pressure && !pressure_warned_) {
         const std::uint64_t short_by = headroom > snapshot.device_free ? headroom - snapshot.device_free : 0;
         diagnostic("free VRAM is " + std::to_string(snapshot.device_free >> 20) + " MiB, below the " +
@@ -341,24 +303,16 @@ void ExpertPlacementRuntime::warm_start_experts() {
             at += landed;
             refilled_total += landed;
         }
-        const std::int32_t* in_vram = residency_->host_table();
-        const std::uint32_t unpinned = tier_->fill_unpinned(
-            fill.order, [in_vram](std::uint32_t key) { return in_vram != nullptr && in_vram[key] >= 0; });
         const double seconds =
             fill.seconds + std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
         const std::uint32_t in_ram = fill.filled + refilled_total - released_total;
         const std::uint32_t slots  = tier_->pinned_slots();
         const double gib           = static_cast<double>(tier_->record_bytes()) / (1ULL << 30);
-        char split[160]            = "";
-        if (tier_->unpinned_records() > 0) {
-            std::snprintf(split, sizeof(split), " and %u unpinned records (%.1f GiB, served by the CPU) hold %u more",
-                          tier_->unpinned_records(), gib * tier_->unpinned_records(), unpinned);
-        }
         const std::uint32_t on_ssd =
-            tier_keys > in_ram + released_total + unpinned ? tier_keys - in_ram - released_total - unpinned : 0U;
+            tier_keys > in_ram + released_total ? tier_keys - in_ram - released_total : 0U;
         char line[560];
         std::snprintf(line, sizeof(line),
-                      "SSD expert tier: %u RAM slots (%.1f GiB) hold %u experts (%s)%s%s, read in %.1f s; %u of %u "
+                      "SSD expert tier: %u RAM slots (%.1f GiB) hold %u experts (%s)%s, read in %.1f s; %u of %u "
                       "experts are read from the artifact when used",
                       slots, gib * slots, in_ram,
                       fill.source == SeedSource::Saved        ? "the saved ranking, then the last session's use counts"
@@ -366,7 +320,7 @@ void ExpertPlacementRuntime::warm_start_experts() {
                                                               : "spread across the layers",
                       released_total > 0 ? (", none of them among the " + std::to_string(released_total) + " in VRAM").c_str()
                                          : "",
-                      split, seconds, on_ssd, tier_keys);
+                      seconds, on_ssd, tier_keys);
         diagnostic(line);
         expert_state_saved_ = std::chrono::steady_clock::now();
         return;
@@ -442,39 +396,29 @@ ExpertPlacementRuntime::TierFill ExpertPlacementRuntime::prefill_tier(const expe
 }
 
 void ExpertPlacementRuntime::finish_tier_fill(const TierFill& fill, std::uint32_t seeded) {
-    const auto start        = std::chrono::steady_clock::now();
-    std::uint32_t released  = 0, refilled = 0;
+    const auto start       = std::chrono::steady_clock::now();
+    std::uint32_t released = 0, refilled = 0;
     if (seeded > 0) {
         released = tier_->controller().release_shadows();
         if (released > 0) {
             refilled = tier_->prefill(std::span<const std::uint32_t>(fill.order).subspan(fill.filled));
         }
     }
-    // The unpinned records take the next keys of the order that neither the slots nor the frames
-    // hold: they keep them for good, so a copy of a VRAM seed would be wasted.
-    const std::int32_t* in_vram = residency_->host_table();
-    const std::uint32_t unpinned =
-        tier_->fill_unpinned(fill.order, [in_vram](std::uint32_t key) { return in_vram != nullptr && in_vram[key] >= 0; });
     const double seconds =
         fill.seconds + std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     const std::uint32_t total = tier_->keys(), in_ram = fill.filled - released + refilled;
     const std::uint32_t slots = tier_->pinned_slots();
     const double gib          = static_cast<double>(tier_->record_bytes()) / (1ULL << 30); // a slot: the largest record
-    char split[160] = "";
-    if (tier_->unpinned_records() > 0) {
-        std::snprintf(split, sizeof(split), " and %u unpinned records (%.1f GiB, served by the CPU) hold %u more",
-                      tier_->unpinned_records(), gib * tier_->unpinned_records(), unpinned);
-    }
     char line[560];
     std::snprintf(line, sizeof(line),
-                  "SSD expert tier: %u RAM slots (%.1f GiB) hold %u experts (%s)%s%s, read in %.1f s; %u of %u "
+                  "SSD expert tier: %u RAM slots (%.1f GiB) hold %u experts (%s)%s, read in %.1f s; %u of %u "
                   "experts are read from the artifact when used",
                   slots, gib * slots, in_ram,
                   fill.source == SeedSource::Saved        ? "the saved ranking, then the last session's use counts"
                   : fill.source == SeedSource::Calibrated ? "the calibrated expert order"
                                                           : "spread across the layers",
                   released > 0 ? (", none of them among the " + std::to_string(released) + " in VRAM").c_str() : "",
-                  split, seconds, total - in_ram - released - unpinned, total);
+                  seconds, total - in_ram - released, total);
     diagnostic(line);
 }
 
@@ -560,12 +504,9 @@ HostExpertTier::Options ExpertPlacementRuntime::rebuild_options(std::uint32_t re
     const std::uint32_t lists       = options.ring + options.prefetch + options.demotion;
     // ram=0 below full VRAM still stages SSD reads through the tier's lists; the tier needs
     // one resident slot beyond them.
-    residents             = std::max<std::uint32_t>(residents, 1);
-    options.slots         = residents + lists;
-    options.unpinned      = 0; // a rebuild holds no pageable records
-    options.bounce        = 0; // nothing to stage without them
-    options.stream_bounce = 0;
-    options.min_slots     = lists + 1;
+    residents         = std::max<std::uint32_t>(residents, 1);
+    options.slots     = residents + lists;
+    options.min_slots = lists + 1;
     return options;
 }
 
@@ -580,7 +521,7 @@ std::vector<std::pair<std::uint8_t*, const std::uint8_t*>> ExpertPlacementRuntim
     std::vector<std::pair<std::uint8_t*, const std::uint8_t*>> copies;
     for (const std::uint32_t key : order) {
         if (copies.size() >= residents) { break; }
-        const std::uint8_t* record = tier_->host_record(key);
+        const std::uint8_t* record = tier_->record(key);
         if (record == nullptr) { continue; }
         std::int32_t slot = -1;
         if (next.controller().prefill(key, slot)) {
@@ -987,7 +928,7 @@ void ExpertPlacementRuntime::apply_pending_placement() {
         residency_->pin_keys(request.pinned);
         const std::uint32_t before = residency_->frames();
         if (target != before) {
-            const auto resized = residency_->resize(target, device_.stream, vram_);
+            const auto resized = residency_->resize(target, device_.stream);
             // Several pools back whole per-layer shares: the target rounds down to them.
             const std::uint32_t reachable = residency_->reachable_frames(target);
             if (resized.frames != reachable) {

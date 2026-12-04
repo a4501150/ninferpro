@@ -137,9 +137,6 @@ ExpertResidency::~ExpertResidency() {
     }
     for (auto& batch : in_flight_) { (void)cudaEventDestroy(batch.done); }
     for (auto event : spare_events_) { (void)cudaEventDestroy(event); }
-    for (auto event : bounced_) {
-        if (event != nullptr) { (void)cudaEventDestroy(event); }
-    }
     if (table_ready_ != nullptr) { (void)cudaEventDestroy(table_ready_); }
     if (copy_stream_ != nullptr) { (void)cudaStreamDestroy(copy_stream_); }
 }
@@ -203,7 +200,7 @@ std::uint32_t ExpertResidency::reachable_frames(std::uint32_t frames) const {
     return n;
 }
 
-ExpertResidency::Resize ExpertResidency::resize(std::uint32_t frames, cudaStream_t compute, VramBudgetSource& vram) {
+ExpertResidency::Resize ExpertResidency::resize(std::uint32_t frames, cudaStream_t compute) {
     Resize out;
     for (const auto& pool : pools_) {
         if (pool.controller->loaned_frames() != 0) {
@@ -220,11 +217,11 @@ ExpertResidency::Resize ExpertResidency::resize(std::uint32_t frames, cudaStream
     const auto targets = split_frames(frames);
     // Shrinks first, so their chunks are released before any pool grows.
     for (std::size_t p = 0; p < pools_.size(); ++p) {
-        if (targets[p] < pools_[p].frames) { resize_pool(pools_[p], targets[p], compute, vram, out); }
+        if (targets[p] < pools_[p].frames) { resize_pool(pools_[p], targets[p], compute, out); }
     }
     for (std::size_t p = 0; p < pools_.size(); ++p) {
-        if (targets[p] > pools_[p].frames && !out.refused && out.spilled == 0) {
-            resize_pool(pools_[p], targets[p], compute, vram, out);
+        if (targets[p] > pools_[p].frames && !out.refused) {
+            resize_pool(pools_[p], targets[p], compute, out);
         }
     }
     if (table_dirty_) { upload_table(compute); }
@@ -234,34 +231,19 @@ ExpertResidency::Resize ExpertResidency::resize(std::uint32_t frames, cudaStream
     return out;
 }
 
-void ExpertResidency::resize_pool(Pool& pool, std::uint32_t frames, cudaStream_t compute, VramBudgetSource& vram,
-                                  Resize& out) {
+void ExpertResidency::resize_pool(Pool& pool, std::uint32_t frames, cudaStream_t compute, Resize& out) {
     auto& commands = pool.commands;
     commands.clear();
-    SpillGuard guard(vram);
     if (!pool.arena) {
-        // One allocation of the first size; frames the driver placed in system memory are given back
-        // once and the pool starts smaller.
         if (pool.frames == 0 && frames > 0) {
-            for (int attempt = 0;; ++attempt) {
-                guard.begin();
-                pool.memory = DeviceBuffer(static_cast<std::size_t>(frames) * pool.pitch);
-                pool.memory.fill(0);
-                const std::uint64_t spilled = guard.end(pool.memory.bytes);
-                if (spilled == 0) { break; }
-                out.spilled = spilled;
-                pool.memory = DeviceBuffer{};
-                const std::uint64_t drop = (spilled + kChunkBytes + pool.pitch - 1) / pool.pitch;
-                frames = attempt == 0 && frames > drop ? frames - static_cast<std::uint32_t>(drop) : 0U;
-                if (frames == 0) { break; }
-            }
+            pool.memory = DeviceBuffer(static_cast<std::size_t>(frames) * pool.pitch);
+            pool.memory.fill(0);
             pool.controller->resize(frames, commands);
             take_loads(commands);
             pool.frames = frames;
         }
         return;
     }
-    auto* base = pool.base();
     if (frames < pool.frames) {
         pool.controller->resize(frames, commands);
         report_evictions(commands);
@@ -275,18 +257,8 @@ void ExpertResidency::resize_pool(Pool& pool, std::uint32_t frames, cudaStream_t
     } else if (frames > pool.frames) {
         const std::size_t need = static_cast<std::size_t>(frames) * pool.pitch;
         while (pool.arena->mapped_bytes() < need) {
-            guard.begin();
             if (!pool.arena->map_chunk()) {
                 out.refused = true;
-                break;
-            }
-            // Touch the chunk so its memory is resident before free memory is read again.
-            CUDA_CHECK(cudaMemsetAsync(base + pool.arena->mapped_bytes() - pool.arena->chunk_bytes(), 0,
-                                       pool.arena->chunk_bytes(), compute));
-            CUDA_CHECK(cudaStreamSynchronize(compute));
-            if (const std::uint64_t spilled = guard.end(pool.arena->chunk_bytes()); spilled != 0) {
-                pool.arena->unmap_chunk();
-                out.spilled = spilled;
                 break;
             }
         }
@@ -314,14 +286,11 @@ void ExpertResidency::attach_tier(HostExpertTier* tier) {
     queue_pinned_.assign(keys, 0);
     queue_mark_.assign(keys, 0);
     copies_in_flight_.assign(keys, 0);
-    admissible_ = [this](std::uint32_t key) { return tier_->host_record(key) != nullptr; };
+    admissible_ = [this](std::uint32_t key) { return tier_->record(key) != nullptr; };
     evictable_  = [this](std::uint32_t key) { return tier_->controller().allow_evict(key); };
     demoting_.assign(keys, 0);
     // The D2H stream: a demotion never waits behind the copy stream's promotion DMA.
     CUDA_CHECK(cudaStreamCreateWithFlags(&d2h_stream_, cudaStreamNonBlocking));
-    if (tier_->bounce_slots() > 0) {
-        for (auto& event : bounced_) { CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming)); }
-    }
 }
 
 void ExpertResidency::quiesce_tier(cudaStream_t compute) {
@@ -808,8 +777,7 @@ void ExpertResidency::after_round(cudaStream_t compute, std::int32_t columns, st
                         if (has_unused_ || policy.resident_count() + target < policy.capacity()) {
                             worthy = true;
                         } else if (const auto victim = pool.controller->policy().peek_victim(pool_routed_[p])) {
-                            const bool v_in_ram = (tier_ == nullptr) || tier_->controller().host_copy(*victim) ||
-                                                  tier_->controller().held(*victim);
+                            const bool v_in_ram = (tier_ == nullptr) || tier_->controller().host_copy(*victim);
                             const double margin = v_in_ram ? 1.0 : kLandingD2HMargin;
                             worthy              = policy.score(key) > policy.score(*victim) * margin;
                         }
@@ -930,8 +898,7 @@ void ExpertResidency::after_round(cudaStream_t compute, std::int32_t columns, st
                 }
                 const auto victim = policy.peek_victim(pool_routed_[cand.pool]);
                 if (!victim || pool.controller->entry(*victim).state != ResidencyState::kReady) { continue; }
-                const bool v_in_ram =
-                    (tier_ == nullptr) || tier_->controller().host_copy(*victim) || tier_->controller().held(*victim);
+                const bool v_in_ram = (tier_ == nullptr) || tier_->controller().host_copy(*victim);
                 const double margin = v_in_ram ? kH2DShadowMargin : kH2DD2HMargin;
                 if (!(policy.score(cand.key) > policy.score(*victim) * margin)) { continue; }
                 if (tier_ != nullptr && !v_in_ram) {
@@ -962,8 +929,7 @@ void ExpertResidency::after_round(cudaStream_t compute, std::int32_t columns, st
                 for (std::uint32_t i = 0; i < need; ++i) {
                     const auto victim = pool.controller->policy().peek_victim(pool_routed_[p]);
                     if (!victim || pool.controller->entry(*victim).state != ResidencyState::kReady) { break; }
-                    const bool v_in_ram =
-                        (tier_ == nullptr) || tier_->controller().host_copy(*victim) || tier_->controller().held(*victim);
+                    const bool v_in_ram = (tier_ == nullptr) || tier_->controller().host_copy(*victim);
                     if (tier_ != nullptr && !v_in_ram) {
                         if (ram_room == 0 || !tier_->controller().demotion_worthy(*victim) || !evictable_(*victim)) {
                             break;
@@ -1227,38 +1193,6 @@ void ExpertResidency::issue_loads(cudaStream_t compute) {
     // A prefill promotes thousands of records (~1.2 s of link at x8): batched copies keep the host
     // free, and an event per group publishes the group's experts as soon as it lands.
     CopyBatch copies(copy_stream_);
-    // Unpinned records (the SSD tier past the page-locking limit): copied from pageable memory the
-    // driver would stage synchronously at ~13 GB/s while holding this thread (RTX 5090, x8), so
-    // they go through the tier's pinned bounce slots instead: the copy threads fill one half while
-    // the link drains the other, and the DMA runs at the link rate (~50 GB/s at 5.0 x16).
-    struct Bounced {
-        std::uint8_t* frame;
-        const std::uint8_t* record; // unpinned
-        std::uint64_t bytes;        // the layer bank's record stride
-    };
-    std::vector<Bounced> bounced;
-    std::vector<std::pair<std::uint8_t*, const std::uint8_t*>> fill;
-    const auto drain_bounced = [&] {
-        if (bounced.empty()) { return; }
-        copies.flush(); // stream order with the pending pinned copies
-        const std::uint32_t half = tier_->bounce_slots() / 2;
-        for (std::size_t at = 0; at < bounced.size(); at += half) {
-            const std::size_t n = std::min<std::size_t>(half, bounced.size() - at);
-            const std::uint32_t h = bounce_half_;
-            if (bounce_pending_[h]) { CUDA_CHECK(cudaEventSynchronize(bounced_[h])); } // its last DMA read it
-            fill.clear();
-            for (std::size_t i = 0; i < n; ++i) { fill.emplace_back(tier_->bounce_slot(h * half + static_cast<std::uint32_t>(i)), bounced[at + i].record); }
-            tier_->copy_records(fill);
-            CopyBatch from_bounce(copy_stream_);
-            for (std::size_t i = 0; i < n; ++i) { from_bounce.add(bounced[at + i].frame, fill[i].first, bounced[at + i].bytes); }
-            from_bounce.flush();
-            CUDA_CHECK(cudaEventRecord(bounced_[h], copy_stream_));
-            bounce_pending_[h] = true;
-            bounce_half_       = h ^ 1U;
-        }
-        stats_.unpinned_promotions += bounced.size();
-        bounced.clear();
-    };
     for (std::size_t first = 0; first < loads.size(); first += kLoadsPerEvent) {
         Batch batch;
         batch.loads.assign(loads.begin() + static_cast<std::ptrdiff_t>(first),
@@ -1270,12 +1204,9 @@ void ExpertResidency::issue_loads(cudaStream_t compute) {
             const std::uint8_t* source = banks_[layer] + static_cast<std::size_t>(expert) * host_strides_[layer];
             if (tier_ != nullptr) {
                 // T1: the RAM slot is pinned until the copy completes (admission required a host copy,
-                // and the Queue pin kept it since). An unpinned record never moves.
+                // and the Queue pin kept it since).
                 source = tier_->record(load.key);
-                if (source == nullptr) {
-                    source = tier_->unpinned_record(load.key);
-                    if (source == nullptr) { throw std::logic_error("expert residency: a promotion lost its host copy"); }
-                }
+                if (source == nullptr) { throw std::logic_error("expert residency: a promotion lost its host copy"); }
                 auto& host = tier_->controller();
                 if (copies_in_flight_[load.key]++ == 0) {
                     if (queue_pinned_[load.key] == 0) { host.queued(load.key); }
@@ -1287,20 +1218,8 @@ void ExpertResidency::issue_loads(cudaStream_t compute) {
             }
             // The bank's own record: its stride, the pool's pitch.
             auto* destination = pool.base() + static_cast<std::size_t>(load.frame) * pool.pitch;
-            if (tier_ != nullptr && source == tier_->unpinned_record(load.key)) {
-                bounced.push_back({destination, source, host_strides_[layer]});
-                continue;
-            }
-            // A frame written by a pending bounced copy and then by this one keeps stream order.
-            for (const auto& b : bounced) {
-                if (b.frame == destination) {
-                    drain_bounced();
-                    break;
-                }
-            }
             copies.add(destination, source, host_strides_[layer]);
         }
-        drain_bounced();
         copies.flush();
         stats_.promotions += batch.loads.size();
         if (spare_events_.empty()) {

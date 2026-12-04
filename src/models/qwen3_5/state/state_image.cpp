@@ -1,7 +1,6 @@
 #include "models/qwen3_5/state/state_image.h"
 
 #include "core/device.h"
-#include "infernix/ops/state_codec.h"
 
 #include <algorithm>
 #include <array>
@@ -15,16 +14,6 @@ namespace infernix::models::qwen3_5 {
 namespace {
 
 constexpr std::size_t kStateImageAlignment = 256;
-
-// The packed form of a recurrent Host format; absent for the exact one.
-std::optional<ops::PackedStateFormat> packed_format(RecurrentHostFormat format) {
-    switch (format) {
-    case RecurrentHostFormat::Fp32: return std::nullopt;
-    case RecurrentHostFormat::Fp24: return ops::PackedStateFormat::Fp24;
-    case RecurrentHostFormat::Bf16: return ops::PackedStateFormat::Bf16;
-    }
-    throw std::invalid_argument("StateImage recurrent Host format is invalid");
-}
 
 std::size_t checked_mul(std::size_t left, std::size_t right, const char* label) {
     if (right != 0 && left > std::numeric_limits<std::size_t>::max() / right) {
@@ -97,7 +86,6 @@ bool same_host_layout(const StateImageHostLayout& left,
                       const StateImageHostLayout& right) noexcept {
     return same_linear_spec(left.spec.linear, right.spec.linear) &&
            left.spec.hidden == right.spec.hidden &&
-           left.spec.recurrent_host == right.spec.recurrent_host &&
            same_dflash_spec(left.spec.dflash_local, right.spec.dflash_local) &&
            same_window_spec(left.spec.kv_window, right.spec.kv_window) &&
            same_optional_region(left.kv_window, right.kv_window) &&
@@ -139,9 +127,7 @@ StateImageHostLayout plan_host_state_image(const StateImageSpec& spec) {
     host.linear_conv = builder.add(checked_mul(host.linear_conv_layer_bytes, spec.linear.layers,
                                                "StateImage host convolution bytes overflow"),
                                    kStateImageAlignment, "StateImage host convolution");
-    const std::optional<ops::PackedStateFormat> packed = packed_format(spec.recurrent_host);
-    host.linear_recurrent_layer_bytes =
-        packed ? ops::packed_state_bytes(recurrent_slot.numel(), *packed) : recurrent_slot.bytes();
+    host.linear_recurrent_layer_bytes = recurrent_slot.bytes();
     host.linear_recurrent =
         builder.add(checked_mul(host.linear_recurrent_layer_bytes, spec.linear.layers,
                                 "StateImage host recurrent bytes overflow"),
@@ -229,15 +215,6 @@ StateImageDeviceLayout plan_state_image_device_pool(LayoutBuilder& builder,
     }
 
     out.host = plan_host_state_image(spec);
-    if (packed_format(spec.recurrent_host)) {
-        if (out.host.linear_recurrent_layer_bytes >
-            static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())) {
-            throw std::overflow_error("StateImage packed recurrent layer exceeds int32");
-        }
-        out.recurrent_staging = builder.add_tensor(
-            DType::I8, {static_cast<std::int32_t>(out.host.linear_recurrent_layer_bytes), 2},
-            kStateImageAlignment, "StateImage recurrent Host staging");
-    }
     return out;
 }
 
@@ -314,14 +291,8 @@ StateImageDevicePool::StateImageDevicePool(DeviceSpan backing, const StateImageD
     if (layout.dflash_local.has_value() != host_layout_.spec.dflash_local.has_value()) {
         throw std::invalid_argument("StateImage DFlash layout is inconsistent");
     }
-    StateImageSpec device_spec{.linear         = layout.linear.spec,
-                               .hidden         = continuation_hidden_.ne[0],
-                               .recurrent_host = layout.host.spec.recurrent_host};
-    if (layout.recurrent_staging.has_value() !=
-        packed_format(layout.host.spec.recurrent_host).has_value()) {
-        throw std::invalid_argument("StateImage recurrent Host staging is inconsistent");
-    }
-    if (layout.recurrent_staging) { recurrent_staging_ = layout.recurrent_staging->bind(backing); }
+    StateImageSpec device_spec{.linear = layout.linear.spec,
+                               .hidden = continuation_hidden_.ne[0]};
     if (layout.kv_window) {
         const std::int32_t extent = layout.kv_window->tags.shape[3];
         if (extent % linear_.slot_count() != 0) {
@@ -560,9 +531,6 @@ void StateImageDevicePool::copy_to_host(std::int32_t source, HostStateImageView 
                                         cudaStream_t stream) const {
     validate_slot(source, slot_count(), "StateImage copy-to-host source is out of range");
     validate_host_layout(destination.layout, destination.data);
-    if (packed_format(host_layout_.spec.recurrent_host)) {
-        throw std::logic_error("a packed recurrent StateImage Host form is copied in segments");
-    }
     for_each_host_component(source,
                             [&](void* device, std::size_t offset, std::size_t bytes, bool) {
                                 CUDA_CHECK(cudaMemcpyAsync(byte_offset(destination.data, offset),
@@ -576,9 +544,6 @@ void StateImageDevicePool::copy_from_host(HostStateImageConstView source, std::i
     validate_slot(destination, slot_count(),
                   "StateImage copy-from-host destination is out of range");
     validate_host_layout(source.layout, source.data);
-    if (packed_format(host_layout_.spec.recurrent_host)) {
-        throw std::logic_error("a packed recurrent StateImage Host form is copied in segments");
-    }
     for_each_host_component(destination,
                             [&](void* device, std::size_t offset, std::size_t bytes, bool) {
                                 CUDA_CHECK(cudaMemcpyAsync(device, byte_offset(source.data, offset),
@@ -620,21 +585,10 @@ std::uint32_t StateImageDevicePool::copy_to_host_segments(std::int32_t source,
                                                           cudaStream_t stream) const {
     validate_slot(source, slot_count(), "StateImage segmented D2H source is out of range");
     validate_segments(segments.size(), segment_bytes, host_layout_.image_bytes);
-    const std::optional<ops::PackedStateFormat> packed =
-        packed_format(host_layout_.spec.recurrent_host);
     std::uint32_t copies = 0;
     for_each_host_component(
-        source, [&](void* device, std::size_t offset, std::size_t bytes, bool recurrent) {
-            const std::byte* from = static_cast<const std::byte*>(device);
-            if (recurrent && packed) {
-                // Packed into the staging buffer, which this stream's next copy reuses only after
-                // this one has left it.
-                const Tensor state(device, DType::FP32, {static_cast<std::int32_t>(bytes / 4U)});
-                std::byte* staging = static_cast<std::byte*>(recurrent_staging_.data);
-                ops::pack_fp32_state(state, staging, *packed, stream);
-                from  = staging;
-                bytes = host_layout_.linear_recurrent_layer_bytes;
-            }
+        source, [&](void* device, std::size_t offset, std::size_t bytes, bool) {
+            const auto* from = static_cast<const std::byte*>(device);
             split_segments(
                 offset, bytes, segment_bytes,
                 [&](std::size_t segment, std::size_t within, std::size_t done, std::size_t count) {
@@ -666,30 +620,18 @@ std::uint32_t StateImageDevicePool::copy_from_host_segments(std::span<const std:
     validate_slot(destination, slot_count(),
                   "StateImage segmented H2D destination is out of range");
     validate_segments(segments.size(), segment_bytes, host_layout_.image_bytes);
-    const std::optional<ops::PackedStateFormat> packed =
-        packed_format(host_layout_.spec.recurrent_host);
     std::uint32_t copies = 0;
     for_each_host_component(
         destination, part,
-        [&](void* device, std::size_t offset, std::size_t bytes, bool recurrent) {
-            const bool staged = recurrent && packed;
-            // The second staging column: copies from the Host run on their own stream.
-            std::byte* to = staged ? static_cast<std::byte*>(recurrent_staging_.data) +
-                                         host_layout_.linear_recurrent_layer_bytes
-                                   : static_cast<std::byte*>(device);
-            const std::size_t host_bytes =
-                staged ? host_layout_.linear_recurrent_layer_bytes : bytes;
+        [&](void* device, std::size_t offset, std::size_t bytes, bool) {
+            auto* to = static_cast<std::byte*>(device);
             split_segments(
-                offset, host_bytes, segment_bytes,
+                offset, bytes, segment_bytes,
                 [&](std::size_t segment, std::size_t within, std::size_t done, std::size_t count) {
                     CUDA_CHECK(cudaMemcpyAsync(to + done, segments[segment] + within, count,
                                                cudaMemcpyHostToDevice, stream));
                     ++copies;
                 });
-            if (staged) {
-                Tensor state(device, DType::FP32, {static_cast<std::int32_t>(bytes / 4U)});
-                ops::unpack_fp32_state(to, state, *packed, stream);
-            }
         });
     return copies;
 }

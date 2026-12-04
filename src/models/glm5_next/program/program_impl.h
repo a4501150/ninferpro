@@ -739,15 +739,13 @@ private:
     void measure_link();
     void update_prefix_cost();
 
-    // The prefill expert stream's bindings for the tier as it is now: its records, stream slots
-    // and bounce buffers, or the artifact banks' records without a tier. The callbacks capture
-    // the tier object, so a tier rebuild (the placement runtime's) retargets the stream with a
-    // fresh set.
+    // The prefill expert stream's bindings for the tier as it is now: its records and stream slots,
+    // or the artifact banks' records without a tier. The callbacks capture the tier object, so a
+    // tier rebuild (the placement runtime's) retargets the stream with a fresh set.
     struct StreamBindings {
         offload::ExpertStream::RecordOf record_of;
         offload::ExpertStream::Hold hold;
         offload::ExpertStream::SsdReads ssd;
-        offload::ExpertStream::Staging staging;
         bool one_allocation = true;
     };
 
@@ -879,9 +877,6 @@ private:
     // walk's span; a single call leaves SSD-only experts to the fetch channel, so the tier lends
     // none while only calls stream).
     static constexpr std::uint32_t kStreamReadSlots = 1280;
-    // The prefill stream's bounce per part: a chunk streams about a layer's unpinned share of its
-    // experts.
-    static constexpr std::uint32_t kStreamBounceMin = 64, kStreamBounceMax = 256;
     std::unique_ptr<offload::ExpertStream> expert_stream_;
     // The stream's lease: the ring, a run of one pool's frames.
     offload::ExpertResidency::FrameLease stream_lease_;

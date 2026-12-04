@@ -411,8 +411,6 @@ int main(int argc, char** argv) {
         options.use_cuda_graph        = mode != "eager";
         options.context_cache.enabled = !pressure_mode;
         if (!pressure_mode) {
-            options.context_cache.hybrid.device_snapshot_slots =
-                infernix::PolicyValue<std::uint32_t>::explicit_value(8);
             options.context_cache.host_capacity =
                 infernix::PolicyValue<std::size_t>::explicit_value(512ULL << 20);
         }

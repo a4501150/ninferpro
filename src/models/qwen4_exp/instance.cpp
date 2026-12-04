@@ -173,12 +173,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     demand.load_staging = kLoadStagingBytes;
     demand.expert_cap =
         options.expert_ram_bytes.is_explicit() ? std::optional(options.expert_ram_bytes.resolved()) : std::nullopt;
-    // Windows page-locks memory for the GPU only up to the adapter's shared system memory; the
-    // experts past that stay in RAM unpinned (the SSD tier's unpinned records).
-    auto vram             = open_vram_budget_source(device.device, options.vram_past_budget);
-    demand.pin_room       = models::qwen4_exp::pin_room(vram->query());
-    demand.expert_pin_cap =
-        options.expert_pin_bytes.is_explicit() ? std::optional(options.expert_pin_bytes.resolved()) : std::nullopt;
+    auto vram = open_vram_budget_source(device.device);
 
     // The ProgramOptions are assembled before the RAM ledger: the lean-tier decision below probes
     // the device plan, and the ledger only fills the SSD-tier fields afterwards.
@@ -249,7 +244,6 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
             : std::nullopt;
     program_options.vram_headroom               = vram_headroom;
     program_options.ram_headroom_bytes          = options.ram_headroom_bytes;
-    program_options.vram_past_budget            = options.vram_past_budget;
     program_options.expert_tail_skip            = options.expert_tail_skip;
     program_options.expert_swap                 = options.expert_swap;
     program_options.cpu_offload.workers         = options.cpu_expert_workers;
@@ -441,15 +435,6 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         streamed.stream_experts = true;
         plan                    = models::qwen4_exp::plan_load(reader, streamed);
     }
-    // A small reserve trims other programs' working sets; keep Infernix's own pageable memory
-    // resident so its heap and driver pages never hard-fault from the page file.
-    if (const auto refused = reserve_process_working_set(demand.process_growth); !refused.empty()) {
-        report(options, DiagnosticLevel::Warning,
-               "Windows would not guarantee Infernix " + std::to_string(demand.process_growth >> 20) +
-                   " MiB of resident working memory (" + refused +
-                   "); everything still works, but if RAM runs short Windows may move some of it to the "
-                   "page file and responses slow down");
-    }
     plan.set_host_reserve(options.ram_headroom_bytes, demand.later_pinned);
 
     if (!options.expert_stripe_path.empty()) {
@@ -462,9 +447,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     }
     if (tier) {
         program_options.expert_ram_bytes =
-            static_cast<std::uint64_t>(static_cast<double>(ledger.expert_pinned) / (1.0 + demand.lock_overhead));
-        program_options.expert_unpinned_bytes = ledger.expert_pageable;
-        program_options.later_pinned_bytes    = demand.prefix_cache + demand.later_pinned + models::qwen4_exp::kPinRoomMarginBytes;
+            static_cast<std::uint64_t>(static_cast<double>(ledger.expert_ram) / (1.0 + demand.lock_overhead));
     }
 
     // The VRAM check (design §9.7), before the weights are read: the dense weights, the
@@ -496,16 +479,8 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
                    "or free VRAM");
     }
 
-    // The dense arena must land in device memory (WDDM can place it in system memory silently).
-    SpillGuard guard(*vram);
-    guard.begin();
     auto model = models::qwen4_exp::materialize_model(std::move(plan), device, &options.startup_observer);
     device.synchronize();
-    if (const std::uint64_t spilled = guard.end(dense); spilled != 0) {
-        throw std::runtime_error(std::to_string(mib(spilled)) +
-                                 " MiB of the dense weights were placed in shared system memory by the driver's "
-                                 "sysmem fallback: free VRAM and start again");
-    }
     const std::uint64_t after_weights = vram->query().device_free;
 
     StartupPhaseScope frontend(options.startup_observer, StartupPhase::FrontendInitialize);
@@ -523,15 +498,11 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         const char* display = before.display == DisplayState::Headless   ? "no display"
                               : before.display == DisplayState::Attached ? "display attached"
                                                                          : "display unknown";
-        // --vram-past-budget: the allowance already counted as free.
-        const std::string past = before.budget_allowance == 0
-                                     ? std::string()
-                                     : " (" + std::to_string(mib(before.budget_allowance)) + " MiB past the OS budget)";
         char line[704];
         std::snprintf(line, sizeof(line),
-                      "VRAM ledger: %llu MiB card, %s, %llu in use before loading%s; %s; reserve %llu (%u graphs); "
+                      "VRAM ledger: %llu MiB card, %s, %llu in use before loading; %s; reserve %llu (%u graphs); "
                       "headroom %llu (%s); expert frames %u (%.2f GiB); %llu free after startup",
-                      mib(before.device_total), display, mib(before.device_total - before.device_free), past.c_str(),
+                      mib(before.device_total), display, mib(before.device_total - before.device_free),
                       device_contributors(dense, device_plan).c_str(), mib(sizing.reserve), device_plan.graph_bound,
                       mib(sizing.headroom), options.vram_headroom_bytes.is_explicit() ? "set" : "auto", sizing.frames,
                       static_cast<double>(frames_bytes) / static_cast<double>(1ULL << 30), mib(after_startup));

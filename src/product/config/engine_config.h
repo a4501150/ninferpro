@@ -44,7 +44,6 @@ struct EngineConfig {
     std::uint32_t max_context    = 8192;
     KvCapacityPolicy kv_capacity = KvCapacityPolicy::unset();
     PolicyValue<std::size_t> vram_headroom_bytes = PolicyValue<std::size_t>::automatic();
-    bool vram_past_budget                        = false;
     std::uint32_t expert_tail_skip               = 0;
     bool expert_swap                             = true;
     bool prefill_expert_stream                   = true;
@@ -52,9 +51,8 @@ struct EngineConfig {
     std::uint32_t prefill_split_workspace_mib    = kDefaultPrefillSplitWorkspaceMiB;
     int device                                   = 0;
 
-    std::uint64_t ram_headroom_bytes           = kDefaultRamHeadroomBytes;
+    std::uint64_t ram_headroom_bytes            = kDefaultRamHeadroomBytes;
     PolicyValue<std::uint64_t> expert_ram_bytes = PolicyValue<std::uint64_t>::automatic();
-    PolicyValue<std::uint64_t> expert_pin_bytes = PolicyValue<std::uint64_t>::automatic();
     PolicyValue<std::string> experts            = PolicyValue<std::string>::unset();
     std::filesystem::path expert_placement;
     PolicyValue<std::uint32_t> cpu_expert_workers = PolicyValue<std::uint32_t>::unset();

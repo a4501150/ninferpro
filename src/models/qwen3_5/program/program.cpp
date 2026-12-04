@@ -203,12 +203,6 @@ void Program::hybrid_hold_queue(std::span<const RequestBasePlan* const> queue) {
     impl_->hybrid_hold_queue(queue);
 }
 
-void Program::hybrid_hold_continuation(std::chrono::steady_clock::time_point deadline) {
-    impl_->hybrid_hold_continuation(deadline);
-}
-
-bool Program::hybrid_holds_stale() const noexcept { return impl_->hybrid_holds_stale(); }
-
 std::uint64_t Program::hybrid_cache_epoch() const noexcept { return impl_->hybrid_cache_epoch(); }
 
 HybridPrefixCacheStats Program::hybrid_stats() const noexcept { return impl_->hybrid_stats(); }
@@ -219,20 +213,6 @@ void Program::set_hybrid_cost(const runtime::prefix_cache::CacheCostModel& cost)
 
 void Program::set_hybrid_coalesce_wait_limit(double seconds) {
     impl_->set_hybrid_coalesce_wait_limit(seconds);
-}
-
-HybridCachePersistence Program::attach_hybrid_cache_file(const std::filesystem::path& path,
-                                                         std::string fingerprint,
-                                                         const StartupObserver& observer) {
-    return impl_->attach_hybrid_cache_file(path, std::move(fingerprint), observer);
-}
-
-std::optional<HybridCachePersistence> Program::save_prefix_cache_now(const CancellationView& abandoned) {
-    return impl_->save_hybrid_cache_now(abandoned);
-}
-
-std::optional<HybridCachePersistence> Program::hybrid_shutdown_save() const {
-    return impl_->hybrid_shutdown_save();
 }
 
 PhysicalUsageSnapshot Program::physical_usage() const noexcept { return impl_->physical_usage(); }

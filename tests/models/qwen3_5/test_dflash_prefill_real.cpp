@@ -125,8 +125,6 @@ void run(const char* artifact, SpeculativeBackend backend) {
     options.prefill_chunk = PolicyValue<std::uint32_t>::explicit_value(capacity);
     options.kv_capacity   = KvCapacityPolicy::explicit_capacity(2 * capacity);
     options.max_concurrency = 2;
-    options.context_cache.hybrid.device_snapshot_slots =
-        PolicyValue<std::uint32_t>::explicit_value(1);
     options.context_cache.host_capacity = PolicyValue<std::size_t>::explicit_value(0);
     options.use_cuda_graph                    = false;
     options.speculative.backend               = backend;

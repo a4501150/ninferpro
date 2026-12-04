@@ -26,13 +26,9 @@ target_link_libraries(infernix PRIVATE
 add_dependencies(infernix infernix_build_id_stamp)
 target_sources(infernix PRIVATE ${INFERNIX_BUILD_ID_HEADER})
 target_include_directories(infernix PRIVATE ${CMAKE_BINARY_DIR}/generated)
-infernix_stage_runtime_dlls(infernix)
 
 add_executable(infernix-serve serve/main.cpp)
 add_dependencies(infernix-serve infernix_build_id_stamp)
-# List the generated header as a source so MSBuild treats it as a real input of this target and
-# recompiles main.cpp whenever the stamped id changes (the add_dependencies edge alone orders the
-# projects but does not make the header a tracked input).
 target_sources(infernix-serve PRIVATE ${INFERNIX_BUILD_ID_HEADER})
 infernix_internal_includes(infernix-serve)
 target_include_directories(infernix-serve PRIVATE
@@ -40,7 +36,6 @@ target_include_directories(infernix-serve PRIVATE
   ${PROJECT_SOURCE_DIR}/third_party/cpp-httplib
   ${CMAKE_BINARY_DIR}/generated)
 target_link_libraries(infernix-serve PRIVATE infernix_serve infernix_product_config infernix_product_logging)
-infernix_stage_runtime_dlls(infernix-serve)
 
 add_executable(infernix-perplexity
   perplexity/main.cpp
@@ -56,6 +51,5 @@ target_link_libraries(infernix-perplexity PRIVATE
   infernix_engine infernix_product_logging infernix::json)
 add_dependencies(infernix-perplexity infernix_build_id_stamp)
 target_sources(infernix-perplexity PRIVATE ${INFERNIX_BUILD_ID_HEADER})
-infernix_stage_runtime_dlls(infernix-perplexity)
 
 include(${PROJECT_SOURCE_DIR}/tools/monitor/monitor.cmake)

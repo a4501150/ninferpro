@@ -5,16 +5,12 @@
 #include <stdexcept>
 #include <vector>
 
-#if defined(__x86_64__) || defined(_M_X64)
+#if defined(__x86_64__)
 #    include <immintrin.h>
 #    define INFERNIX_MOE_X86 1
 #endif
 
-#if defined(_MSC_VER) && !defined(__clang__)
-#    define INFERNIX_TARGET(x)
-#else
-#    define INFERNIX_TARGET(x) __attribute__((target(x)))
-#endif
+#define INFERNIX_TARGET(x) __attribute__((target(x)))
 
 namespace infernix::ops::offloaded_moe {
 namespace {

@@ -210,15 +210,10 @@ int main(int argc, char** argv) {
             options.expert_ram_bytes
                 ? infernix::PolicyValue<std::uint64_t>::explicit_value(*options.expert_ram_bytes)
                 : infernix::PolicyValue<std::uint64_t>::automatic();
-        engine_options.expert_pin_bytes =
-            options.expert_pin_bytes
-                ? infernix::PolicyValue<std::uint64_t>::explicit_value(*options.expert_pin_bytes)
-                : infernix::PolicyValue<std::uint64_t>::automatic();
         engine_options.vram_headroom_bytes =
             options.vram_headroom_bytes
                 ? infernix::PolicyValue<std::size_t>::explicit_value(*options.vram_headroom_bytes)
                 : infernix::PolicyValue<std::size_t>::automatic();
-        engine_options.vram_past_budget    = options.vram_past_budget;
         engine_options.expert_tail_skip    = options.expert_tail_skip;
         engine_options.context_cache.enabled = false;
         engine_options.context_cache.host_capacity =
@@ -238,7 +233,6 @@ int main(int argc, char** argv) {
         env.ngram_residency              = options.ngram_residency;
         env.expert_stripe_path           = options.expert_stripe_path;
         env.expert_ram_bytes             = options.expert_ram_bytes;
-        env.expert_pin_bytes             = options.expert_pin_bytes;
         env.kv_cache                 = options.kv_cache;
         env.logits_dtype             = options.logits_dtype;
         env.speculative              = options.speculative;

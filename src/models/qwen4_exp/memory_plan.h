@@ -12,13 +12,10 @@ namespace infernix::models::qwen4_exp {
 
 using offload::kLedgerGiB;
 using offload::HostMemoryDemand;
-using offload::kPinRoomMarginBytes;
-using offload::pin_room;
 using offload::ExpertPlacement;
 using offload::HostMemoryLedger;
 using offload::plan_host_memory;
 using offload::kLedgerMiB;
-using offload::kVramBudgetMarginBytes;
 using offload::kGraphExecutableBytes;
 using offload::VramDemand;
 using offload::VramSizing;

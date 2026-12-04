@@ -17,7 +17,6 @@
 #include "ops/offloaded_sparse_moe/cuda/wide_expert.h"
 
 #include "core/device.h"
-#include "core/tma_descriptor_staging.cuh"
 #include "ops/common/mbarrier.cuh"
 #include "ops/common/memory.cuh"
 #include "ops/common/mma.cuh"
@@ -207,16 +206,8 @@ __device__ __forceinline__ void rg16_fragments(const std::uint8_t* units, int gr
 
 template <Matrix M, class Epilogue, class S = Schedule, int H = kHidden, int I = kIntermediate>
 __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void grouped_kernel(
-#ifdef _WIN32
-    // As in nvfp4_a4_tma_kernel: MSVC cannot pass the over-aligned descriptors by value.
-    const Descriptors* descriptors_pointer,
-#else
     const __grid_constant__ Descriptors descriptors,
-#endif
     const Call call, const std::int32_t pass, const Epilogue epilogue) {
-#ifdef _WIN32
-    const Descriptors& descriptors = *descriptors_pointer;
-#endif
     using Shape                = MatrixShapeG<M, H, I>;
     constexpr int kRowBlocks   = Shape::kRowGroups / S::kRowGroups;
     constexpr int kKTiles      = Shape::kBlocks / S::kUnitsPerKTile;
@@ -246,13 +237,6 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void grouped_kerne
 
     if (threadIdx.x < S::kProducerThreads) {
         if (threadIdx.x == 0) {
-#ifdef _WIN32
-#pragma unroll
-            for (int term = 0; term < S::kTerms; ++term) {
-                acquire_staged_tensor_map(codes_map[term]);
-                acquire_staged_tensor_map(scales_map[term]);
-            }
-#endif
             int it = 0;
 #pragma unroll 1
             for (int w = static_cast<int>(blockIdx.x); w < work; w += static_cast<int>(gridDim.x)) {
@@ -544,13 +528,8 @@ void launch(const Call& call, std::int32_t pass, const Epilogue& epilogue, cudaS
     const int cap            = persistent_ctas();
     const int ctas =
         call.max_wide_tiles > 0 ? std::min(cap, call.max_wide_tiles * kRowBlocks) : cap;
-#ifdef _WIN32
-    kernel<<<ctas, S::kThreads, dynamic, stream>>>(static_cast<const Descriptors*>(call.descriptors),
-                                                   call, pass, epilogue);
-#else
     kernel<<<ctas, S::kThreads, dynamic, stream>>>(*static_cast<const Descriptors*>(call.descriptors),
                                                    call, pass, epilogue);
-#endif
     CUDA_CHECK(cudaGetLastError());
 }
 

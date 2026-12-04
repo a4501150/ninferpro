@@ -13,24 +13,14 @@
 #include <string>
 #include <vector>
 
-#ifdef _WIN32
-#include <process.h>
-#else
 #include <unistd.h>
-#endif
 
 namespace {
 
 using namespace infernix::serve;
 using Json = nlohmann::json;
 
-long long test_process_id() {
-#ifdef _WIN32
-    return _getpid();
-#else
-    return ::getpid();
-#endif
-}
+long long test_process_id() { return ::getpid(); }
 
 int check(bool condition, const char* message) {
     if (condition) { return 0; }
@@ -93,8 +83,6 @@ int main() {
     engine_options.speculative          = options.speculative;
     engine_options.enable_vision        = options.enable_vision;
     engine_options.use_cuda_graph       = options.use_cuda_graph;
-    engine_options.context_cache.hybrid.device_snapshot_slots =
-        infernix::PolicyValue<std::uint32_t>::explicit_value(2);
     engine_options.context_cache.host_capacity =
         infernix::PolicyValue<std::size_t>::explicit_value(64ULL << 20);
 
@@ -240,8 +228,7 @@ int main() {
         "resolved context-cost layers missing");
     failures += check(server.at("engine").at("prefix_reuse") == true, "prefix-reuse state missing");
     failures += check(
-        server.at("engine").at("context_cache").at("device_snapshot_slots") == 2 &&
-            server.at("engine").at("context_cache").at("total_device_state_slots") == 4 &&
+        server.at("engine").at("context_cache").at("total_device_state_slots") == 2 &&
             server.at("engine").at("context_cache").at("host_capacity_bytes") == (64ULL << 20),
         "resolved context-cache configuration missing");
     failures += check(server.at("server").at("default_preserve_thinking") == true,

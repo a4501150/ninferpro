@@ -33,8 +33,8 @@ int main() {
 
     // The prefix cache derives every automatic tuning value from the rest of the configuration.
     // With automatic Host tier (resolved at startup from the loaded checkpoint geometry on Qwen3.5)
-    // at concurrency 2 and a 2048-token chunk: one resident snapshot per lane plus one staging slot
-    // = 3, 8 taps, ladder max(4096, 2 * 2048) = 4096 and minimum gap max(1024, 2048) = 2048.
+    // at concurrency 2 and a 2048-token chunk: 8 taps, ladder max(4096, 2 * 2048) = 4096 and
+    // minimum gap max(1024, 2048) = 2048.
     {
         EngineOptions options;
         options.max_concurrency                  = 2;
@@ -44,15 +44,14 @@ int main() {
         failures +=
             check(out.host_capacity.is_auto() &&
                       out.host_capacity_bytes() == 0U &&
-                      out.hybrid.device_snapshot_slots.resolved() == 3U &&
                       out.hybrid.max_new_taps.resolved() == 8U &&
                       out.hybrid.tap_ladder_tokens.resolved() == 4096U &&
                       out.hybrid.tap_min_gap_tokens.resolved() == 2048U,
                   "prefix cache defaults did not derive from concurrency, chunk and Host tier");
     }
 
-    // Without a Host tier Device slots are the only snapshot storage: two spare slots and a
-    // two-tap budget. A large chunk coarsens the ladder: max(4096, 2 * 8192) and max(1024, 8192).
+    // Without a Host tier Device slots are the only snapshot storage: a two-tap budget. A large
+    // chunk coarsens the ladder: max(4096, 2 * 8192) and max(1024, 8192).
     {
         EngineOptions options;
         options.max_concurrency             = 8;
@@ -61,7 +60,6 @@ int main() {
         const infernix::ContextCacheOptions out = normalize_engine_options(options).context_cache;
         failures +=
             check(out.host_capacity.is_explicit() && out.host_capacity_bytes() == 0U &&
-                      out.hybrid.device_snapshot_slots.resolved() == 10U &&
                       out.hybrid.max_new_taps.resolved() == 2U &&
                       out.hybrid.tap_ladder_tokens.resolved() == 16384U &&
                       out.hybrid.tap_min_gap_tokens.resolved() == 8192U,
@@ -72,8 +70,6 @@ int main() {
     {
         EngineOptions options;
         options.max_concurrency = 4;
-        options.context_cache.hybrid.device_snapshot_slots =
-            PolicyValue<std::uint32_t>::explicit_value(12);
         options.context_cache.hybrid.max_new_taps =
             PolicyValue<std::uint32_t>::explicit_value(3);
         options.context_cache.hybrid.tap_ladder_tokens =
@@ -81,33 +77,25 @@ int main() {
         options.context_cache.hybrid.tap_min_gap_tokens =
             PolicyValue<std::uint32_t>::explicit_value(512);
         const infernix::ContextCacheOptions out = normalize_engine_options(options).context_cache;
-        failures += check(out.hybrid.device_snapshot_slots.resolved() == 12U &&
-                              out.hybrid.max_new_taps.resolved() == 3U &&
+        failures += check(out.hybrid.max_new_taps.resolved() == 3U &&
                               out.hybrid.tap_ladder_tokens.resolved() == 8192U &&
                               out.hybrid.tap_min_gap_tokens.resolved() == 512U,
                           "explicit prefix cache overrides were not preserved");
     }
 
-    // A disabled cache keeps no snapshot slots and no Host tier, and refuses capacities for them.
+    // A disabled cache keeps no Host tier, and refuses capacities for it.
     {
         EngineOptions options;
         options.context_cache.enabled           = false;
         const infernix::ContextCacheOptions out = normalize_engine_options(options).context_cache;
-        failures += check(out.host_capacity_bytes() == 0U &&
-                              out.hybrid.device_snapshot_slots.resolved() == 0U,
-                          "a disabled prefix cache kept snapshot or Host capacity");
+        failures += check(out.host_capacity_bytes() == 0U,
+                          "a disabled prefix cache kept Host capacity");
     }
-    for (int variant = 0; variant < 2; ++variant) {
+    {
         EngineOptions options;
         options.context_cache.enabled = false;
-        if (variant == 0) {
-            options.context_cache.host_capacity =
-                PolicyValue<std::size_t>::explicit_value(1ULL << 30);
-        }
-        if (variant == 1) {
-            options.context_cache.hybrid.device_snapshot_slots =
-                PolicyValue<std::uint32_t>::explicit_value(2);
-        }
+        options.context_cache.host_capacity =
+            PolicyValue<std::size_t>::explicit_value(1ULL << 30);
         bool rejected = false;
         try {
             (void)normalize_engine_options(options);
@@ -140,17 +128,13 @@ int main() {
     }
 
     // Out-of-range tuning is rejected.
-    for (int variant = 0; variant < 3; ++variant) {
+    for (int variant = 0; variant < 2; ++variant) {
         EngineOptions options;
         if (variant == 0) {
-            options.context_cache.hybrid.device_snapshot_slots =
-                PolicyValue<std::uint32_t>::explicit_value(0);
-        }
-        if (variant == 1) {
-            options.context_cache.hybrid.device_snapshot_slots =
+            options.context_cache.hybrid.max_new_taps =
                 PolicyValue<std::uint32_t>::explicit_value(65);
         }
-        if (variant == 2) {
+        if (variant == 1) {
             options.context_cache.hybrid.tap_min_gap_tokens =
                 PolicyValue<std::uint32_t>::explicit_value(16);
         }
@@ -193,14 +177,12 @@ int main() {
         failures += check(qwen4.host_capacity.is_auto() &&
                               qwen4.host_capacity_bytes() >= (960ULL << 20) &&
                               qwen4.host_capacity_bytes() <= (1152ULL << 20) &&
-                              qwen4.hybrid.device_snapshot_slots.resolved() == 0U &&
                               qwen4.hybrid.max_new_taps.resolved() == 8U,
                           "Qwen3.8-Flash-Next prefix cache defaults are wrong");
         const EngineOptions qwen35_options = normalize_engine_options(options);
         const infernix::ContextCacheOptions& qwen35 = qwen35_options.context_cache;
         failures += check(qwen35.host_capacity.is_auto() &&
-                              qwen35.host_capacity_bytes() == 0U &&
-                              qwen35.hybrid.device_snapshot_slots.resolved() == 3U,
+                              qwen35.host_capacity_bytes() == 0U,
                           "Qwen3.5 prefix cache defaults changed");
         failures += check(qwen4_options.prefill_chunk.resolved() == 16384U &&
                               qwen4.hybrid.tap_ladder_tokens.resolved() == 8192U &&
@@ -238,24 +220,6 @@ int main() {
                               qwen4_over_out.context_cache.host_capacity_bytes() >
                                   qwen4_fit_out.context_cache.host_capacity_bytes(),
                           "Qwen3.8-Flash-Next auto Host tier scales with KV oversubscription");
-
-        // Tool-call holds: on by default for Qwen3.5, absent for Qwen3.8-Flash-Next, explicit
-        // values (zero turns them off) kept, and a disabled cache has none.
-        failures += check(qwen35.hybrid.tool_call_hold.resolved() == infernix::kDefaultToolCallHold &&
-                              qwen4.hybrid.tool_call_hold.resolved() == std::chrono::milliseconds{0},
-                          "tool-call hold defaults are wrong");
-        EngineOptions off = options;
-        off.context_cache.hybrid.tool_call_hold =
-            PolicyValue<std::chrono::milliseconds>::explicit_value(std::chrono::milliseconds{0});
-        failures += check(normalize_engine_options(off).context_cache.hybrid.tool_call_hold.resolved() ==
-                              std::chrono::milliseconds{0},
-                          "an explicit zero tool-call hold was not kept");
-        EngineOptions disabled;
-        disabled.context_cache.enabled = false;
-        failures +=
-            check(normalize_engine_options(disabled).context_cache.hybrid.tool_call_hold.resolved() ==
-                      std::chrono::milliseconds{0},
-                  "a disabled prefix cache kept a tool-call hold");
     }
 
     // --draft-tokens auto takes the model's most drafts unless given a ceiling (Qwen3.8-Flash-Next 7,
@@ -294,60 +258,19 @@ int main() {
                           "--expert-tail-skip did not reach Qwen3.8-Flash-Next");
     }
 
-    for (int variant = 0; variant < 3; ++variant) {
+    // Qwen3.8-Flash-Next refuses a cache with neither Host nor Disk tier.
+    {
         EngineOptions options;
-        options.context_cache.hybrid.tool_call_hold =
-            PolicyValue<std::chrono::milliseconds>::explicit_value(
-                std::chrono::seconds(variant == 0 ? -1 : 30));
-        if (variant == 2) { options.context_cache.enabled = false; }
-        bool rejected = false;
-        try {
-            (void)normalize_engine_options(options);
-        } catch (const std::invalid_argument&) { rejected = true; }
-        failures += check(rejected == (variant != 1), "a tool-call hold was misjudged");
-    }
-
-    // Qwen3.5 accepts every Host state precision (FP32, FP24, BF16).
-    for (const auto precision :
-         {infernix::HybridHostStatePrecision::Fp32, infernix::HybridHostStatePrecision::Fp24,
-          infernix::HybridHostStatePrecision::Bf16}) {
-        EngineOptions options;
-        options.context_cache.hybrid.host_state_precision = precision;
-        bool rejected                                     = false;
-        try {
-            (void)normalize_engine_options(options);
-        } catch (const std::invalid_argument&) { rejected = true; }
-        failures += check(!rejected, "Qwen3.5 rejected a supported Host state precision");
-    }
-
-    // Qwen3.8-Flash-Next refuses what its binding cannot serve: no Host tier, Device snapshot
-    // slots, a tool-call hold and a packed Host state.
-    for (int variant = 0; variant < 4; ++variant) {
-        EngineOptions options;
-        if (variant == 0) {
-            options.context_cache.host_capacity = PolicyValue<std::size_t>::explicit_value(0);
-        }
-        if (variant == 1) {
-            options.context_cache.hybrid.device_snapshot_slots =
-                PolicyValue<std::uint32_t>::explicit_value(1);
-        }
-        if (variant == 2) {
-            options.context_cache.hybrid.tool_call_hold =
-                PolicyValue<std::chrono::milliseconds>::explicit_value(std::chrono::seconds(30));
-        }
-        if (variant == 3) {
-            options.context_cache.hybrid.host_state_precision =
-                infernix::HybridHostStatePrecision::Fp24;
-        }
-        bool rejected = false;
+        options.context_cache.host_capacity = PolicyValue<std::size_t>::explicit_value(0);
+        bool rejected                       = false;
         try {
             (void)normalize_engine_options(options, infernix::models::Architecture::Qwen4Exp);
         } catch (const std::invalid_argument&) { rejected = true; }
         failures += check(rejected, "Qwen3.8-Flash-Next normalization accepted an unservable cache");
     }
 
-    // The Disk tier: Qwen3.8-Flash-Next / GLM-5.3-Flash only, where it replaces the Host tier file
-    // and may stand without a Host tier; a size needs its directory.
+    // The Disk tier: Qwen3.8-Flash-Next / GLM-5.3-Flash only, where it may stand without a Host
+    // tier; a size needs its directory.
     {
         EngineOptions options;
         options.context_cache.host_capacity         = PolicyValue<std::size_t>::explicit_value(0);
@@ -359,19 +282,18 @@ int main() {
                                   infernix::kDefaultPrefixDiskCacheBytes,
                           "a Disk tier without a Host tier was not accepted with its default size");
     }
-    for (int variant = 0; variant < 4; ++variant) {
+    for (int variant = 0; variant < 3; ++variant) {
         EngineOptions options;
         auto architecture = infernix::models::Architecture::Qwen4Exp;
-        if (variant == 0) { options.context_cache.hybrid.persistent_file = "file.cache"; }
-        if (variant == 1) {
+        if (variant == 0) {
             options.context_cache.hybrid.disk_directory = "disk-tier";
             architecture                                = infernix::models::Architecture::Qwen3_5;
         }
-        if (variant == 2) {
+        if (variant == 1) {
             options.context_cache.hybrid.disk_capacity_bytes =
                 PolicyValue<std::uint64_t>::explicit_value(1ULL << 30);
         }
-        if (variant == 3) {
+        if (variant == 2) {
             options.context_cache.hybrid.disk_directory = "disk-tier";
             options.context_cache.hybrid.disk_capacity_bytes =
                 PolicyValue<std::uint64_t>::explicit_value(0);
@@ -380,7 +302,7 @@ int main() {
         try {
             (void)normalize_engine_options(options, architecture);
         } catch (const std::invalid_argument&) { rejected = true; }
-        failures += check(rejected, "normalization accepted a Disk tier or cache file it cannot serve");
+        failures += check(rejected, "normalization accepted a Disk tier it cannot serve");
     }
     {
         EngineOptions options;

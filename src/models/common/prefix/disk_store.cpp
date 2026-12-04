@@ -9,33 +9,14 @@
 #include <unordered_map>
 #include <utility>
 
-#ifndef _WIN32
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#endif
 
 namespace infernix::models::common::prefix {
 
 namespace pc = runtime::prefix_cache;
-
-#ifdef _WIN32
-
-DiskStore::DiskStore(const std::filesystem::path&, std::string_view, const DiskGeometry&) {
-    throw std::runtime_error("the prefix cache Disk tier needs cuFile, which has no Windows build");
-}
-DiskStore::~DiskStore() = default;
-void DiskStore::compact(std::span<const DiskBlockRecord>, std::span<const DiskSnapshotRecord>) {}
-void DiskStore::append_block(const DiskBlockRecord&) {}
-void DiskStore::append_snapshot(const DiskSnapshotRecord&) {}
-void DiskStore::append_removal(std::uint32_t, std::span<const std::uint32_t>) {}
-void DiskStore::append_hits(std::uint32_t, std::uint32_t) {}
-bool DiskStore::writable(std::span<const std::uint32_t>) const noexcept { return false; }
-bool DiskStore::failed() const noexcept { return true; }
-void DiskStore::flush() {}
-
-#else
 
 namespace {
 
@@ -516,7 +497,5 @@ void DiskStore::journal_main() noexcept {
         durable_changed_.notify_all();
     }
 }
-
-#endif
 
 } // namespace infernix::models::common::prefix

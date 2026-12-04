@@ -78,21 +78,18 @@ selected for this process.
 
 Press Ctrl+C twice to stop the server. The first press only shows a prompt on the console's bottom
 line, beneath the statistics panel: `Press Ctrl+C again within 5 s to save the prefix cache and
-close` (`… to close` without `--prefix-cache-file` or `--prefix-cache-disk`). Without an interactive console, the prompt is
+close` (`… to close` without `--prefix-cache-disk`). Without an interactive console, the prompt is
 logged as a warning. A second press within those 5 seconds stops the server; otherwise the prompt
-disappears and serving continues. Ctrl+Break, closing the console window and `SIGTERM` stop at once.
+disappears and serving continues. `SIGTERM` stops at once.
 
 Stopping refuses new connections, and every running and queued request ends with an HTTP 503
-`service_unavailable` error, or an error event on a stream that has already started. The Engine
-then saves the prefix cache when `--prefix-cache-file` is set (Qwen3.5), or spills the RAM tier's
-snapshots that are not on disk yet to `--prefix-cache-disk` (GLM-5.3-Flash and Qwen3.8-Flash-Next), while the bottom
-line shows `Closing: saving the prefix cache | Press Ctrl+C again to exit without saving`. The
-process exits after logging `server stopped` and the save result. One more Ctrl+C during the stop
-exits at once without saving: an unfinished file save stops, its temporary file is deleted, and
-the previous file is kept; a spill stops between snapshots, and what already reached the disk
-stays usable. Ctrl+C with console text selected only copies the text. Windows ends the
-process about 5 seconds after its console window is closed, so stop with Ctrl+C when a large Host
-tier must be saved. Before the server is ready, one Ctrl+C ends startup at once.
+`service_unavailable` error, or an error event on a stream that has already started. When
+`--prefix-cache-disk` is set, the Engine spills the RAM tier's snapshots that are not on disk yet
+to the Disk tier while the bottom line shows `Closing: saving the prefix cache | Press Ctrl+C again
+to exit without saving`. The process exits after logging `server stopped` and the spill result. One
+more Ctrl+C during the stop exits at once without waiting: the spill stops between snapshots, and
+what already reached the disk stays usable. Before the server is ready, one Ctrl+C ends startup at
+once.
 
 ## Endpoints
 
@@ -142,11 +139,10 @@ How failures end:
   in-process: the server prints `CUDA_CHECK(...) failed` with the error and exits, without final
   request-log records for the requests in flight.
 
-The listener's port is its own: on Linux a second server cannot bind it beside a running one (the
-listener sets `SO_REUSEADDR`, which binds over an earlier server's TIME_WAIT remnants, but not
-`SO_REUSEPORT`; the Windows half of that exclusivity is not taken). A restart binds at once after a
-stop. A port in use stops the start before the model loads, with `cannot bind HOST:PORT: the port
-is in use ...`, and status 1.
+The listener's port is its own: a second server cannot bind it beside a running one (the listener
+sets `SO_REUSEADDR`, which binds over an earlier server's TIME_WAIT remnants, but not
+`SO_REUSEPORT`). A restart binds at once after a stop. A port in use stops the start before the
+model loads, with `cannot bind HOST:PORT: the port is in use ...`, and status 1.
 
 Every OpenAI-compatible response carries a unique `x-request-id` header, including streaming and
 error responses. Anthropic endpoints use their separate `request-id` contract.
@@ -158,8 +154,8 @@ response, the next `sequence_number`), and Anthropic Messages its `ping` event (
 not bytes, keeps the stream through a long prefill (Codex restarts its timer only on an event, and
 an SSE comment is none). The heartbeat changes no generated text, usage, stored Responses or
 request logs. Accepted
-connections also use TCP keepalive and a 15-second retransmission limit (`TCP_USER_TIMEOUT` on
-Linux, `TCP_MAXRTMS` on Windows); together with the heartbeat,
+connections also use TCP keepalive and a 15-second retransmission limit (`TCP_USER_TIMEOUT`);
+together with the heartbeat,
 a dead or unacknowledging peer is normally cancelled within about 20 seconds, including while the
 request is waiting or prefilling. A peer whose TCP stack remains connected and acknowledges data
 cannot be distinguished from a reading application; proxies must close their upstream engine
@@ -1464,7 +1460,7 @@ curl http://127.0.0.1:8080/v1/models \
 (`src/product/config/engine_config.h`). Core engine, memory, offload, and networking parameters
 are **required** and fail fast when omitted — pass explicit values or explicit `"auto"` (where
 supported) through `--config FILE` or CLI flags. Shared three-tier expert placement options
-(`--experts`, `--expert-placement`, `--expert-swap`, `--expert-ram-mib`, `--expert-pin-mib`,
+(`--experts`, `--expert-placement`, `--expert-swap`, `--expert-ram-mib`,
 `--expert-state`, `--expert-stripe`) are documented in [Expert placement](expert-placement.md);
 model-specific notes live in [GLM-5.3-Flash](glm5_3-flash.md) and
 [Qwen3.8-Flash-Next](qwen3_8-flash-next.md).
@@ -1482,7 +1478,6 @@ model-specific notes live in [GLM-5.3-Flash](glm5_3-flash.md) and
 | `--max-context N` | logical context ceiling of each sequence | **required** |
 | `--kv-capacity N\|auto` | explicit shared Main Text KV capacity, or maximize it from remaining GPU memory (`auto`; offloaded MoE models: `auto` = `max-concurrency * max-context`) | **required** |
 | `--vram-headroom-mib N\|auto` | VRAM in MiB left free after startup sizing (`auto`: 1024 with display / fixed pool, 512 with display / elastic pool, 256 headless; [Expert placement](expert-placement.md#vram-and-host-ram-budgets)) | `auto` |
-| `--vram-past-budget` | Windows offloaded MoE: also size the expert cache into VRAM withheld by the per-process WDDM budget ([Expert placement](expert-placement.md#vram-and-host-ram-budgets)) | off |
 | `--expert-tail-skip R` | Qwen3.8-Flash-Next approximate decode miss skip for rank `R..9` (`1..9`; [guide](qwen3_8-flash-next.md#run)) | off |
 | `--expert-state FILE\|off` | offloaded MoE saved expert usage ranking for warm starts; `off` starts cold and saves nothing ([Expert placement](expert-placement.md#startup-placement-forms)) | `<artifact>.expert-state` |
 | `--expert-stripe FILE` | offloaded MoE second-drive tail stripe (`tools/artifact/expert_stripe.py`) for SSD-tier reads ([Expert placement](expert-placement.md#ram-and-ssd-tiers)) | none |
@@ -1505,7 +1500,6 @@ model-specific notes live in [GLM-5.3-Flash](glm5_3-flash.md) and
 | `--experts SPEC\|auto` | offloaded MoE three-tier placement (`auto`, `vram=all`, or shares/counts; [Expert placement](expert-placement.md#startup-placement-forms)) | **required** (unless `--expert-placement` or `--expert-ram-mib`) |
 | `--expert-ram-mib N\|auto` | offloaded MoE Host RAM budget in MiB for routed experts; cannot combine with `--experts` / `--expert-placement` ([Expert placement](expert-placement.md#startup-placement-forms)) | `auto` |
 | `--ngram-residency auto\|ram\|volume` | Qwen3.8-Flash-Next PLE n-gram table residency ([guide](qwen3_8-flash-next.md#ple-n-gram-table)) | **required** when `--ngram-volume` is set |
-| `--expert-pin-mib N\|auto` | offloaded MoE cap in MiB on GPU page-locked expert RAM (Windows excess stays unpinned for CPU; [Expert placement](expert-placement.md#windows-page-locking-limit)) | `auto` |
 | `--cpu-expert-workers N\|auto` | offloaded MoE CPU expert worker threads (`0..256`; `0` disables CPU-served misses; `auto` uses the family default clamped to host hardware threads; [Expert placement](expert-placement.md#cpu-expert-offload-tuning)) | **required** |
 | `--cpu-expert-jobs N\|auto` | offloaded MoE maximum CPU-served misses per layer call (`0..512`; `0` disables CPU-served misses; `auto` uses the family default) | **required** |
 | `--cpu-pcie-share SPEC\|auto` | offloaded MoE host-memory misses kept on PCIe staging (the rest go to CPU up to `--cpu-expert-jobs`): `auto` (centralized link-tier and format-aware default), `N` (`0..256` 256ths), `P%` (`0%..100%`), or `narrow,wide[@cols]` (e.g. `128,104@4` or `50%,40.6%@4`) | **required** |
@@ -1545,17 +1539,12 @@ model-specific notes live in [GLM-5.3-Flash](glm5_3-flash.md) and
 | `--no-cuda-graph` | disable CUDA Graph decode | graphs on |
 | `--no-prefix-reuse` | disable the prefix cache: every request prefills from the root, and a paused request recovers by replay; rejected with `--host-context-mib` and the cache options below | prefix reuse on |
 | `--host-context-mib N\|auto` | pinned Host slab pool for prefix-cache KV blocks and state snapshots ([spec](maintainer/hybrid-prefix-cache-spec.md)). `0` disables Host tier (Qwen3.5: Device-only; GLM-5.3-Flash and Qwen3.8-Flash-Next: requires `--prefix-cache-disk`). `auto` computes `lines * KV_bytes(max-context) + 4 * max-concurrency * snapshot_bytes` (64 MiB step, no hardcoded GiB floor) from the loaded model's exact KV page and snapshot sizes and clamps to half of spare Host RAM (failing fast if below one snapshot) | **required** (unless `--no-prefix-reuse`) |
-| `--prefix-cache-disk DIR` | GLM-5.3-Flash and Qwen3.8-Flash-Next (Linux): persistent cuFile SSD prefix-cache tier (`slots.bin`, journal, manifest, lock; [guide](qwen3_8-flash-next.md#prefix-cache-and-disk-tier)) | off |
+| `--prefix-cache-disk DIR` | GLM-5.3-Flash and Qwen3.8-Flash-Next: persistent cuFile SSD prefix-cache tier (`slots.bin`, journal, manifest, lock; [guide](qwen3_8-flash-next.md#prefix-cache-and-disk-tier)) | off |
 | `--prefix-cache-disk-gib N` | size of the `--prefix-cache-disk` tier in GiB | `64` |
-| `--device-snapshot-slots N` | Qwen3.5 Device state snapshot slots (`1..64`; refused on offloaded MoE models) | `max-concurrency + 1`; `+ 2` without Host tier |
 | `--cache-taps-per-request N` | new prefill state snapshots per request (`0..64`) | `8`; `2` without Host tier |
 | `--cache-tap-ladder N` | history-snapshot ladder base G; flexible taps at `prompt − G·2^k` | `max(4096, 2 * prefill-chunk)` (Flash-Next caps chunk at `4096`) |
 | `--cache-tap-min-gap N` | minimum tokens between ladder snapshots | `max(1024, prefill-chunk)` (Flash-Next caps chunk at `4096`) |
 | `--no-queue-holds` | disable queue holds on prefix-cache eviction ([spec](maintainer/hybrid-prefix-cache-spec.md#96-queue-holds)) | holds on |
-| `--cache-tool-hold-secs N` | Qwen3.5: hold snapshots for `N` seconds (`0..3600`) after a tool-call turn; refused on offloaded MoE models ([spec](maintainer/hybrid-prefix-cache-spec.md#97-tool-call-holds)) | `30` (Qwen3.5) |
-| `--cache-host-state fp32\|fp24\|bf16` | Qwen3.5: Host-tier recurrent state precision (refused on offloaded MoE models; [spec](maintainer/hybrid-prefix-cache-spec.md#56-host-state-precision)) | `fp32` |
-| `--prefix-cache-file PATH` | Qwen3.5 only: restore Host tier on startup and save on clean shutdown (refused on offloaded MoE models; [spec](maintainer/hybrid-prefix-cache-spec.md#55-persistence-opt-in)) | off |
-| `--prefix-cache-save-mins N` | Qwen3.5 with `--prefix-cache-file`: periodic Host-tier save interval in minutes | off |
 | `--no-thinking` | disable thinking by default | thinking on |
 | `--preserve-thinking` | preserve closed-turn assistant reasoning by default | off |
 | `--tolerant-tool-calls` | recover complete tool calls cut by a malformed wrapper, a trailing suffix or the output budget instead of demoting them to text | off |
@@ -1589,10 +1578,9 @@ format repeats its quotes, separators and keys by construction, and a penalty on
 answers pick legal neighbouring tokens that change the content (a JSON string opened by `",`, so
 the value starts with a comma). A penalty from a process flag or the request still applies.
 
-For `C=--max-concurrency`, total Device StateImage capacity is `C+H`, where `H` is
-`--device-snapshot-slots` (0 with `--no-prefix-reuse`). The Host budget is startup-fixed context
-storage, not a limit on total process RAM. `--no-prefix-reuse` disables cross-request history reads
-and writes; pause/replay recovery remains available.
+The Host budget is startup-fixed context storage, not a limit on total process RAM.
+`--no-prefix-reuse` disables cross-request history reads and writes; pause/replay recovery remains
+available.
 
 Run `./build/apps/infernix-serve --help` for the exact option contract.
 
@@ -1676,7 +1664,6 @@ prefill-chunk-beside-decode = "auto"
 host-context-mib = "auto"
 host = "127.0.0.1"
 port = 8080
-prefix-cache-file = "qwen3_8_27b.cache"
 api-key = "local-secret"
 
 [cli]
@@ -1696,8 +1683,8 @@ max-context = 32768
   `stop-token-id` and `choice`) takes an array, each element given once in order; any other option
   refuses an array.
 - Each value is validated as on the command line. Leading `~/` on filesystem path options expands to
-  the user's home directory (`HOME` on Linux, `USERPROFILE` on Windows); relative paths resolve
-  against the launch directory, not the file's.
+  the user's home directory (`HOME`); relative paths resolve against the launch directory, not the
+  file's.
 - Options on the command line override the file wherever `--config` appears (including `--spec none`
   and `--no-vision` cleanly overriding TOML `spec` / `vision` settings). Values of a repeatable
   option accumulate: the command line's are added to the file's.
@@ -1783,10 +1770,9 @@ it is renamed `FILE.1`, older files move up to `FILE.2` .. `FILE.K` for `--reque
 file is deleted instead. A file already at the limit when the server starts is rotated before it
 writes. Every new file begins with a verbatim copy of this server's `server_start` record (same
 `server_instance_id` and timestamp), so each retained file can be read on its own; a reader that
-combines files should count one start per `server_instance_id`. If the rename fails, for example
-because another process holds `FILE` open without delete sharing on Windows, the server logs a
-warning, keeps appending to `FILE`, and tries again after another `N` MiB. Rotated names are also
-checked against the model artifact path.
+combines files should count one start per `server_instance_id`. If the rename fails, the server
+logs a warning, keeps appending to `FILE`, and tries again after another `N` MiB. Rotated names are
+also checked against the model artifact path.
 
 Every line is one `infernix_serve_request_log` schema-v29 JSON object. All events carry
 `timestamp_unix_ms` and a process-unique `server_instance_id`; request IDs are monotonic only within
@@ -1974,8 +1960,7 @@ with no Host copy, which remove them and the blocks after them from the cache. W
 snapshots held for waiting requests, `held_device_evictions` counts Device copies of held blocks
 evicted anyway (Host-backed ones first), `held_snapshot_losses` held snapshots that were lost, and
 `held_host_refusals` Host snapshot or block writes skipped because only held snapshots were left to
-evict. `tool_call_holds` counts holds placed after a reply ending in a tool call
-(`--cache-tool-hold-secs`).
+evict.
 
 The JSONL `throughput.host_work` object is the aggregation authority: the Engine worker counts each
 wall-time segment once, independent of batch size. `elapsed_seconds` contains the same five

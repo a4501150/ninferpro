@@ -296,96 +296,11 @@ struct Snapshot {
   packed byte `o` lives in slab `o / slab_bytes`), and a snapshot with a tail one slab more. The
   free list is an index stack, O(1). There is no fragmentation and no geometry check: capacity is
   `free_slabs`. A nonzero budget smaller than one snapshot plus one block is rejected at startup.
-  The pool is pinned in chunks of at most 4 GiB of whole slabs (one very large pinned allocation can
-  fail or stall under WDDM); a slab never crosses chunks. A strided copy run joins consecutive
+  The pool is pinned in chunks of at most 4 GiB of whole slabs; a slab never crosses chunks. A strided copy run joins consecutive
   pages only while their slab records share a chunk and advance by one pitch no larger than the
   device's maximum copy pitch. Any two records form a candidate run, so records in different
   chunks, or gigabytes apart in one, must be split explicitly. A 52 GB Host tier otherwise produced
   an invalid `cudaMemcpy2DAsync` that aborted the server.
-
-### 5.5 Persistence (opt-in)
-
-With `persistent_file` (`--prefix-cache-file`), the Host tier outlives the process. `infernix-serve`
-resolves the path to an absolute one at launch. It rejects a directory, a missing parent
-directory, or `--host-context-mib 0`, so an unusable location fails before any caching:
-
-- **Save**, in the worker's orderly stop, which `Engine::stop()` or the Engine's destruction
-  starts. `infernix-serve` calls `stop()` on a confirmed Ctrl+C (a second press within 5 s,
-  `serve/stop_control.h`), Ctrl+Break, `SIGTERM` or console close. Running and queued requests
-  then fail as Unavailable at the next unit boundary instead of holding the stop until they
-  finish; the worker answers them before the cleanup that saves, so no answer waits for the
-  save. One more Ctrl+C exits at once without saving: through the shared
-  `PrefixCacheSaveControl` (`HybridPrefixCacheOptions::persistent_save`) the save stops before
-  its next slab or before the rename, deletes its temporary file and ends, and `infernix-serve`
-  waits up to 2 s for that before exiting. A save not yet begun never begins, and one still in
-  the Device drain is not waited for. The console-close handler blocks while `main` unwinds, but
-  Windows ends the process about 5 s after a close, which leaves the temporary file until the
-  next save. Either way an unfinished save leaves the previous file in place.
-  `Program::shutdown_cleanup` releases every lane first, so requests still in flight write their
-  committed blocks through, and saves before the cleanup drops the cache. Every Host write
-  lands, then every retained (not superseded, §9.3) Host-resident snapshot whose anchor path is
-  Host-resident, and exactly those paths, are written parents first with their slab bytes (a
-  temporary file renamed into place). Dead KV, superseded snapshots and Device-only content are
-  not saved. A worker that ended on a fatal error saves
-  nothing, so the previous file stays in place. A worker recovery (OOM or recoverable logic
-  error) empties the cache like every cleanup, so a later save holds only what was cached after it.
-- **Periodic save**, with `persistent_save_interval` (`--prefix-cache-save-mins N`, which requires
-  `--prefix-cache-file`): the same save also runs while the Engine serves, at the first worker
-  boundary once the interval has passed — also while requests run; it pauses generation for its
-  duration — and only when the Host tier has been written since the last save. Like the shutdown
-  save it writes `<file>.tmp` and replaces the file only once complete; stopping the Engine
-  abandons a periodic save in progress. The Engine core tracks the interval
-  (`prefix_save_interval_`); the Program gates on the Host-write counter
-  (`Program::save_hybrid_cache_now`).
-- **Load**, at Engine construction before any request: the file is used only when its fingerprint
-  (absolute artifact path, size and modification time, prefill signature, KV storage, speculative
-  backend, RoPE scaling, and the product binary's identity — build id plus executable size and
-  time, so any rebuild invalidates it) and its Host geometry equal the running Engine's, and its
-  size matches its tables. The file (format 3) holds the header, the block table, the snapshot
-  table and only then the slab bytes, so the loader chooses before it reads any slab. A Host tier
-  that holds the whole file restores all of it. A smaller one restores whole snapshots, greedily
-  by the GDSF density of §9.3 without its time-dependent base — (1 + hits) × the prefill a
-  restore saves from the root, per byte of image, tail and anchor path — each with the path
-  blocks it needs and no others, and reads only those slabs (`plan_host_restore`); the startup
-  log then warns `prefix cache partly restored` with the kept and saved counts and the Host tier
-  the file needs. A tier that holds none of the snapshots restores nothing, since a restore keeps
-  only the blocks its snapshots resume through; the log then warns `prefix cache not restored`
-  with the tier the file needs, and that the save at shutdown replaces the file. Entries are rebuilt Host-only, parents before children, without evicting
-  anything, and their first requests restore blocks and images through the ordinary Host restore
-  path. A damaged file loads nothing.
-- The startup log shows the read of an accepted file as a progress phase (`loading prefix cache`,
-  then `prefix cache read | bytes | time | rate`), then reports what was restored or why nothing
-  was; the shutdown log reports the save.
-
-### 5.6 Host state precision
-
-Snapshot images take most of a full Host tier: in NInfer's production runs of this cache (27B,
-DFlash2, a full 52 GB tier) images held a median 34–79 % of the used bytes per run, and the FP32
-Gated DeltaNet recurrent state is 144 of an image's 186.8 MiB (§3.2). `--cache-host-state`
-(`HybridPrefixCacheOptions::host_state_precision`, Qwen3.5 only) chooses its Host form:
-
-| form | recurrent state per 27B image | image (DFlash2) | restore |
-|---|---:|---:|---|
-| `fp32` (default) | 144 MiB | 186.8 MiB | exact |
-| `fp24`: sign, exponent, 15 mantissa bits | 108 MiB | 150.8 MiB | relative error ≤ 2^-16 per value |
-| `bf16` | 72 MiB | 114.8 MiB | relative error ≤ 2^-8 per value |
-
-- The StateImage's Host layout (`StateImageSpec::recurrent_host`) carries the packed form, so Host
-  slab counts, GDSF sizes, restore bytes and the persistent file's geometry all use the smaller
-  image; the file fingerprint also records the form.
-- Writes pack each layer's state with `ops::pack_fp32_state` (round to nearest even) into a Device
-  staging buffer on the transfer stream and copy it out; restores copy it into a second staging
-  buffer on the restore stream and unpack it with `ops::unpack_fp32_state` (exact) before that
-  layer's event, so the layer-pipelined restore (§6.5) is unchanged. Both buffers hold one layer's
-  packed state (2.25 MiB for 27B `fp24`) and are planned with the StateImage pool. Conv state,
-  continuation hidden, DFlash rings and the KV window stay exact.
-- Device snapshots stay exact, so the same snapshot resumes identically from its Device slot and
-  rounded from the Host (`fp24`/`bf16`). Each Host restore rounds once; a conversation restored from the Host every
-  turn accumulates one rounding per turn on state that the GDN decay partly forgets. On 18
-  Host-restored 27B turns both forms met the resume-equivalence criterion of §13.2 (greedy
-  agreement no worse than a different prefill chunking); NLL was not measured. The agentic A/B
-  showed no consistent gain at a 16 GB Host tier (§16.6), so `fp32` stays the default and the packed
-  forms are an option for Host tiers too small for the working set.
 
 ---
 
@@ -949,32 +864,6 @@ requests at the back of the queue still lose theirs. They change who loses it, f
 request partly to the furthest-back requests wholly, and they remove the miss cascade.
 `--no-queue-holds` restores plain LRU/GDSF eviction for comparison.
 
-### 9.7 Tool-call holds
-
-Queue holds (§9.6) know only the requests already queued. An agent whose reply ends in a tool call
-returns with the next turn once the tool has run, typically seconds later, while other
-conversations' admissions push its blocks off the Device (KVFlow, NeurIPS 2025; Continuum, ICLR
-2026, which pins a request's KV across tool calls). `--cache-tool-hold-secs N`
-(`HybridPrefixCacheOptions::tool_call_hold`, Qwen3.5 only; default 30 s, `0` turns it off):
-
-- When a finished request produced tool calls (`OutputSession::has_tool_calls`), the Engine holds
-  what its next turn resumes from: the endpoint the finish published (an echoing client) and the
-  prompt's last tap (a client re-rendering the reply), until `N` seconds have passed. A reply too
-  short for an endpoint (fewer than 64 tokens past the deepest snapshot) holds the deepest snapshot
-  the lane resumed from or published instead.
-- The holds share the queue holds' ranks after every queued request's source, earliest deadline
-  first, within `kMaxQueueHolds`, and so share their effect: the held paths' Device copies are
-  evicted after every unheld entry, and a held snapshot is never a Host victim. A hold ends when
-  the conversation's next request binds from one of its snapshots, or at its deadline; it never
-  blocks an admission or a unit reservation.
-- Qwen3.8-Flash-Next publishes endpoints asynchronously, after the lane may have been reused, so
-  it has no tool-call holds: its default is zero and `normalize_engine_options` refuses another
-  value.
-- A hold changes which snapshot a conversation's next turn resumes from, not how any computation
-  runs, but a different resume point is a different prefill decomposition and can move a greedy
-  near-tie (§13.2), like any change of cache contents.
-- `tool_call_holds` counts holds placed.
-
 ---
 
 ## 10. Invariants
@@ -1164,19 +1053,14 @@ the page-prefix fork on `KVAddressSpaceStore` and copied-destination activation 
 
 ```cpp
 struct HybridPrefixCacheOptions {
-    std::optional<std::uint32_t> device_snapshot_slots;     // --device-snapshot-slots
-    std::optional<std::uint32_t> max_new_taps;              // --cache-taps-per-request
-    std::optional<std::uint32_t> tap_ladder_tokens;         // --cache-tap-ladder (G)
-    std::optional<std::uint32_t> tap_min_gap_tokens;        // --cache-tap-min-gap
-    std::filesystem::path persistent_file;                  // --prefix-cache-file (§5.5)
+    PolicyValue<std::uint32_t> max_new_taps;                // --cache-taps-per-request
+    PolicyValue<std::uint32_t> tap_ladder_tokens;           // --cache-tap-ladder (G)
+    PolicyValue<std::uint32_t> tap_min_gap_tokens;          // --cache-tap-min-gap
     std::string persistent_identity;                        // set by the product binary
-    PrefixCacheSaveControl persistent_save;                 // abandons the save (§5.5)
-    std::filesystem::path disk_directory;                   // --prefix-cache-disk, Qwen4Exp (§17.1)
-    PolicyValue<std::uint64_t> disk_capacity_bytes;         // --prefix-cache-disk-gib, offloaded MoE (§17.1)
-    std::chrono::seconds persistent_save_interval{0};       // --prefix-cache-save-mins (§5.5)
+    PrefixCacheSaveControl persistent_save;                 // abandons Disk shutdown spill (§17.1)
+    std::filesystem::path disk_directory;                   // --prefix-cache-disk (§17.1)
+    PolicyValue<std::uint64_t> disk_capacity_bytes;         // --prefix-cache-disk-gib (§17.1)
     bool queue_holds = true;                                // --no-queue-holds turns off (§9.6)
-    PolicyValue<std::chrono::milliseconds> tool_call_hold;  // --cache-tool-hold-secs (§9.7)
-    HybridHostStatePrecision host_state_precision = Fp32;   // --cache-host-state (§5.6)
 };
 
 struct ContextCacheOptions {
@@ -1194,13 +1078,12 @@ Host tier present when the budget is nonzero:
 | value | automatic resolution | reason |
 |---|---|---|
 | `host_capacity` | all families: `lines * KV_bytes(max-context) + 4 * max-concurrency * snapshot_bytes` (64 MiB grid, no hardcoded GiB floor; `lines = 1..3` from KV oversubscription), clamped to half of spare Host RAM after RAM experts and failing fast if below one snapshot; `0` disables Host tier | adapts Host tier directly to physical KV and recurrent state sizes without spilling experts to SSD |
-| `device_snapshot_slots` | `C + 1` with a Host tier, `C + 2` without | one resident snapshot per live conversation, plus staging; without Host the slots are the only snapshot storage |
-| `max_new_taps` | 8 with a Host tier, 2 without | without Host, taps would evict other conversations' snapshots |
+| `max_new_taps` | 8 with a Host or Disk tier, 2 without | without backing storage, taps would evict other conversations' snapshots |
 | `tap_ladder_tokens` | `max(4096, 2·chunk)` | ladder taps land on chunk boundaries; a finer ladder only duplicates them |
 | `tap_min_gap_tokens` | `max(1024, chunk)` | the same |
 | KV capacity (`infernix-serve`) | explicit `--kv-capacity N\|auto` required | free VRAM becomes Device block cache (`auto`) or explicit token pool |
 
-With the cache disabled, `host_capacity` and `device_snapshot_slots` resolve to 0 and a nonzero
+With the cache disabled, `host_capacity` and `disk_capacity_bytes` resolve to 0 and a nonzero
 explicit value is rejected.
 
 ---
@@ -1213,7 +1096,6 @@ explicit value is rejected.
 | Snapshots crowd KV out of host memory | GDSF weighs bytes against recompute seconds on the same scale for both. Dead-KV sweep runs first. |
 | Write-through competes with decode | Copy engines only, batched when a lane releases its blocks; decode rounds/s were unchanged with prefetch and write-through active (§16.3). Write-through can be throttled when decode is active without changing correctness. |
 | Unbacked device eviction deletes subtrees | Only happens with no or full host cache. Backed entries are always preferred. |
-| Large pinned allocations on Windows | Chunked allocation; the startup ledger reports the resolved size. |
 | No session keys | Content addressing reproduces chain reuse; the protocol surface is unchanged. |
 | A branch supersedes its parent's snapshot | A lineage that continues past the snapshot it resumed from supersedes it, even when another conversation (the branch's parent) still resumes there: at that moment the cache cannot tell a branch from the conversation's own next turn. With a Host tier the snapshot keeps its Host copy and the parent resumes from it. Device-only (`--host-context-mib 0`) it keeps its slot while an older superseded owner exists; endpoints that a re-rendering conversation went past are superseded first (§9.3, passed endpoints), so there normally is one. With every slot held by retained snapshots, the branch's next snapshot still takes the parent's slot. |
 
@@ -1230,17 +1112,16 @@ explicit value is rejected.
   the opener tap is skipped because the client echoes generated turns verbatim (§7.1).
 - **One pinned Host slab pool, pinned in ≤ 4 GiB chunks.** KV blocks, snapshot images, and
   snapshot tails share one slab pool split dynamically by GDSF value; strided transfers never cross
-  4 GiB chunk boundaries (required under WDDM).
+  chunk boundaries or exceed the device's maximum copy pitch.
 - **Non-blocking layer-pipelined restores & coalescing.** Host restores overlap the first prefill
   pass layer by layer (§6.5); concurrent prompts sharing a new prefix wait for a boundary tap from
   the leading lane instead of prefilling twice (§12.2).
 - **Eviction & supersession.** Dead KV goes first, then superseded snapshots, then lowest-GDSF
   retained snapshots (valued against nearest retained ancestor); queue holds protect waiting
   requests' resume sources (§9.6); blocked-head Host blocks prefetch into spare Device cache (§6.6).
-- **Operational safety.** Restoring from a persistence file larger than `--host-context-mib`
-  restores highest-value snapshots and their paths first (with a warning). Shutdown answers
-  running/queued requests before writing persistence. Cancellations and failed admissions wait for
-  the Device before returning pages or slots.
+- **Operational safety.** Shutdown answers running/queued requests before spilling the Host tier to
+  `--prefix-cache-disk`. Cancellations and failed admissions wait for the Device before returning
+  pages or slots.
 
 ### 16.2 Rejected and not built
 
@@ -1325,6 +1206,6 @@ rules and measurements live in the family's design doc:
 
 | Family | Tiers & Host default | Snapshot & tap rules | Preemption & special rules | Authority |
 |---|---|---|---|---|
-| **Qwen3.5 (`qwen3_5`)** | Device + Host (`--host-context-mib auto` computes `lines * KV_bytes + 4 * C * snapshot_bytes` from loaded checkpoint geometry, clamped to half of spare Host RAM with fail-fast below one snapshot; `0` = Device-only); optional `--prefix-cache-file`; Device snapshot slots, tool-call holds (30 s), packed Host state (`fp32\|fp24\|bf16`) | Exact + flexible ladder taps + finish endpoints; shared `runtime/prefix_cache` index | Replay recovery (no pause snapshots) | §4–§15 above, [Qwen3.5 model](qwen3_5-model.md) |
-| **Qwen3.8-Flash-Next (`qwen4_exp`)** | Centralized 3-tier (`common/prefix/tiered_cache`): VRAM KV + idle-lane GPU slots → Host (`--host-context-mib auto` computes `lines * KV_bytes + 4 * C * snapshot_bytes` from exact slab/snapshot sizes, no hardcoded GiB floor, clamped to half of spare Host RAM with fail-fast below one snapshot; `0` allowed with Disk) and/or Linux cuFile Disk (`--prefix-cache-disk`); no dedicated Device snapshot slots, file save, packed state, or tool-call holds | Shared `runtime/prefix_cache` index + `call_plan` (§17.1); branch taps (`>= 1024`), fresh one-call tail tap, prompt-end zero-token resume (§17.2), finish endpoints; captures do not supersede earlier taps of the same prompt | Pause snapshots (§17.1 rule 7); MTP cell rules MR1–MR9 | [Qwen3.8-Flash-Next §15](qwen3_8-flash-next-design.md#15-prefix-cache-preemption-and-scheduling) |
-| **GLM-5.3-Flash (`glm5_next`)** | Centralized 3-tier (`common/prefix/tiered_cache`): VRAM KV + idle-lane GPU slots → Host (`--host-context-mib auto` computes `lines * KV_bytes + 4 * C * snapshot_bytes` from exact slab/snapshot sizes, no hardcoded GiB floor, clamped to half of spare Host RAM with fail-fast below one snapshot; `0` allowed with Disk) and/or Linux cuFile Disk (`--prefix-cache-disk`); no dedicated Device snapshot slots, file save, packed state, or tool-call holds | Shared `runtime/prefix_cache` index + `call_plan`; chunk-grid taps only (projection routes are width-keyed); no finish endpoints; off-grid prompt-end captures are `exact_only` (§17.2); mixed rounds refused when publishing | Incremental KV reservation with pause/Replay recovery (reuses snapshots up to paused frontier) | [GLM-5.3-Flash §12](glm5_3-flash-design.md#12-prefix-cache) |
+| **Qwen3.5 (`qwen3_5`)** | Device + Host (`--host-context-mib auto` computes `lines * KV_bytes + 4 * C * snapshot_bytes` from loaded checkpoint geometry, clamped to half of spare Host RAM with fail-fast below one snapshot; `0` = Device-only); internal Device snapshot slots (`C + 1` with Host, `C + 2` without), exact FP32 Host state | Exact + flexible ladder taps + finish endpoints; shared `runtime/prefix_cache` index | Replay recovery (no pause snapshots) | §4–§15 above, [Qwen3.5 model](qwen3_5-model.md) |
+| **Qwen3.8-Flash-Next (`qwen4_exp`)** | Centralized 3-tier (`common/prefix/tiered_cache`): VRAM KV + idle-lane GPU slots → Host (`--host-context-mib auto` computes `lines * KV_bytes + 4 * C * snapshot_bytes` from exact slab/snapshot sizes, no hardcoded GiB floor, clamped to half of spare Host RAM with fail-fast below one snapshot; `0` allowed with Disk) and/or cuFile Disk (`--prefix-cache-disk`) | Shared `runtime/prefix_cache` index + `call_plan` (§17.1); branch taps (`>= 1024`), fresh one-call tail tap, prompt-end zero-token resume (§17.2), finish endpoints; captures do not supersede earlier taps of the same prompt | Pause snapshots (§17.1 rule 7); MTP cell rules MR1–MR9 | [Qwen3.8-Flash-Next §15](qwen3_8-flash-next-design.md#15-prefix-cache-preemption-and-scheduling) |
+| **GLM-5.3-Flash (`glm5_next`)** | Centralized 3-tier (`common/prefix/tiered_cache`): VRAM KV + idle-lane GPU slots → Host (`--host-context-mib auto` computes `lines * KV_bytes + 4 * C * snapshot_bytes` from exact slab/snapshot sizes, no hardcoded GiB floor, clamped to half of spare Host RAM with fail-fast below one snapshot; `0` allowed with Disk) and/or cuFile Disk (`--prefix-cache-disk`) | Shared `runtime/prefix_cache` index + `call_plan`; chunk-grid taps only (projection routes are width-keyed); no finish endpoints; off-grid prompt-end captures are `exact_only` (§17.2); mixed rounds refused when publishing | Incremental KV reservation with pause/Replay recovery (reuses snapshots up to paused frontier) | [GLM-5.3-Flash §12](glm5_3-flash-design.md#12-prefix-cache) |

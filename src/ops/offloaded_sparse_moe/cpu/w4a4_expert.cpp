@@ -5,21 +5,13 @@
 #include <stdexcept>
 #include <vector>
 
-#if defined(__x86_64__) || defined(_M_X64)
+#if defined(__x86_64__)
+#    include <cpuid.h>
 #    include <immintrin.h>
-#    if defined(_MSC_VER)
-#        include <intrin.h>
-#    else
-#        include <cpuid.h>
-#    endif
 #    define INFERNIX_MOE_X86 1
 #endif
 
-#if defined(_MSC_VER) && !defined(__clang__)
-#    define INFERNIX_TARGET(x)
-#else
-#    define INFERNIX_TARGET(x) __attribute__((target(x)))
-#endif
+#define INFERNIX_TARGET(x) __attribute__((target(x)))
 
 namespace infernix::ops::offloaded_moe {
 namespace {
@@ -392,21 +384,6 @@ struct CpuFeatures {
 CpuFeatures detect_features() {
     CpuFeatures f;
     unsigned a = 0, b = 0, c = 0, d = 0;
-#    if defined(_MSC_VER)
-    int r[4];
-    __cpuid(r, 0);
-    const unsigned max_leaf = static_cast<unsigned>(r[0]);
-    __cpuid(r, 1);
-    c = static_cast<unsigned>(r[2]);
-    const bool osxsave = (c & (1U << 27)) != 0;
-    const unsigned long long xcr0 = osxsave ? _xgetbv(0) : 0;
-    if (max_leaf < 7) { return f; }
-    __cpuidex(r, 7, 0);
-    b = static_cast<unsigned>(r[1]);
-    c = static_cast<unsigned>(r[2]);
-    __cpuidex(r, 7, 1);
-    a = static_cast<unsigned>(r[0]);
-#    else
     if (__get_cpuid_max(0, nullptr) < 7) { return f; }
     __cpuid(1, a, b, c, d);
     const bool osxsave = (c & (1U << 27)) != 0;
@@ -421,7 +398,6 @@ CpuFeatures detect_features() {
     __cpuid_count(7, 1, a, b, c, d);
     b = b7;
     c = c7;
-#    endif
     const bool ymm = (xcr0 & 0x6) == 0x6;
     const bool zmm = (xcr0 & 0xE6) == 0xE6;
     f.avx2    = ymm && (b & (1U << 5)) != 0;

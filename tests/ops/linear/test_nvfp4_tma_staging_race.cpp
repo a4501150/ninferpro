@@ -1,13 +1,8 @@
-// A focused regression test for the Windows-only NVFP4 W4A4 TMA descriptor-staging race.
+// Back-to-back eager and CUDA Graph NVFP4 W4A4 TMA descriptor regression test.
 //
-// The Windows staging path stores the over-aligned CUtensorMap descriptor struct into one
-// persistent device buffer that every eager launch reuses, and gives each launch captured into a
-// CUDA Graph a device copy of its own (core/tma_descriptor_staging.cuh). A launch that reads
-// another launch's descriptors (staged too early, too late, or a stale tensor map in the TMA
-// proxy) computes against a foreign weight. This harness fires the TMA route
-// back-to-back (no inter-launch sync) with distinct weights and compares every launch against an
-// isolated (synced) reference: any divergence means a launch read a stale or foreign descriptor.
-// It covers both staging sites: the plain Linear TMA (launch_tma) and the fused LinearSwiGLU TMA.
+// Fires the TMA route back-to-back (no inter-launch sync) with distinct weights and compares every
+// launch against an isolated (synced) reference: any divergence means a launch read a stale or
+// foreign descriptor. Covers both plain Linear TMA (launch_tma) and fused LinearSwiGLU TMA.
 
 #include "core/arena.h"
 #include "core/decode_graph.h"

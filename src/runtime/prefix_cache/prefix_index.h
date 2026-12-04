@@ -221,11 +221,6 @@ struct BlockIdentity {
     std::span<const TokenId> tokens;
 };
 
-struct RestoredBlock {
-    NodeRef node;
-    std::uint32_t slab = kNoId;
-};
-
 struct PrefixIndexStats {
     std::uint32_t nodes                   = 0;
     std::uint32_t snapshots               = 0;
@@ -490,24 +485,7 @@ public:
                                                       SnapshotKind kind, bool head_residual = false,
                                                       bool exact_only = false);
 
-    // ---- persistence ---------------------------------------------------------------------------
-    // What a saved Host tier keeps: every Host-resident snapshot whose anchor path is Host-resident
-    // throughout, and exactly those paths, parents before children. Other Host content is dead
-    // (no snapshot can resume through it) or unreachable after a restart.
-    void collect_persistable(std::vector<NodeRef>& nodes,
-                             std::vector<SnapshotRef>& snapshots) const;
     [[nodiscard]] BlockIdentity block_identity(NodeRef node) const;
-    // Rebuild a saved Host tier into a fresh index, parents before children and anchors before
-    // their snapshots, in the selection plan_host_restore made. Nothing is evicted to make room;
-    // absent means no slab, node or snapshot entry was free, or the entry already exists.
-    [[nodiscard]] std::optional<RestoredBlock> restore_host_block(NodeRef parent,
-                                                                  std::uint64_t lookup_hash,
-                                                                  std::span<const TokenId> tokens,
-                                                                  std::uint64_t extra);
-    [[nodiscard]] std::optional<SnapshotRef>
-    restore_host_snapshot(NodeRef anchor, std::uint32_t frontier, std::span<const TokenId> tail,
-                          SnapshotKind kind, std::uint32_t hits, bool head_residual = false,
-                          bool exact_only = false);
 
     // ---- views
     // ------------------------------------------------------------------------------------
@@ -658,7 +636,6 @@ private:
     [[nodiscard]] bool image_backed(const Snapshot& snapshot) const noexcept;
     [[nodiscard]] bool tail_backed(const Snapshot& snapshot) const noexcept;
 
-    [[nodiscard]] bool take_free_slabs(std::uint32_t count, std::vector<std::uint32_t>& out);
     // Evicts dead KV, superseded snapshots, then retained snapshots in GDSF order until `count`
     // slabs are free, but no retained snapshot with a priority above `claim`.
     [[nodiscard]] bool allocate_slabs(std::uint32_t count, std::vector<std::uint32_t>& out,
@@ -780,35 +757,5 @@ private:
     double inflation_              = 0.0;
     PrefixIndexStats counters_;
 };
-
-// ---- restore planning (§5.5) -------------------------------------------------------------------
-// A saved snapshot as the restore plan sees it.
-struct SavedSnapshotShape {
-    // Index of its anchor among the saved blocks; -1 for the root.
-    std::int32_t anchor    = -1;
-    std::uint32_t frontier = 0;
-    // Host slabs it takes: the image's, plus one for a tail.
-    std::uint32_t slabs = 0;
-    std::uint32_t hits  = 0;
-};
-
-struct HostRestorePlan {
-    std::vector<bool> blocks;
-    std::vector<bool> snapshots;
-    // Host slabs the chosen entries take.
-    std::uint64_t slabs = 0;
-};
-
-// Chooses what an empty Host tier of `host_slabs` restores from a saved one: everything when it
-// fits. Otherwise snapshots are taken greedily by the GDSF density of §9.3 without its
-// time-dependent base — (1 + hits) times the prefill a restore saves from the root, per byte of
-// image, tail and anchor path. Each takes its own slabs and the path blocks not yet chosen; one
-// that does not fit is passed over for later ones that may. Blocks are chosen only on a chosen
-// snapshot's path, so no restored block is dead. `block_parents` lists every saved block's parent
-// index (-1 for the root), parents first.
-[[nodiscard]] HostRestorePlan plan_host_restore(std::span<const std::int32_t> block_parents,
-                                                std::span<const SavedSnapshotShape> snapshots,
-                                                std::uint64_t host_slabs,
-                                                const PrefixIndexConfig& config);
 
 } // namespace infernix::runtime::prefix_cache

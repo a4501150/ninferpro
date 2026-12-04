@@ -157,8 +157,6 @@ int main(int argc, char** argv) {
         options.enable_vision   = argc > 4 && std::string_view(argv[4]) == "vision";
         options.prefill_chunk = infernix::PolicyValue<std::uint32_t>::explicit_value(128);
         options.kv_cache      = infernix::KvCacheStorage::Fp8E4M3Row256;
-        options.context_cache.hybrid.device_snapshot_slots =
-            infernix::PolicyValue<std::uint32_t>::explicit_value(8);
         options.context_cache.host_capacity =
             infernix::PolicyValue<std::size_t>::explicit_value(512ULL << 20);
         // The prefix cache keeps whole 64-token blocks and snapshots inside the prompt, so the
@@ -175,8 +173,6 @@ int main(int argc, char** argv) {
         const bool qwen4   = volume != nullptr && *volume != '\0';
         if (qwen4) {
             options.ngram_volume_path = volume;
-            options.context_cache.hybrid.device_snapshot_slots =
-                infernix::PolicyValue<std::uint32_t>::automatic();
             options.context_cache.host_capacity = infernix::PolicyValue<std::size_t>::automatic();
         }
         options.use_cuda_graph = argc < 3 || std::string_view(argv[2]) != "eager";

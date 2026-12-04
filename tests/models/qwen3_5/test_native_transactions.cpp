@@ -47,7 +47,6 @@ EngineOptions program_options(SpeculativeBackend backend) {
     options.speculative.backend                        = backend;
     options.speculative.draft_tokens                   = backend == SpeculativeBackend::None ? 0U : 3U;
     options.context_cache.enabled                      = false;
-    options.context_cache.hybrid.device_snapshot_slots = PolicyValue<std::uint32_t>::explicit_value(0);
     options.context_cache.host_capacity                = PolicyValue<std::size_t>::explicit_value(0);
     return options;
 }

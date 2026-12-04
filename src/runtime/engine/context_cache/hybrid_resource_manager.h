@@ -110,7 +110,6 @@ public:
         out.hybrid_held_device_evictions   = hybrid.held_device_evictions;
         out.hybrid_held_snapshot_losses    = hybrid.held_snapshot_losses;
         out.hybrid_held_host_refusals      = hybrid.held_host_refusals;
-        out.hybrid_tool_call_holds         = hybrid.tool_call_holds;
         // The Disk tier (Qwen4Exp).
         if constexpr (requires { hybrid.disk_slots; }) {
             out.hybrid_disk_capacity_bytes     = hybrid.host_slab_bytes * hybrid.disk_slots;
@@ -135,7 +134,7 @@ public:
     void hold_queue(Program& program, std::span<const std::uint64_t> ids,
                     std::span<const Base* const> queue) {
         const std::uint64_t epoch = program.hybrid_cache_epoch();
-        if (hold_valid_ && epoch == hold_epoch_ && !program.hybrid_holds_stale() &&
+        if (hold_valid_ && epoch == hold_epoch_ &&
             std::equal(ids.begin(), ids.end(), hold_ids_.begin(), hold_ids_.end())) {
             return;
         }
@@ -143,12 +142,6 @@ public:
         hold_ids_.assign(ids.begin(), ids.end());
         hold_epoch_ = epoch;
         hold_valid_ = true;
-    }
-
-    // A tool-call hold (HybridPrefixCacheOptions::tool_call_hold): the request finished last
-    // ended with a tool call, so its client returns with the next turn within the tool's run time.
-    void hold_continuation(Program& program, std::chrono::steady_clock::time_point deadline) {
-        program.hybrid_hold_continuation(deadline);
     }
 
 private:

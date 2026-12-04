@@ -352,14 +352,6 @@ void ProgramImpl::allocate(DeviceBuffer& buffer, std::size_t bytes, std::uint64_
     tally += bytes;
 }
 
-std::string ProgramImpl::spill_message(std::uint64_t bytes) {
-    return std::to_string(bytes >> 20) +
-           " MiB of Infernix's VRAM allocations were placed in shared system memory by the driver's sysmem "
-           "fallback: free VRAM, or lower --max-context, --max-concurrency or --prefill-chunk. Setting the NVIDIA "
-           "Control Panel 'CUDA - Sysmem Fallback Policy' to 'Prefer No Sysmem Fallback' for this program makes "
-           "this fail at allocation instead.";
-}
-
 ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext& device, ProgramOptions options) : parameters_(parameters), device_(device), c_(parameters.model.config().text), options_(std::move(options)),
       volume_(options_.ngram_volume, ngram_table(), options_.ngram_in_ram), hash_(c_.ple.ngram, 0),
       plan_(plan_device(options_, parameters.model.config(), dim(parameters.model.resources().public_token_count))) {
@@ -394,11 +386,8 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
                    DiagnosticLevel::Warning);
     }
 
-    // Every fixed allocation below is checked against the plan and against device free memory
-    // (an allocation the driver placed in system memory fails startup, design §9.7).
-    vram_ = open_vram_budget_source(device_.device, options_.vram_past_budget);
-    SpillGuard guard(*vram_);
-    guard.begin();
+    // Every fixed allocation below is checked against the plan.
+    vram_ = open_vram_budget_source(device_.device);
     std::uint64_t allocated = 0;
 
     allocate(state_backing_, plan_.gdn_bytes, allocated);
@@ -551,8 +540,6 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
     placement.vram_monitor            = options_.vram_monitor;
     placement.vram_headroom           = options_.vram_headroom;
     placement.expert_ram_bytes        = options_.expert_ram_bytes;
-    placement.expert_unpinned_bytes   = options_.expert_unpinned_bytes;
-    placement.later_pinned_bytes      = options_.later_pinned_bytes;
     placement.ram_headroom_bytes      = options_.ram_headroom_bytes;
     placement.expert_stripe           = options_.expert_stripe;
     placement.stripe_artifact_id      = parameters_.model.info().artifact_id;
@@ -566,19 +553,6 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
     placement.chunk_columns           = static_cast<std::uint32_t>(chunk_);
     placement.stream_read_slots       = kStreamReadSlots;
     placement.min_tier_slots          = kMinTierSlots;
-    // The prefill stream's bounce per part: a wide chunk streams about a layer's unpinned share
-    // of its experts (the stream copies two halves of a layer's unpinned records per call).
-    if (options_.prefill_stream && options_.expert_cache) {
-        if (const auto& store = parameters_.model.expert_store(); store.has_value()) {
-            const std::uint64_t keys = static_cast<std::uint64_t>(store->layers()) * store->experts();
-            const double share = std::min(1.0, static_cast<double>(options_.expert_unpinned_bytes / record_stride) /
-                                                   static_cast<double>(keys));
-            placement.stream_bounce_per_part = std::clamp<std::uint32_t>(
-                (static_cast<std::uint32_t>(std::ceil(share * store->experts())) + 15U) / 16U * 16U,
-                kStreamBounceMin, kStreamBounceMax);
-            placement.stream_bounce_parts = offload::ExpertStream::kBounceParts;
-        }
-    }
     offload::ExpertPlacementRuntime::Hooks placement_hooks;
     placement_hooks.diagnostic = [this](const std::string& text, DiagnosticLevel level) {
         diagnostic(text, level);
@@ -599,8 +573,8 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
     };
     placement_hooks.kv_idle_due = [this] { return kv_idle_due(); };
     placement_hooks.kv_bytes = [this] { return kv_vmm_ != nullptr ? kv_vmm_->mapped_bytes() : plan_.kv; };
-    placement_hooks.capture_sizing = [this](const VramDemand& demand, const VramSnapshot& snapshot) {
-        capture_sizing_inputs(demand, snapshot);
+    placement_hooks.capture_sizing = [this](const VramDemand& demand) {
+        capture_sizing_inputs(demand);
     };
     placement_runtime_ = std::make_unique<offload::ExpertPlacementRuntime>(device_, *vram_, std::move(placement),
                                                                            std::move(placement_hooks));
@@ -614,9 +588,6 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
     allocated += plan_.bytes.residency;
     if (allocated != plan_.bytes.fixed_bytes()) {
         throw std::logic_error("Qwen4Exp: the Program's device allocations differ from its device plan");
-    }
-    if (const std::uint64_t spilled = guard.end(allocated); spilled != 0) {
-        throw std::runtime_error(spill_message(spilled));
     }
     {
         // A device fault (the kernel log's Xid 31 address) maps to its buffer, and inside the
@@ -670,7 +641,6 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
         expert_stream_          = std::make_unique<offload::ExpertStream>(
             c_.num_hidden_layers, c_.moe.experts, host_strides_, std::move(bindings.record_of),
             bindings.one_allocation, std::move(bindings.hold), std::move(bindings.ssd));
-        expert_stream_->set_staging(std::move(bindings.staging));
         experts.stream = expert_stream_.get();
     }
     // CPU-served misses for decode and verify calls, and for every call of at most

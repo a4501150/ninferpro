@@ -35,8 +35,7 @@ bool ProgramImpl::grow_kv(std::uint32_t need) {
     const std::uint32_t spare =
         residency_->elastic()
             ? std::max<std::uint32_t>(frame_target(spare_demand_, offload::ExpertResidency::kChunkBytes,
-                                                   vram_->query(), residency_->pool_bytes(), usage_at_sizing_,
-                                                   pool_at_sizing_),
+                                                   vram_->query(), residency_->pool_bytes()),
                                      frames) -
                   frames
             : 0;
@@ -48,19 +47,15 @@ bool ProgramImpl::grow_kv(std::uint32_t need) {
     if (give > frames) { return false; }
     device_.synchronize();
     if (give != 0) {
-        const auto resized = residency_->resize(frames - give, device_.stream, *vram_);
+        const auto resized = residency_->resize(frames - give, device_.stream);
         if (resized.frames > frames - give) { return false; } // a lease holds the frames
     }
     if (!map_kv(target)) {
-        if (give != 0) { (void)residency_->resize(frames, device_.stream, *vram_); }
+        if (give != 0) { (void)residency_->resize(frames, device_.stream); }
         return false;
     }
     pool_->set_backed_pages(target);
     kv_grown_.store(true);
-    if (residency_->elastic()) {
-        usage_at_sizing_ = static_cast<std::uint64_t>(static_cast<std::int64_t>(usage_at_sizing_) +
-                                                      static_cast<std::int64_t>(added));
-    }
     diagnostic("KV pool grew to " + std::to_string(target) + " pages (" +
                std::to_string(kv_vmm_->mapped_bytes() >> 20) + " MiB); expert cache " + std::to_string(frames) +
                " -> " + std::to_string(residency_->frames()) + " frames");
@@ -92,11 +87,7 @@ void ProgramImpl::shrink_kv(bool evict) {
     const std::size_t freed   = before - kv_vmm_->mapped_bytes();
     const std::uint64_t stride = residency_->frame_bytes();
     const std::uint32_t frames = residency_->frames();
-    (void)residency_->resize(frames + static_cast<std::uint32_t>(freed / stride), device_.stream, *vram_);
-    if (residency_->elastic()) {
-        usage_at_sizing_ = static_cast<std::uint64_t>(static_cast<std::int64_t>(usage_at_sizing_) -
-                                                      static_cast<std::int64_t>(freed));
-    }
+    (void)residency_->resize(frames + static_cast<std::uint32_t>(freed / stride), device_.stream);
     diagnostic("KV pool shrank to " + std::to_string(target) + " pages; expert cache " + std::to_string(frames) +
                " -> " + std::to_string(residency_->frames()) + " frames");
 }

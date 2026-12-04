@@ -113,29 +113,20 @@ public:
         // selects the headroom from the display state.
         bool vram_monitor = true;
         std::optional<std::uint64_t> vram_headroom;
-        // The SSD tier's sizing inputs: the RAM ledger's page-locked expert share, its pageable
-        // share (unpinned records), the pinned allocations made after the tier, and an expert
-        // stripe's path (its tails on another drive) with the artifact identity it must match.
-        std::uint64_t expert_ram_bytes      = 0;
-        std::uint64_t expert_unpinned_bytes = 0;
-        std::uint64_t later_pinned_bytes    = 0;
-        // Host memory a RAM tier rebuilt beside the current one must leave free (--ram-headroom-mib).
+        // The SSD tier's sizing inputs: the RAM ledger's page-locked expert share, host memory
+        // a rebuilt tier must leave free (--ram-headroom-mib), and an expert stripe's path (its
+        // tails on another drive) with the artifact identity it must match.
+        std::uint64_t expert_ram_bytes = 0;
         std::uint64_t ram_headroom_bytes = 0;
         std::filesystem::path expert_stripe;
         artifact::ArtifactId stripe_artifact_id; // the stripe must be of this artifact
         // Tier ring sizing inputs that come from the family:
-        bool prefill_stream = false;        // the prefill expert stream exists (bounce slots, read slots)
+        bool prefill_stream = false;        // the prefill expert stream exists (read slots)
         std::uint32_t staging_slots = 0;    // the round's expert staging slots (the ring holds them)
         // The CPU miss service's job caps (0: no CPU service; the ring holds its jobs).
         std::uint32_t cpu_workers     = 0;
         std::uint32_t cpu_jobs        = 0;
         std::uint32_t cpu_assist_jobs = 0;
-        // The prefill stream's bounce per part and the parts per layer (0: none); the family
-        // sizes it from its stream's bounce halves.
-        std::uint32_t stream_bounce_per_part = 0;
-        std::uint32_t stream_bounce_parts    = 0;
-        std::uint32_t stream_bounce_min      = 0;
-        std::uint32_t stream_bounce_max      = 0;
         // The layer walk's span (tokens) and the prefill chunk (columns): a walk's step calls
         // ceil(layers / n) layers once per chunk of its n-chunk span.
         std::uint32_t layer_walk_tokens = 0;
@@ -167,9 +158,8 @@ public:
         // VRAM the KV cache maps now (the placement status reports it).
         std::function<std::uint64_t()> kv_bytes;
         // The monitor's start hands the sizing baseline to the family (the spare-demand inputs
-        // its grow_kv reads, moved by its elastic KV mappings afterwards): the demand the pool
-        // was sized from and the snapshot at that moment. Called when the pool is elastic.
-        std::function<void(const VramDemand& demand, const VramSnapshot& snapshot)> capture_sizing;
+        // its grow_kv reads). Called when the pool is elastic.
+        std::function<void(const VramDemand& demand)> capture_sizing;
     };
 
     // `device` is the Program's device context (the runtime synchronizes the compute stream

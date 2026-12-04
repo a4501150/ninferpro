@@ -3,15 +3,10 @@
 #include "serve/request_validation.h"
 #include "text/json_input.h"
 
-#if defined(__linux__)
-#    include <netdb.h>
-#    include <netinet/tcp.h>
-#    include <sys/socket.h>
-#    include <unistd.h>
-#elif defined(_WIN32)
-#    include <winsock2.h>
-#    include <ws2tcpip.h>
-#endif
+#include <netdb.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cerrno>
@@ -28,7 +23,6 @@ bool has_ngram_generation(const NgramArchiveStats& stats) noexcept {
     return stats.enabled && stats.bound && stats.published && stats.generation != 0;
 }
 
-#if defined(__linux__) || defined(_WIN32)
 constexpr int kKeepAliveIdleSeconds                = 10;
 constexpr int kKeepAliveIntervalSeconds            = 3;
 constexpr int kKeepAliveProbeCount                 = 3;
@@ -39,7 +33,6 @@ void set_socket_option(socket_t socket, int level, int option, const T& value) n
     (void)::setsockopt(socket, level, option, reinterpret_cast<const char*>(&value),
                        static_cast<int>(sizeof(value)));
 }
-#endif
 
 } // namespace
 
@@ -211,35 +204,15 @@ bool SseTransport::poll(Clock::time_point now) {
 // default options would allow that on Linux (SO_REUSEPORT), and the kernel would split the
 // connections between the two: an old build silently answering a timed A/B.
 void configure_http_server_socket(socket_t socket) noexcept {
-#if defined(__linux__)
     const int enabled = 1;
     // SO_REUSEADDR alone binds over the TIME_WAIT remnants of an earlier server's connections,
-    // as servers that set just SO_REUSEADDR (llama.cpp, vLLM, uvicorn) do (upstream #341), but
-    // never beside a listener. SO_REUSEPORT would let a second listener share the port.
+    // without letting a second listener share the port (unlike SO_REUSEPORT).
     set_socket_option(socket, SOL_SOCKET, SO_REUSEADDR, enabled);
     set_socket_option(socket, SOL_SOCKET, SO_KEEPALIVE, enabled);
     set_socket_option(socket, IPPROTO_TCP, TCP_KEEPIDLE, kKeepAliveIdleSeconds);
     set_socket_option(socket, IPPROTO_TCP, TCP_KEEPINTVL, kKeepAliveIntervalSeconds);
     set_socket_option(socket, IPPROTO_TCP, TCP_KEEPCNT, kKeepAliveProbeCount);
     set_socket_option(socket, IPPROTO_TCP, TCP_USER_TIMEOUT, kTcpUserTimeoutMilliseconds);
-#elif defined(_WIN32)
-    // The Windows half of the exclusivity fix (SO_EXCLUSIVEADDRUSE) is not ported: cpp-httplib's
-    // defaults stay. The same liveness as on Linux: keepalive probes find a silently dead peer,
-    // and TCP_MAXRTMS (Windows' TCP_USER_TIMEOUT) bounds how long unacknowledged stream writes
-    // are retried, so the SSE liveness gate sees a failed write instead of the retransmission
-    // window.
-    httplib::default_socket_options(socket);
-    const DWORD enabled = 1;
-    set_socket_option(socket, SOL_SOCKET, SO_KEEPALIVE, enabled);
-    set_socket_option(socket, IPPROTO_TCP, TCP_KEEPIDLE, static_cast<DWORD>(kKeepAliveIdleSeconds));
-    set_socket_option(socket, IPPROTO_TCP, TCP_KEEPINTVL,
-                      static_cast<DWORD>(kKeepAliveIntervalSeconds));
-    set_socket_option(socket, IPPROTO_TCP, TCP_KEEPCNT, static_cast<DWORD>(kKeepAliveProbeCount));
-    set_socket_option(socket, IPPROTO_TCP, TCP_MAXRTMS,
-                      static_cast<DWORD>(kTcpUserTimeoutMilliseconds));
-#else
-    httplib::set_socket_opt(socket, SOL_SOCKET, SO_REUSEADDR, 1);
-#endif
 }
 
 int probe_bind_error(const std::string& host, int port) {
@@ -256,17 +229,9 @@ int probe_bind_error(const std::string& host, int port) {
         if (probe == INVALID_SOCKET) { continue; }
         configure_http_server_socket(probe);
         if (::bind(probe, at->ai_addr, static_cast<int>(at->ai_addrlen)) != 0) {
-#if defined(_WIN32)
-            error = ::WSAGetLastError();
-#else
             error = errno;
-#endif
         }
-#if defined(_WIN32)
-        ::closesocket(probe);
-#else
         ::close(probe);
-#endif
     }
     ::freeaddrinfo(found);
     return error;
@@ -274,23 +239,11 @@ int probe_bind_error(const std::string& host, int port) {
 
 std::string bind_failure_reason(int error) {
     if (error == 0) { return "the operating system gave no reason"; }
-#if defined(_WIN32)
-    if (error == WSAEADDRINUSE) {
-        return "the port is in use (another server, an earlier infernix-serve say, holds it): stop it or choose "
-               "another --port";
-    }
-    if (error == WSAEACCES) {
-        return "Windows refused the port: it may be in use by another server, or in a range Windows reserves "
-               "(netsh int ipv4 show excludedportrange protocol=tcp); choose another --port";
-    }
-    return std::system_category().message(error);
-#else
     if (error == EADDRINUSE) {
         return "the port is in use (another server, an earlier infernix-serve say, holds it): stop it or choose "
                "another --port";
     }
     return std::generic_category().message(error);
-#endif
 }
 
 void set_owned_json_content(httplib::Response& response, std::string body,

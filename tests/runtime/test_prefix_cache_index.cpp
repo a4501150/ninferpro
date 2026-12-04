@@ -642,86 +642,6 @@ void test_host_only_record_drop() {
     index.release_path(again);
 }
 
-// A saved Host tier keeps exactly the Host-backed snapshots whose paths are Host-resident, and a
-// fresh index rebuilt from it matches the same prompts through host-only blocks.
-void test_persistence_roundtrip() {
-    RecordingBackend backend;
-    PrefixCacheIndex source(small_config(64, 2), backend);
-    const auto tokens = make_tokens(64 * 3, 40);
-    const auto path   = insert_sequence(source, backend, tokens);
-    for (const NodeRef node : path) { backup_node(source, node); }
-    const SnapshotRef backed = publish_tap(source, path[1]);
-    backup_snapshot(source, backed);
-    const auto tail_tokens      = make_tokens(10, 41);
-    const auto slot             = source.acquire_device_slot();
-    const std::uint32_t tail_id = backend.allocate();
-    const PublishResult endpoint =
-        source.publish_snapshot(path[2], 202, tail_tokens, tail_id, *slot, SnapshotKind::Endpoint);
-    backup_snapshot(source, endpoint.snapshot);
-    // A Device-only snapshot on an unbacked path is not persistable.
-    const auto other      = make_tokens(64, 42);
-    const auto other_path = insert_sequence(source, backend, other);
-    const auto other_slot = source.acquire_device_slot();
-    require(other_slot.has_value(), "no slot for an unbacked snapshot");
-    (void)source.publish_snapshot(other_path[0], 64, {}, std::nullopt, *other_slot,
-                                  SnapshotKind::Tap);
-    source.release_path(path);
-    source.release_path(other_path);
-
-    std::vector<NodeRef> nodes;
-    std::vector<SnapshotRef> snapshots;
-    source.collect_persistable(nodes, snapshots);
-    require(nodes.size() == 3 && snapshots.size() == 2,
-            "only Host-backed snapshots and their paths are persistable");
-
-    PrefixCacheIndex restored(small_config(64, 2), backend);
-    std::vector<std::pair<NodeRef, NodeRef>> mapping;
-    const auto mapped = [&](NodeRef ref) {
-        for (const auto& [from, to] : mapping) {
-            if (from == ref) { return to; }
-        }
-        return NodeRef{};
-    };
-    for (const NodeRef node : nodes) {
-        const BlockIdentity identity = source.block_identity(node);
-        const auto block             = restored.restore_host_block(
-            mapped(identity.parent), identity.lookup_hash, identity.tokens, identity.extra);
-        require(block.has_value(), "a persisted block did not restore");
-        mapping.emplace_back(node, block->node);
-    }
-    for (const SnapshotRef snapshot : snapshots) {
-        const SnapshotView view = source.snapshot(snapshot);
-        require(restored
-                    .restore_host_snapshot(mapped(view.anchor), view.frontier, view.tail, view.kind,
-                                           view.hits)
-                    .has_value(),
-                "a persisted snapshot did not restore");
-    }
-    restored.check_invariants();
-
-    auto prompt = tokens;
-    prompt.insert(prompt.end(), tail_tokens.begin(), tail_tokens.end());
-    prompt.push_back(3);
-    const auto hashes = block_lookup_hashes(prompt, {});
-    const MatchResult match =
-        restored.match(prompt, hashes, {}, static_cast<std::uint32_t>(prompt.size()));
-    require(match.candidates.size() == 2 && match.candidates[0].frontier == 202 &&
-                match.candidates[0].host_only_blocks == 3 && !match.candidates[0].image_on_device,
-            "a restored Host tier must match through host-only blocks and images");
-
-    // A full Host tier restores what fits and nothing else.
-    PrefixCacheIndex tiny(small_config(1, 2), backend);
-    const BlockIdentity first = source.block_identity(nodes.front());
-    require(tiny.restore_host_block(NodeRef{}, first.lookup_hash, first.tokens, first.extra)
-                .has_value(),
-            "one slab must hold one block");
-    const BlockIdentity second = source.block_identity(nodes[1]);
-    require(!tiny.restore_host_block(NodeRef{}, second.lookup_hash, second.tokens, second.extra)
-                 .has_value(),
-            "restoring must not evict to make room");
-    tiny.check_invariants();
-}
-
 void test_tail_device_fill() {
     RecordingBackend backend;
     PrefixCacheIndex index(small_config(64, 2), backend);
@@ -1946,58 +1866,6 @@ void test_random_stress(bool disk) {
     }
 }
 
-// A Host tier smaller than a saved one restores whole snapshots with their paths, most valuable
-// first, and never a block no chosen snapshot resumes through.
-void test_restore_plan() {
-    const PrefixIndexConfig config = small_config();
-    // Two lineages sharing blocks 0-1: 0-1-2-3-4 and 0-1-5-6-7-8-9.
-    const std::vector<std::int32_t> parents         = {-1, 0, 1, 2, 3, 1, 5, 6, 7, 8};
-    const std::vector<SavedSnapshotShape> snapshots = {
-        {.anchor = 4, .frontier = 5 * 64, .slabs = 4, .hits = 0},
-        {.anchor = 9, .frontier = 7 * 64 + 10, .slabs = 5, .hits = 5},
-        {.anchor = 1, .frontier = 2 * 64, .slabs = 4, .hits = 0},
-    };
-    const auto chosen_blocks = [](const HostRestorePlan& plan) {
-        std::vector<std::uint32_t> out;
-        for (std::uint32_t index = 0; index < plan.blocks.size(); ++index) {
-            if (plan.blocks[index]) { out.push_back(index); }
-        }
-        return out;
-    };
-
-    const HostRestorePlan all = plan_host_restore(parents, snapshots, 23, config);
-    require(all.slabs == 23 && chosen_blocks(all).size() == parents.size() &&
-                std::all_of(all.snapshots.begin(), all.snapshots.end(), [](bool b) { return b; }),
-            "a tier that holds the whole file must restore all of it");
-
-    // The blocks alone would fill 10 of these 12 slabs and leave no room for any image: the plan
-    // instead takes the most used snapshot and exactly its path.
-    const HostRestorePlan one = plan_host_restore(parents, snapshots, 12, config);
-    require(!one.snapshots[0] && one.snapshots[1] && !one.snapshots[2] && one.slabs == 12,
-            "a small tier must keep the most valuable snapshot");
-    require(chosen_blocks(one) == std::vector<std::uint32_t>{0, 1, 5, 6, 7, 8, 9},
-            "a small tier must restore exactly the kept snapshot's path");
-
-    // Shared path blocks are paid for once, and a snapshot that does not fit is passed over for a
-    // later one that does.
-    const HostRestorePlan two = plan_host_restore(parents, snapshots, 16, config);
-    require(!two.snapshots[0] && two.snapshots[1] && two.snapshots[2] && two.slabs == 16,
-            "a snapshot sharing a kept path must cost only its own slabs");
-
-    // Between otherwise equal snapshots, use decides.
-    const std::vector<std::int32_t> roots        = {-1, -1};
-    const std::vector<SavedSnapshotShape> equals = {
-        {.anchor = 0, .frontier = 64, .slabs = 4, .hits = 0},
-        {.anchor = 1, .frontier = 64, .slabs = 4, .hits = 3},
-    };
-    const HostRestorePlan used = plan_host_restore(roots, equals, 5, config);
-    require(!used.snapshots[0] && used.snapshots[1] && !used.blocks[0] && used.blocks[1],
-            "the more used of two equal snapshots must be kept");
-
-    require_throws([&] { (void)plan_host_restore(std::vector<std::int32_t>{0}, {}, 8, config); },
-                   "a block that is its own parent must be rejected");
-}
-
 } // namespace
 
 // §17.1 rule 1: a Host tier full of copies the Disk also holds gives them up for any claim, while
@@ -2399,8 +2267,6 @@ int main() {
         test_resident_duplicate_replacement();
         test_host_only_record_drop();
         test_tail_device_fill();
-        test_persistence_roundtrip();
-        test_restore_plan();
         test_image_only_host_tier();
         test_host_born_snapshots();
         test_host_image_claims();

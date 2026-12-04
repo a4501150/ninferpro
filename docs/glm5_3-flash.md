@@ -78,9 +78,8 @@ Key options specific to GLM-5.3-Flash:
   allocates `max-concurrency * max-context`.
 - **Prefix cache (`--host-context-mib`, `--prefix-cache-disk`, `--prefix-cache-disk-gib`).**
   Uses the centralized 3-tier cache: VRAM KV pages and idle-lane GPU snapshot mirrors backed by
-  pinned Host RAM and/or a persistent Linux cuFile Disk tier (`--host-context-mib 0` is allowed
-  with `--prefix-cache-disk`; `--prefix-cache-file`, `--device-snapshot-slots`, and
-  `--cache-tool-hold-secs` are refused).
+  pinned Host RAM and/or a persistent cuFile Disk tier (`--host-context-mib 0` is allowed with
+  `--prefix-cache-disk`).
   Taps land on the prefill chunk grid plus value-gated prompt-end zero-token resume. Passing
   `--host-context-mib auto` computes `lines * KV_bytes(max-context) + 4 * max-concurrency * snapshot_bytes`
   from the loaded model's exact KV slab and StateImage sizes (no hardcoded GiB floor): `1` line when

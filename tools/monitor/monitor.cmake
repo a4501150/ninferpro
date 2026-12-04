@@ -1,9 +1,5 @@
 # infernix-monitor, the native manager and status page for infernix-serve (tools/monitor/README.md).
-# Included from apps/CMakeLists.txt; Linux only (NVML through dlopen, /proc, POSIX process control).
-
-if(WIN32)
-  return()
-endif()
+# Included from apps/CMakeLists.txt (NVML through dlopen, /proc, POSIX process control).
 
 set(INFERNIX_MONITOR_DIR "${PROJECT_SOURCE_DIR}/tools/monitor")
 set(INFERNIX_MONITOR_WEB

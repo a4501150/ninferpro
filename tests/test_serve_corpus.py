@@ -212,7 +212,7 @@ def test_selected_kv_reaches_server_and_is_verified(
         "speculative_backend": "none",
         "speculative_draft_window": 0,
         "proposal_head": "full",
-        "context_cache": {"device_snapshot_slots": 0, "host_capacity_bytes": 0},
+        "context_cache": {"host_capacity_bytes": 0},
     }
     event = {
         "artifact_type": corpus.SERVER_LOG_ARTIFACT_TYPE,
@@ -261,11 +261,10 @@ def test_selected_kv_reaches_server_and_is_verified(
     assert command[command.index("--kv-dtype") + 1] == kv_dtype
     assert "--no-prefix-reuse" in command
     assert validate() == ("instance", "bindings")
-    for field in ("device_snapshot_slots", "host_capacity_bytes"):
-        engine["context_cache"][field] = 1
-        with pytest.raises(corpus.CampaignError, match="context cache capacity differs"):
-            validate()
-        engine["context_cache"][field] = 0
+    engine["context_cache"]["host_capacity_bytes"] = 1
+    with pytest.raises(corpus.CampaignError, match="context cache capacity differs"):
+        validate()
+    engine["context_cache"]["host_capacity_bytes"] = 0
     engine["kv_cache"] = "bf16"
     with pytest.raises(corpus.CampaignError, match="configuration mismatch"):
         validate()

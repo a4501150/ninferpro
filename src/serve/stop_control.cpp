@@ -95,9 +95,9 @@ void StopControl::exit_locked() {
             message += " | the prefix cache was already saved";
             break;
         case PrefixCacheSaveControl::Abandon::StillWriting:
-            message = "Ctrl+C: exiting without saving the prefix cache | the save did not stop in "
-                      "time, so an unfinished --prefix-cache-file .tmp file may remain; what was saved "
-                      "before is kept";
+            message = "Ctrl+C: exiting without saving the prefix cache | the spill did not stop in "
+                      "time, so an unfinished Disk-tier write may remain; what was saved before is "
+                      "kept";
             break;
         }
     }

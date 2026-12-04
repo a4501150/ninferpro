@@ -76,21 +76,6 @@ void ProgramImpl::create_experts(execution::ForwardExperts& experts, std::uint64
     placement.min_tier_slots        = kMinTierSlots;
     placement.prefill_stream        = options_.prefill_stream;
     placement.stream_read_slots     = kStreamReadSlots;
-    // The prefill stream's bounce per part: a chunk streams about a layer's unpinned share of its
-    // experts (the stream copies two halves of a layer's unpinned records per call).
-    if (options_.prefill_stream) {
-        if (const auto& store = parameters_.model.expert_store(); store.has_value()) {
-            const std::uint64_t keys =
-                static_cast<std::uint64_t>(store->layers()) * store->experts();
-            const double share = std::min(
-                1.0, static_cast<double>(options_.placement.expert_unpinned_bytes / record_stride) /
-                         static_cast<double>(keys));
-            placement.stream_bounce_per_part = std::clamp<std::uint32_t>(
-                (static_cast<std::uint32_t>(std::ceil(share * store->experts())) + 15U) / 16U * 16U,
-                kStreamBounceMin, kStreamBounceMax);
-            placement.stream_bounce_parts = offload::ExpertStream::kBounceParts;
-        }
-    }
     offload::ExpertPlacementRuntime::Hooks hooks;
     hooks.diagnostic      = [this](const std::string& text, DiagnosticLevel level) { diagnostic(text, level); };
     hooks.on_tier_changed = [this](offload::HostExpertTier* tier, bool rebuilt) {
@@ -100,8 +85,7 @@ void ProgramImpl::create_experts(execution::ForwardExperts& experts, std::uint64
         if (rebuilt && expert_stream_ != nullptr) {
             StreamBindings bindings = stream_bindings();
             expert_stream_->retarget(std::move(bindings.record_of), bindings.one_allocation,
-                                     std::move(bindings.hold), std::move(bindings.ssd),
-                                     std::move(bindings.staging));
+                                     std::move(bindings.hold), std::move(bindings.ssd));
         }
     };
     hooks.on_switch_settled = [this](const char* reason) {
@@ -146,7 +130,6 @@ void ProgramImpl::create_experts(execution::ForwardExperts& experts, std::uint64
         expert_stream_          = std::make_unique<offload::ExpertStream>(
             c_.moe_layers(), c_.moe.experts, std::move(stream_strides), std::move(bindings.record_of),
             bindings.one_allocation, std::move(bindings.hold), std::move(bindings.ssd));
-        expert_stream_->set_staging(std::move(bindings.staging));
         experts.stream = expert_stream_.get();
     }
 
@@ -360,21 +343,6 @@ ProgramImpl::StreamBindings ProgramImpl::stream_bindings() const {
     b.ssd.release    = [tier](std::int32_t slot) { tier->stream_release(slot); };
     b.ssd.slots      = [tier] { return tier->stream_slots(); };
     b.one_allocation = false;
-    // Unpinned records stream through the tier's bounce slots, still two layers ahead; a rebuilt
-    // tier holds none (its options clear the bounces), so its staging stays empty.
-    if (tier->stream_bounce_slots() > 0) {
-        b.staging = offload::ExpertStream::Staging{
-            .unpinned =
-                [tier](std::uint32_t layer, std::uint32_t expert) {
-                    return tier->unpinned_record(tier->key(layer, expert));
-                },
-            .slot = [tier](std::uint32_t i) { return tier->stream_bounce_slot(i); },
-            .copy =
-                [tier](std::span<const std::pair<std::uint8_t*, const std::uint8_t*>> copies) {
-                    tier->copy_records(copies);
-                },
-            .per_part = tier->stream_bounce_slots() / offload::ExpertStream::kBounceParts};
-    }
     return b;
 }
 

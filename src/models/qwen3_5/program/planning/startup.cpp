@@ -206,13 +206,13 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
     const auto& parameters = *plan.parameters;
     const auto& config     = parameters.model.config().text;
 
-    // One StateImage per lane, plus the prefix cache's Device snapshot slots.
-    if (plan.context_cache.hybrid.device_snapshot_slots.is_unset()) {
-        throw std::logic_error("Qwen3.5 context cache options are not normalized");
-    }
+    // One StateImage per lane, plus the prefix cache's Device snapshot slots when enabled.
+    const bool has_host_tier = plan.context_cache.host_capacity.is_auto() ||
+                               plan.context_cache.host_capacity.resolved() != 0U;
+    const std::uint32_t device_snapshot_slots =
+        plan.context_cache.enabled ? plan.max_concurrency + (has_host_tier ? 1U : 2U) : 0U;
     const std::int32_t state_image_slots = checked_i32(
-        static_cast<std::uint64_t>(plan.max_concurrency) +
-            plan.context_cache.hybrid.device_snapshot_slots.resolved(),
+        static_cast<std::uint64_t>(plan.max_concurrency) + device_snapshot_slots,
         "Qwen3.5 StateImage slot count exceeds int32");
     // Prefill buffers hold the widest step: the idle-wide-prefill width, else the chunk.
     const auto effective_prefill_chunk =
@@ -257,20 +257,6 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
             },
         .hidden = dimension(config.hidden_size),
     };
-    // Only the prefix cache's Host tier holds the Host form, so without it the exact form stays.
-    if (plan.context_cache.enabled) {
-        switch (plan.context_cache.hybrid.host_state_precision) {
-        case HybridHostStatePrecision::Fp32:
-            state_image_spec.recurrent_host = qwen3_5::RecurrentHostFormat::Fp32;
-            break;
-        case HybridHostStatePrecision::Fp24:
-            state_image_spec.recurrent_host = qwen3_5::RecurrentHostFormat::Fp24;
-            break;
-        case HybridHostStatePrecision::Bf16:
-            state_image_spec.recurrent_host = qwen3_5::RecurrentHostFormat::Bf16;
-            break;
-        }
-    }
     {
         const auto* draft =
             parameters.model.config().draft ? &*parameters.model.config().draft : nullptr;

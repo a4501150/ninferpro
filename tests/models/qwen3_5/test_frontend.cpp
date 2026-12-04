@@ -36,12 +36,6 @@
 #include <utility>
 #include <vector>
 
-// The Windows SDK's minwindef.h (through runtime/contract/execution.h) defines `near` as an empty
-// legacy compatibility macro; drop it so the local helper below keeps its name.
-#ifdef _WIN32
-#undef near
-#endif
-
 namespace {
 
 using Frontend        = infernix::models::qwen_common::Frontend;

@@ -4,16 +4,12 @@
 // ISA targets, the 16-bit multiply-add of each ISA (vpmaddwd, or vpdpwssd with AVX-VNNI or
 // AVX-512 VNNI; every one exact in int32 lanes) and a batched horizontal sum.
 
-#if defined(__x86_64__) || defined(_M_X64)
+#if defined(__x86_64__)
 #    include <immintrin.h>
 #    define INFERNIX_CPU_X86 1
 #endif
 
-#if defined(_MSC_VER) && !defined(__clang__)
-#    define INFERNIX_TARGET(x)
-#else
-#    define INFERNIX_TARGET(x) __attribute__((target(x)))
-#endif
+#define INFERNIX_TARGET(x) __attribute__((target(x)))
 
 #if defined(INFERNIX_CPU_X86)
 

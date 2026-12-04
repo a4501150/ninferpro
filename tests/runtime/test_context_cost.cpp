@@ -11,23 +11,13 @@
 #include <stdexcept>
 #include <string>
 
-#ifdef _WIN32
-#include <process.h>
-#else
 #include <unistd.h>
-#endif
 
 namespace {
 
 using Json = nlohmann::json;
 
-long long test_process_id() {
-#ifdef _WIN32
-    return _getpid();
-#else
-    return ::getpid();
-#endif
-}
+long long test_process_id() { return ::getpid(); }
 
 int failures = 0;
 

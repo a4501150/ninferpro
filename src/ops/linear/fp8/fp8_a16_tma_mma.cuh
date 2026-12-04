@@ -94,15 +94,8 @@ fp8_a16_tma_compute_stage(const unsigned char* activation_stage, const std::uint
 template <class Schedule, bool FullTokens, class Output, class Epilogue>
 __global__
 __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_tma_mma_kernel(
-#ifdef _WIN32
-    const Fp8TmaDescriptors* descriptors_pointer,
-#else
     const __grid_constant__ Fp8TmaDescriptors descriptors,
-#endif
     Fp8A16Operands operands, Output output, Epilogue epilogue, int token_offset, int count) {
-#ifdef _WIN32
-    const Fp8TmaDescriptors& descriptors = *descriptors_pointer;
-#endif
     constexpr int BT = Schedule::kBlockTokens, BR = Schedule::kBlockRows;
     constexpr int BK = Schedule::kBlockK, S = Schedule::kStages;
     const int k       = Schedule::kStaticK ? Schedule::kStaticK : operands.k;
@@ -131,10 +124,6 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_tm
 
     if (threadIdx.x < Schedule::kProducerThreads) {
         if (threadIdx.x == 0) {
-#ifdef _WIN32
-            acquire_staged_tensor_map(&descriptors.activation);
-            acquire_staged_tensor_map(&descriptors.weight);
-#endif
             for (int kt = 0; kt < tiles_k; ++kt) {
                 const int stage = kt % S;
                 cta_mbarrier_wait(empty + stage, 1U ^ ((kt / S) & 1U));
@@ -182,9 +171,6 @@ void launch_fp8_a16_tma_mma(const Fp8A16Operands& p, Output output, Epilogue epi
     const Fp8TmaDescriptors descriptors{
         fp8_a16_tma_activation_map(p.x, p.tokens, p.k, Schedule::kBlockTokens, 64),
         fp8_tma_map(p.codes, p.rows, p.k, Schedule::kBlockRows, Schedule::kBlockK)};
-#ifdef _WIN32
-    const Fp8TmaDescriptors* staged = fp8_tma_descriptor_staging().stage(descriptors, stream);
-#endif
     for_each_token_slice(p.tokens, Schedule::kBlockTokens, [&](int offset, int count) {
         const int blocks  = p.rows / Schedule::kBlockRows * div_up(count, Schedule::kBlockTokens);
         const auto launch = [&]<bool Full>() {
@@ -192,13 +178,8 @@ void launch_fp8_a16_tma_mma(const Fp8A16Operands& p, Output output, Epilogue epi
             constexpr int bytes =
                 fp8_tma_scratch_bytes<Schedule, Epilogue> + Schedule::kBarrierBytes;
             const int dynamic = fp8_prepare_shared<bytes, kernel, true>();
-#ifdef _WIN32
-            kernel<<<blocks, Schedule::kThreads, dynamic, stream>>>(staged, p, output, epilogue,
-                                                                    offset, count);
-#else
             kernel<<<blocks, Schedule::kThreads, dynamic, stream>>>(descriptors, p, output,
                                                                     epilogue, offset, count);
-#endif
             CUDA_CHECK(cudaGetLastError());
         };
         if (count % Schedule::kBlockTokens == 0)

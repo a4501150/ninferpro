@@ -188,32 +188,12 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device) 
         }
         break;
     }
-    LoadSummary::PrefixCacheRestore restore;
     if (options.context_cache.enabled) {
         instance->program->set_hybrid_cost(hybrid_cache_cost(context_cost.model));
         // A request waiting for a sibling's snapshot stays in the FIFO, so the predicted wait
         // is kept well inside its queue timeout.
         instance->program->set_hybrid_coalesce_wait_limit(
             static_cast<double>(options.pending_timeout_ms) / 1000.0 / 2.0);
-        const std::filesystem::path& file = options.context_cache.hybrid.persistent_file;
-        if (!file.empty()) {
-            const models::qwen3_5::HybridCachePersistence loaded =
-                instance->program->attach_hybrid_cache_file(
-                    file, hybrid_cache_fingerprint(options, signature), options.startup_observer);
-            restore = LoadSummary::PrefixCacheRestore{
-                .attempted           = true,
-                .restored            = loaded.ok,
-                .message             = loaded.message,
-                .blocks              = loaded.blocks,
-                .snapshots           = loaded.snapshots,
-                .bytes               = loaded.bytes,
-                .seconds             = loaded.seconds,
-                .saved_blocks        = loaded.saved_blocks,
-                .saved_snapshots     = loaded.saved_snapshots,
-                .required_host_bytes = loaded.required_host_bytes,
-                .host_bytes          = loaded.host_bytes,
-            };
-        }
     }
     device.synchronize();
     program->complete();
@@ -240,7 +220,6 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device) 
     summary.device_object_count  = stats.device_object_count;
     summary.host_object_count    = stats.host_object_count;
     summary.context_cost         = std::move(context_cost.summary);
-    summary.prefix_cache         = std::move(restore);
 
     // Model metadata for /v1/models. The architecture owns the dimension facts; the Engine adds the
     // registered identity and the artifact-measured element and payload totals. The effective
@@ -273,25 +252,6 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device) 
         }
     }
     return {std::move(instance), std::move(summary), std::move(metadata)};
-}
-
-std::string ModelInstance::prefix_cache_save_notice(const EngineOptions& options) const {
-    if (!options.context_cache.enabled || options.context_cache.hybrid.persistent_file.empty()) {
-        return {};
-    }
-    return "saving the prefix cache to " + options.context_cache.hybrid.persistent_file.string();
-}
-
-std::optional<PrefixCacheSave> ModelInstance::prefix_cache_shutdown_save() const {
-    const std::optional<models::qwen3_5::HybridCachePersistence> saved =
-        program->hybrid_shutdown_save();
-    if (!saved) { return std::nullopt; }
-    return PrefixCacheSave{.ok        = saved->ok,
-                           .message   = saved->message,
-                           .blocks    = saved->blocks,
-                           .snapshots = saved->snapshots,
-                           .bytes     = saved->bytes,
-                           .seconds   = saved->seconds};
 }
 
 ConstructedBackend construct_qwen3_5_backend(EngineOptions& options, DeviceContext& device) {

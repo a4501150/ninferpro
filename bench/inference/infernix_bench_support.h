@@ -58,9 +58,7 @@ struct BenchOptions {
     std::string expert_stripe_path;
     std::uint64_t ram_headroom_bytes = infernix::kDefaultRamHeadroomBytes;
     std::optional<std::uint64_t> expert_ram_bytes; // --expert-ram-mib; empty: the RAM ledger's share
-    std::optional<std::uint64_t> expert_pin_bytes; // --expert-pin-mib; empty: what the OS lets it pin
     std::optional<std::size_t> vram_headroom_bytes; // empty: the model's automatic headroom
-    bool vram_past_budget = false;
     std::uint32_t expert_tail_skip = 0; // EngineOptions::expert_tail_skip
     std::string corpus_path{kDefaultCorpusPath};
     std::string constraint_file;
@@ -132,7 +130,6 @@ struct BenchEnvironment {
     NgramResidency ngram_residency = NgramResidency::Auto;
     std::string expert_stripe_path;
     std::optional<std::uint64_t> expert_ram_bytes;
-    std::optional<std::uint64_t> expert_pin_bytes;
     KvCacheStorage kv_cache           = KvCacheStorage::BFloat16;
     LogitsDtype logits_dtype          = LogitsDtype::FP32;
     SpeculativeOptions speculative;

@@ -367,12 +367,6 @@ public:
     [[nodiscard]] std::optional<std::uint32_t> hybrid_prefetch(const RequestBasePlan& base);
     [[nodiscard]] std::uint32_t hybrid_prefetch_room() const noexcept;
     void hybrid_hold_queue(std::span<const RequestBasePlan* const> queue);
-    // Holds what the last finished request's next turn resumes from until `deadline`, after every
-    // queued request's source (a tool-call hold).
-    void hybrid_hold_continuation(std::chrono::steady_clock::time_point deadline);
-    // Whether the queue holds must be recomputed although the queue and the snapshots did not
-    // change: a tool-call hold was added, served or expired.
-    [[nodiscard]] bool hybrid_holds_stale() const noexcept;
     [[nodiscard]] std::uint64_t hybrid_cache_epoch() const noexcept;
     [[nodiscard]] HybridPrefixCacheStats hybrid_stats() const noexcept;
     void set_hybrid_cost(const runtime::prefix_cache::CacheCostModel& cost);
@@ -381,14 +375,6 @@ public:
         hybrid_coalesce_wait_seconds_ = seconds > 0.0 ? seconds : 0.0;
     }
 
-    [[nodiscard]] HybridCachePersistence attach_hybrid_cache_file(const std::filesystem::path& path,
-                                                                  std::string fingerprint,
-                                                                  const StartupObserver& observer);
-
-    [[nodiscard]] std::optional<HybridCachePersistence> hybrid_shutdown_save() const {
-        return hybrid_shutdown_save_;
-    }
-    [[nodiscard]] std::optional<HybridCachePersistence> save_hybrid_cache_now(const CancellationView& abandoned);
     [[nodiscard]] MemorySummary memory_summary() const noexcept;
     void reset_memory_peaks() noexcept;
 
@@ -696,23 +682,6 @@ public:
     std::array<HybridLaneState, kMaximumConcurrency> hybrid_lanes_;
     runtime::prefix_cache::CacheCostModel hybrid_cost_;
     double hybrid_coalesce_wait_seconds_ = 0.0;
-    std::filesystem::path hybrid_file_;
-    std::string hybrid_fingerprint_;
-    std::optional<HybridCachePersistence> hybrid_shutdown_save_;
-    std::uint64_t hybrid_saved_writes_ = 0; // host_write_bytes at the last save or load
-    // What the last finished lane's next turn resumes from, for a tool-call hold: its endpoint
-    // (an echoing client) and its prompt's last tap (a client re-rendering the reply). Invalid
-    // where none was published.
-    std::array<runtime::prefix_cache::SnapshotRef, 2> hybrid_finished_sources_{};
-    // Tool-call holds: endpoints held after every queued request's source until their deadline,
-    // the earliest deadline first.
-    struct HybridToolHold {
-        std::array<runtime::prefix_cache::SnapshotRef, 2> sources{};
-        std::chrono::steady_clock::time_point deadline;
-    };
-    std::vector<HybridToolHold> hybrid_tool_holds_;
-    // Whether the tool-call holds changed since the queue holds were last computed.
-    bool hybrid_tool_holds_changed_ = false;
 
     void create_hybrid_prefix_cache(const StartupObserver& observer);
     // Stages a binding: pins the quoted path and snapshot, makes room by evicting unpinned
@@ -736,9 +705,6 @@ public:
     // cache offers will publish a snapshot where they diverge soon enough to wait for. Plans that
     // snapshot as an exact tap of the sibling when none is planned near the divergence.
     [[nodiscard]] bool hybrid_await_sibling(const qwen_common::PreparedPromptData& prompt, std::uint32_t reuse);
-    // Writes the Host tier to the attached file once every Host write has landed. Called by the
-    // shutdown cleanup after the lanes wrote their blocks through.
-    void save_hybrid_cache_for_shutdown() noexcept;
     [[nodiscard]] bool hybrid_make_room(std::uint32_t text_pages, std::uint32_t backend_pages);
     // The backend KV frontier restored with a snapshot at `frontier` (MTP trails by one token).
     [[nodiscard]] std::uint32_t hybrid_backend_frontier(std::uint32_t frontier) const noexcept;

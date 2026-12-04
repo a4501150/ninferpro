@@ -32,9 +32,6 @@ inline constexpr std::uint32_t kDefaultPrefillSplitWorkspaceMiB = 256;
 inline constexpr std::uint32_t kMaximumPrefillSplitWorkspaceMiB = 16384;
 // The Disk tier's size when HybridPrefixCacheOptions::disk_directory is set without one.
 inline constexpr std::uint64_t kDefaultPrefixDiskCacheBytes = 64ULL << 30;
-// How long the prefix cache holds a conversation's state after a reply ending in a tool call,
-// when --cache-tool-hold-secs is not given (Qwen3.5): longer than most tools take to run.
-inline constexpr std::chrono::milliseconds kDefaultToolCallHold{30'000};
 
 enum class KvCacheStorage : std::uint8_t {
     BFloat16,
@@ -222,7 +219,6 @@ enum class StartupPhase : std::uint8_t {
     ProgramInitialize,
     HostContextPin,
     CudaGraphPrepare,
-    PrefixCacheLoad,
     EngineFinalize,
 };
 
@@ -301,11 +297,9 @@ struct DiagnosticObserver {
     }
 };
 
-// Abandons the shutdown save of a stopping Engine from any thread, also while the Engine is being
-// destroyed: the Host tier file (HybridPrefixCacheOptions::persistent_file, Qwen3.5) or the spill
-// of the Host tier to the Disk tier (disk_directory, Qwen3.8-Flash-Next; what is already on the
-// Disk stays). Copies share one state: the product keeps a copy from the options it passes, beyond
-// the Engine's lifetime.
+// Abandons the shutdown spill of the Host tier to the Disk tier (disk_directory; what is already
+// on the Disk stays) from any thread, also while the Engine is being destroyed. Copies share one
+// state: the product keeps a copy from the options it passes, beyond the Engine's lifetime.
 class PrefixCacheSaveControl {
 public:
     enum class Abandon : std::uint8_t {
@@ -334,21 +328,12 @@ private:
     std::shared_ptr<State> state_;
 };
 
-// How a snapshot's linear-attention recurrent state (FP32 on the Device) is stored on the Host
-// tier. Fp32 is exact; Fp24 (sign, exponent and the 15 high mantissa bits, rounded to nearest
-// even) and Bf16 shrink the Host image, and a snapshot restored from the Host then resumes from a
-// rounded state. Device snapshots stay exact.
-enum class HybridHostStatePrecision : std::uint8_t { Fp32, Fp24, Bf16 };
-
 // Prefix-cache tuning. Automatic fields derive their resolved values from max_concurrency,
-// prefill_chunk and whether a Host tier exists, and Engine::options() reports the resolved values.
+// prefill_chunk and whether a Host or Disk tier exists, and Engine::options() reports the resolved
+// values.
 struct HybridPrefixCacheOptions {
-    // Device StateImage slots holding inactive snapshots (and tap/endpoint staging). Total Device
-    // StateImage capacity is max_concurrency + device_snapshot_slots. Automatic: one per request
-    // lane plus one staging slot with a Host tier, plus two without one (Device slots are then
-    // the only snapshot storage).
-    PolicyValue<std::uint32_t> device_snapshot_slots = PolicyValue<std::uint32_t>::automatic();
-    // New prefill state snapshots one request may create. Automatic: 8 with a Host tier, 2 without.
+    // New prefill state snapshots one request may create. Automatic: 8 with a Host or Disk tier, 2
+    // without.
     PolicyValue<std::uint32_t> max_new_taps = PolicyValue<std::uint32_t>::automatic();
     // Geometric ladder base G: ladder taps target prompt_tokens - G * 2^k. Automatic:
     // max(4096, 2 * prefill_chunk): ladder taps land on prefill chunk boundaries.
@@ -356,40 +341,24 @@ struct HybridPrefixCacheOptions {
     // Ladder taps closer than this to another snapshot on the same path are skipped. Automatic:
     // max(1024, prefill_chunk).
     PolicyValue<std::uint32_t> tap_min_gap_tokens = PolicyValue<std::uint32_t>::automatic();
-    // Opt-in persistence of the Host tier: saved to this file when the Engine shuts down cleanly
-    // and restored from it at startup, but only when it was written for the same artifact, KV and
-    // state formats and `persistent_identity` (the product binary's build). Empty disables it.
-    std::filesystem::path persistent_file;
+    // Product binary build identity folded into the Disk tier's journal fingerprint.
     std::string persistent_identity;
-    // Lets the product abandon the save at shutdown (infernix-serve: Ctrl+C during the stop).
+    // Lets the product abandon the shutdown spill to the Disk tier (infernix-serve: Ctrl+C during
+    // the stop).
     PrefixCacheSaveControl persistent_save;
-    // Qwen3.8-Flash-Next / GLM-5.3-Flash: the Disk tier, in this directory (empty: none), of
-    // disk_capacity_bytes (Automatic: kDefaultPrefixDiskCacheBytes when disk_directory is set,
-    // else 0). It holds blocks and snapshots across restarts: with a Host tier, the snapshots the
-    // Host tier would evict next are written to it once, and every other one at shutdown; without
-    // one (host_capacity 0), every snapshot is written to it when captured. A restart rebuilds its
-    // entries from its journal without reading their data. Linux only (cuFile).
+    // The Disk tier, in this directory (empty: none), of disk_capacity_bytes (Automatic:
+    // kDefaultPrefixDiskCacheBytes when disk_directory is set, else 0). It holds blocks and
+    // snapshots across restarts: with a Host tier, the snapshots the Host tier would evict next are
+    // written to it once, and every other one at shutdown; without one (host_capacity 0), every
+    // snapshot is written to it when captured. A restart rebuilds its entries from its journal
+    // without reading their data (cuFile).
     std::filesystem::path disk_directory;
     PolicyValue<std::uint64_t> disk_capacity_bytes = PolicyValue<std::uint64_t>::automatic();
-    // With `persistent_file`: also save the Host tier this often while the Engine runs (zero: only
-    // at shutdown). A save runs at the first worker boundary once the interval has passed, also
-    // while requests run (it pauses generation for its duration), and only when the Host tier has
-    // been written since the last save. Like the shutdown save it writes `<file>.tmp` and replaces
-    // the file only once complete; stopping the Engine abandons a periodic save in progress.
-    std::chrono::seconds persistent_save_interval{0};
     // Queue holds: the snapshot each queued request would resume from, and its path, are evicted
     // after every other cache entry, the request furthest back in the queue first; new snapshots
     // and Host block writes that would need a held snapshot's slabs are skipped instead. False
     // restores plain LRU/GDSF eviction.
     bool queue_holds = true;
-    // Tool-call holds: after a request ends with a tool call, the snapshot its next turn resumes
-    // from and its path are held like a queued request's (after every queued one) for this long,
-    // since the client usually returns within the tool's run time. Zero disables them. Automatic:
-    // kDefaultToolCallHold on Qwen3.5; 0 on Qwen3.8-Flash-Next and GLM-5.3-Flash.
-    PolicyValue<std::chrono::milliseconds> tool_call_hold =
-        PolicyValue<std::chrono::milliseconds>::automatic();
-    // Host form of snapshot recurrent state (Qwen3.5). Changing it changes the Host image size.
-    HybridHostStatePrecision host_state_precision = HybridHostStatePrecision::Fp32;
 };
 
 // The prefix cache: a content-addressed block tree with sparse state snapshots
@@ -464,10 +433,6 @@ struct EngineOptions {
     // Offloaded MoE: what the expert cache leaves for the display and other programs once every
     // fixed allocation is made (automatic: 1 GiB with a display attached, 256 MiB headless).
     PolicyValue<std::size_t> vram_headroom_bytes = PolicyValue<std::size_t>::automatic();
-    // Windows: also size the expert cache into the physical VRAM the OS budget withholds
-    // (~0.6 GiB on an RTX 5090), measured at startup (--vram-past-budget). That memory may be
-    // moved to system memory when another program needs VRAM.
-    bool vram_past_budget = false;
     // Qwen3.8-Flash-Next, approximate (--expert-tail-skip R, 1..9; 0 off): in decode and verification
     // rounds, a routed expert not resident in VRAM that every token of the round routes at top-10
     // rank R or lower (0-based, the smallest router weights) is neither copied nor computed; it adds
@@ -505,9 +470,6 @@ struct EngineOptions {
     // --expert-ram-mib: at most this much Host RAM for the routed experts; Automatic uses what the
     // RAM ledger leaves after the reserve and every other pin.
     PolicyValue<std::uint64_t> expert_ram_bytes = PolicyValue<std::uint64_t>::automatic();
-    // --expert-pin-mib: at most this much of the experts' RAM page-locked for the GPU; Automatic
-    // uses what the OS lets the process page-lock (unlimited on Linux, shared VRAM cap on Windows).
-    PolicyValue<std::uint64_t> expert_pin_bytes = PolicyValue<std::uint64_t>::automatic();
     // --experts: the exclusive three-tier expert placement as shares of the routed experts or
     // counts, by usage rank -- "vram=60%,ram=25%,ssd=15%", "vram=14745,ram=6144" or "vram=all".
     // Automatic: every expert resident in VRAM when the card holds them beside the fully-mapped
@@ -1741,8 +1703,6 @@ struct RuntimeStats {
     std::uint64_t hybrid_held_device_evictions   = 0;
     std::uint64_t hybrid_held_snapshot_losses    = 0;
     std::uint64_t hybrid_held_host_refusals      = 0;
-    // Holds placed after a reply ending in a tool call (HybridPrefixCacheOptions::tool_call_hold).
-    std::uint64_t hybrid_tool_call_holds         = 0;
     // The Disk tier (HybridPrefixCacheOptions::disk_directory; zero without one): capacity and use,
     // snapshots and blocks written, sources read before their admission and their bytes, failed
     // transfers, captures skipped for want of a staging region or Disk slots (no Host tier),
@@ -1823,7 +1783,7 @@ struct LoadSummary {
     std::uint32_t prefill_chunk      = 0;
     std::uint32_t idle_prefill_width = 0;
 
-    // Qwen3.8-Flash-Next's prefix cache Disk tier at startup.
+    // Prefix cache Disk tier at startup.
     struct PrefixCacheDisk {
         bool attached = false;
         std::string mode;         // the cuFile mode: "GDS" or "compat"
@@ -1838,24 +1798,6 @@ struct LoadSummary {
         std::uint64_t staging_bytes     = 0; // VRAM the Disk transfers stage through
         double seconds                  = 0.0;
     } prefix_disk;
-
-    // Hybrid prefix cache restored from its persistent file at startup.
-    struct PrefixCacheRestore {
-        bool attempted = false;
-        bool restored  = false;
-        // Why nothing was restored (no file yet, incompatible file, I/O error).
-        std::string message;
-        std::uint64_t blocks    = 0;
-        std::uint64_t snapshots = 0;
-        std::uint64_t bytes     = 0;
-        double seconds          = 0.0;
-        // What the file holds and the Host tier bytes all of it takes, against this Engine's
-        // tier. When the tier is smaller, only the snapshots it values most were restored.
-        std::uint64_t saved_blocks        = 0;
-        std::uint64_t saved_snapshots     = 0;
-        std::uint64_t required_host_bytes = 0;
-        std::uint64_t host_bytes          = 0;
-    } prefix_cache;
 };
 
 } // namespace infernix

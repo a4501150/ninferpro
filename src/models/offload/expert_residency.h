@@ -72,8 +72,7 @@ public:
         std::uint64_t lend_relocations = 0; // experts moved out of lent runs by device copies, since start
         std::uint64_t seeded         = 0; // experts loaded by the warm start
         std::uint64_t landed         = 0; // staged misses landed in reserved frames and adopted (S4)
-        std::uint64_t demotions      = 0; // SSD tier: VRAM victims copied to RAM (T4)
-        std::uint64_t unpinned_promotions = 0; // SSD tier: promotions of unpinned records (bounced)
+        std::uint64_t demotions       = 0; // SSD tier: VRAM victims copied to RAM (T4)
         std::uint64_t promotion_bytes = 0; // bytes the issued promotions copied (their record strides)
         std::uint64_t demotion_bytes  = 0; // bytes the demotions copied out (their frames' pitches)
     };
@@ -122,9 +121,8 @@ public:
     static constexpr std::size_t kChunkBytes = 64ULL << 20;
 
     struct Resize {
-        std::uint32_t frames  = 0;     // frames backed afterwards, over every pool
-        std::uint64_t spilled = 0;     // bytes of a chunk the driver placed in system memory (given back)
-        bool refused          = false; // the device had no memory for the next chunk
+        std::uint32_t frames = 0;     // frames backed afterwards, over every pool
+        bool refused         = false; // the device had no memory for the next chunk
     };
     // The frames resize(frames) backs when nothing stops it: frames itself with one pool, every
     // layer's frames / layers share over several.
@@ -134,9 +132,8 @@ public:
     // compute stream: promotion copies are waited for, then a shrink evicts each pool's
     // lowest-score experts, moves the survivors above its new top below it on `compute` and
     // releases the top chunks; a grow maps chunks one at a time, stops at the first the driver
-    // refuses or places in system memory (`vram` tells), and fills the new frames from the queue.
-    // Without VMM only the first call allocates.
-    Resize resize(std::uint32_t frames, cudaStream_t compute, VramBudgetSource& vram);
+    // refuses, and fills the new frames from the queue. Without VMM only the first call allocates.
+    Resize resize(std::uint32_t frames, cudaStream_t compute);
     // Frame lending (moe-offload-design.md §4.5, "Frame leases"): a contiguous run of one pool's frames serves
     // another use of device memory (the prefill stream's ring and areas, the Vision window) and
     // comes back. Lent frames hold no expert and are never resized; decode graphs reach frames
@@ -318,7 +315,7 @@ private:
     // Frames per pool for `frames` average frames.
     [[nodiscard]] std::vector<std::uint32_t> split_frames(std::uint32_t frames) const;
     // Resizes one pool to `frames`; returns false when a grow was refused or spilled (out.*).
-    void resize_pool(Pool& pool, std::uint32_t frames, cudaStream_t compute, VramBudgetSource& vram, Resize& out);
+    void resize_pool(Pool& pool, std::uint32_t frames, cudaStream_t compute, Resize& out);
     // The pool a lease comes from: the most lendable bytes.
     [[nodiscard]] std::size_t lend_pool() const noexcept;
     [[nodiscard]] std::uint32_t pool_lendable(const Pool& pool) const noexcept;
@@ -435,11 +432,6 @@ private:
     };
     std::vector<Demotion> demotions_;
     std::vector<std::uint8_t> demoting_; // per key
-    // Promotions of unpinned records go through the tier's bounce slots, in two halves: the CPU
-    // fills one while the link drains the other (bounced_[h]: the half's last copies, recorded).
-    cudaEvent_t bounced_[2]  = {nullptr, nullptr};
-    bool bounce_pending_[2]  = {false, false};
-    std::uint32_t bounce_half_ = 0;
 };
 
 } // namespace infernix::models::offload

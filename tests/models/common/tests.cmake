@@ -21,9 +21,7 @@ infernix_add_test(infernix_models_prefix_tiered_cache_test
 set_tests_properties(infernix_models_prefix_tiered_cache_test PROPERTIES
   LABELS "gpu" SKIP_RETURN_CODE 77)
 
-if(NOT WIN32)
-  # The centralized prefix cache Disk tier's journal, manifest and lock (cuFile on a temp dir).
-  infernix_add_test(infernix_models_prefix_disk_store_test
-    SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_prefix_disk_store.cpp"
-    LIBRARIES infernix_model_runtime)
-endif()
+# The centralized prefix cache Disk tier's journal, manifest and lock (cuFile on a temp dir).
+infernix_add_test(infernix_models_prefix_disk_store_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_prefix_disk_store.cpp"
+  LIBRARIES infernix_model_runtime)

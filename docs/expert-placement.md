@@ -55,9 +55,8 @@ Policies such as "leave 32 GB of VRAM and 24 GB of RAM free for a game" live in 
   3,212,ram
   ```
 
-- **`--expert-ram-mib N|auto` / `--expert-pin-mib N|auto`.** Byte-level control of the RAM tier
-  and of how much of it is page-locked. Cannot be combined with `--experts` or
-  `--expert-placement`.
+- **`--expert-ram-mib N|auto`.** Byte-level control of the pinned RAM tier. Cannot be combined
+  with `--experts` or `--expert-placement`.
 - **`--expert-swap off`.** Freezes pool contents at the startup seed (misses still read and
   compute).
 - **`--expert-state FILE|off`.** Saves per-expert usage counts to `<artifact>.expert-state` on
@@ -109,38 +108,26 @@ When a placement does not hold every expert in VRAM or RAM, the remainder stay i
   ```
 
 - **Filesystem note.** Unbuffered 4 KiB-aligned reads can amplify on ZFS datasets with the default
-  128 KiB `recordsize`; `recordsize=16K` or less avoids excess reads (Linux ext4/XFS and Windows
-  NTFS are unaffected).
-
-### Windows page-locking limit
-
-On Windows, the GPU reads RAM experts only from page-locked memory capped by the adapter's shared
-system memory. The RAM ledger queries that limit at startup, keeps 1 GiB below it, pins
-non-expert buffers first (embedding, prefix Host tier, Program buffers), and places any excess
-expert RAM in **unpinned records** kept resident via `VirtualLock`. Decode/verify serve unpinned
-records in place on the CPU; prefill streams them through pinned bounce slots. `--expert-pin-mib N`
-caps GPU page-locked expert RAM explicitly.
+  128 KiB `recordsize`; `recordsize=16K` or less avoids excess reads (Linux ext4/XFS are unaffected).
 
 ## VRAM and Host RAM budgets
 
 At startup, before reading the full expert weights, the engine plans both budgets:
 
-- **VRAM:** `min(free - fixed - headroom, budget - fixed - 64 MiB) - reserve`, where `fixed` is
-  dense weights + KV pool + workspaces + staging, `reserve` is
-  `max(256 MiB, 128 MiB + 4 MiB * min(graphs, 32))`, and `headroom` is `--vram-headroom-mib`
-  (auto: 256 MiB headless, 512 MiB with a display and an elastic KV pool, 1,024 MiB with a display
-  and a fixed/resident pool). Startup logs a one-line VRAM summary and prints the full ledger at
-  `--log-level debug`. Fewer than 2,048 expert frames emits a warning.
-  - On Linux, allocations are VRAM-or-fail (no silent WDDM spill). On Windows, startup verifies
-    that every allocation reduced free VRAM by its size; `--vram-past-budget` optionally sizes into
-    VRAM withheld by the Windows per-process budget.
+- **VRAM:** `free - fixed - headroom - reserve`, where `fixed` is dense weights + KV pool +
+  workspaces + staging, `reserve` is `max(256 MiB, 128 MiB + 4 MiB * min(graphs, 32))`, and
+  `headroom` is `--vram-headroom-mib` (auto: 256 MiB headless, 512 MiB with a display and an
+  elastic KV pool, 1,024 MiB with a display and a fixed/resident pool). Startup logs a one-line
+  VRAM summary and prints the full ledger at `--log-level debug`. Fewer than 2,048 expert frames
+  emits a warning.
+  - Allocations are VRAM-or-fail (no silent host-memory spill).
   - A runtime VRAM monitor checks free memory once per second and logs pressure warnings below
     headroom without auto-shrinking the placement.
-- **Host RAM:** planned against `--ram-headroom-mib` (default 2,048 MiB) covering expert banks,
-  pinned embeddings, Program buffers, the prefix-cache Host tier (`--host-context-mib`), any
+- **Host RAM:** planned against `--ram-headroom-mib` (default 2,048 MiB) covering pinned expert
+  slots, pinned embeddings, Program buffers, the prefix-cache Host tier (`--host-context-mib`), any
   pageable tables (such as Flash-Next's n-gram cache), load staging, and a 1 GiB pageable working
-  set. An explicit `--expert-ram-mib` above what the ledger leaves fails startup rather than
-  silently clamping.
+  set. Every RAM-tier expert slot is page-locked (`mmap` + `cudaHostRegister`); an explicit
+  `--expert-ram-mib` above what the ledger leaves fails startup rather than silently clamping.
 
 ## CPU expert offload tuning
 

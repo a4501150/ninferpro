@@ -98,19 +98,15 @@ void validate(const EngineOptions& options) {
 }
 
 // The RAM ledger's demand before the placement resolution adjusts its expert cap.
-offload::HostMemoryDemand host_demand(const EngineOptions& options, const glm::LoadPlan& plan,
-                                      VramBudgetSource& vram) {
+offload::HostMemoryDemand host_demand(const EngineOptions& options, const glm::LoadPlan& plan) {
     offload::HostMemoryDemand demand;
-    demand.reserve        = options.ram_headroom_bytes;
-    demand.expert_banks   = plan.pinned_expert_bytes();
-    demand.other_pinned   = plan.pinned_other_bytes();
-    demand.later_pinned   = kProgramPinnedAllowance;
-    demand.load_staging   = kLoadStagingBytes;
+    demand.reserve      = options.ram_headroom_bytes;
+    demand.expert_banks = plan.pinned_expert_bytes();
+    demand.other_pinned = plan.pinned_other_bytes();
+    demand.later_pinned = kProgramPinnedAllowance;
+    demand.load_staging = kLoadStagingBytes;
     demand.expert_cap =
         options.expert_ram_bytes.is_explicit() ? std::optional(options.expert_ram_bytes.resolved()) : std::nullopt;
-    demand.pin_room = offload::pin_room(vram.query());
-    demand.expert_pin_cap =
-        options.expert_pin_bytes.is_explicit() ? std::optional(options.expert_pin_bytes.resolved()) : std::nullopt;
     // The prefix cache pins its whole Host tier at startup, beside the experts.
     if (options.context_cache.enabled) {
         demand.prefix_cache = options.context_cache.host_capacity_bytes();
@@ -151,10 +147,10 @@ ConstructedGlm5Next construct_glm5_next(EngineOptions& options, DeviceContext& d
     const artifact::Reader reader(options.artifact_path);
     if (!glm::is_glm5_next(reader)) { throw std::invalid_argument("artifact is not Glm5NextForCausalLM"); }
     inspect.complete();
-    models::LoadOptions load = models::load_options(options, glm::kVisionOffloadAuto);
-    auto plan                = glm::plan_load(reader, load);
-    auto vram                = open_vram_budget_source(device.device, options.vram_past_budget);
-    offload::HostMemoryDemand demand = host_demand(options, plan, *vram);
+    models::LoadOptions load         = models::load_options(options, glm::kVisionOffloadAuto);
+    auto plan                        = glm::plan_load(reader, load);
+    auto vram                        = open_vram_budget_source(device.device);
+    offload::HostMemoryDemand demand = host_demand(options, plan);
 
     glm::ProgramOptions program_options;
     program_options.max_context                 = options.max_context;
@@ -331,10 +327,8 @@ ConstructedGlm5Next construct_glm5_next(EngineOptions& options, DeviceContext& d
         load.stream_experts = true;
         plan                = glm::plan_load(reader, load);
         experts_options.expert_ram_bytes =
-            static_cast<std::uint64_t>(static_cast<double>(ledger.expert_pinned) / (1.0 + demand.lock_overhead));
-        experts_options.expert_unpinned_bytes = ledger.expert_pageable;
-        experts_options.later_pinned_bytes    = demand.later_pinned + offload::kPinRoomMarginBytes;
-        experts_options.expert_stripe         = options.expert_stripe_path;
+            static_cast<std::uint64_t>(static_cast<double>(ledger.expert_ram) / (1.0 + demand.lock_overhead));
+        experts_options.expert_stripe = options.expert_stripe_path;
     } else if (!options.expert_stripe_path.empty()) {
         report(options, DiagnosticLevel::Info, "--expert-stripe is not used: every expert fits in RAM, so none is read from disk");
     }
@@ -359,16 +353,8 @@ ConstructedGlm5Next construct_glm5_next(EngineOptions& options, DeviceContext& d
                    "or free VRAM");
     }
 
-    // The dense arena must land in device memory (WDDM can place it in system memory silently).
-    SpillGuard guard(*vram);
-    guard.begin();
     auto model = glm::materialize_model(std::move(plan), device, &options.startup_observer);
     device.synchronize();
-    if (const std::uint64_t spilled = guard.end(dense); spilled != 0) {
-        throw std::runtime_error(std::to_string(mib(spilled)) +
-                                 " MiB of the dense weights were placed in shared system memory by the driver's "
-                                 "sysmem fallback: free VRAM and start again");
-    }
     const std::uint64_t after_weights = vram->query().device_free;
 
     const bool ggml_experts = model->expert_banks().front().planes.gate_up_format != QType::NVFP4_MUL;

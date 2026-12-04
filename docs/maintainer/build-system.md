@@ -22,7 +22,7 @@ concurrent light links in `infernix_link` while serializing `infernix_ops` and
 | `INFERNIX_BUILD_APPS` | ON | CLI, HTTP server and perplexity evaluator |
 | `BUILD_TESTING` | OFF | C++ tests and registered Python interoperability tests |
 | `INFERNIX_BUILD_BENCHMARKS` | OFF | Op, model, Engine and context-cost benchmarks |
-| `INFERNIX_SHARED_LIBS` | AUTO | `AUTO` builds internal and vendored libraries as shared `.so` objects under `build/lib/` on Unix when tests or benchmarks are enabled (`CMAKE_POSITION_INDEPENDENT_CODE ON`, `CMAKE_LINK_DEPENDS_NO_SHARED ON`), and static archives for `release` and Windows; `ON`/`OFF` overrides (`ON` is unsupported on Windows) |
+| `INFERNIX_SHARED_LIBS` | AUTO | `AUTO` builds internal and vendored libraries as shared `.so` objects under `build/lib/` when tests or benchmarks are enabled (`CMAKE_POSITION_INDEPENDENT_CODE ON`, `CMAKE_LINK_DEPENDS_NO_SHARED ON`), and static archives for `release`; `ON`/`OFF` overrides |
 
 Apps or tests enable the internal product support components: media acquisition, prompt input,
 logging and serving. This is one derived condition, not a separate user option. FFmpeg belongs

@@ -29,7 +29,6 @@ constexpr std::array kEngineConfigOptions{
     ConfigOption{"--max-context"},
     ConfigOption{"--kv-capacity"},
     ConfigOption{"--vram-headroom-mib"},
-    ConfigOption{"--vram-past-budget", false},
     ConfigOption{"--expert-tail-skip"},
     ConfigOption{"--expert-swap"},
     ConfigOption{"--prefill-expert-stream"},
@@ -38,7 +37,6 @@ constexpr std::array kEngineConfigOptions{
     ConfigOption{"--device"},
     ConfigOption{"--ram-headroom-mib"},
     ConfigOption{"--expert-ram-mib"},
-    ConfigOption{"--expert-pin-mib"},
     ConfigOption{"--experts"},
     ConfigOption{"--expert-placement"},
     ConfigOption{"--cpu-expert-workers"},
@@ -255,8 +253,6 @@ bool parse_engine_config_option(EngineConfig& config, std::string_view arg,
         config.kv_capacity = parse_kv_capacity(require_value("--kv-capacity"));
     } else if (arg == "--vram-headroom-mib") {
         config.vram_headroom_bytes = parse_vram_headroom(require_value("--vram-headroom-mib"));
-    } else if (arg == "--vram-past-budget") {
-        config.vram_past_budget = true;
     } else if (arg == "--expert-tail-skip") {
         config.expert_tail_skip = static_cast<std::uint32_t>(
             parse_nonnegative_int(require_value("--expert-tail-skip"), "expert-tail-skip"));
@@ -302,17 +298,6 @@ bool parse_engine_config_option(EngineConfig& config, std::string_view arg,
                 throw std::invalid_argument("--expert-ram-mib is out of range");
             }
             config.expert_ram_bytes = PolicyValue<std::uint64_t>::explicit_value(mib << 20);
-        }
-    } else if (arg == "--expert-pin-mib") {
-        const std::string text = require_value("--expert-pin-mib");
-        if (text == "auto") {
-            config.expert_pin_bytes = PolicyValue<std::uint64_t>::automatic();
-        } else {
-            const std::uint64_t mib = parse_u64(text.c_str(), "expert-pin-mib");
-            if (mib == 0 || mib > (std::numeric_limits<std::uint64_t>::max() >> 20)) {
-                throw std::invalid_argument("--expert-pin-mib is out of range");
-            }
-            config.expert_pin_bytes = PolicyValue<std::uint64_t>::explicit_value(mib << 20);
         }
     } else if (arg == "--experts") {
         const std::string text = require_value("--experts");
@@ -550,7 +535,6 @@ void apply_engine_config(EngineOptions& out, const EngineConfig& config) {
     out.rope_yarn_factor            = config.rope_yarn_factor;
     out.kv_capacity                 = config.kv_capacity;
     out.vram_headroom_bytes         = config.vram_headroom_bytes;
-    out.vram_past_budget            = config.vram_past_budget;
     out.expert_tail_skip            = config.expert_tail_skip;
     out.expert_swap                 = config.expert_swap;
     out.prefill_expert_stream       = config.prefill_expert_stream;
@@ -565,7 +549,6 @@ void apply_engine_config(EngineOptions& out, const EngineConfig& config) {
     out.speculative                 = config.speculative;
     out.ram_headroom_bytes          = config.ram_headroom_bytes;
     out.expert_ram_bytes            = config.expert_ram_bytes;
-    out.expert_pin_bytes            = config.expert_pin_bytes;
     out.experts                     = config.experts;
     out.expert_placement_path       = config.expert_placement;
     out.cpu_expert_workers          = config.cpu_expert_workers;

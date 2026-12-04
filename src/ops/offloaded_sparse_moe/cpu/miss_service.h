@@ -96,8 +96,6 @@ private:
     std::uint32_t* sequence_ = nullptr; // device
     std::atomic<bool> stop_{false};
     mutable std::atomic<std::uint32_t> wakes_{0};   // wake() calls the service thread has not seen yet
-    void* wake_event_ = nullptr;             // Windows: auto-reset event wake() signals
-    void* idle_timer_ = nullptr;             // Windows: the idle wait's high-resolution timer
     std::atomic<std::uint64_t> served_{0}, experts_{0};
     mutable std::mutex failure_mutex_;
     std::string failure_;

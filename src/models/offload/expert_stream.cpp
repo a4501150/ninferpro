@@ -54,9 +54,6 @@ ExpertStream::ExpertStream(std::uint32_t layers, std::uint32_t experts,
 
 ExpertStream::~ExpertStream() {
     if (stream_ != nullptr) { (void)cudaStreamSynchronize(stream_); }
-    for (auto event : bounced_) {
-        if (event != nullptr) { (void)cudaEventDestroy(event); }
-    }
     for (auto event : landed_) { (void)cudaEventDestroy(event); }
     for (auto event : consumed_) { (void)cudaEventDestroy(event); }
     if (uploaded_ != nullptr) { (void)cudaEventDestroy(uploaded_); }
@@ -64,38 +61,12 @@ ExpertStream::~ExpertStream() {
     if (stream_ != nullptr) { (void)cudaStreamDestroy(stream_); }
 }
 
-void ExpertStream::set_staging(Staging staging) {
-    if (active_) { throw std::logic_error("expert stream: staging changed during a chunk"); }
-    if (staging.per_part > 0 && (!staging.unpinned || !staging.slot || !staging.copy)) {
-        throw std::invalid_argument("expert stream: incomplete staging");
-    }
-    staging_ = std::move(staging);
-    for (auto& event : bounced_) {
-        if (event == nullptr && staging_.per_part > 0) {
-            CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
-        }
-    }
-}
-
-void ExpertStream::retarget(RecordOf record_of, bool one_allocation, Hold hold, SsdReads ssd,
-                            Staging staging) {
+void ExpertStream::retarget(RecordOf record_of, bool one_allocation, Hold hold, SsdReads ssd) {
     if (active_) { throw std::logic_error("expert stream: retargeted during a chunk"); }
     record_of_      = std::move(record_of);
     one_allocation_ = one_allocation;
     hold_           = std::move(hold);
     ssd_            = std::move(ssd);
-    set_staging(std::move(staging));
-}
-
-bool ExpertStream::takes(std::uint32_t layer, std::uint32_t e, std::uint32_t taken,
-                         std::uint32_t cap, std::uint32_t& staged) const {
-    if (taken >= cap) { return false; }
-    if (record_of_(layer, e) != nullptr) { return true; }
-    if (staged < staging_.per_part && staging_.unpinned && staging_.unpinned(layer, e) != nullptr) {
-        ++staged;
-        return true;
-    }
-    return false;
 }
 
 std::uint32_t ExpertStream::slots_in(std::size_t bytes) const noexcept {
@@ -146,8 +117,8 @@ void ExpertStream::begin(DeviceSpan ring, const std::int32_t* residency, cudaStr
         std::int32_t* row          = tables + static_cast<std::size_t>(l) * experts_;
         const std::int32_t* frames = residency + static_cast<std::size_t>(l) * experts_;
         const auto layer_cap       = static_cast<std::uint32_t>(half_bytes_ / strides_[l]);
-        std::uint32_t taken = 0, staged = 0;
-        bool complete = true;
+        std::uint32_t taken = 0;
+        bool complete       = true;
         for (std::uint32_t e = 0; e < experts_; ++e) {
             row[e] = -1;
             if (frames[e] >= 0) { continue; }
@@ -158,14 +129,6 @@ void ExpertStream::begin(DeviceSpan ring, const std::int32_t* residency, cudaStr
             if (record_of_(l, e) != nullptr) {
                 row[e] = static_cast<std::int32_t>(taken++);
                 if (hold_) { hold_(l, e); }
-            } else if (staging_.unpinned && staging_.unpinned(l, e) != nullptr) {
-                if (staged < staging_.per_part) {
-                    ++staged;
-                    row[e] = static_cast<std::int32_t>(taken++);
-                    if (hold_) { hold_(l, e); }
-                } else {
-                    complete = false;
-                }
             } else if (ssd_planned_[l].size() < ssd_cap) {
                 row[e] = static_cast<std::int32_t>(taken++);
                 ssd_planned_[l].emplace_back(e, row[e]);
@@ -197,11 +160,11 @@ std::uint32_t ExpertStream::plan_layer(std::uint32_t layer, std::span<const std:
     auto* row                  = static_cast<std::int32_t*>(tables_host_.data()) + static_cast<std::size_t>(layer) * experts_;
     const std::int32_t* frames = residency_ + static_cast<std::size_t>(layer) * experts_;
     const auto layer_cap       = static_cast<std::uint32_t>(half_bytes_ / strides_[layer]);
-    std::uint32_t taken        = 0, staged = 0;
+    std::uint32_t taken        = 0;
     for (std::uint32_t e = 0; e < experts_; ++e) {
         // An SSD-only expert has no host record to copy: the CPU or the fetch channel serves it.
         const bool copy = columns[e] > 0 && frames[e] < 0 && cpu[e] == 0 &&
-                          takes(layer, e, taken, layer_cap, staged);
+                          taken < layer_cap && record_of_(layer, e) != nullptr;
         row[e]          = copy ? static_cast<std::int32_t>(taken++) : -1;
         if (copy && hold_) { hold_(layer, e); }
     }
@@ -263,7 +226,6 @@ void ExpertStream::enqueue(std::uint32_t layer) {
     // as one batch so the host does not wait on the copy queue.
     CopyBatch copies(stream_);
     std::size_t next_ssd = 0; // ssd_planned_[layer] is in ascending expert order, as `row`
-    staged_.clear();
     const std::uint64_t layer_stride = strides_[layer];
     std::uint8_t* const dst_base     = half_base(layer);
     for (std::uint32_t e = 0; e < experts_;) {
@@ -286,12 +248,6 @@ void ExpertStream::enqueue(std::uint32_t layer) {
             continue;
         }
         const std::uint8_t* source = record_of_(layer, e);
-        if (source == nullptr) { // an unpinned record: bounced below
-            staged_.emplace_back(dst_base + static_cast<std::size_t>(row[e]) * layer_stride,
-                                 staging_.unpinned(layer, e));
-            ++e;
-            continue;
-        }
         std::uint32_t end = e + 1;
         while (one_allocation_ && end < experts_ && row[end] == row[end - 1] + 1 &&
                record_of_(layer, end) == source + static_cast<std::size_t>(end - e) * layer_stride) {
@@ -304,29 +260,7 @@ void ExpertStream::enqueue(std::uint32_t layer) {
         ++stats_.copies;
         e = end;
     }
-    if (!staged_.empty()) {
-        const std::uint32_t h = layer % kBounceParts;
-        if (bounce_used_[h]) { CUDA_CHECK(cudaEventSynchronize(bounced_[h])); }
-        fill_.clear();
-        for (std::size_t i = 0; i < staged_.size(); ++i) {
-            fill_.emplace_back(staging_.slot(h * staging_.per_part + static_cast<std::uint32_t>(i)),
-                               staged_[i].second);
-        }
-        staging_.copy(fill_);
-        for (std::size_t i = 0; i < staged_.size(); ++i) {
-            copies.add(staged_[i].first, fill_[i].first, layer_stride);
-        }
-        stats_.streamed += staged_.size();
-        stats_.bytes += staged_.size() * layer_stride;
-        stats_.staged += staged_.size();
-        stats_.copies += staged_.size();
-    }
     copies.flush();
-    if (!staged_.empty()) {
-        const std::uint32_t h = layer % kBounceParts;
-        CUDA_CHECK(cudaEventRecord(bounced_[h], stream_));
-        bounce_used_[h] = true;
-    }
     CUDA_CHECK(cudaEventRecord(landed_[layer], stream_));
     if (!ssd_planned_[layer].empty()) { ssd_held_.push_back(layer); }
 }

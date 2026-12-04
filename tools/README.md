@@ -7,8 +7,8 @@ To build your own weights, use the [weight conversion guide](../docs/weight-conv
 Run commands from the repository root with a Python environment containing the dependencies
 for the selected tool. The maintained environment uses Python 3.11.
 
-Python tools are independent of CMake; there is no `INFERNIX_BUILD_TOOLS` option. The C++ tools
-(`monitor/`, `flash_next_probe/`) are CMake targets of the apps or the tests.
+Python tools are independent of CMake; there is no `INFERNIX_BUILD_TOOLS` option. The C++ tool
+(`monitor/`) is a CMake target of the apps.
 
 ## Task index
 
@@ -27,10 +27,8 @@ Python tools are independent of CMake; there is no `INFERNIX_BUILD_TOOLS` option
 | Measure the physical HBM read/copy ceiling | [`hbm_bandwidth_probe.cu`](hbm_bandwidth_probe.cu); [build command](#standalone-hbm-probe) |
 | Replay Qwen3.8-Flash-Next routing traces through VRAM expert-cache policies (needs numpy) | `python -m tools.expert_cache_replay.replay TRACE_DIR`; [`expert_cache_replay/`](expert_cache_replay/replay.py) |
 | Replay engine-captured route traces through the VRAM / RAM / SSD expert tiers: RAM policies, modes, priors, demotion allowance, prefill reserve, prompt seeding (`--prompt-seeds`; needs numpy) | `python tools/expert_cache_replay/host_tier.py TRACE [--validate]`; [`expert_cache_replay/host_tier.py`](expert_cache_replay/host_tier.py); traces from `infernix_qwen4_exp_route_trace_real_test` or `infernix-serve --route-trace FILE` |
-| Measure the Flash-Next memory-track facts: DXGI/NVML/D3DKMT VRAM sources, VMM map/unmap cost and stalls, query cost; expert-record reads from the artifact in place, pinned-allocation time | CMake targets `infernix_vram_probe` and `infernix_expert_read_probe ARTIFACT` (built with the tests); [`flash_next_probe/`](flash_next_probe/) |
 | Record Qwen3.8-Flash-Next checkpoint facts for design M0 (scale shapes, gate/up `input_scale` sharing, MTP and n-gram forms, bytes per class) | `python -m tools.flash_next.inspect_checkpoint CHECKPOINT [--json FILE]`; [`flash_next/`](flash_next/inspect_checkpoint.py) |
 | Compare the Flash-Next A4 activation quantizer with ModelOpt's (runs ModelOpt's kernel when CUDA and `nvidia-modelopt` are present) | `python -m tools.flash_next.a4_reference [--activations FILE...]`; [`flash_next/`](flash_next/a4_reference.py) |
-| Measure the Flash-Next M0 machine facts: copy engines, PCIe, PDL chains, mapped-memory mailbox, DRAM contention, CPU expert kernel rates, NVMe random reads | `tools/flash_next_probe/run_m0.sh CHECKPOINT NVME_FILE`; [`flash_next_probe/`](flash_next_probe/) (build commands in each source header) |
 | Regenerate or check the VQ2 KV-cache codebook (needs numpy) | `python -m tools.kv_codebook.make_vq2_codebook [--check]`; [`kv_codebook/`](kv_codebook/make_vq2_codebook.py) |
 
 ## Standalone HBM probe

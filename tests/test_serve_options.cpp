@@ -584,52 +584,22 @@ int main() {
     }
 
     // Prefix cache options.
-    const ServeOptions hybrid = parse({"--host-context-mib", "4096", "--device-snapshot-slots", "3",
-                                       "--cache-taps-per-request", "5", "--cache-tap-ladder", "8192",
-                                       "--cache-tap-min-gap", "512"});
+    const ServeOptions hybrid =
+        parse({"--host-context-mib", "4096", "--cache-taps-per-request", "5", "--cache-tap-ladder",
+               "8192", "--cache-tap-min-gap", "512"});
     failures += check(hybrid.context_cache.enabled &&
                           hybrid.context_cache.host_capacity_bytes() == (4096ULL << 20) &&
-                          hybrid.context_cache.hybrid.device_snapshot_slots.resolved() == 3 &&
                           hybrid.context_cache.hybrid.max_new_taps.resolved() == 5 &&
                           hybrid.context_cache.hybrid.tap_ladder_tokens.resolved() == 8192 &&
                           hybrid.context_cache.hybrid.tap_min_gap_tokens.resolved() == 512,
                       "prefix-cache options did not reach serving options");
-    failures += check(defaults.context_cache.hybrid.device_snapshot_slots.is_auto() &&
-                          defaults.context_cache.hybrid.max_new_taps.is_auto() &&
+    failures += check(defaults.context_cache.hybrid.max_new_taps.is_auto() &&
                           defaults.context_cache.hybrid.tap_ladder_tokens.is_auto() &&
                           defaults.context_cache.hybrid.tap_min_gap_tokens.is_auto() &&
-                          defaults.context_cache.hybrid.queue_holds &&
-                          defaults.context_cache.hybrid.tool_call_hold.is_auto() &&
-                          defaults.context_cache.hybrid.host_state_precision ==
-                              infernix::HybridHostStatePrecision::Fp32,
+                          defaults.context_cache.hybrid.queue_holds,
                       "hybrid prefix tuning defaults mismatch");
     failures += check(!parse({"--no-queue-holds"}).context_cache.hybrid.queue_holds,
                       "--no-queue-holds did not turn queue holds off");
-    {
-        const ServeOptions policies =
-            parse({"--cache-tool-hold-secs", "45", "--cache-host-state", "fp24"});
-        failures += check(policies.context_cache.hybrid.tool_call_hold.is_explicit() &&
-                              policies.context_cache.hybrid.tool_call_hold.resolved() ==
-                                  std::chrono::seconds(45) &&
-                              policies.context_cache.hybrid.host_state_precision ==
-                                  infernix::HybridHostStatePrecision::Fp24,
-                          "prefix-cache policy flags mismatch");
-        failures += check(parse({"--cache-tool-hold-secs", "0"})
-                                  .context_cache.hybrid.tool_call_hold.resolved() ==
-                              std::chrono::milliseconds{0},
-                          "--cache-tool-hold-secs 0 mismatch");
-        failures += check(parse({"--cache-host-state", "bf16"})
-                                  .context_cache.hybrid.host_state_precision ==
-                              infernix::HybridHostStatePrecision::Bf16,
-                          "--cache-host-state bf16 mismatch");
-        for (const auto& bad : std::vector<std::pair<std::string, std::string>>{
-                 {"--cache-host-state", "fp16"},
-                 {"--cache-tool-hold-secs", "3601"},
-                 {"--cache-tool-hold-secs", "-1"}}) {
-            failures += check(!parse_error({bad.first, bad.second}).empty(),
-                              "malformed prefix-cache policy accepted");
-        }
-    }
 
     // Offload and CPU offload options.
     failures += check(parse({"--experts", "vram=60%,ram=25%,ssd=15%"}).experts.resolved() ==
@@ -650,11 +620,6 @@ int main() {
                           parse({"--expert-ram-mib", "32768", "--expert-ram-mib", "auto"})
                               .expert_ram_bytes.is_auto(),
                       "--expert-ram-mib mismatch");
-    failures += check(parse({"--expert-pin-mib", "24576"}).expert_pin_bytes.resolved() ==
-                          (24576ULL << 20) &&
-                          parse({"--expert-pin-mib", "24576", "--expert-pin-mib", "auto"})
-                              .expert_pin_bytes.is_auto(),
-                      "--expert-pin-mib mismatch");
     {
         const ServeOptions manual = parse({"--cpu-expert-workers", "14", "--cpu-expert-jobs", "24",
                                            "--cpu-pcie-share", "50%,40.6%@4"});
@@ -675,7 +640,7 @@ int main() {
                           "CPU offload CLI options must reset back to auto");
     }
 
-    // Prefix cache file / disk tier validation and --no-prefix-reuse conflicts.
+    // Prefix cache disk tier validation and --no-prefix-reuse conflicts.
     {
         const ServeOptions disk = parse({"--prefix-cache-disk", "disk-tier",
                                          "--prefix-cache-disk-gib", "32", "--host-context-mib", "0"});
@@ -690,21 +655,14 @@ int main() {
                           "--prefix-cache-disk without size must stay automatic");
         failures += check(!parse_error({"--prefix-cache-disk-gib", "8"}).empty(),
                           "--prefix-cache-disk-gib accepted without --prefix-cache-disk");
-        failures += check(!parse_error({"--prefix-cache-file", "file.cache", "--host-context-mib", "0"})
-                               .empty(),
-                          "--prefix-cache-file accepted with --host-context-mib 0");
     }
     for (const std::vector<std::string>& cache_flag :
-         std::vector<std::vector<std::string>>{{"--prefix-cache-file", "file.cache"},
-                                               {"--prefix-cache-disk", "disk-tier"},
+         std::vector<std::vector<std::string>>{{"--prefix-cache-disk", "disk-tier"},
                                                {"--prefix-cache-disk-gib", "8"},
-                                               {"--device-snapshot-slots", "2"},
                                                {"--cache-taps-per-request", "2"},
                                                {"--cache-tap-ladder", "2048"},
                                                {"--cache-tap-min-gap", "64"},
                                                {"--no-queue-holds"},
-                                               {"--cache-tool-hold-secs", "30"},
-                                               {"--cache-host-state", "bf16"},
                                                {"--host-context-mib", "64"}}) {
         std::vector<std::string> arguments = base_serve_args({}, /*include_host_context=*/false);
         arguments.push_back("--no-prefix-reuse");

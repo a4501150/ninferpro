@@ -281,7 +281,6 @@ explicit values or explicit `"auto"` (where supported) through `--config FILE` o
 | `--max-context N` | per-sequence logical context ceiling | **required** |
 | `--kv-capacity N\|auto` | explicit shared Main Text KV capacity, or maximize it from remaining GPU memory (`auto`) | **required** |
 | `--vram-headroom-mib N\|auto` | VRAM in MiB that startup sizing leaves free for the display and other programs; the per-family sizing rules are [serving](serving.md#server-options)'s ([details](expert-placement.md#vram-and-host-ram-budgets)) | `auto` |
-| `--vram-past-budget` | Windows offloaded MoE: also size the expert cache into the VRAM the Windows per-process budget withholds, measured at startup ([details](expert-placement.md#vram-and-host-ram-budgets)) | off |
 | `--expert-tail-skip R` | Qwen3.8-Flash-Next, approximate: trades quality for decode speed by not copying or computing a routed expert missing from VRAM that every token of the round routes at top-10 rank `R` or lower (`1..9`, 0-based; [details](qwen3_8-flash-next.md#run)) | off |
 | `--prefill-chunk N\|auto` | positive text-prefill chunk in multiples of 128, or `auto` (`16384` for Qwen3.8-Flash-Next, `2048` for GLM-5.3-Flash, `1024` otherwise) | **required** |
 | `--max-new N` | requested output-token limit | `128` |
@@ -293,7 +292,6 @@ explicit values or explicit `"auto"` (where supported) through `--config FILE` o
 | `--prefill-expert-stream on\|off` | stream non-resident prefill experts over CE DMA | `on` |
 | `--expert-ram-mib N\|auto` | offloaded MoE Host RAM in MiB for the routed experts; less than all of them need keeps that many in RAM and reads the rest from the artifact ([Expert placement](expert-placement.md#startup-placement-forms)) | `auto` |
 | `--ngram-residency auto\|ram\|volume` | Qwen3.8-Flash-Next: where the PLE n-gram table lives ([details](qwen3_8-flash-next.md#ple-n-gram-table)) | **required** when `--ngram-volume` is set |
-| `--expert-pin-mib N\|auto` | offloaded MoE: at most N MiB of the experts' RAM page-locked for the GPU; the rest stays unpinned and the CPU serves it ([Page-locking limit](expert-placement.md#windows-page-locking-limit)) | `auto` |
 | `--cpu-expert-workers N\|auto` | offloaded MoE: CPU expert worker threads (`0..256`; `0` disables CPU-served misses; [CPU offload tuning](expert-placement.md#cpu-expert-offload-tuning)) | **required** |
 | `--cpu-expert-jobs N\|auto` | offloaded MoE: maximum CPU-served misses per layer call (`0..512`; `0` disables) | **required** |
 | `--cpu-pcie-share SPEC\|auto` | offloaded MoE: host-memory misses kept on PCIe staging (`auto`, `N` in `0..256`, `P%`, or `narrow,wide[@cols]`) | **required** |

@@ -585,22 +585,5 @@ void ProgramImpl::fail_all_cleanup() noexcept {
     }
 }
 
-void ProgramImpl::shutdown_cleanup() noexcept {
-    if (hybrid_) {
-        try {
-            device.synchronize();
-        } catch (...) {}
-        abort_context();
-        pending_transaction_.reset();
-        // Every lane writes its blocks through to the Host tier as it is released, so the save
-        // below sees the whole tree.
-        for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
-            if (requests[lane].lifecycle != Lifecycle::Empty) {
-                clear_lane(sequences[lane], requests[lane]);
-            }
-        }
-        save_hybrid_cache_for_shutdown();
-    }
-    fail_all_cleanup();
-}
+void ProgramImpl::shutdown_cleanup() noexcept { fail_all_cleanup(); }
 } // namespace infernix::models::qwen3_5::detail

@@ -6,14 +6,12 @@
 
 namespace infernix::models::qwen4_exp::detail {
 
-void ProgramImpl::capture_sizing_inputs(const VramDemand& demand, const VramSnapshot& snapshot) {
+void ProgramImpl::capture_sizing_inputs(const VramDemand& demand) {
     // The sizing law's inputs for grow_kv's spare allowance: the pool covers its own bytes
-    // through pool_bytes, and the KV pool's later mappings move the usage baseline.
-    spare_demand_       = demand;
+    // through pool_bytes.
+    spare_demand_         = demand;
     spare_demand_.elastic = true;
     spare_demand_.fixed   = 0;
-    usage_at_sizing_    = snapshot.local_usage;
-    pool_at_sizing_     = residency_->pool_bytes();
 }
 
 void ProgramImpl::on_tier_changed(offload::HostExpertTier* tier, bool rebuilt) {
@@ -23,7 +21,7 @@ void ProgramImpl::on_tier_changed(offload::HostExpertTier* tier, bool rebuilt) {
     if (rebuilt && expert_stream_ != nullptr) {
         StreamBindings bindings = stream_bindings();
         expert_stream_->retarget(std::move(bindings.record_of), bindings.one_allocation, std::move(bindings.hold),
-                                 std::move(bindings.ssd), std::move(bindings.staging));
+                                 std::move(bindings.ssd));
     }
 }
 
@@ -57,19 +55,6 @@ ProgramImpl::StreamBindings ProgramImpl::stream_bindings() const {
     b.ssd.release = [tier](std::int32_t slot) { tier->stream_release(slot); };
     b.ssd.slots   = [tier] { return tier->stream_slots(); };
     b.one_allocation = false;
-    // Unpinned records stream through the tier's bounce slots, still two layers ahead; a
-    // rebuilt tier holds none (its options clear the bounces), so its staging stays empty.
-    if (tier->stream_bounce_slots() > 0) {
-        b.staging = offload::ExpertStream::Staging{
-            .unpinned = [tier](std::uint32_t layer, std::uint32_t expert) {
-                return tier->unpinned_record(tier->key(layer, expert));
-            },
-            .slot     = [tier](std::uint32_t i) { return tier->stream_bounce_slot(i); },
-            .copy     = [tier](std::span<const std::pair<std::uint8_t*, const std::uint8_t*>> copies) {
-                tier->copy_records(copies);
-            },
-            .per_part = tier->stream_bounce_slots() / offload::ExpertStream::kBounceParts};
-    }
     return b;
 }
 

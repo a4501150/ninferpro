@@ -97,8 +97,6 @@ int main(int argc, char** argv) {
                   << " graph=" << options.use_cuda_graph << " full_head="
                   << (options.speculative.proposal_head == infernix::ProposalHead::Full)
                   << " codec=" << codec << std::endl;
-        options.context_cache.hybrid.device_snapshot_slots =
-            infernix::PolicyValue<std::uint32_t>::explicit_value(1);
         options.context_cache.host_capacity =
             infernix::PolicyValue<std::size_t>::explicit_value(1ULL << 30);
         std::string text;
@@ -230,8 +228,6 @@ int main(int argc, char** argv) {
         std::vector<infernix::TokenId> device_retained, device_restored;
         {
             auto control_options                                 = options;
-            control_options.context_cache.hybrid.device_snapshot_slots =
-                infernix::PolicyValue<std::uint32_t>::explicit_value(2);
             control_options.context_cache.host_capacity =
                 infernix::PolicyValue<std::size_t>::explicit_value(0);
             infernix::Engine control(control_options);
@@ -414,9 +410,7 @@ int main(int argc, char** argv) {
             require(stats.running_requests == 0 && stats.waiting_requests == 0 &&
                         stats.terminal_pending_requests == 0,
                     "soak did not drain its request queue");
-            require(stats.device_state_occupied_slots <=
-                            options.max_concurrency +
-                                options.context_cache.hybrid.device_snapshot_slots.resolved() &&
+            require(stats.device_state_occupied_slots <= 2 * options.max_concurrency + 2 &&
                         stats.hybrid_host_used_bytes <= stats.hybrid_host_capacity_bytes &&
                         stats.device_main_kv_occupied_pages <= 64,
                     "soak exceeded its bounded context pools");

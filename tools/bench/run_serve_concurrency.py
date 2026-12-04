@@ -405,10 +405,7 @@ def validate_server_start(
     if actual != expected:
         raise corpus.CampaignError(f"server_start Engine configuration mismatch: {actual!r}")
     context_cache = engine.get("context_cache", {})
-    if (
-        context_cache.get("device_snapshot_slots") != 0
-        or context_cache.get("host_capacity_bytes") != 0
-    ):
+    if context_cache.get("host_capacity_bytes") != 0:
         raise corpus.CampaignError("server_start context cache capacity differs from the point")
     if event.get("sampling_defaults", {}).get("greedy") != (
         point.sampling_mode == "greedy"

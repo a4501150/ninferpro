@@ -18,8 +18,6 @@ int main() {
     };
     EngineOptions options;
     options.max_concurrency = 2;
-    options.context_cache.hybrid.device_snapshot_slots =
-        PolicyValue<std::uint32_t>::explicit_value(1);
     options.speculative.backend      = SpeculativeBackend::DFlash2;
     options.speculative.draft_tokens = 4;
     MemorySummary memory;
@@ -78,7 +76,7 @@ int main() {
           "model label must escape quotes, backslashes and newlines");
     check(metrics.render(running, placement, true) == live, "scrapes must not consume or reset counters");
     check(live.find("infernix_prefix_selections_total 2\n") != std::string::npos &&
-              live.find("infernix_device_state_capacity_slots 3\n") != std::string::npos,
+              live.find("infernix_device_state_capacity_slots 2\n") != std::string::npos,
           "prefix-cache selections and StateImage capacity must be observable");
     check(live.find("infernix_prefix_cache_disk_capacity_bytes 64\n") != std::string::npos &&
               live.find("infernix_prefix_cache_disk_write_bytes_total 7\n") != std::string::npos,

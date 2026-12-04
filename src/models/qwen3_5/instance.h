@@ -35,10 +35,6 @@ struct ModelInstance {
     ~ModelInstance();
     ModelInstance(const ModelInstance&)            = delete;
     ModelInstance& operator=(const ModelInstance&) = delete;
-
-    // The prefix cache file the Generation core saves at its orderly stop.
-    [[nodiscard]] std::string prefix_cache_save_notice(const EngineOptions& options) const;
-    [[nodiscard]] std::optional<PrefixCacheSave> prefix_cache_shutdown_save() const;
 };
 
 struct ConstructedModel {

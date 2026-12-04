@@ -67,8 +67,7 @@ infernix::EngineOptions hybrid_options(const char* artifact, infernix::Speculati
     }
     options.context_cache.host_capacity =
         infernix::PolicyValue<std::size_t>::explicit_value(host_bytes);
-    options.context_cache.hybrid.device_snapshot_slots =
-        infernix::PolicyValue<std::uint32_t>::explicit_value(device_slots);
+    (void)device_slots;
     return options;
 }
 
@@ -79,16 +78,6 @@ infernix::RequestOptions greedy(std::uint32_t outputs) {
     options.execution.allow_prefix_reuse      = true;
     options.stop.include_model_defaults       = false;
     return options;
-}
-
-template <typename Call>
-bool fails_unavailable(Call&& call) {
-    try {
-        std::forward<Call>(call)();
-    } catch (const infernix::RequestError& error) {
-        return error.kind() == infernix::RequestErrorKind::Unavailable;
-    }
-    return false;
 }
 
 struct Observed {
@@ -237,228 +226,6 @@ int exercise_restore_exact(const char* artifact, infernix::SpeculativeBackend ba
         std::cerr << "restore-exact: Host and Device restores generated different tokens\n";
         ++failures;
     }
-    return failures;
-}
-
-// A restarted Engine resumes from the Host tier its predecessor saved when stopped mid-generation:
-// the restored snapshot is the same bytes, so greedy generation matches an Engine that never
-// restarted. A file written for a different build identity is ignored, a Host tier one slab
-// smaller than the file restores some but not all of its snapshots, and an abandoned save keeps
-// the previous file and leaves no temporary one.
-int exercise_persist(const char* artifact) {
-    const std::filesystem::path file =
-        infernix::test::unique_temp_path("infernix-hybrid-persist-real-test.bin");
-    std::error_code ignored;
-    std::filesystem::remove(file, ignored);
-    const std::vector<infernix::TokenId> first = synthetic_tokens(1500, 4);
-    std::vector<infernix::TokenId> second(first.begin(), first.begin() + 1400);
-    const std::vector<infernix::TokenId> suffix = synthetic_tokens(300, 5);
-    second.insert(second.end(), suffix.begin(), suffix.end());
-    const auto options = [&](const char* identity) {
-        infernix::EngineOptions result =
-            hybrid_options(artifact, infernix::SpeculativeBackend::None, 16384, 1ULL << 30, 8);
-        if (identity != nullptr) {
-            result.context_cache.hybrid.persistent_file     = file;
-            result.context_cache.hybrid.persistent_identity = identity;
-        }
-        return result;
-    };
-
-    std::vector<infernix::TokenId> reference;
-    {
-        infernix::Engine engine(options(nullptr));
-        (void)engine.generate(engine.prepare_tokens(first), greedy(8));
-        reference = engine.generate(engine.prepare_tokens(second), greedy(24)).generated_token_ids;
-    }
-    int failures = 0;
-    {
-        // The Engine stops the way infernix-serve does: stop() while a generation is still far from
-        // its output limit. It fails as Unavailable instead of running on, new work is refused,
-        // and the Host tier is still saved.
-        infernix::Engine saver(options("persist-test"));
-        (void)saver.generate(saver.prepare_tokens(first), greedy(8));
-        infernix::GenerationHandle running =
-            saver.submit(saver.prepare_tokens(synthetic_tokens(200, 6)), greedy(3500));
-        std::this_thread::sleep_for(std::chrono::seconds(2));
-        saver.stop();
-        if (!fails_unavailable([&] { (void)running.wait(); })) {
-            std::cerr << "persist: a running generation was not ended as Unavailable by stop()\n";
-            ++failures;
-        }
-        // The answer comes before the Host tier is saved (seconds for a large one), so the file
-        // is not in place yet.
-        if (std::filesystem::exists(file)) {
-            std::cerr << "persist: stop() answered the running generation only after the save\n";
-            ++failures;
-        }
-        if (!fails_unavailable(
-                [&] { (void)saver.submit(saver.prepare_tokens(second), greedy(4)); })) {
-            std::cerr << "persist: a stopped Engine accepted a request\n";
-            ++failures;
-        }
-    }
-    if (!std::filesystem::exists(file)) {
-        std::cerr << "persist: the Engine did not save its Host tier\n";
-        return 1;
-    }
-    // The saver's file, for the smaller Host tier below (the loader saves over `file`).
-    const std::filesystem::path partial =
-        infernix::test::unique_temp_path("infernix-hybrid-persist-real-test-partial.bin");
-    std::filesystem::copy_file(file, partial, std::filesystem::copy_options::overwrite_existing);
-    // The file read is published as one startup phase: the whole file, never a failure (a failed
-    // phase would be logged as a failed startup).
-    std::vector<infernix::StartupEvent> load_events;
-    const auto observe = [&](infernix::EngineOptions result) {
-        load_events.clear();
-        result.startup_observer.callback = [&](const infernix::StartupEvent& event) {
-            if (event.phase == infernix::StartupPhase::PrefixCacheLoad) {
-                load_events.push_back(event);
-            }
-        };
-        return result;
-    };
-    const auto observed  = [&](const char* identity) { return observe(options(identity)); };
-    const auto one_phase = [&](std::uint64_t expected_bytes) {
-        bool monotonic = true;
-        for (std::size_t index = 1; index < load_events.size(); ++index) {
-            monotonic = monotonic && load_events[index].current >= load_events[index - 1].current &&
-                        load_events[index].current <= expected_bytes;
-        }
-        return load_events.size() >= 2 &&
-               load_events.front().status == infernix::StartupStatus::Begin &&
-               load_events.front().total == expected_bytes &&
-               load_events.back().status == infernix::StartupStatus::Complete &&
-               load_events.back().current == expected_bytes && monotonic &&
-               std::all_of(load_events.begin() + 1, load_events.end() - 1,
-                           [](const infernix::StartupEvent& event) {
-                               return event.status == infernix::StartupStatus::Progress;
-                           });
-    };
-    std::uint64_t required_host_bytes = 0;
-    std::uint64_t saved_snapshots     = 0;
-    {
-        const std::uint64_t file_bytes = std::filesystem::file_size(file);
-        infernix::Engine loader(observed("persist-test"));
-        if (!one_phase(file_bytes)) {
-            std::cerr << "persist: the file read was not published as one complete phase ("
-                      << load_events.size() << " events)\n";
-            ++failures;
-        }
-        const infernix::LoadSummary summary = loader.load_summary();
-        const infernix::GenerationResult resumed =
-            loader.generate(loader.prepare_tokens(second), greedy(24));
-        const infernix::RuntimeStats stats                     = loader.runtime_stats();
-        const infernix::LoadSummary::PrefixCacheRestore& cache = summary.prefix_cache;
-        if (!cache.restored || cache.snapshots == 0 || cache.snapshots != cache.saved_snapshots ||
-            cache.blocks != cache.saved_blocks || cache.required_host_bytes > cache.host_bytes) {
-            std::cerr << "persist: the saved Host tier was not wholly restored (" << cache.message
-                      << ")\n";
-            ++failures;
-        }
-        required_host_bytes = cache.required_host_bytes;
-        saved_snapshots     = cache.saved_snapshots;
-        if (resumed.reused_prompt_tokens != 2 * kPrefillChunk ||
-            stats.hybrid_host_block_restores == 0 || stats.hybrid_host_image_restores == 0) {
-            std::cerr << "persist: the restarted Engine reused " << resumed.reused_prompt_tokens
-                      << " tokens (blocks restored " << stats.hybrid_host_block_restores << ")\n";
-            ++failures;
-        }
-        if (resumed.generated_token_ids != reference) {
-            std::cerr << "persist: the restarted Engine generated different tokens\n";
-            ++failures;
-        }
-    }
-    {
-        infernix::Engine foreign(observed("another-build"));
-        const infernix::LoadSummary summary = foreign.load_summary();
-        if (!load_events.empty()) {
-            std::cerr << "persist: a file from another build published a load phase\n";
-            ++failures;
-        }
-        if (summary.prefix_cache.restored || summary.prefix_cache.message.empty() ||
-            foreign.generate(foreign.prepare_tokens(second), greedy(4)).reused_prompt_tokens != 0) {
-            std::cerr << "persist: a file from another build was not ignored\n";
-            ++failures;
-        }
-    }
-    if (saved_snapshots < 2) {
-        std::cerr << "persist: the saved tier holds " << saved_snapshots
-                  << " snapshots; a smaller tier cannot be checked\n";
-        ++failures;
-    } else {
-        // One slab short of the file: whole snapshots are dropped, never all of them, and only the
-        // chosen entries are read.
-        infernix::EngineOptions small                    = observe(hybrid_options(
-            artifact, infernix::SpeculativeBackend::None, 16384, required_host_bytes - 1, 8));
-        small.context_cache.hybrid.persistent_file     = partial;
-        small.context_cache.hybrid.persistent_identity = "persist-test";
-        const std::uint64_t file_bytes                 = std::filesystem::file_size(partial);
-        infernix::Engine engine(std::move(small));
-        const infernix::LoadSummary::PrefixCacheRestore cache = engine.load_summary().prefix_cache;
-        if (!cache.restored || cache.snapshots == 0 || cache.snapshots >= cache.saved_snapshots ||
-            cache.blocks > cache.saved_blocks || cache.required_host_bytes <= cache.host_bytes) {
-            std::cerr << "persist: a smaller Host tier restored " << cache.snapshots << " of "
-                      << cache.saved_snapshots << " snapshots (" << cache.message << ")\n";
-            ++failures;
-        }
-        if (!one_phase(cache.bytes) || cache.bytes >= file_bytes) {
-            std::cerr << "persist: a smaller Host tier did not read only what it restored ("
-                      << cache.bytes << " of " << file_bytes << " bytes)\n";
-            ++failures;
-        }
-        (void)engine.generate(engine.prepare_tokens(second), greedy(4));
-    }
-    // A Ctrl+C during infernix-serve's stop abandons the save: the unfinished file is deleted and
-    // the previous file stays as it was, whether the save was writing or had not begun.
-    std::filesystem::path temporary = file;
-    temporary += ".tmp";
-    const auto unchanged = [&, bytes = std::filesystem::file_size(file),
-                            time = std::filesystem::last_write_time(file)] {
-        std::error_code error;
-        return !std::filesystem::exists(temporary, error) &&
-               std::filesystem::file_size(file, error) == bytes &&
-               std::filesystem::last_write_time(file, error) == time;
-    };
-    using Abandon = infernix::PrefixCacheSaveControl::Abandon;
-    {
-        infernix::EngineOptions writing                = options("persist-test");
-        const infernix::PrefixCacheSaveControl control = writing.context_cache.hybrid.persistent_save;
-        std::optional<Abandon> result;
-        {
-            infernix::Engine engine(std::move(writing));
-            (void)engine.generate(engine.prepare_tokens(first), greedy(8));
-            std::thread interrupt([&] {
-                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
-                std::error_code error;
-                while (!std::filesystem::exists(temporary, error) &&
-                       std::chrono::steady_clock::now() < deadline) {}
-                result = control.abandon(std::chrono::seconds(5));
-            });
-            engine.stop();
-            interrupt.join();
-        }
-        if (result != Abandon::Unsaved || !unchanged()) {
-            std::cerr << "persist: a save abandoned while writing left its file or replaced the "
-                         "previous one\n";
-            ++failures;
-        }
-    }
-    {
-        infernix::EngineOptions early                  = options("persist-test");
-        const infernix::PrefixCacheSaveControl control = early.context_cache.hybrid.persistent_save;
-        Abandon result                               = Abandon::StillWriting;
-        {
-            infernix::Engine engine(std::move(early));
-            (void)engine.generate(engine.prepare_tokens(first), greedy(8));
-            result = control.abandon(std::chrono::milliseconds(0));
-        }
-        if (result != Abandon::Unsaved || !unchanged()) {
-            std::cerr << "persist: a save abandoned before it began still wrote a file\n";
-            ++failures;
-        }
-    }
-    std::filesystem::remove(file, ignored);
-    std::filesystem::remove(partial, ignored);
     return failures;
 }
 
@@ -667,8 +434,6 @@ infernix::PromptInput conversation(std::vector<infernix::ChatMessage> messages) 
 int exercise_turns(const char* artifact, std::size_t host_bytes) {
     infernix::EngineOptions options =
         hybrid_options(artifact, infernix::SpeculativeBackend::None, 8192, host_bytes, 0);
-    options.context_cache.hybrid.device_snapshot_slots =
-        infernix::PolicyValue<std::uint32_t>::automatic();
     infernix::Engine engine(std::move(options));
 
     std::string system = "You are a careful assistant for a small engineering team.";
@@ -742,8 +507,6 @@ std::vector<std::uint8_t> gradient_ppm(int size, int phase) {
 int exercise_vision(const char* artifact) {
     infernix::EngineOptions options =
         hybrid_options(artifact, infernix::SpeculativeBackend::None, 8192, 1ULL << 30, 0);
-    options.context_cache.hybrid.device_snapshot_slots =
-        infernix::PolicyValue<std::uint32_t>::automatic();
     options.enable_vision = true;
     infernix::Engine engine(std::move(options));
 
@@ -883,7 +646,7 @@ int main() {
     }
     const char* selected            = std::getenv("INFERNIX_HYBRID_REAL_SCENARIO");
     const std::string_view scenario = selected != nullptr && *selected != '\0' ? selected : "all";
-    constexpr std::array<std::string_view, 16> kScenarios{"all",
+    constexpr std::array<std::string_view, 15> kScenarios{"all",
                                                           "issue29",
                                                           "restore-exact",
                                                           "restore-exact-mtp",
@@ -891,7 +654,6 @@ int main() {
                                                           "turns",
                                                           "turns-device-only",
                                                           "vision",
-                                                          "persist",
                                                           "turns-protocol",
                                                           "coalesce",
                                                           "coalesce-vision",
@@ -918,7 +680,6 @@ int main() {
         if (all || scenario == "turns") { failures += exercise_turns(artifact, 1ULL << 30); }
         if (all || scenario == "turns-device-only") { failures += exercise_turns(artifact, 0); }
         if (all || scenario == "vision") { failures += exercise_vision(artifact); }
-        if (all || scenario == "persist") { failures += exercise_persist(artifact); }
         if (all || scenario == "interleaved") { failures += exercise_interleaved(artifact); }
         if (all || scenario == "cancel-prefill") {
             failures += exercise_cancel_prefill(artifact, infernix::SpeculativeBackend::None);

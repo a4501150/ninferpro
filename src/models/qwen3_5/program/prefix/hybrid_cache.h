@@ -69,7 +69,6 @@ struct HybridCacheCounters {
     std::uint64_t host_write_copies   = 0;
     std::uint64_t host_restore_copies = 0;
     std::uint64_t evicted_blocks      = 0;
-    std::uint64_t tool_call_holds     = 0; // tool-call holds placed
 };
 
 // One layer of the model's forward pass, in execution order, as a restore sees it: whether it
@@ -78,23 +77,6 @@ struct HybridCacheCounters {
 struct HybridRestoreLayer {
     bool attention      = false;
     std::uint32_t index = 0;
-};
-
-// Outcome of saving or loading the Host tier (--prefix-cache-file).
-struct HybridPersistResult {
-    bool ok = false;
-    // Why nothing was saved or loaded (missing file, incompatible fingerprint, I/O error).
-    std::string message;
-    std::uint64_t blocks    = 0;
-    std::uint64_t snapshots = 0;
-    std::uint64_t bytes     = 0;
-    double seconds          = 0.0;
-    // Load only: the file's entries and the Host tier bytes they all take, against this tier.
-    // A tier smaller than the file restores the snapshots it values most (plan_host_restore).
-    std::uint64_t saved_blocks        = 0;
-    std::uint64_t saved_snapshots     = 0;
-    std::uint64_t required_host_bytes = 0;
-    std::uint64_t host_bytes          = 0;
 };
 
 class HybridPrefixCache final : public runtime::prefix_cache::PrefixIndexBackend {
@@ -219,22 +201,6 @@ public:
     // Releases every reference the cache holds. The index is rebuilt empty.
     void clear() noexcept;
 
-    // ---- persistence (hybrid_persist.cpp) -------------------------------------------------------
-    // Writes every Host-backed snapshot and the block paths it anchors on to `path` (through a
-    // temporary file renamed into place). Requires no restore or write in flight. Once `abandoned`
-    // reports a request, at the latest after the slab being written, the temporary file is
-    // deleted and the previous file stays.
-    [[nodiscard]] HybridPersistResult save(const std::filesystem::path& path,
-                                           std::string_view fingerprint,
-                                           const CancellationView& abandoned) const;
-    // Rebuilds a saved Host tier into this empty cache when the file's fingerprint and geometry
-    // match. A mismatch or damaged file loads nothing; a smaller Host tier restores the snapshots
-    // it values most and only their paths, reading nothing else. Reading a file whose header
-    // matches publishes StartupPhase::PrefixCacheLoad to `observer`.
-    [[nodiscard]] HybridPersistResult load(const std::filesystem::path& path,
-                                           std::string_view fingerprint,
-                                           const StartupObserver& observer);
-
     // PrefixIndexBackend
     void release_device_block(std::uint32_t device_id) noexcept override;
     void release_snapshot(runtime::prefix_cache::SnapshotRef snapshot) noexcept override;
@@ -313,10 +279,9 @@ private:
     StateImageStore* states_                   = nullptr;
     qwen3_5::StateImageDevicePool* state_pool_ = nullptr;
     HybridHostLayout host_layout_;
-    // The Host slab pool is pinned in chunks of whole slabs: one very large pinned allocation
-    // can fail or stall on Windows (WDDM) where several smaller ones succeed. A slab never
-    // crosses chunks, and every copy record carries its chunk as its group, so a strided copy
-    // run never spans two chunks (two records of different chunks would otherwise form a run).
+    // The Host slab pool is pinned in chunks of whole slabs. A slab never crosses chunks, and
+    // every copy record carries its chunk as its group, so a strided copy run never spans two
+    // chunks (two records of different chunks would otherwise form a run).
     std::vector<PinnedHostBuffer> host_chunks_;
     std::uint32_t slabs_per_chunk_ = 0;
     cudaStream_t restore_stream_   = nullptr;

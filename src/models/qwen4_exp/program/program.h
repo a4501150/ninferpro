@@ -107,7 +107,6 @@ struct HybridPrefixCacheStats {
     std::uint64_t held_device_evictions   = 0;
     std::uint64_t held_snapshot_losses    = 0;
     std::uint64_t held_host_refusals      = 0;
-    std::uint64_t tool_call_holds         = 0;
     // The Disk tier (--prefix-cache-disk): its slots (one Host slab each), and its transfers.
     std::uint32_t disk_slots              = 0;
     std::uint32_t disk_free_slots         = 0;
@@ -403,7 +402,6 @@ struct ProgramOptions {
     // Device memory left free for the display and other programs once the fixed allocations and
     // the expert frames are made (design §9.7); empty selects it from the display state.
     std::optional<std::uint64_t> vram_headroom;
-    bool vram_past_budget = false; // EngineOptions::vram_past_budget
     // EngineOptions::expert_tail_skip (approximate, 0: off): execution::ForwardExperts::tail_skip_rank.
     std::uint32_t expert_tail_skip = 0;
     bool expert_cache = true;
@@ -428,14 +426,9 @@ struct ProgramOptions {
     // what the warm start and the placement switches seeded (misses still read and compute).
     bool expert_swap = true;
     // SSD expert tier (design §9.5): pinned RAM for expert slots when the model's banks are
-    // streamed from the artifact (LoadOptions::stream_experts; the RAM ledger's pinned expert
-    // share), and resident pageable RAM for unpinned records past the page-locking limit (its
-    // pageable share). Ignored in full mode.
-    std::uint64_t expert_ram_bytes      = 0;
-    std::uint64_t expert_unpinned_bytes = 0;
-    // Pinned allocations the Program makes after the tier (the prefix cache's Host tier and an
-    // allowance): when the OS refuses a slot chunk, the tier leaves this much below the limit.
-    std::uint64_t later_pinned_bytes = 0;
+    // streamed from the artifact (LoadOptions::stream_experts; the RAM ledger's expert share).
+    // Ignored in full mode.
+    std::uint64_t expert_ram_bytes = 0;
     // Host memory a RAM tier rebuilt beside the current one must leave free (--ram-headroom-mib).
     std::uint64_t ram_headroom_bytes = 0;
     // Speculative decoding with n-gram copy proposals (design section 11.7): at most this many
@@ -590,13 +583,6 @@ public:
     // Holds the snapshot each queued request would resume from now, in admission order
     // (hybrid-prefix-cache-spec §9.6); an empty queue releases every hold.
     void hybrid_hold_queue(std::span<const RequestBasePlan* const> queue);
-    // No tool-call holds (HybridPrefixCacheOptions::tool_call_hold is zero for this architecture
-    // and normalize_engine_options refuses another value), so the queue holds go stale only with
-    // the queue or the snapshots.
-    void hybrid_hold_continuation(std::chrono::steady_clock::time_point) {
-        throw std::logic_error("Qwen4Exp: the prefix cache has no tool-call holds");
-    }
-    [[nodiscard]] bool hybrid_holds_stale() const noexcept { return false; }
     // Changes when a queued request's choice of snapshot may have changed.
     [[nodiscard]] std::uint64_t hybrid_cache_epoch() const noexcept;
     [[nodiscard]] HybridPrefixCacheStats hybrid_stats() const noexcept;

@@ -12,9 +12,7 @@
 #if defined(__x86_64__) || defined(_M_X64)
 #    include <immintrin.h>
 #endif
-#ifndef _WIN32
-#    include <sys/mman.h>
-#endif
+#include <sys/mman.h>
 
 namespace infernix::models::offload {
 namespace {
@@ -55,47 +53,22 @@ void relax() {
 }
 
 // Pinning and releasing host chunks hold the CUDA driver lock for the call, and other threads'
-// CUDA calls wait behind it. On Linux, parallel-prefaulting each anonymous 4 KiB-paged mmap VMA
-// across threads keeps page zeroing outside the driver lock, and munmap runs outside it too.
-// Because cudaHostUnregister implicitly synchronizes the GPU device on every call, small chunks
-// serialize release behind hundreds of active GPU rounds during a live placement switch (489
-// chunks at 256 MiB stalled a 116 GiB rebuild for 127 s under load). At 2 GiB (59 chunks for
-// 116 GiB), release cuts GPU syncs ~8x while keeping per-chunk driver lock holds short (~49 ms
-// register, ~21 ms unregister). Avoid MADV_HUGEPAGE: at 100+ GiB under Linux's default
-// defrag=madvise, hugepage compaction stalls prefaulting >2x.
-// Windows keeps 256 MiB cudaHostAlloc chunks because WDDM cudaHostRegister can return a distinct
-// device pointer and cudaHostAlloc zeroes pages inside the driver lock.
-#ifdef _WIN32
-constexpr std::uint64_t kChunkBytes = 256ULL << 20;
-#else
+// CUDA calls wait behind it. Parallel-prefaulting each anonymous 4 KiB-paged mmap VMA across
+// threads keeps page zeroing outside the driver lock, and munmap runs outside it too. Because
+// cudaHostUnregister implicitly synchronizes the GPU device on every call, small chunks serialize
+// release behind hundreds of active GPU rounds during a live placement switch (489 chunks at
+// 256 MiB stalled a 116 GiB rebuild for 127 s under load). At 2 GiB (59 chunks for 116 GiB),
+// release cuts GPU syncs ~8x while keeping per-chunk driver lock holds short (~49 ms register,
+// ~21 ms unregister). Avoid MADV_HUGEPAGE: at 100+ GiB under Linux's default defrag=madvise,
+// hugepage compaction stalls prefaulting >2x.
 constexpr std::uint64_t kChunkBytes = 2048ULL << 20;
-#endif
 
 void pace() { std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
 
-#ifdef _WIN32
-// Null when the OS refuses: on Windows page-locking stops at the adapter's shared system memory.
-void* default_pinned_allocate(std::size_t bytes) {
-    void* p = nullptr;
-    if (cudaHostAlloc(&p, bytes, cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess) {
-        (void)cudaGetLastError();
-        p = nullptr;
-    }
-    pace();
-    return p;
-}
-#endif
-
 void default_pinned_release(void* p, std::size_t bytes) {
-#ifdef _WIN32
-    (void)bytes;
-    (void)cudaFreeHost(p);
-    pace();
-#else
     (void)cudaHostUnregister(p);
     pace();
     (void)::munmap(p, bytes);
-#endif
 }
 
 void release_chunk(const std::function<void(void*)>& custom_release, void* p, std::size_t bytes) {
@@ -110,7 +83,7 @@ void release_chunk(const std::function<void(void*)>& custom_release, void* p, st
 
 HostExpertTier::Pinned::Pinned(Pinned&& other) noexcept
     : chunks(std::move(other.chunks)), chunk_bytes(std::move(other.chunk_bytes)), slots(other.slots),
-      refused(other.refused), release(std::move(other.release)) {
+      release(std::move(other.release)) {
     other.chunks.clear();
     other.chunk_bytes.clear();
 }
@@ -127,10 +100,6 @@ HostExpertTier::Options HostExpertTier::normalized(Options options, std::uint64_
     if (options.copy_threads == 0) {
         options.copy_threads = std::clamp(std::thread::hardware_concurrency() / 3, 2U, 8U);
     }
-    // Two halves, at least one slot each: unpinned records promote through them, and the bounced
-    // promotion loop advances by a half (ExpertResidency, zero would never advance).
-    options.bounce        = std::max<std::uint32_t>(2, options.bounce / 2 * 2);
-    options.stream_bounce = options.stream_bounce / 2 * 2;
     return options;
 }
 
@@ -140,9 +109,6 @@ HostExpertTier::Pinned HostExpertTier::pin_slots(const ExpertStore& store, const
     }
     Pinned out;
     out.release = options.release;
-    std::vector<std::uint32_t> sizes;
-    bool refused = false;
-#ifndef _WIN32
     if (!options.allocate) {
         const std::size_t max_threads = std::clamp(std::thread::hardware_concurrency() / 2, 2U, 16U);
         const auto prefault_slice     = [](std::byte* ptr, std::size_t beg, std::size_t end) {
@@ -154,8 +120,11 @@ HostExpertTier::Pinned HostExpertTier::pin_slots(const ExpertStore& store, const
             const std::size_t bytes  = static_cast<std::size_t>(here) * store.record_bytes();
             void* mapped = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             if (mapped == MAP_FAILED) {
-                refused = true;
-                break;
+                throw std::runtime_error("SSD tier: mmap failed after pinning " +
+                                         std::to_string((static_cast<std::uint64_t>(out.slots) * store.record_bytes()) >> 20) +
+                                         " MiB of " +
+                                         std::to_string((static_cast<std::uint64_t>(options.slots) * store.record_bytes()) >> 20) +
+                                         " MiB requested");
             }
             auto* ptr = static_cast<std::byte*>(mapped);
             const std::size_t threads = bytes >= (16ULL << 20) ? max_threads : 1U;
@@ -177,16 +146,18 @@ HostExpertTier::Pinned HostExpertTier::pin_slots(const ExpertStore& store, const
             if (cudaHostRegister(ptr, bytes, cudaHostRegisterPortable | cudaHostRegisterMapped) != cudaSuccess) {
                 (void)cudaGetLastError();
                 (void)::munmap(ptr, bytes);
-                refused = true;
-                break;
+                throw std::runtime_error("SSD tier: cudaHostRegister failed after pinning " +
+                                         std::to_string((static_cast<std::uint64_t>(out.slots) * store.record_bytes()) >> 20) +
+                                         " MiB of " +
+                                         std::to_string((static_cast<std::uint64_t>(options.slots) * store.record_bytes()) >> 20) +
+                                         " MiB requested");
             }
             void* device = nullptr;
             if (cudaHostGetDevicePointer(&device, ptr, 0) != cudaSuccess || device != ptr) {
                 (void)cudaGetLastError();
                 (void)cudaHostUnregister(ptr);
                 (void)::munmap(ptr, bytes);
-                refused = true;
-                break;
+                throw std::runtime_error("SSD tier: cudaHostGetDevicePointer did not return a unified address");
             }
             pace();
             if (reinterpret_cast<std::uintptr_t>(ptr) % DirectReadQueue::kAlignment != 0) {
@@ -195,23 +166,19 @@ HostExpertTier::Pinned HostExpertTier::pin_slots(const ExpertStore& store, const
             }
             out.chunks.push_back(ptr);
             out.chunk_bytes.push_back(bytes);
-            sizes.push_back(here);
             out.slots += here;
         }
-    } else
-#endif
-    {
+    } else {
         for (std::uint32_t s = 0; s < options.slots; s += options.slots_per_chunk) {
             const std::uint32_t here = std::min(options.slots_per_chunk, options.slots - s);
             const std::size_t bytes  = static_cast<std::size_t>(here) * store.record_bytes();
-#ifdef _WIN32
-            auto* p = static_cast<std::byte*>(options.allocate ? options.allocate(bytes) : default_pinned_allocate(bytes));
-#else
-            auto* p = static_cast<std::byte*>(options.allocate(bytes));
-#endif
+            auto* p                  = static_cast<std::byte*>(options.allocate(bytes));
             if (p == nullptr) {
-                refused = true;
-                break;
+                throw std::runtime_error("SSD tier: allocator refused after " +
+                                         std::to_string((static_cast<std::uint64_t>(out.slots) * store.record_bytes()) >> 20) +
+                                         " MiB of " +
+                                         std::to_string((static_cast<std::uint64_t>(options.slots) * store.record_bytes()) >> 20) +
+                                         " MiB requested");
             }
             if (reinterpret_cast<std::uintptr_t>(p) % DirectReadQueue::kAlignment != 0) {
                 release_chunk(out.release, p, bytes);
@@ -219,60 +186,27 @@ HostExpertTier::Pinned HostExpertTier::pin_slots(const ExpertStore& store, const
             }
             out.chunks.push_back(p);
             out.chunk_bytes.push_back(bytes);
-            sizes.push_back(here);
             out.slots += here;
         }
     }
-    if (refused) {
-        // Whatever is pinned after the tier (the prefix cache's Host tier, the Program's buffers)
-        // must still fit below the limit the OS just reached.
-        std::uint64_t freed = 0;
-        while (!out.chunks.empty() && freed < options.pin_reserve) {
-            release_chunk(out.release, out.chunks.back(), out.chunk_bytes.back());
-            out.chunks.pop_back();
-            out.chunk_bytes.pop_back();
-            freed += static_cast<std::uint64_t>(sizes.back()) * store.record_bytes();
-            out.slots -= sizes.back();
-            sizes.pop_back();
-        }
-        out.refused = options.slots - out.slots;
-        // The refused slots become unpinned records, whose promotions need the bounce slots.
-        const std::uint32_t needed = options.min_slots + options.bounce + options.stream_bounce;
-        if (out.slots < needed) {
-            throw std::runtime_error("SSD tier: the OS let Infernix page-lock only " +
-                                     std::to_string((static_cast<std::uint64_t>(out.slots) * store.record_bytes()) >> 20) +
-                                     " MiB of expert slots once " + std::to_string(options.pin_reserve >> 20) +
-                                     " MiB are left for later pinned buffers; at least " +
-                                     std::to_string((static_cast<std::uint64_t>(needed) * store.record_bytes()) >> 20) +
-                                     " MiB are needed (Windows limits page-locked memory to the GPU's shared memory: "
-                                     "close programs that use it, or lower --host-context-mib)");
-        }
+    if (out.slots < options.min_slots) {
+        throw std::runtime_error("SSD tier: allocated " + std::to_string(out.slots) +
+                                 " pinned expert slots, below minimum " + std::to_string(options.min_slots));
     }
     return out;
 }
 
 HostExpertTier::HostExpertTier(const ExpertStore& store, Options options)
     : store_(store), options_(normalized(std::move(options), store.record_bytes())), pinned_(pin_slots(store_, options_)),
-      bounce_(options_.unpinned > 0 || pinned_.refused > 0 ? options_.bounce : 0),
-      stream_bounce_(options_.unpinned > 0 || pinned_.refused > 0 ? options_.stream_bounce : 0),
       tier_(expert_cache::HostTier::Config{.num_keys         = store.layers() * store.experts(),
-                                           .slots            = pinned_.slots - bounce_ - stream_bounce_,
+                                           .slots            = pinned_.slots,
                                            .ring             = options_.ring,
                                            .prefetch         = options_.prefetch,
                                            .demotion         = options_.demotion,
                                            .half_life        = options_.half_life,
                                            .decode_demotions = options_.demotion}),
-      per_chunk_(options_.slots_per_chunk), unpinned_of_(static_cast<std::size_t>(store.layers()) * store.experts(), -1),
+      per_chunk_(options_.slots_per_chunk),
       round_ticket_of_key_(static_cast<std::size_t>(store.layers()) * store.experts()) {
-    // Unpinned records: those asked for and the slots the OS refused, at most the keys the
-    // resident slots leave.
-    const std::uint32_t lists     = options_.ring + options_.prefetch + options_.demotion;
-    const std::uint32_t resident  = pinned_.slots - bounce_ - stream_bounce_ - lists;
-    const std::uint32_t uncovered = keys() > resident ? keys() - resident : 0;
-    unpinned_count_ = std::min<std::uint32_t>(options_.unpinned + pinned_.refused, uncovered);
-    if (unpinned_count_ > 0) {
-        unpinned_ = std::make_unique<ResidentHostBuffer>(static_cast<std::size_t>(unpinned_count_) * store_.record_bytes());
-    }
     queue_ = std::make_unique<DirectReadQueue>(options_.io);
     for (const auto& path : store_.files()) { files_.push_back(queue_->open(path)); }
     // A layer call reads each of its experts once, so a round demands at most its layer calls'
@@ -287,11 +221,6 @@ HostExpertTier::HostExpertTier(const ExpertStore& store, Options options)
         tier_.begin_round(0);
         for (const std::uint32_t s : tier_.ring()) { ring_.push_back({s, tier_.serial(s)}); }
     }
-    if (unpinned_count_ > 0) {
-        for (std::uint32_t i = 0; i < std::max<std::uint32_t>(1, options_.copy_threads); ++i) {
-            copiers_.emplace_back([this] { copier_main(); });
-        }
-    }
     agent_ = std::thread([this] { agent_main(); });
 }
 
@@ -302,18 +231,7 @@ HostExpertTier::~HostExpertTier() {
     }
     wake_.notify_all();
     if (agent_.joinable()) { agent_.join(); }
-    {
-        std::lock_guard<std::mutex> lock(copy_mutex_);
-        copy_stop_ = true;
-    }
-    copy_wake_.notify_all();
-    for (auto& copier : copiers_) { copier.join(); }
     queue_.reset(); // cancels and waits for any read still in flight
-}
-
-const std::string& HostExpertTier::unpinned_lock_failure() const noexcept {
-    static const std::string none;
-    return unpinned_ ? unpinned_->lock_failure() : none;
 }
 
 const std::uint8_t* HostExpertTier::slot_bytes(std::uint32_t slot) const noexcept {
@@ -402,7 +320,7 @@ std::uint32_t HostExpertTier::start_fill(std::span<const std::uint32_t> ranked, 
     std::vector<std::uint32_t> keys;
     for (const std::uint32_t key : ranked) {
         if (keys.size() >= std::min<std::size_t>(most, tier_.free_residents())) { break; }
-        if (!tier_.host_copy(key) && !tier_.held(key)) { keys.push_back(key); }
+        if (!tier_.host_copy(key)) { keys.push_back(key); }
     }
     if (keys.empty()) { return 0; }
     const std::vector<std::uint32_t> slots = tier_.lend(static_cast<std::uint32_t>(keys.size())); // free slots only
@@ -448,23 +366,6 @@ std::uint32_t HostExpertTier::finish_fill(const std::function<bool(std::uint32_t
     return adopted;
 }
 
-std::uint32_t HostExpertTier::fill_unpinned(std::span<const std::uint32_t> ranked,
-                                            const std::function<bool(std::uint32_t)>& skip) {
-    std::vector<std::pair<std::uint32_t, std::uint8_t*>> jobs;
-    for (const std::uint32_t key : ranked) {
-        if (unpinned_filled_ == unpinned_count_) { break; }
-        if (tier_.host_copy(key) || tier_.held(key) || (skip && skip(key))) { continue; }
-        const std::uint32_t index = unpinned_filled_++;
-        unpinned_of_[key]         = static_cast<std::int32_t>(index);
-        (void)tier_.hold(key);
-        jobs.emplace_back(key, reinterpret_cast<std::uint8_t*>(unpinned_->data()) +
-                                   static_cast<std::size_t>(index) * store_.record_bytes());
-    }
-    if (jobs.empty()) { return 0; }
-    read_at_startup(jobs);
-    return static_cast<std::uint32_t>(jobs.size());
-}
-
 void HostExpertTier::drain() {
     while (in_flight_.load(std::memory_order_acquire) != 0) { std::this_thread::yield(); }
 }
@@ -476,9 +377,7 @@ void HostExpertTier::begin_round(std::uint32_t allowance) {
     for (std::uint32_t t = 0; t < count; ++t) {
         Ticket& ticket = tickets_[t];
         round_ticket_of_key_[ticket.key].store(0, std::memory_order_relaxed);
-        // A copied unpinned record is not admitted: its key keeps the unpinned record.
-        if (ticket.state.load(std::memory_order_acquire) == 1 && !ticket.resident && !ticket.recycled &&
-            ticket.copy_from == nullptr) {
+        if (ticket.state.load(std::memory_order_acquire) == 1 && !ticket.resident && !ticket.recycled) {
             landings.push_back({ticket.slot, ticket.serial, ticket.key});
         }
     }
@@ -498,8 +397,6 @@ void HostExpertTier::begin_round(std::uint32_t allowance) {
     stats_.run_reads       = agent_run_reads_.load(std::memory_order_relaxed);
     stats_.run_records     = agent_run_records_.load(std::memory_order_relaxed);
     stats_.stream_reads    = agent_stream_reads_.load(std::memory_order_relaxed);
-    stats_.unpinned_served = unpinned_served_.load(std::memory_order_relaxed);
-    stats_.unpinned_copies = unpinned_copies_.load(std::memory_order_relaxed);
     tier_.begin_round(allowance);
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -526,7 +423,6 @@ std::uint32_t HostExpertTier::new_ticket(std::uint32_t key, std::int32_t fetch) 
     ticket.resident  = false;
     ticket.recycled  = false;
     ticket.fetch     = fetch;
-    ticket.copy_from = nullptr;
     ticket.bytes     = nullptr;
     ticket.done.store(false, std::memory_order_relaxed);
     ticket.status.store(0, std::memory_order_relaxed);
@@ -537,16 +433,6 @@ std::uint32_t HostExpertTier::new_ticket(std::uint32_t key, std::int32_t fetch) 
         ticket.resident = true;
         ticket.state.store(1, std::memory_order_release);
         return t;
-    }
-    if (const std::uint8_t* unpinned = unpinned_record(key); unpinned != nullptr) {
-        if (fetch < 0) { // the CPU reads it in place
-            ticket.bytes    = unpinned;
-            ticket.resident = true;
-            unpinned_served_.fetch_add(1, std::memory_order_relaxed);
-            ticket.state.store(1, std::memory_order_release);
-            return t;
-        }
-        ticket.copy_from = unpinned; // the device reads pinned memory only: a ring slot takes a copy
     }
     ticket.state.store(0, std::memory_order_relaxed);
     in_flight_.fetch_add(1, std::memory_order_acq_rel);
@@ -641,61 +527,23 @@ std::string HostExpertTier::failure() const {
     return agent_failure_;
 }
 
-void HostExpertTier::finish_copy(const Copy& copy) {
-    std::memcpy(copy.destination, copy.source, store_.record_bytes());
-    std::lock_guard<std::mutex> lock(copy_mutex_);
-    if (copy.left == nullptr) {
-        copied_.push_back(copy.tag);
-    } else if (--*copy.left == 0) {
-        copy_done_.notify_all();
-    }
-}
-
-void HostExpertTier::copier_main() noexcept {
-    for (;;) {
-        Copy copy;
-        {
-            std::unique_lock<std::mutex> lock(copy_mutex_);
-            copy_wake_.wait(lock, [&] { return copy_stop_ || !copies_.empty(); });
-            if (copies_.empty()) { return; } // stopping
-            copy = copies_.front();
-            copies_.pop_front();
-        }
-        finish_copy(copy);
-    }
-}
-
 void HostExpertTier::copy_records(std::span<const std::pair<std::uint8_t*, const std::uint8_t*>> copies) {
     if (copies.empty()) { return; }
-    std::uint32_t left = static_cast<std::uint32_t>(copies.size());
-    {
-        std::lock_guard<std::mutex> lock(copy_mutex_);
-        for (const auto& [destination, source] : copies) { copies_.push_back({destination, source, 0, &left}); }
-    }
-    copy_wake_.notify_all();
-    const auto drain = [this] {
+    std::atomic<std::size_t> next{0};
+    const std::size_t record_bytes = store_.record_bytes();
+    const auto worker              = [&] {
         for (;;) {
-            Copy copy;
-            {
-                std::lock_guard<std::mutex> lock(copy_mutex_);
-                if (copies_.empty()) { return; }
-                copy = copies_.front();
-                copies_.pop_front();
-            }
-            finish_copy(copy);
+            const std::size_t i = next.fetch_add(1, std::memory_order_relaxed);
+            if (i >= copies.size()) { return; }
+            std::memcpy(copies[i].first, copies[i].second, record_bytes);
         }
     };
-    // A tier without unpinned records runs no copy threads: the batch takes its own.
+    const std::size_t extra = std::min<std::size_t>(options_.copy_threads, copies.size()) - 1;
     std::vector<std::thread> helpers;
-    if (copiers_.empty()) {
-        const auto extra = std::min<std::size_t>(options_.copy_threads, copies.size()) - 1;
-        for (std::size_t i = 0; i < extra; ++i) { helpers.emplace_back(drain); }
-    }
-    // This thread copies too, then waits for the copies the threads took.
-    drain();
+    helpers.reserve(extra);
+    for (std::size_t i = 0; i < extra; ++i) { helpers.emplace_back(worker); }
+    worker();
     for (auto& helper : helpers) { helper.join(); }
-    std::unique_lock<std::mutex> lock(copy_mutex_);
-    copy_done_.wait(lock, [&] { return left == 0; });
 }
 
 void HostExpertTier::agent_main() noexcept {
@@ -808,8 +656,7 @@ void HostExpertTier::agent_loop() {
     // The members of each scatter read in flight (tickets or prefill entries), by tag index.
     std::vector<std::vector<std::uint32_t>> runs;
     std::vector<DirectReadQueue::Completion> done;
-    std::vector<std::uint64_t> copied;
-    std::size_t outstanding = 0;        // reads and copies submitted and not completed
+    std::size_t outstanding = 0;        // reads submitted and not completed
     std::deque<std::uint32_t> waiting;  // tickets of this round waiting for a ring slot, in order
     // The current fetch request: its tickets by index, and how many of them the device has released.
     std::vector<std::uint32_t> fetch_ticket;
@@ -828,11 +675,7 @@ void HostExpertTier::agent_loop() {
         ticket.resident = false;
         ticket.recycled = false;
         ticket.fetch    = kAheadFetch;
-        // Every field new_ticket sets: indices recycle each round, so a stale copy_from would copy
-        // another key's unpinned record into this key's ring slot. A key with an unpinned record of
-        // its own is copied from it, as a fetch ticket is; any other is read from the artifact.
-        ticket.copy_from = unpinned_record(k);
-        ticket.bytes     = nullptr;
+        ticket.bytes    = nullptr;
         ticket.done.store(false, std::memory_order_relaxed);
         ticket.status.store(0, std::memory_order_relaxed);
         ticket.state.store(0, std::memory_order_relaxed);
@@ -991,19 +834,6 @@ void HostExpertTier::agent_loop() {
             if (!take_slot(t)) { break; } // a slot frees up once the device or the CPU is done with one
             waiting.pop_front();
             ticket.submitted_ns = now_ns();
-            if (ticket.copy_from != nullptr) { // an unpinned record: copied at memory speed
-                ticket.remaining = 1;
-                {
-                    std::lock_guard<std::mutex> lock(copy_mutex_);
-                    copies_.push_back({const_cast<std::uint8_t*>(slot_bytes(ticket.slot)), ticket.copy_from,
-                                       tag_of(kDemandTag, t, 0)});
-                }
-                copy_wake_.notify_one();
-                unpinned_copies_.fetch_add(1, std::memory_order_relaxed);
-                ++outstanding;
-                last_work = Clock::now();
-                continue;
-            }
             ticket.remaining    = static_cast<std::uint32_t>(
                 store_.segments(ticket.key / store_.experts(), ticket.key % store_.experts()).size());
             // The next waiting tickets of the same request whose records follow this one in the file
@@ -1013,8 +843,8 @@ void HostExpertTier::agent_loop() {
             while (!waiting.empty() && ticket.remaining == 1 && ticket.fetch >= 0 && !fetch_failed &&
                    run.size() < DirectReadQueue::kMaxTargets && bytes + store_.record_bytes() <= kFetchRunBytes) {
                 const std::uint32_t next = waiting.front();
-                if (tickets_[next].fetch < 0 || tickets_[next].copy_from != nullptr ||
-                    !follows(tickets_[run.back()].key, tickets_[next].key) || !take_slot(next)) {
+                if (tickets_[next].fetch < 0 || !follows(tickets_[run.back()].key, tickets_[next].key) ||
+                    !take_slot(next)) {
                     break;
                 }
                 waiting.pop_front();
@@ -1116,11 +946,6 @@ void HostExpertTier::agent_loop() {
         done.clear();
         // While a round is open the agent spins (a fetch request must not wait for a timer).
         queue_->poll(done, outstanding != 0 && !open ? std::chrono::microseconds(200) : std::chrono::microseconds(0));
-        copied.clear();
-        if (!copiers_.empty()) {
-            std::lock_guard<std::mutex> lock(copy_mutex_);
-            copied.swap(copied_);
-        }
         const auto ticket_read = [&](std::uint32_t t, bool ok) {
             Ticket& ticket = tickets_[t];
             if (!ok) { ticket.status.store(EIO, std::memory_order_relaxed); }
@@ -1186,20 +1011,15 @@ void HostExpertTier::agent_loop() {
                 runs[index].clear();
             }
         }
-        for (const std::uint64_t tag : copied) { // not reads: the read statistics leave them out
-            --outstanding;
-            const auto t = static_cast<std::uint32_t>((tag >> 8U) & ((1ULL << 54U) - 1U));
-            finish_ticket(tickets_[t], t, false);
-        }
         if (outstanding == 0) { runs.clear(); } // no run is in flight: their indices start over
-        if (!done.empty() || !copied.empty()) { last_work = Clock::now(); }
-        if (open && done.empty() && copied.empty()) {
+        if (!done.empty()) { last_work = Clock::now(); }
+        if (open && done.empty()) {
             if (Clock::now() - last_work > kIdleSpin) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             } else {
                 relax();
             }
-        } else if (!open && done.empty() && copied.empty() && outstanding == 0 && !waiting.empty()) {
+        } else if (!open && done.empty() && outstanding == 0 && !waiting.empty()) {
             std::this_thread::yield(); // tickets of a closed round wait for a reader to finish
         }
     }

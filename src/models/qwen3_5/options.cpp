@@ -40,28 +40,13 @@ void validate_logits_dtype(const EngineOptions& options) {
 void validate_disk_tier(const EngineOptions& options) {
     (void)options;
     throw std::invalid_argument(
-        "the prefix cache Disk tier (--prefix-cache-disk) applies to Qwen3.8-Flash-Next only");
+        "the prefix cache Disk tier (--prefix-cache-disk) is not supported by Qwen3.5");
 }
 
 void validate_draft_min_p(const EngineOptions& options) {
     (void)options;
     throw std::invalid_argument(
         "--spec-min-p applies to Qwen3.8-Flash-Next with --spec mtp or dflash2 only");
-}
-
-void resolve_cache(ContextCacheOptions& cache, const EngineOptions& options, std::uint32_t concurrency,
-                   bool host_tier) {
-    (void)options;
-    if (cache.hybrid.device_snapshot_slots.is_auto()) {
-        cache.hybrid.device_snapshot_slots.resolve(concurrency + (host_tier ? 1U : 2U));
-    }
-    if (cache.hybrid.tool_call_hold.is_auto()) {
-        cache.hybrid.tool_call_hold.resolve(kDefaultToolCallHold);
-    }
-    // The shared range check keeps [1,64]; an explicitly disabled slot count is refused here.
-    if (cache.hybrid.device_snapshot_slots.resolved() == 0U) {
-        throw std::invalid_argument("hybrid device snapshot slots must be in [1,64]");
-    }
 }
 
 const runtime::FamilyOptionRules& option_rules() {
@@ -74,7 +59,6 @@ const runtime::FamilyOptionRules& option_rules() {
         .validate_draft_backend        = validate_draft_backend,
         .validate_draft_min_p          = validate_draft_min_p,
         .validate_disk_tier            = validate_disk_tier,
-        .resolve_cache                 = resolve_cache,
     };
     return rules;
 }

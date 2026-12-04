@@ -503,10 +503,7 @@ def validate_server_start(event: dict[str, Any], spec: RunSpec, device: int) -> 
     if actual != expected:
         raise CampaignError(f"server_start Engine configuration mismatch: {actual!r}")
     context_cache = engine.get("context_cache", {})
-    if (
-        context_cache.get("device_snapshot_slots") != 0
-        or context_cache.get("host_capacity_bytes") != 0
-    ):
+    if context_cache.get("host_capacity_bytes") != 0:
         raise CampaignError("server_start context cache capacity differs from the campaign")
     if event.get("sampling_defaults", {}).get("greedy") != (
         spec.sampling_mode == "greedy"

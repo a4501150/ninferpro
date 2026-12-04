@@ -11,10 +11,6 @@
 #include <utility>
 #include <vector>
 
-#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
-#include <xmmintrin.h>
-#endif
-
 namespace infernix::models::qwen_common::detail {
 
 // A bounded, position-indexed proposal corpus. It never owns target state.
@@ -174,15 +170,7 @@ private:
         return value != 0 && (value & (value - 1)) == 0;
     }
 
-    static void prefetch(const void* address) {
-#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
-        _mm_prefetch(static_cast<const char*>(address), _MM_HINT_T0);
-#elif defined(__GNUC__) || defined(__clang__)
-        __builtin_prefetch(address, 1);
-#else
-        (void)address;
-#endif
-    }
+    static void prefetch(const void* address) { __builtin_prefetch(address, 1); }
 
     // Writes the next ring token; false when it is a boundary, which starts a new segment.
     bool store(Token token) {

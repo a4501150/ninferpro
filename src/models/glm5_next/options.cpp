@@ -54,30 +54,6 @@ void resolve_cache(ContextCacheOptions& cache, const EngineOptions& options,
             "GLM-5.3-Flash's prefix cache keeps its snapshots in the Host or Disk tier: "
             "--host-context-mib must be positive without --prefix-cache-disk");
     }
-    // It keeps its prefix cache across restarts in the Disk tier, not a save file.
-    if (!cache.hybrid.persistent_file.empty() ||
-        cache.hybrid.persistent_save_interval.count() != 0) {
-        throw std::invalid_argument(
-            "GLM-5.3-Flash keeps its prefix cache across restarts in the Disk tier: use "
-            "--prefix-cache-disk DIR and --prefix-cache-disk-gib N instead of --prefix-cache-file "
-            "and --prefix-cache-save-mins");
-    }
-    if (cache.hybrid.device_snapshot_slots.is_explicit() &&
-        cache.hybrid.device_snapshot_slots.resolved() != 0U) {
-        throw std::invalid_argument("GLM-5.3-Flash's prefix cache has no Device snapshot slots");
-    }
-    cache.hybrid.device_snapshot_slots.resolve(0U);
-    if (cache.hybrid.host_state_precision != HybridHostStatePrecision::Fp32) {
-        throw std::invalid_argument(
-            "GLM-5.3-Flash's prefix cache keeps snapshot state exact on the Host tier");
-    }
-    // Its captures publish asynchronously, after the lane that took them may be reused; holding
-    // them needs a capture-to-snapshot handover it does not have.
-    if (cache.hybrid.tool_call_hold.is_explicit() &&
-        cache.hybrid.tool_call_hold.resolved().count() != 0) {
-        throw std::invalid_argument("GLM-5.3-Flash's prefix cache has no tool-call holds");
-    }
-    cache.hybrid.tool_call_hold.resolve(std::chrono::milliseconds{0});
 }
 
 const runtime::FamilyOptionRules& option_rules() {

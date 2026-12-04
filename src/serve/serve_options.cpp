@@ -45,16 +45,11 @@ constexpr std::array kServeOnlyOptions{
     ServeOptionArity{"--media-cache-mib"},
     ServeOptionArity{"--media-live-mib"},
     ServeOptionArity{"--media-preprocess-threads"},
-    ServeOptionArity{"--device-snapshot-slots"},
     ServeOptionArity{"--cache-taps-per-request"},
     ServeOptionArity{"--cache-tap-ladder"},
-    ServeOptionArity{"--prefix-cache-file"},
-    ServeOptionArity{"--prefix-cache-save-mins"},
     ServeOptionArity{"--prefix-cache-disk"},
     ServeOptionArity{"--prefix-cache-disk-gib"},
     ServeOptionArity{"--no-queue-holds", false},
-    ServeOptionArity{"--cache-tool-hold-secs"},
-    ServeOptionArity{"--cache-host-state"},
     ServeOptionArity{"--cache-tap-min-gap"},
     ServeOptionArity{"--host-context-mib"},
     ServeOptionArity{"--request-log-jsonl"},
@@ -194,7 +189,6 @@ std::string serve_usage_text(const char* argv0) {
            "  --prefill-expert-stream on|off\n"
            "                             stream prefill non-resident experts by CE DMA (default on)\n"
            "  --expert-ram-mib N|auto    Host RAM cap in MiB for routed experts (default auto)\n"
-           "  --expert-pin-mib N|auto    page-locked expert RAM cap in MiB (default auto)\n"
            "  --cpu-expert-workers N|auto\n"
            "                             CPU expert worker threads, 0 disables (REQUIRED)\n"
            "  --cpu-expert-jobs N|auto   max CPU-served misses per layer call, 0-512 (REQUIRED)\n"
@@ -204,7 +198,6 @@ std::string serve_usage_text(const char* argv0) {
            "KV CACHE\n"
            "  --kv-capacity N|auto       KV-cache capacity in tokens or auto (REQUIRED)\n"
            "  --vram-headroom-mib N|auto VRAM in MiB startup sizing leaves free (default auto)\n"
-           "  --vram-past-budget         Windows: allow expert cache into OS budget reserve\n"
            "  --expert-tail-skip R       Qwen3.8-Flash-Next approximate tail skip rank 1-9 (0 off)\n"
            "  --kv-dtype T               KV storage (REQUIRED): bf16 | int8 | fp8 | nvfp4 | k8v4 |\n"
            "                             vq2 | k4v2\n"
@@ -215,22 +208,14 @@ std::string serve_usage_text(const char* argv0) {
            "  --host-context-mib N|auto  pinned Host pool in decimal MiB or auto (REQUIRED unless\n"
            "                             --no-prefix-reuse; auto scales with max-context & KV pool\n"
            "                             clamped to spare Host RAM; 0 = GPU/Disk only)\n"
-           "  --prefix-cache-disk DIR    SSD tier directory (cuFile, Linux only)\n"
+           "  --prefix-cache-disk DIR    SSD tier directory (cuFile)\n"
            "  --prefix-cache-disk-gib N|auto\n"
            "                             size of the SSD tier in GiB (auto: 64)\n"
-           "  --prefix-cache-file PATH   Qwen3.5 Host tier persistence file\n"
-           "  --prefix-cache-save-mins N periodic Host tier save interval in minutes\n"
-           "  --device-snapshot-slots N|auto\n"
-           "                             device state snapshot slots\n"
            "  --cache-taps-per-request N|auto\n"
            "                             new prefill snapshots per request\n"
            "  --cache-tap-ladder N|auto  ladder base in tokens for history snapshots\n"
            "  --cache-tap-min-gap N|auto minimum tokens between ladder snapshots\n"
            "  --no-queue-holds           disable queued-request prefix eviction holds\n"
-           "  --cache-tool-hold-secs N|auto\n"
-           "                             tool-call prefix hold duration in seconds (0-3600)\n"
-           "  --cache-host-state fp32|fp24|bf16\n"
-           "                             host tier recurrent state precision (default fp32)\n"
            "\n"
            "SPECULATIVE DECODING\n"
            "  --spec none|mtp|dflash|dflash2\n"
@@ -482,14 +467,6 @@ ServeOptions parse_serve_options(int argc, char** argv) {
                 throw std::invalid_argument("--media-preprocess-threads must be in [0,64]");
             }
             options.media_preprocess_threads = static_cast<std::uint32_t>(threads);
-        } else if (arg == "--device-snapshot-slots") {
-            const char* raw = require_value("--device-snapshot-slots");
-            options.context_cache.hybrid.device_snapshot_slots =
-                std::string_view(raw) == "auto"
-                    ? PolicyValue<std::uint32_t>::automatic()
-                    : PolicyValue<std::uint32_t>::explicit_value(static_cast<std::uint32_t>(
-                          product::parse_nonnegative_int(raw, "device-snapshot-slots")));
-            cache_option_flag = "--device-snapshot-slots";
         } else if (arg == "--cache-taps-per-request") {
             const char* raw = require_value("--cache-taps-per-request");
             options.context_cache.hybrid.max_new_taps =
@@ -506,13 +483,6 @@ ServeOptions parse_serve_options(int argc, char** argv) {
                     : PolicyValue<std::uint32_t>::explicit_value(static_cast<std::uint32_t>(
                           product::parse_nonnegative_int(raw, "cache-tap-ladder")));
             cache_option_flag = "--cache-tap-ladder";
-        } else if (arg == "--prefix-cache-file") {
-            options.context_cache.hybrid.persistent_file =
-                product::expand_user_path(require_value("--prefix-cache-file"));
-            if (options.context_cache.hybrid.persistent_file.empty()) {
-                throw std::invalid_argument("--prefix-cache-file must not be empty");
-            }
-            cache_option_flag = "--prefix-cache-file";
         } else if (arg == "--prefix-cache-disk") {
             options.context_cache.hybrid.disk_directory =
                 product::expand_user_path(require_value("--prefix-cache-disk"));
@@ -535,44 +505,9 @@ ServeOptions parse_serve_options(int argc, char** argv) {
                                                                << 30U);
             }
             cache_option_flag = "--prefix-cache-disk-gib";
-        } else if (arg == "--prefix-cache-save-mins") {
-            const int minutes = product::parse_nonnegative_int(
-                require_value("--prefix-cache-save-mins"), "prefix-cache-save-mins");
-            if (minutes == 0) {
-                throw std::invalid_argument("--prefix-cache-save-mins must be positive");
-            }
-            options.context_cache.hybrid.persistent_save_interval = std::chrono::minutes(minutes);
-            cache_option_flag                                     = "--prefix-cache-save-mins";
         } else if (arg == "--no-queue-holds") {
             options.context_cache.hybrid.queue_holds = false;
             cache_option_flag                        = "--no-queue-holds";
-        } else if (arg == "--cache-tool-hold-secs") {
-            const char* raw = require_value("--cache-tool-hold-secs");
-            if (std::string_view(raw) == "auto") {
-                options.context_cache.hybrid.tool_call_hold =
-                    PolicyValue<std::chrono::milliseconds>::automatic();
-            } else {
-                const int seconds = product::parse_nonnegative_int(raw, "cache-tool-hold-secs");
-                if (seconds > 3600) {
-                    throw std::invalid_argument("--cache-tool-hold-secs must be in [0,3600]");
-                }
-                options.context_cache.hybrid.tool_call_hold =
-                    PolicyValue<std::chrono::milliseconds>::explicit_value(
-                        std::chrono::seconds(seconds));
-            }
-            cache_option_flag = "--cache-tool-hold-secs";
-        } else if (arg == "--cache-host-state") {
-            const std::string value = require_value("--cache-host-state");
-            if (value == "fp32") {
-                options.context_cache.hybrid.host_state_precision = HybridHostStatePrecision::Fp32;
-            } else if (value == "fp24") {
-                options.context_cache.hybrid.host_state_precision = HybridHostStatePrecision::Fp24;
-            } else if (value == "bf16") {
-                options.context_cache.hybrid.host_state_precision = HybridHostStatePrecision::Bf16;
-            } else {
-                throw std::invalid_argument("--cache-host-state must be fp32, fp24 or bf16");
-            }
-            cache_option_flag = "--cache-host-state";
         } else if (arg == "--cache-tap-min-gap") {
             const char* raw = require_value("--cache-tap-min-gap");
             options.context_cache.hybrid.tap_min_gap_tokens =
@@ -717,29 +652,6 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             if (!std::filesystem::is_directory(directory.parent_path(), error)) {
                 throw std::invalid_argument("--prefix-cache-disk " + directory.string() +
                                             ": the directory " + directory.parent_path().string() +
-                                            " does not exist");
-            }
-        }
-        std::filesystem::path& file = options.context_cache.hybrid.persistent_file;
-        if (file.empty() && options.context_cache.hybrid.persistent_save_interval.count() != 0) {
-            throw std::invalid_argument(
-                "--prefix-cache-save-mins saves to --prefix-cache-file, which is not set");
-        }
-        if (!file.empty()) {
-            if (options.context_cache.host_capacity.is_explicit() &&
-                options.context_cache.host_capacity.resolved() == 0) {
-                throw std::invalid_argument(
-                    "--prefix-cache-file saves the Host tier, which --host-context-mib 0 removes");
-            }
-            file = std::filesystem::absolute(file).lexically_normal();
-            std::error_code error;
-            if (std::filesystem::is_directory(file, error)) {
-                throw std::invalid_argument("--prefix-cache-file " + file.string() +
-                                            " is a directory; name a file in it");
-            }
-            if (!std::filesystem::is_directory(file.parent_path(), error)) {
-                throw std::invalid_argument("--prefix-cache-file " + file.string() +
-                                            ": the directory " + file.parent_path().string() +
                                             " does not exist");
             }
         }

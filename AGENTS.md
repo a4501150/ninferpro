@@ -35,7 +35,8 @@ commit from Infernix commit `accbd1e3` ([Wallawalla47/Infernix](https://github.c
     fresh one-call tail tap, value-gated zero-token prompt-end resume, and optional cuFile Disk
     prefix tier (`--prefix-cache-disk`).
   - **Serving & platform fixes**: `--served-model-name` aliases, tool-call grammar preventing
-    unquoted openers in reasoning/Markdown code, Linux VRAM spill fix (no WDDM budget).
+    unquoted openers in reasoning/Markdown code, standalone Linux-only platform architecture
+    (no Windows/WDDM/DXGI/unpinned host tiers or legacy `qwen3_5`-only prefix-cache persistence flags).
 
 ### Mechanism and policy
 
@@ -89,10 +90,10 @@ engine for maximum single-GPU performance. It implements
 use the same architecture, binding and execution path. It also implements `Qwen4ExpForCausalLM`
 (Qwen3.8-Flash-Next, model family `qwen4_exp`), whose routed experts are offloaded to host memory or
 the SSD, and GLM-5.3-Flash (model family `glm5_next`, status in its design document's §1)
-on the same offload tier. The implementation targets `sm_120a`. Upstream Infernix tuned on an RTX 5090 (32 GB, Windows); this
+on the same offload tier. The implementation targets Linux and `sm_120a` exclusively. This
 repository runs and tunes on one RTX PRO 6000 Blackwell (96 GB, PCIe Gen5 x16) under Linux, where every
-expert fits in VRAM and placement decides how much to give back to other programs. Changes must keep
-the smaller-card path working even though it is not measured here.
+expert fits in VRAM and placement decides how much to give back to other programs. Smaller-card
+offload paths (e.g. 32 GB Blackwell on Linux) must stay working even though they are not measured here.
 
 Generation uses one GPU, one resident model, one to eight resident execution lanes fixed at startup,
 bounded FIFO ingress with finite bypass, resource-pressure preemption with Replay recovery,

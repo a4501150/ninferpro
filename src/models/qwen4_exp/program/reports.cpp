@@ -49,9 +49,8 @@ void ProgramImpl::report_cache(const Lane& lane) noexcept {
             const auto reads = t.demand_reads - a.demand_reads;
             std::snprintf(text, sizeof(text),
                           "SSD expert tier: request %llu expert reads (%.2f GiB, mean %.2f ms), %llu failed; %llu "
-                          "read for the prefill stream (%.2f GiB); %llu "
-                          "fetched (%llu from RAM slots, %llu copied from unpinned records); %llu served in place "
-                          "from unpinned records; %llu admitted to RAM, %llu demoted from VRAM, %llu promoted from unpinned records",
+                          "read for the prefill stream (%.2f GiB); %llu fetched (%llu from RAM slots); %llu "
+                          "admitted to RAM, %llu demoted from VRAM",
                           static_cast<unsigned long long>(reads),
                           static_cast<double>(reads) * static_cast<double>(residency_->frame_bytes()) / (1ULL << 30),
                           reads ? 1e-6 * static_cast<double>(t.read_ns - a.read_ns) / static_cast<double>(reads) : 0.0,
@@ -61,11 +60,8 @@ void ProgramImpl::report_cache(const Lane& lane) noexcept {
                               static_cast<double>(residency_->frame_bytes()) / (1ULL << 30),
                           static_cast<unsigned long long>(t.fetch_records - a.fetch_records),
                           static_cast<unsigned long long>(t.fetch_from_ram - a.fetch_from_ram),
-                          static_cast<unsigned long long>(t.unpinned_copies - a.unpinned_copies),
-                          static_cast<unsigned long long>(t.unpinned_served - a.unpinned_served),
                           static_cast<unsigned long long>(t.admitted - a.admitted),
-                          static_cast<unsigned long long>(s.demotions - at_admission.demotions),
-                          static_cast<unsigned long long>(s.unpinned_promotions - at_admission.unpinned_promotions));
+                          static_cast<unsigned long long>(s.demotions - at_admission.demotions));
             diagnostic(text, DiagnosticLevel::Debug);
         }
     } catch (...) {}

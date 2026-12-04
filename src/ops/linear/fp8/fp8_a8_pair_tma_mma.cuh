@@ -53,14 +53,6 @@ struct alignas(128) Fp8TmaPairDescriptors {
     CUtensorMap weight;
 };
 
-#ifdef _WIN32
-// The Windows descriptor staging of the pair route (core/tma_descriptor_staging.cuh).
-inline TmaDescriptorStaging<Fp8TmaPairDescriptors>& fp8_tma_pair_descriptor_staging() {
-    static TmaDescriptorStaging<Fp8TmaPairDescriptors> staging;
-    return staging;
-}
-#endif
-
 // fp8_mma_compute_stage with a second activation plane: both terms' A fragments meet the same B
 // fragments, so the weight tile is read from shared memory once per k step.
 template <class Schedule>
@@ -123,17 +115,9 @@ fp8_mma_pair_compute_stage(const std::uint8_t* activation_hi, const std::uint8_t
 template <class Schedule, bool FullTokens, class Output>
 __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
 fp8_a8_pair_tma_mma_kernel(
-#ifdef _WIN32
-    // MSVC cannot pass the over-aligned descriptor struct by value (fp8_a8_tma_mma_kernel).
-    const Fp8TmaPairDescriptors* descriptors_pointer,
-#else
     const __grid_constant__ Fp8TmaPairDescriptors descriptors,
-#endif
     Fp8A8Operands operands, const float* __restrict__ scales_lo, Output output,
     int token_offset, int count) {
-#ifdef _WIN32
-    const Fp8TmaPairDescriptors& descriptors = *descriptors_pointer;
-#endif
     constexpr int BT = Schedule::kBlockTokens, BR = Schedule::kBlockRows;
     constexpr int BK = Schedule::kBlockK, S = Schedule::kStages;
     constexpr int plane_bytes = S * BT * BK;
@@ -166,11 +150,6 @@ fp8_a8_pair_tma_mma_kernel(
 
     if (threadIdx.x < Schedule::kProducerThreads) {
         if (threadIdx.x == 0) {
-#ifdef _WIN32
-            acquire_staged_tensor_map(&descriptors.activation_hi);
-            acquire_staged_tensor_map(&descriptors.activation_lo);
-            acquire_staged_tensor_map(&descriptors.weight);
-#endif
             for (int kt = 0; kt < tiles_k; ++kt) {
                 const int stage = kt % S;
                 cta_mbarrier_wait(empty + stage, 1U ^ ((kt / S) & 1U));
@@ -246,11 +225,6 @@ void launch_fp8_a8_pair_tma_mma(const Fp8A8Operands& p, const std::uint8_t* x_lo
         fp8_tma_map(p.x, p.tokens, p.k, Schedule::kBlockTokens, Schedule::kBlockK),
         fp8_tma_map(x_lo, p.tokens, p.k, Schedule::kBlockTokens, Schedule::kBlockK),
         fp8_tma_map(p.codes, p.rows, p.k, Schedule::kBlockRows, Schedule::kBlockK)};
-#ifdef _WIN32
-    // Staged once: every token-slice launch below reads the same copy, in stream order.
-    const Fp8TmaPairDescriptors* staged =
-        fp8_tma_pair_descriptor_staging().stage(descriptors, stream);
-#endif
     for_each_token_slice(p.tokens, Schedule::kBlockTokens, [&](int offset, int count) {
         const int blocks  = p.rows / Schedule::kBlockRows * div_up(count, Schedule::kBlockTokens);
         const auto launch = [&]<bool Full>() {
@@ -258,13 +232,8 @@ void launch_fp8_a8_pair_tma_mma(const Fp8A8Operands& p, const std::uint8_t* x_lo
             constexpr int bytes =
                 fp8_tma_scratch_bytes<Schedule, LinearIdentityEpilogue> + Schedule::kBarrierBytes;
             const int dynamic = fp8_prepare_shared<bytes, kernel, true>();
-#ifdef _WIN32
-            kernel<<<blocks, Schedule::kThreads, dynamic, stream>>>(staged, p, scales_lo, output,
-                                                                    offset, count);
-#else
             kernel<<<blocks, Schedule::kThreads, dynamic, stream>>>(descriptors, p, scales_lo,
                                                                     output, offset, count);
-#endif
             CUDA_CHECK(cudaGetLastError());
         };
         if (count % Schedule::kBlockTokens == 0)

@@ -101,7 +101,6 @@ struct HybridPrefixCacheStats {
     std::uint64_t held_device_evictions   = 0;
     std::uint64_t held_snapshot_losses    = 0;
     std::uint64_t held_host_refusals      = 0;
-    std::uint64_t tool_call_holds         = 0;
     std::uint32_t disk_slots              = 0;
     std::uint32_t disk_free_slots         = 0;
     std::uint64_t disk_image_writes       = 0;
@@ -481,11 +480,6 @@ public:
     [[nodiscard]] std::uint32_t hybrid_prefetch_room() const noexcept;
     // Holds the snapshots queued requests would resume from, admission order first (§9.6).
     void hybrid_hold_queue(std::span<const RequestBasePlan* const> queue);
-    void hybrid_hold_continuation(std::chrono::steady_clock::time_point) {
-        throw std::logic_error("Glm5Next: its prefix cache has no tool-call holds");
-    }
-
-    [[nodiscard]] bool hybrid_holds_stale() const noexcept;
     [[nodiscard]] std::uint64_t hybrid_cache_epoch() const noexcept;
     [[nodiscard]] HybridPrefixCacheStats hybrid_stats() const noexcept;
 

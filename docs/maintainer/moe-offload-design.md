@@ -365,7 +365,7 @@ demand, wait, done; one ticket per key per round), and the device's fetch reques
 (`MoeFetchChannel`: request, response as records land in job order, a `consumed` word that
 returns copied slots; one request outstanding per layer, the SSD-only experts no CPU job
 takes moved to the end of the job list by a stable partition, so no bit changes). Reads are
-unbuffered (`O_DIRECT` on POSIX, IOCP on Windows) through a read queue with one retry and
+unbuffered (`O_DIRECT`) through a read queue with one retry and
 transient-error backoff, demand reads before prefetch. A fetch of at least 64 records queues
 up to 32 read-aheads of the next layer's records without a host copy. Records whose bytes
 follow each other in a file coalesce into one scatter read. A layer walk's span reads each
@@ -416,9 +416,7 @@ anonymous 4 KiB-paged VMAs (`mmap` without `MADV_HUGEPAGE`, whose `defrag=madvis
 at 100+ GiB), prefaults each VMA in parallel across threads outside the driver lock, and
 pins/releases each chunk via `cudaHostRegister` / `cudaHostUnregister` plus `munmap` (~49 ms
 register and ~21 ms unregister driver-lock holds, while keeping GPU device syncs during
-`cudaHostUnregister` to 59 chunks rather than 489 at 256 MiB); Windows keeps 256 MiB `cudaHostAlloc`
-and `cudaFreeHost` chunks because WDDM `cudaHostRegister` can return a distinct device pointer and
-`cudaHostAlloc` zeroes pages inside the driver lock. Available host memory on Linux is
+`cudaHostUnregister` to 59 chunks rather than 489 at 256 MiB). Available host memory on Linux is
 MemAvailable less the whole CMA area (`/proc/zoneinfo`): page-locked memory cannot use CMA pages,
 and reclaiming the cache that sits in them frees only more of them (two OOM kills hit with 17-18
 GB of CMA reported free). The tier fill that follows a rebuild or shrink reads its records on the
@@ -437,29 +435,24 @@ between requests.
 One sizing function, used at startup before the weights are read:
 
 ```text
-frame_bytes = min(F − fixed − headroom, B − fixed − 64 MiB) − reserve
+frame_bytes = F − fixed − headroom − reserve
 frames      = clamp(frame_bytes / average frame bytes, 0, max_frames)
 ```
 
-with `F` the device-wide free VRAM, `B` the OS budget less this process's usage (no budget
-source: `F`'s bound alone), `fixed` the dense weights plus every fixed Program allocation
-(computed by the family's device plan, the single authority for constructor sizes), `headroom`
-the display allowance, and `reserve` the allowance for CUDA graph executables instantiated
-after sizing (a measured per-executable term; the formula is the family plan's). A negative
-budget fails with the ledger and its largest contributors; a small frame count warns that
-decode will be slow. A spill guard wraps every startup device
-allocation: an allocation that does not lower device free by at least its size minus a slack
-was silently placed in system memory and fails the start (Linux allocations are
-VRAM-or-fail; there is no spill detection without a WDDM budget).
+with `F` the device-wide free VRAM (`cudaMemGetInfo`), `fixed` the dense weights plus every fixed
+Program allocation (computed by the family's device plan, the single authority for constructor
+sizes), `headroom` the display allowance (via NVML), and `reserve` the allowance for CUDA graph
+executables instantiated after sizing (a measured per-executable term; the formula is the family
+plan's). A negative budget fails with the ledger and its largest contributors; a small frame count
+warns that decode will be slow. Linux allocations are VRAM-or-fail (there is no host-memory spill).
 
 The pool is elastic through the VMM arena (VMM reads equal `cudaMalloc` reads); resizes run
-on the engine thread at a boundary. At runtime the monitor thread wakes on the OS
-budget-change event or once a second, keeps the latest snapshot, and does nothing else with
-CUDA state: it hands the snapshot to the Program, which wakes an idle engine to return idle
-KV pages to the expert frames and reports pressure below the headroom, naming the placement
-lever. KV growth spends the sizing law's current allowance before it takes frames; the
-placement names the pool's ceiling, which the target never exceeds. Never keep VRAM the
-display needs: the sizing leaves headroom instead (a frame floor for the display is
+on the engine thread at a boundary. At runtime the monitor thread wakes once a second, keeps the
+latest snapshot, and does nothing else with CUDA state: it hands the snapshot to the Program, which
+wakes an idle engine to return idle KV pages to the expert frames and reports pressure below the
+headroom, naming the placement lever. KV growth spends the sizing law's current allowance before it
+takes frames; the placement names the pool's ceiling, which the target never exceeds. Never keep
+VRAM the display needs: the sizing leaves headroom instead (a frame floor for the display is
 rejected).
 
 ### 4.10 Host RAM ledger
@@ -469,30 +462,11 @@ constant), and each pin is re-checked against memory available at the moment it 
 other programs' growth since the snapshot is seen. Terms: the expert banks, other pinned
 weights, program pinned and mapped buffers, the prefix-cache host tier, load staging,
 pageable growth, lock overhead on every pinned byte, a full-mode margin. The experts take
-what is left of physical memory and the commit limit, never more than full mode needs. The
-ledger then splits the experts' RAM into pinned bytes inside the pin room (§4.11) and
-pageable records beyond it. The tier refuses to start below its list slots plus a floor of
-pinned slots, with the reason in the message. An explicit byte budget above what the ledger
-leaves is an error, not a silent clamp.
-
-### 4.11 Windows page-locking and unpinned records
-
-Windows page-locks memory for the device only up to the adapter's shared system memory
-(measured on an RTX 5090 host, 95.8 GiB RAM: shared 76.61 GiB, pins fail at 76.07 GiB with
-5-6 GiB still free), so the RAM past `pin room = shared − usage − 1 GiB` holds a fixed set of
-records in pageable memory kept resident (`ResidentHostBuffer`: hard minimum working set plus
-`VirtualLock`/`mlock`), filled at startup after the slots and never replaced. They are never
-admitted to a slot, are absent from the device's record table (the device treats them as
-SSD-only), and are served in place to CPU jobs. Fetches and promotions copy them through
-pinned bounce slots on copy threads: a pageable `cudaMemcpyBatchAsync` would hold the calling
-thread at ~13 GB/s, while memcpy pageable-to-pinned runs at 20 GB/s on one thread, 36 on four,
-41 on eight (i9-13900K), against ~50 GB/s on a Gen5 x16 link. Promotions of unpinned records
-use the bounce slots in two halves — the CPU fills one while the link drains the other — and
-the prefill stream has its own bounce beside them.
-
-Linux has no such limit: without a WDDM shared-memory figure the pin room is unlimited, so the
-ledger pins every RAM-tier expert and no unpinned records exist; only `--expert-pin-mib`
-(a family option) caps the pinned share there.
+what is left of physical memory and the commit limit, never more than full mode needs. Every
+RAM-tier expert slot is page-locked (`mmap` + parallel prefault + `cudaHostRegister`); there is no
+unpinned fallback tier. The tier refuses to start below its list slots plus a floor of pinned slots,
+with the reason in the message. An explicit byte budget above what the ledger leaves is an error,
+not a silent clamp.
 
 ## 5. CPU expert engine
 
@@ -579,13 +553,9 @@ them. The device's wait lasts while the service's heartbeat word keeps changing 
 thread beats on every poll, worker 0 after each completed item, so a multi-second tier read
 stays alive while a hung worker stops the beat; after 10 s of silence the call writes
 `kErrorHostSilent` (a wait without an error word or heartbeat traps after 2 s). The 10 s bound
-leaves room for the OS to stall a live thread: under RAM pressure (Windows trimming and
-compressing working sets) a 1 s wait failed FP8 requests on a healthy service (2026-10-16: 8 of
-34 SSD-tier runs at ~2 GiB available). After 20 ms
-without a request the service idles in short waits; `wake()` ends one when a round that may
-hand it requests is enqueued. On Windows a wait's timeout and `sleep_for` both round up to the
-15.6 ms timer tick; the high-resolution waitable timer measured 0.51 ms for a 50 µs request
-(2026-10-09, Windows 11, i9-13900K), which is why the idle wait uses it. A stopped service fails every later call. The fetch channel
+leaves room for the OS to stall a live thread under RAM pressure. After 20 ms without a request the
+service idles in short `std::condition_variable` waits; `wake()` ends one when a round that may hand
+it requests is enqueued. A stopped service fails every later call. The fetch channel
 (§4.7) carries the same discipline for SSD-only experts, with one elected poller CTA per call.
 
 ### 5.5 Startup link probe

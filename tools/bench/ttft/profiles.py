@@ -53,7 +53,6 @@ PROFILE_ARGS: dict[str, tuple[str, ...]] = {
         "--max-context", 8192,
         "--kv-capacity", 8192,
         "--max-concurrency", 1,
-        "--device-snapshot-slots", 2,
         "--host-context-mib", 0,
     ),
     "cache-state-working-set": _args(
@@ -64,7 +63,6 @@ PROFILE_ARGS: dict[str, tuple[str, ...]] = {
         "--spec", "dflash2",
         "--draft-tokens", 7,
         "--lm-head-draft",
-        "--device-snapshot-slots", 8,
         "--host-context-mib", _host_mib(8 * DFLASH2_STATE_IMAGE_BYTES),
     ),
     "cache-private-working-set": _args(
@@ -75,35 +73,30 @@ PROFILE_ARGS: dict[str, tuple[str, ...]] = {
         "--spec", "dflash2",
         "--draft-tokens", 7,
         "--lm-head-draft",
-        "--device-snapshot-slots", 2,
         "--host-context-mib", _host_mib(2 * DFLASH2_STATE_IMAGE_BYTES),
     ),
     "cache-pressure-device": _args(
         "--max-context", 8192,
         "--kv-capacity", 16384,
         "--max-concurrency", 2,
-        "--device-snapshot-slots", 2,
         "--host-context-mib", 0,
     ),
     "cache-pressure-state-host": _args(
         "--max-context", 8192,
         "--kv-capacity", 16384,
         "--max-concurrency", 2,
-        "--device-snapshot-slots", 1,
         "--host-context-mib", _host_mib(4 * STATE_IMAGE_BYTES),
     ),
     "cache-pressure-kv-host": _args(
         "--max-context", 8192,
         "--kv-capacity", 8192,
         "--max-concurrency", 2,
-        "--device-snapshot-slots", 2,
         "--host-context-mib", 8192,
     ),
     "cache-swap-64k-host": _args(
         "--max-context", 65536,
         "--kv-capacity", 65536,
         "--max-concurrency", 2,
-        "--device-snapshot-slots", 4,
         "--host-context-mib", 4608,
     ),
     "cache-rotation-55k-host": _args(
@@ -115,21 +108,18 @@ PROFILE_ARGS: dict[str, tuple[str, ...]] = {
         "--spec", "mtp",
         "--draft-tokens", 3,
         "--lm-head-draft",
-        "--device-snapshot-slots", 2,
         "--host-context-mib", _host_mib((49152 << 20) + 24 * STATE_IMAGE_BYTES),
     ),
     "cache-pressure-both-host": _args(
         "--max-context", 8192,
         "--kv-capacity", 8192,
         "--max-concurrency", 2,
-        "--device-snapshot-slots", 1,
         "--host-context-mib", _host_mib((8192 << 20) + 4 * STATE_IMAGE_BYTES),
     ),
     "cache-pressure-evict": _args(
         "--max-context", 8192,
         "--kv-capacity", 8192,
         "--max-concurrency", 2,
-        "--device-snapshot-slots", 1,
         "--host-context-mib", 0,
     ),
     "cache-off": _args(
@@ -142,21 +132,18 @@ PROFILE_ARGS: dict[str, tuple[str, ...]] = {
         "--max-context", 8192,
         "--kv-capacity", 16384,
         "--max-concurrency", 2,
-        "--device-snapshot-slots", 2,
         "--host-context-mib", 0,
     ),
     "prefix-competition": _args(
         "--max-context", 16384,
         "--kv-capacity", 16384,
         "--max-concurrency", 1,
-        "--device-snapshot-slots", 3,
         "--host-context-mib", 0,
     ),
     "session-order": _args(
         "--max-context", 8192,
         "--kv-capacity", 16384,
         "--max-concurrency", 2,
-        "--device-snapshot-slots", 8,
         "--host-context-mib", 0,
     ),
     "scheduler-overlap": _args(
@@ -213,7 +200,6 @@ PROFILE_ARGS: dict[str, tuple[str, ...]] = {
         "--max-context", 32768,
         "--kv-capacity", 32768,
         "--max-concurrency", 1,
-        "--device-snapshot-slots", 2,
         "--vision",
         "--media-cache-mib", 512,
         "--media-live-mib", 512,
@@ -223,7 +209,6 @@ PROFILE_ARGS: dict[str, tuple[str, ...]] = {
         "--max-context", 32768,
         "--kv-capacity", 32768,
         "--max-concurrency", 1,
-        "--device-snapshot-slots", 2,
         "--vision",
         "--media-cache-mib", 512,
         "--media-live-mib", 512,
@@ -274,7 +259,6 @@ PROFILE_ARGS: dict[str, tuple[str, ...]] = {
         "--kv-capacity", 2688,
         "--max-concurrency", 3,
         "--prefill-chunk", 128,
-        "--device-snapshot-slots", 2,
         "--host-context-mib", 0,
     ),
     "vision-growth-replay": _args(
@@ -307,5 +291,5 @@ PROFILE_ARGS["mixed-arrivals"] = _args(
 PROFILE_ARGS["agent-replay"] = _args(
     "--max-context", 768, "--kv-capacity", 768,
     "--max-concurrency", 2, "--prefill-chunk", 128,
-    "--device-snapshot-slots", 2, "--host-context-mib", 0,
+    "--host-context-mib", 0,
 )

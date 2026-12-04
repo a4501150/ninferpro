@@ -79,7 +79,8 @@ void ProgramImpl::create_hybrid_prefix_cache(const StartupObserver& observer) {
     const std::uint32_t slabs =
         hybrid_host_slabs(host, context_cache.host_capacity_bytes());
     const HybridPrefixCacheOptions& options = context_cache.hybrid;
-    const std::uint32_t device_slots        = options.device_snapshot_slots.resolved();
+    const std::uint32_t device_slots =
+        static_cast<std::uint32_t>(state_images->slot_count()) - max_concurrency;
     if (device_slots == 0 || options.max_new_taps.resolved() == 0 ||
         options.tap_ladder_tokens.resolved() == 0 || options.tap_min_gap_tokens.resolved() == 0) {
         throw std::logic_error("hybrid prefix cache options are not normalized");
@@ -126,86 +127,6 @@ void ProgramImpl::set_hybrid_cost(const pc::CacheCostModel& cost) {
     hybrid_cost_              = cost;
     hybrid_cost_.chunk_tokens = prefill_chunk;
     if (hybrid_) { hybrid_->set_cost(hybrid_cost_); }
-}
-
-namespace {
-
-HybridCachePersistence public_result(const HybridPersistResult& result) {
-    return HybridCachePersistence{
-        .ok                  = result.ok,
-        .message             = result.message,
-        .blocks              = result.blocks,
-        .snapshots           = result.snapshots,
-        .bytes               = result.bytes,
-        .seconds             = result.seconds,
-        .saved_blocks        = result.saved_blocks,
-        .saved_snapshots     = result.saved_snapshots,
-        .required_host_bytes = result.required_host_bytes,
-        .host_bytes          = result.host_bytes,
-    };
-}
-
-} // namespace
-
-HybridCachePersistence ProgramImpl::attach_hybrid_cache_file(const std::filesystem::path& path,
-                                                             std::string fingerprint,
-                                                             const StartupObserver& observer) {
-    if (!hybrid_) { return {.message = "the hybrid prefix cache is not enabled"}; }
-    if (path.empty()) { throw std::invalid_argument("hybrid prefix cache file path is empty"); }
-    HybridCachePersistence loaded = public_result(hybrid_->load(path, fingerprint, observer));
-    hybrid_file_                  = path;
-    hybrid_fingerprint_           = std::move(fingerprint);
-    hybrid_saved_writes_          = hybrid_->counters().host_write_bytes;
-    return loaded;
-}
-
-std::optional<HybridCachePersistence> ProgramImpl::save_hybrid_cache_now(const CancellationView& abandoned) {
-    if (!hybrid_ || hybrid_file_.empty() || hybrid_->counters().host_write_bytes == hybrid_saved_writes_) {
-        return std::nullopt;
-    }
-    // As at shutdown: every Host write lands before the slabs are read; lanes pinning a path do not
-    // matter, the save only reads.
-    device.synchronize();
-    if (device.transfer_stream != nullptr) { CUDA_CHECK(cudaStreamSynchronize(device.transfer_stream)); }
-    hybrid_->drain();
-    const std::uint64_t written = hybrid_->counters().host_write_bytes;
-    HybridCachePersistence saved = public_result(hybrid_->save(hybrid_file_, hybrid_fingerprint_, abandoned));
-    if (saved.ok) { hybrid_saved_writes_ = written; }
-    return saved;
-}
-
-void ProgramImpl::save_hybrid_cache_for_shutdown() noexcept {
-    if (!hybrid_ || hybrid_file_.empty()) { return; }
-    try {
-        // Only Host-resident entries are saved, so every Host write must land before the slabs
-        // are read. Lanes still pinning a path do not matter: the save only reads.
-        device.synchronize();
-        if (device.transfer_stream != nullptr) {
-            CUDA_CHECK(cudaStreamSynchronize(device.transfer_stream));
-        }
-        hybrid_->drain();
-        // The product may abandon the save (a Ctrl+C during the stop). It counts as running only
-        // from here, so an exit never waits for the Device work above.
-        const PrefixCacheSaveControl& control = context_cache.hybrid.persistent_save;
-        if (!control.begin()) {
-            hybrid_shutdown_save_ = HybridCachePersistence{.message = "abandoned before it began"};
-            return;
-        }
-
-        struct Ended {
-            const PrefixCacheSaveControl& control;
-            bool saved = false;
-
-            ~Ended() { control.end(saved); }
-        } ended{control};
-
-        hybrid_shutdown_save_ = public_result(
-            hybrid_->save(hybrid_file_, hybrid_fingerprint_,
-                          CancellationView([&control] { return control.abandoned(); })));
-        ended.saved = hybrid_shutdown_save_->ok;
-    } catch (const std::exception& error) {
-        hybrid_shutdown_save_ = HybridCachePersistence{.message = error.what()};
-    } catch (...) { hybrid_shutdown_save_ = HybridCachePersistence{.message = "unknown error"}; }
 }
 
 std::uint32_t ProgramImpl::hybrid_backend_frontier(std::uint32_t frontier) const noexcept {
@@ -459,51 +380,7 @@ void ProgramImpl::hybrid_hold_queue(std::span<const RequestBasePlan* const> queu
         const pc::AdmissionChoice choice = index.choose(match, n);
         if (choice.candidate) { holds.push_back(match.candidates[*choice.candidate].snapshot); }
     }
-    // Tool-call holds rank after every waiting request: a conversation whose client has not come
-    // back yet gives way before any that has. The earliest deadline (the oldest tool call, the
-    // soonest return) ranks first.
-    const auto now = std::chrono::steady_clock::now();
-    std::erase_if(hybrid_tool_holds_, [&](const HybridToolHold& hold) {
-        return hold.deadline <= now ||
-               std::none_of(hold.sources.begin(), hold.sources.end(),
-                            [&](pc::SnapshotRef source) { return index.valid(source); });
-    });
-    for (const HybridToolHold& hold : hybrid_tool_holds_) {
-        for (const pc::SnapshotRef source : hold.sources) {
-            if (holds.size() < pc::kMaxQueueHolds && index.valid(source)) {
-                holds.push_back(source);
-            }
-        }
-    }
-    hybrid_tool_holds_changed_ = false;
     index.set_queue_holds(holds);
-}
-
-void ProgramImpl::hybrid_hold_continuation(std::chrono::steady_clock::time_point deadline) {
-    if (!hybrid_) { return; }
-    const std::array<pc::SnapshotRef, 2> sources = std::exchange(hybrid_finished_sources_, {});
-    const pc::PrefixCacheIndex& index            = hybrid_->index();
-    if (std::none_of(sources.begin(), sources.end(),
-                     [&](pc::SnapshotRef source) { return index.valid(source); })) {
-        return;
-    }
-    hybrid_tool_holds_.push_back(HybridToolHold{.sources = sources, .deadline = deadline});
-    std::stable_sort(hybrid_tool_holds_.begin(), hybrid_tool_holds_.end(),
-                     [](const HybridToolHold& left, const HybridToolHold& right) {
-                         return left.deadline < right.deadline;
-                     });
-    if (hybrid_tool_holds_.size() > pc::kMaxQueueHolds) {
-        hybrid_tool_holds_.resize(pc::kMaxQueueHolds);
-    }
-    hybrid_tool_holds_changed_ = true;
-    ++hybrid_->counters().tool_call_holds;
-}
-
-bool ProgramImpl::hybrid_holds_stale() const noexcept {
-    if (hybrid_tool_holds_changed_) { return true; }
-    const auto now = std::chrono::steady_clock::now();
-    return std::any_of(hybrid_tool_holds_.begin(), hybrid_tool_holds_.end(),
-                       [&](const HybridToolHold& hold) { return hold.deadline <= now; });
 }
 
 std::uint64_t ProgramImpl::hybrid_cache_epoch() const noexcept {
@@ -1004,13 +881,6 @@ void ProgramImpl::complete_hybrid_binding(ContextTransaction& tx, ContextProgres
         counters.reused_tokens += reuse;
         index.unpin_snapshot(quote.snapshot);
         hb.snapshot_pinned = false;
-        // The lane resumes its own conversation now: a hold for its next turn has served.
-        if (std::erase_if(hybrid_tool_holds_, [&](const HybridToolHold& hold) {
-                return std::find(hold.sources.begin(), hold.sources.end(), quote.snapshot) !=
-                       hold.sources.end();
-            }) != 0) {
-            hybrid_tool_holds_changed_ = true;
-        }
     }
     out.sequence  = sequence_handle(lane);
     out.replaying = requests[lane].lifecycle == Lifecycle::Replaying;
@@ -1351,10 +1221,7 @@ void ProgramImpl::hybrid_release_lane(std::uint32_t lane) noexcept {
 
 void ProgramImpl::hybrid_finish_lane(SequenceState& sequence, bool endpoint) noexcept {
     if (!hybrid_ || sequence.lane >= max_concurrency) { return; }
-    const pc::SnapshotRef published = hybrid_publish_endpoint(sequence, endpoint);
-    const HybridLaneState& lane     = hybrid_lanes_[sequence.lane];
-    hybrid_finished_sources_[0]     = published.valid() ? published : lane.latest_snapshot;
-    hybrid_finished_sources_[1]     = lane.tap_snapshot;
+    static_cast<void>(hybrid_publish_endpoint(sequence, endpoint));
     hybrid_release_lane(sequence.lane);
 }
 
@@ -1538,7 +1405,6 @@ HybridPrefixCacheStats ProgramImpl::hybrid_stats() const noexcept {
     out.held_device_evictions           = index.held_device_evictions;
     out.held_snapshot_losses            = index.held_snapshot_losses;
     out.held_host_refusals              = index.held_host_refusals;
-    out.tool_call_holds                 = counters.tool_call_holds;
     return out;
 }
 

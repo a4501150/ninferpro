@@ -148,20 +148,11 @@ Descriptors make_descriptors(const std::uint8_t* x_plane, const std::uint8_t* h_
     return d;
 }
 
-#ifdef _WIN32
-// The single staging of the wide route's descriptors (core/tma_descriptor_staging.cuh); every wide
-// launch runs on the compute stream that stages them.
-TmaDescriptorStaging<Descriptors>& descriptor_staging() {
-    static TmaDescriptorStaging<Descriptors> staging;
-    return staging;
-}
-#else
 // Kernel parameters are copied at launch, so one host copy serves every call in turn.
 Descriptors& host_descriptors() {
     static Descriptors descriptors;
     return descriptors;
 }
-#endif
 
 } // namespace
 
@@ -684,12 +675,8 @@ Call prepare(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSource
         } else {
             throw std::invalid_argument("offloaded_sparse_moe wide: unsupported record geometry");
         }
-#ifdef _WIN32
-        call.descriptors = descriptor_staging().stage(descriptors, stream);
-#else
         host_descriptors() = descriptors;
         call.descriptors   = &host_descriptors();
-#endif
         return call;
     }
     if (source.activation == ExpertActivation::kA16) {
@@ -727,12 +714,8 @@ Call prepare(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSource
         workspace.pass_tiles, call.passes, workspace.x_plane);
     check_launch("quantize");
     const Descriptors descriptors = make_descriptors(workspace.x_plane, call.h_plane, entries);
-#ifdef _WIN32
-    call.descriptors = descriptor_staging().stage(descriptors, stream);
-#else
-    host_descriptors() = descriptors;
-    call.descriptors   = &host_descriptors();
-#endif
+    host_descriptors()            = descriptors;
+    call.descriptors              = &host_descriptors();
     return call;
 }
 

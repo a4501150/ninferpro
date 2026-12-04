@@ -69,9 +69,6 @@ void validate_engine_options(const EngineOptions& options, const FamilyOptionRul
     if (options.expert_ram_bytes.is_unset()) {
         throw std::invalid_argument("Engine expert_ram_bytes policy must not be Unset");
     }
-    if (options.expert_pin_bytes.is_unset()) {
-        throw std::invalid_argument("Engine expert_pin_bytes policy must not be Unset");
-    }
     if (options.experts.is_unset()) {
         throw std::invalid_argument("Engine experts policy must not be Unset");
     }
@@ -95,12 +92,6 @@ void validate_engine_options(const EngineOptions& options, const FamilyOptionRul
     }
     if (options.speculative.draft_min_p.is_unset()) {
         throw std::invalid_argument("Engine speculative.draft_min_p policy must not be Unset");
-    }
-    if (const auto interval = options.context_cache.hybrid.persistent_save_interval; interval.count() != 0) {
-        if (interval.count() < 0) { throw std::invalid_argument("prefix cache save interval must not be negative"); }
-        if (options.context_cache.hybrid.persistent_file.empty()) {
-            throw std::invalid_argument("a periodic prefix cache save needs a prefix cache file");
-        }
     }
     if (options.enable_vision && options.media_live_bytes == 0) {
         throw std::invalid_argument(
@@ -132,7 +123,7 @@ void validate_engine_options(const EngineOptions& options, const FamilyOptionRul
 
 // The exact artifact, its execution signature, the KV and speculative formats, RoPE scaling, the
 // prefill chunk and the product binary's build identity. Any difference makes the saved state
-// meaningless, so the file is ignored.
+// meaningless, so the Disk tier starts empty.
 std::string hybrid_cache_fingerprint(const EngineOptions& options, const std::string& signature) {
     std::error_code error;
     const auto size = std::filesystem::file_size(options.artifact_path, error);
@@ -144,11 +135,9 @@ std::string hybrid_cache_fingerprint(const EngineOptions& options, const std::st
     out += ";kv=" + std::to_string(static_cast<int>(options.kv_cache));
     out += ";speculative=" + std::to_string(static_cast<int>(options.speculative.backend));
     out += ";yarn=" + std::to_string(options.rope_yarn_factor);
-    // A family's exact-route prefill bits may follow the chunk grid, so a state prefilled at
-    // another chunk would not be the one this engine computes.
+    // A family's prefill bits may follow the chunk grid, so a state prefilled at another chunk
+    // would not be the one this engine computes.
     out += ";chunk=" + std::to_string(options.prefill_chunk.resolved());
-    out += ";host_state=" +
-           std::to_string(static_cast<int>(options.context_cache.hybrid.host_state_precision));
     out += ";build=" + options.context_cache.hybrid.persistent_identity;
     return out;
 }
@@ -232,10 +221,6 @@ EngineOptions normalize_engine_options(EngineOptions options, const FamilyOption
         const bool host_tier             = cache.host_capacity.is_auto() || cache.host_capacity.resolved() != 0;
         HybridPrefixCacheOptions& hybrid = cache.hybrid;
         if (!hybrid.disk_directory.empty()) {
-#ifdef _WIN32
-            throw std::invalid_argument("the prefix cache Disk tier (--prefix-cache-disk) needs cuFile, which has no "
-                                        "Windows build");
-#endif
             if (family.validate_disk_tier != nullptr) { family.validate_disk_tier(options); }
         } else if (hybrid.disk_capacity_bytes.is_explicit() &&
                    hybrid.disk_capacity_bytes.resolved() != 0U) {
@@ -263,12 +248,6 @@ EngineOptions normalize_engine_options(EngineOptions options, const FamilyOption
         if (hybrid.tap_min_gap_tokens.is_auto()) {
             hybrid.tap_min_gap_tokens.resolve(std::max<std::uint32_t>(1024U, chunk));
         }
-        if (hybrid.device_snapshot_slots.resolved() > 64) {
-            throw std::invalid_argument("hybrid device snapshot slots must be in [1,64]");
-        }
-        if (hybrid.tool_call_hold.resolved().count() < 0) {
-            throw std::invalid_argument("hybrid tool-call hold must not be negative");
-        }
         if (hybrid.max_new_taps.resolved() > 64) {
             throw std::invalid_argument("hybrid taps per request must be at most 64");
         }
@@ -278,26 +257,16 @@ EngineOptions normalize_engine_options(EngineOptions options, const FamilyOption
         }
     } else {
         // Without a prefix cache every request starts from the root and nothing is retained:
-        // the lanes' StateImages are the only Device state and there is no Host tier.
+        // there is no Host or Disk tier.
         if ((cache.host_capacity.is_explicit() && cache.host_capacity.resolved() != 0) ||
-            (cache.hybrid.device_snapshot_slots.is_explicit() &&
-             cache.hybrid.device_snapshot_slots.resolved() != 0) ||
             !cache.hybrid.disk_directory.empty() ||
             (cache.hybrid.disk_capacity_bytes.is_explicit() &&
              cache.hybrid.disk_capacity_bytes.resolved() != 0)) {
             throw std::invalid_argument(
                 "prefix cache capacities require the context cache to be enabled");
         }
-        if ((cache.hybrid.tool_call_hold.is_explicit() &&
-             cache.hybrid.tool_call_hold.resolved().count() != 0) ||
-            cache.hybrid.host_state_precision != HybridHostStatePrecision::Fp32) {
-            throw std::invalid_argument("prefix cache policies require the context cache to be enabled");
-        }
-        cache.host_capacity                = PolicyValue<std::size_t>::explicit_value(0U);
-        cache.hybrid.disk_capacity_bytes   = PolicyValue<std::uint64_t>::explicit_value(0U);
-        cache.hybrid.device_snapshot_slots = PolicyValue<std::uint32_t>::explicit_value(0U);
-        cache.hybrid.tool_call_hold =
-            PolicyValue<std::chrono::milliseconds>::explicit_value(std::chrono::milliseconds{0});
+        cache.host_capacity              = PolicyValue<std::size_t>::explicit_value(0U);
+        cache.hybrid.disk_capacity_bytes = PolicyValue<std::uint64_t>::explicit_value(0U);
     }
     return options;
 }

@@ -925,8 +925,7 @@ the family's specifics (`src/models/glm5_next/program/prefix/`):
   below one snapshot so smaller-RAM hosts do not spill experts to SSD; each GiB costs ≈ 78 RAM
   expert slots when RAM-constrained).
   `--host-context-mib 0` is allowed with `--prefix-cache-disk` (Disk-only write-through via VRAM
-  staging). Save files (`--prefix-cache-file`), dedicated Device snapshot slots, packed Host state
-  and tool-call holds are refused.
+  staging).
 - **Prefix cost model:** uses GLM-calibrated per-chunk and per-token prefill estimates scaled by
   the live startup PCIe link probe (`measure_link()`) and non-resident expert bytes (updated on
   expert-placement switches), paired with the compiled RTX PRO 6000 transfer preset in
@@ -1151,10 +1150,8 @@ sizing headrooms (`--vram-headroom-mib`, `--ram-headroom-mib`) are shared. This 
 | `--reasoning-effort low\|high\|max` | max | Template default; requests may override |
 
 Refused at startup, each naming the reason: `--spec` other than `dflash2`, n-gram drafting
-(`--ngram-draft-tokens`, `--ngram-archive-mib`, `--ngram-volume`), draft trees,
-`--expert-tail-skip`, and for the
-prefix cache save files (`--prefix-cache-file`), dedicated Device snapshot slots, packed Host state
-and tool-call holds.
+(`--ngram-draft-tokens`, `--ngram-archive-mib`, `--ngram-volume`), draft trees, and
+`--expert-tail-skip`.
 
 Converter: `--model DIR --recipe glm5_3_flash_nvfp4_orcarouter` (default NVFP4),
 `glm5_3_flash_nvfp4_orcarouter_q8dense` (opt-in Q8-dense, §17.2), `--gguf PATH --recipe

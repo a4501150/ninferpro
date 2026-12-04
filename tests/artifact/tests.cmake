@@ -6,12 +6,10 @@ infernix_add_test(infernix_artifact_materialization_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_materialization.cpp" "${CMAKE_CURRENT_LIST_DIR}/materialization_cuda_errors.cpp"
   LIBRARIES infernix_artifact)
 
-if(NOT WIN32)
-  # Export the test's CUDA runtime interposers so calls from both shared and static
-  # infernix_artifact/infernix_core bind to them and forward via dlsym(RTLD_NEXT, ...).
-  set_target_properties(infernix_artifact_materialization_test PROPERTIES ENABLE_EXPORTS ON)
-  target_link_libraries(infernix_artifact_materialization_test PRIVATE ${CMAKE_DL_LIBS})
-endif()
+# Export the test's CUDA runtime interposers so calls from both shared and static
+# infernix_artifact/infernix_core bind to them and forward via dlsym(RTLD_NEXT, ...).
+set_target_properties(infernix_artifact_materialization_test PROPERTIES ENABLE_EXPORTS ON)
+target_link_libraries(infernix_artifact_materialization_test PRIVATE ${CMAKE_DL_LIBS})
 
 add_test(NAME infernix_artifact_writer_interop_test
   COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/writer_interop.py"

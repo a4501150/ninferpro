@@ -100,9 +100,6 @@ public:
 
     static void allocate(DeviceBuffer& buffer, std::size_t bytes, std::uint64_t& tally);
 
-    // The startup failure for device allocations the driver placed in system memory.
-    static std::string spill_message(std::uint64_t bytes);
-
     ProgramImpl(const execution::Parameters& parameters, DeviceContext& device, ProgramOptions options);
 
     const DeviceLayout& device_layout() const noexcept { return plan_; }
@@ -320,10 +317,6 @@ private:
     // count that streams a 32K prefill's SSD-only experts whole — lent per span, so it costs decode
     // nothing — and the smaller counts' costs are measured in design §9.5.
     static constexpr std::uint32_t kStreamReadSlots = 1280;
-    // Unpinned records a layer may stream through the bounce, per part: the layer's unpinned share
-    // of its experts, within these bounds (the bounce comes out of the pinned share; the measured
-    // tok/s at each bound are design §9.5).
-    static constexpr std::uint32_t kStreamBounceMin = 64, kStreamBounceMax = 256;
     // Promotions follow the tokens a round advances (the longest row's), not rounds: a verification
     // round that advances four tokens promotes what four decode rounds would, so a speculative
     // round's cache warms per token as plain decode does.
@@ -391,9 +384,8 @@ private:
     // applies to every model of that shape (NInfer's guard), whatever the artifact's formats.
     [[nodiscard]] bool has_calibrated_order() const noexcept;
 
-    // The monitor's start hands the sizing baseline over: the spare-demand inputs grow_kv reads
-    // (design §9.7), moved by the elastic KV pool's mappings afterwards.
-    void capture_sizing_inputs(const VramDemand& demand, const VramSnapshot& snapshot);
+    // The monitor's start hands the sizing baseline over: the spare-demand inputs grow_kv reads.
+    void capture_sizing_inputs(const VramDemand& demand);
 
     // The runtime's tier hook: the CPU miss service reads its records through the tier, and a
     // rebuilt tier retargets the prefill expert stream's callbacks (they captured the old one).
@@ -467,14 +459,13 @@ public:
     [[nodiscard]] bool placement_drifted() const { return placement_runtime_->placement_drifted(); }
 
     // The prefill expert stream's bindings for the tier as it is now: its records, stream slots and
-    // bounce buffers, or the artifact banks' records without a tier. The callbacks capture the tier
+    // stream slots, or the artifact banks' records without a tier. The callbacks capture the tier
     // object, so a tier rebuild (the runtime's ensure_tier) retargets the stream with a fresh set;
     // the banks' record strides come from host_strides_.
     struct StreamBindings {
         offload::ExpertStream::RecordOf record_of;
         offload::ExpertStream::Hold hold;
         offload::ExpertStream::SsdReads ssd;
-        offload::ExpertStream::Staging staging;
         bool one_allocation = true;
     };
     [[nodiscard]] StreamBindings stream_bindings() const;
@@ -987,11 +978,7 @@ private:
     VramSizing sizing_;
     // The sizing law's inputs for grow_kv's spare allowance (design §9.7): set at startup when
     // the pool is elastic, by the placement runtime's monitor start (capture_sizing_inputs).
-    // `usage_at_sizing_` moves with the elastic KV pool's mappings, which are
-    // this process's growth but not the pool's.
     VramDemand spare_demand_{};
-    std::uint64_t usage_at_sizing_ = 0;
-    std::uint64_t pool_at_sizing_  = 0;
 
     std::int32_t vocab_ = 0, token_domain_ = 0, chunk_ = 0, columns_ = 0, pages_per_row_ = 0;
     std::uint32_t beside_decode_chunk_ = 0; // prompt tokens per call while another lane decodes (0: no cap)

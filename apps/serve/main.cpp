@@ -30,11 +30,7 @@
 #include <thread>
 #include <utility>
 
-#ifdef _WIN32
-#    include <windows.h>
-#else
-#    include <pthread.h>
-#endif
+#include <pthread.h>
 
 namespace {
 
@@ -136,28 +132,6 @@ private:
     StopControl& control_;
 };
 
-#ifdef _WIN32
-// A Ctrl+C with console text selected copies it and never reaches the process. Closing the console
-// window terminates the process as soon as this handler returns, so the close blocks here while
-// the stop runs; Windows ends the process anyway about 5 seconds after the close, and an
-// unfinished prefix-cache save leaves the previous file in place.
-BOOL WINAPI handle_console_event(DWORD event) {
-    switch (event) {
-    case CTRL_C_EVENT:
-        return StopEvents::dispatch(StopEvent::Interrupt) ? TRUE : FALSE;
-    case CTRL_BREAK_EVENT:
-        return StopEvents::dispatch(StopEvent::Terminate) ? TRUE : FALSE;
-    case CTRL_CLOSE_EVENT:
-        if (!StopEvents::dispatch(StopEvent::Terminate)) { return FALSE; }
-        Sleep(INFINITE);
-        return TRUE;
-    default:
-        return FALSE;
-    }
-}
-
-void install_stop_handlers() { SetConsoleCtrlHandler(handle_console_event, TRUE); }
-#else
 // SIGINT and SIGTERM are blocked before any other thread starts, so every thread inherits the
 // mask and only this thread receives them, outside signal-handler context.
 void install_stop_handlers() {
@@ -182,7 +156,6 @@ void install_stop_handlers() {
         }
     }).detach();
 }
-#endif
 
 // Identity of this exact binary for the persisted prefix cache: the build id alone repeats for
 // every uncommitted build, so the executable's size and modification time are included and any
@@ -193,21 +166,8 @@ std::string binary_identity(const char* argv0) {
     out = INFERNIX_BUILD_ID;
 #endif
     std::error_code error;
-#ifdef _WIN32
-    // argv[0] is whatever the shell typed, which for a PATH launch is not a path to this file.
-    (void)argv0;
-    std::wstring module(MAX_PATH, L'\0');
-    DWORD length = 0;
-    while ((length = GetModuleFileNameW(nullptr, module.data(),
-                                        static_cast<DWORD>(module.size()))) == module.size()) {
-        module.resize(module.size() * 2);
-    }
-    module.resize(length);
-    const std::filesystem::path self(module);
-#else
     std::filesystem::path self = std::filesystem::read_symlink("/proc/self/exe", error);
     if (error) { self = std::filesystem::absolute(argv0, error); }
-#endif
     const auto size = std::filesystem::file_size(self, error);
     if (!error) { out += ";size=" + std::to_string(size); }
     const auto time = std::filesystem::last_write_time(self, error);
@@ -233,8 +193,7 @@ int main(int argc, char** argv) {
         std::cout << infernix::serve::serve_usage_text(argv[0]);
         return 0;
     }
-    const bool saves_prefix_cache =
-        !options.context_cache.hybrid.persistent_file.empty() || !options.context_cache.hybrid.disk_directory.empty();
+    const bool saves_prefix_cache = !options.context_cache.hybrid.disk_directory.empty();
     if (saves_prefix_cache) { options.context_cache.hybrid.persistent_identity = binary_identity(argv[0]); }
     install_stop_handlers();
     // Token/level colouring is opt-in (--log-colours on); the default keeps the log plain.

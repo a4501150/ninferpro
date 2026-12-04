@@ -96,10 +96,7 @@ public:
           max_outstanding_(static_cast<std::size_t>(options.max_concurrency) +
                            options.max_pending_requests),
           pending_timeout_(std::chrono::milliseconds(options.pending_timeout_ms)),
-          queue_holds_(options.context_cache.enabled && options.context_cache.hybrid.queue_holds),
-          tool_call_hold_(options.context_cache.enabled
-                              ? options.context_cache.hybrid.tool_call_hold.resolved()
-                              : std::chrono::milliseconds{0}) {
+          queue_holds_(options.context_cache.enabled && options.context_cache.hybrid.queue_holds) {
         if (max_concurrency_ == 0 || max_concurrency_ > kMaximumConcurrency ||
             options.max_pending_requests == 0 || pending_timeout_.count() <= 0) {
             throw std::invalid_argument("Engine core bounds are invalid");
@@ -113,11 +110,6 @@ public:
             }
         }
         diagnostics_ = options.diagnostic_observer;
-        if (options.context_cache.enabled &&
-            !options.context_cache.hybrid.persistent_file.empty()) {
-            prefix_save_interval_ = options.context_cache.hybrid.persistent_save_interval;
-            next_prefix_save_     = Clock::now() + prefix_save_interval_;
-        }
         std::promise<void> startup;
         std::future<void> started = startup.get_future();
         worker_                   = std::thread([this, startup = std::move(startup)]() mutable {
@@ -1075,13 +1067,6 @@ private:
             request->constrained_draws  = std::move(finished.constrained_draws);
             if constexpr (requires { finished.expert_cache; }) { request->expert_cache = finished.expert_cache; }
             request->terminal_reason.reset();
-            // A reply that hands the client a tool call is followed by the conversation's next
-            // turn once the tool has run: what that turn resumes from is held meanwhile.
-            if (tool_call_hold_.count() > 0 && reason != FinishReason::Cancelled &&
-                request->output.has_tool_calls()) {
-                // Applied by the next admission pass's queue holds.
-                resources_.hold_continuation(*instance_.program, Clock::now() + tool_call_hold_);
-            }
 
             finish_engine_phase(boundary, EngineHostPhase::Boundary);
             complete_success(request, reason);
@@ -1763,8 +1748,7 @@ private:
     // request furthest back first (hybrid-prefix-cache-spec §9.6). Paused requests restore before
     // fresh ones, so they come first. A request no admission pass has planned yet is skipped.
     void hold_queued_sources() {
-        // Tool-call holds share the queue holds' ranks, after every queued request.
-        if (!queue_holds_ && tool_call_hold_.count() == 0) { return; }
+        if (!queue_holds_) { return; }
         std::vector<std::shared_ptr<Request>> queue(paused_.begin(), paused_.end());
         {
             std::lock_guard lock(queue_mutex_);
@@ -2400,36 +2384,6 @@ private:
         publish_runtime_stats();
     }
 
-    // The periodic Host-tier save (HybridPrefixCacheOptions::persistent_save_interval): at the first
-    // worker boundary once the interval has passed, counted from the end of the previous save. The
-    // Program skips it when nothing was written since; stopping the Engine abandons it.
-    void save_prefix_cache_if_due() {
-        if constexpr (requires { instance_.program->save_prefix_cache_now(CancellationView{}); }) {
-            if (prefix_save_interval_.count() == 0 || Clock::now() < next_prefix_save_) { return; }
-            const auto started = Clock::now();
-            const auto saved   = instance_.program->save_prefix_cache_now(CancellationView([this] {
-                std::lock_guard lock(queue_mutex_);
-                return stopping_;
-            }));
-            next_prefix_save_ = Clock::now() + prefix_save_interval_;
-            if (!saved) { return; }
-            const double paused = std::chrono::duration<double>(Clock::now() - started).count();
-            if (saved->ok) {
-                publish_diagnostic(diagnostics_, DiagnosticLevel::Info,
-                                   "prefix cache saved: %llu blocks and %llu snapshots (%.2f GiB) in %.1f s; "
-                                   "requests waited %.1f s",
-                                   static_cast<unsigned long long>(saved->blocks),
-                                   static_cast<unsigned long long>(saved->snapshots),
-                                   static_cast<double>(saved->bytes) / static_cast<double>(1ULL << 30),
-                                   saved->seconds, paused);
-            } else {
-                publish_diagnostic(diagnostics_, DiagnosticLevel::Warning,
-                                   "periodic prefix cache save not written (%s); the previous file is kept",
-                                   saved->message.c_str());
-            }
-        }
-    }
-
     // One worker step holds every request, so a step whose work outside its prefill call takes
     // kLongStep, or that takes kLongPrefillStep in all, stalls all of them: it is reported at any
     // log level, at most once per kLongStepQuiet. A prefill call alone runs one chunk, which takes
@@ -2469,7 +2423,6 @@ private:
                             lock.unlock();
                             std::scoped_lock execution_lock(execution_mutex_);
                             try {
-                                save_prefix_cache_if_due();
                                 poll_background_locked();
                             } catch (...) {
                                 fail_all_locked(std::current_exception());
@@ -2477,19 +2430,8 @@ private:
                             }
                             continue;
                         }
-                    } else if (prefix_save_interval_.count() == 0) {
+                    } else {
                         queue_cv_.wait(lock, woken);
-                    } else if (!queue_cv_.wait_until(lock, next_prefix_save_, woken)) {
-                        // The periodic save falls due while the Engine is idle.
-                        lock.unlock();
-                        std::scoped_lock execution_lock(execution_mutex_);
-                        try {
-                            save_prefix_cache_if_due();
-                        } catch (...) {
-                            fail_all_locked(std::current_exception());
-                            return;
-                        }
-                        continue;
                     }
                     if (!stopping_ && pending_.empty() && maintenance_requested_) {
                         maintenance_requested_ = false;
@@ -2527,7 +2469,6 @@ private:
             const Clock::time_point step_started = Clock::now();
             Clock::time_point admitted = step_started, rounds = step_started;
             try {
-                save_prefix_cache_if_due();
                 poll_background_locked();
                 set_host_work_class(HostWorkClass::Control);
                 auto boundary = begin_host_phase();
@@ -2748,15 +2689,11 @@ private:
     const std::size_t max_outstanding_;
     const std::chrono::milliseconds pending_timeout_;
     const bool queue_holds_;
-    // How long a tool-call hold lasts (zero: none).
-    const std::chrono::milliseconds tool_call_hold_;
-    std::chrono::seconds prefix_save_interval_{0}; // zero: the Host tier is saved only at shutdown
     // Time-balanced decode-beside-prefill pacing state (worker thread only).
     static constexpr std::uint64_t kMaxPrefillDebtNs = 200'000'000ULL; // 200 ms cap
     static constexpr std::uint32_t kMaxPrefillSkips  = 4U;
     std::uint64_t decode_catchup_ns_                 = 0;
     std::uint32_t prefill_skips_                     = 0;
-    Clock::time_point next_prefix_save_{};
     ResourceManagement resources_;
     std::unique_ptr<NgramArchive> ngram_archive_;
     DiagnosticObserver diagnostics_;

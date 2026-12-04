@@ -20,23 +20,14 @@
 #include <system_error>
 #include <utility>
 
-#ifdef _WIN32
-#include <process.h>
-#else
 #include <unistd.h>
-#endif
 
 namespace infernix::serve {
 namespace {
 
 using Json = nlohmann::json;
 
-// The log is a text-mode stream: each '\n' is written as "\r\n" on Windows.
-#ifdef _WIN32
-constexpr std::uint64_t kLineTerminatorBytes = 2;
-#else
 constexpr std::uint64_t kLineTerminatorBytes = 1;
-#endif
 
 template <class T>
 T monotonic_delta(T previous, T current) noexcept {
@@ -52,11 +43,7 @@ std::uint64_t unix_time_ms() {
 std::string new_server_instance_id() {
     const auto now    = std::chrono::system_clock::now().time_since_epoch();
     const auto micros = std::chrono::duration_cast<std::chrono::microseconds>(now).count();
-#ifdef _WIN32
-    const auto process_id = ::_getpid();
-#else
     const auto process_id = ::getpid();
-#endif
     return "serve-" + std::to_string(static_cast<long long>(process_id)) + '-' +
            std::to_string(micros);
 }
@@ -546,9 +533,7 @@ std::string format_server_start_json(
                                                           {"upload_seconds", load.upload_seconds}};
     const infernix::ContextCacheOptions& cache       = engine_options.context_cache;
     const infernix::ContextCostSummary& context_cost = load.context_cost;
-    const std::uint64_t total_device_state_slots =
-        static_cast<std::uint64_t>(engine_options.max_concurrency) +
-        cache.hybrid.device_snapshot_slots.resolved();
+    const std::uint64_t total_device_state_slots     = engine_options.max_concurrency;
     record["engine"] =
         Json{{"device", engine_options.device},
              {"max_context", engine_options.max_context},
@@ -600,11 +585,9 @@ std::string format_server_start_json(
                                    {"hardware_class", context_cost.hardware_class},
                                    {"prefill_signature", context_cost.prefill_signature},
                                    {"preset_path", context_cost.preset_path.string()}}},
-             {"context_cache", Json{{"enabled", cache.enabled},
-                                    {"device_snapshot_slots",
-                                     cache.hybrid.device_snapshot_slots.resolved()},
-                                    {"total_device_state_slots", total_device_state_slots},
-                                    {"host_capacity_bytes", cache.host_capacity_bytes()}}}};
+            {"context_cache", Json{{"enabled", cache.enabled},
+                                   {"total_device_state_slots", total_device_state_slots},
+                                   {"host_capacity_bytes", cache.host_capacity_bytes()}}}};
     record["sampling_defaults"] =
         Json{{"thinking", preset_json(sampling_defaults.thinking)},
              {"non_thinking", preset_json(sampling_defaults.non_thinking)},
@@ -879,7 +862,6 @@ std::string format_throughput_json(const std::string& server_instance_id, std::u
                  {"held_device_evictions", delta(&RuntimeStats::hybrid_held_device_evictions)},
                  {"held_snapshot_losses", delta(&RuntimeStats::hybrid_held_snapshot_losses)},
                  {"held_host_refusals", delta(&RuntimeStats::hybrid_held_host_refusals)},
-                 {"tool_call_holds", delta(&RuntimeStats::hybrid_tool_call_holds)},
                  {"disk_capacity_bytes", current.hybrid_disk_capacity_bytes},
                  {"disk_used_bytes", current.hybrid_disk_used_bytes},
                  {"disk_image_writes", delta(&RuntimeStats::hybrid_disk_image_writes)},

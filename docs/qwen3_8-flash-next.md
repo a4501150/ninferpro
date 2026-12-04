@@ -17,7 +17,7 @@ in [Qwen3.8-Flash-Next design](maintainer/qwen3_8-flash-next-design.md).
 - **RAM.** `vram=100%` uses ~12.8 GiB process RAM (8 GiB Host prefix cache plus engine heap).
   Holding every routed expert in RAM needs ~64.5 GiB pinned for NVFP4, 46.9 GiB for IQ3_S GGUF, or
   112.6 GiB for FP8. See [Expert placement](expert-placement.md#vram-and-host-ram-budgets) for the
-  RAM ledger and Windows page-locking behavior.
+  VRAM and Host RAM ledgers.
 - **Disk.** ~80 GB for the NVFP4 artifact plus the PLE n-gram volume (52 GB FP8, 29.1 GB IQ4_NL,
   or ~109 GB BF16) on a fast NVMe drive (random 4 KiB reads).
 
@@ -174,9 +174,8 @@ Pass `--host-context-mib N` (production profile uses `8192`, ~110 MiB per snapsh
 `--host-context-mib auto` (computes `lines * KV_bytes(max-context) + 4 * max-concurrency * snapshot_bytes`
 from the loaded model's exact KV slab and snapshot sizes with no hardcoded GiB floor, clamped to
 half of spare Host RAM after RAM experts and failing fast if below one snapshot).
-`--device-snapshot-slots` and `--prefix-cache-file` are not used by this model.
 
-**Optional SSD tier (Linux only):** `--prefix-cache-disk DIR` (`--prefix-cache-disk-gib N`,
+**Optional SSD tier:** `--prefix-cache-disk DIR` (`--prefix-cache-disk-gib N`,
 default 64 GiB) adds a persistent cuFile-backed SSD tier (GPUDirect Storage with `nvidia_fs`,
 else compatibility mode). With a Host tier, a background writer copies retained snapshots to SSD so
 RAM drops backed copies first; with `--host-context-mib 0`, captures write through to SSD using
@@ -186,8 +185,8 @@ volume, KV format, drafter, size, or server binary resets the directory.
 ## Expert placement and VRAM
 
 All placement flags (`--experts`, `--expert-placement`, `--expert-swap`, `--expert-state`,
-`--expert-stripe`), `POST /admin/expert-placement`, VRAM/RAM ledgers, and Windows page-locking
-rules are shared across offloaded MoE models in [Expert placement](expert-placement.md).
+`--expert-stripe`), `POST /admin/expert-placement`, and VRAM/RAM ledgers are shared across
+offloaded MoE models in [Expert placement](expert-placement.md).
 
 ## Performance
 

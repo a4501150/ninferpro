@@ -26,9 +26,9 @@ decode (mixed rounds).
 ### 1.2 Hardware
 
 Production runs on one RTX PRO 6000 Blackwell (96 GB, `sm_120a`, PCIe Gen5 x16, Linux, 182 GiB
-RAM), where all 24,576 routed NVFP4 experts fit in VRAM (`vram=100%`). Smaller cards (e.g., 32 GB
-RTX 5090, Windows) keep working via the RAM/SSD offload tiers, though they are not measured on this
-machine.
+RAM), where all 24,576 routed NVFP4 experts fit in VRAM (`vram=100%`). Smaller Blackwell cards
+(e.g., 32 GB RTX 5090 on Linux) keep working via the RAM/SSD offload tiers, though they are not
+measured on this machine.
 
 ### 1.3 Status and measured speeds
 
@@ -134,8 +134,7 @@ dialects, n-gram archive, and vision tower live in `src/models/qwen_common/`.
 
 - **Threads:** Engine worker (`decode`/`commit`), `CpuMissService` (14 workers for NVFP4/FP8 on
   16-core hosts, clamped to hardware threads; 16 for compute-bound GGUF; spins then parks after 20 ms), `HostExpertTier` read agent, and VRAM monitor
-  (warnings only). Windows exempts the process from EcoQoS power throttling once at Engine init
-  (`core/power_throttling`).
+  (warnings only).
 - **Streams:** compute stream (CUDA Graph captured), `shared_stream` (shared expert fork/join),
   `overlap_stream` (decode/verify staging fork and prefill double-buffered ring), plus copy streams
   owned by the offload and prefix caches.
@@ -267,10 +266,9 @@ neural `K <= 7` (`W <= 8`), n-gram copy up to 15.
   row formats in 4 KiB blocks: **FP8** (160 B, 25/blk, 52.4 GB, scalar BF16 scale), **IQ4_NL**
   (90 B, 45/blk, 29.1 GB), **BF16** (320 B, 12/blk, 109.2 GB, production default). Any artifact runs
   with any volume format; prefix Disk-store signature includes format, volume id, and FP8 scale.
-- **Host read path (§12.3):** opened unmapped (`FileMapping::None`, avoids Windows cache-manager
-  coherency stall), direct-mapped `2^20`-row pageable host cache (~170 MB), sorted distinct 4 KiB
-  unbuffered reads via persistent per-caller Linux kernel AIO / Windows overlapped I/O (64-block ring
-  for small calls; 8 threads × 16-block rings for `>= 512` blocks).
+- **Host read path (§12.3):** opened unmapped (`FileMapping::None`), direct-mapped `2^20`-row
+  pageable host cache (~170 MB), sorted distinct 4 KiB unbuffered reads via persistent per-caller
+  Linux kernel AIO (64-block ring for small calls; 8 threads × 16-block rings for `>= 512` blocks).
 - **Device-side gate (§12.4):** `upload_pinned_when` overlaps host row reads with layer 0 inside
   captured graphs (`read_queued_ngram` batches all lanes in one volume call; plain rounds gate only
   when host cache misses; streamed prefill reads behind the gate; walk spans prefetch next span).

@@ -370,11 +370,8 @@ std::string usage_text(std::string_view program) {
         << (infernix::kDefaultRamHeadroomBytes >> 20) << ")\n"
         << "  --expert-ram-mib <N|auto>   Qwen3.8-Flash-Next: Host RAM for the routed experts (default auto);\n"
         << "                              less than all of them need reads the rest from the artifact\n"
-        << "  --expert-pin-mib <N|auto>   Qwen3.8-Flash-Next: at most this much of the experts' RAM page-locked;\n"
-        << "                              the rest stays in RAM for the CPU (default auto: what Windows allows)\n"
         << "  --vram-headroom-mib <N|auto> Qwen3.8-Flash-Next: VRAM the expert cache leaves free for the\n"
         << "                              display and other programs (default auto: 1024 with a display, else 256)\n"
-        << "  --vram-past-budget          Qwen3.8-Flash-Next on Windows: also use the VRAM the OS budget withholds\n"
         << "  --expert-tail-skip <1..9>   Qwen3.8-Flash-Next: skip a VRAM-missing expert every token of a decode\n"
         << "                              round routes at top-10 rank R or lower (faster, lower quality; changes\n"
         << "                              the output; default off, Strata's default 7)\n"
@@ -472,8 +469,6 @@ BenchOptions parse_args(int argc, char** argv) {
                 throw std::invalid_argument("--ram-headroom-mib must be a MiB count");
             }
             options.ram_headroom_bytes = static_cast<std::uint64_t>(mib) << 20;
-        } else if (arg == "--vram-past-budget") {
-            options.vram_past_budget = true;
         } else if (arg == "--expert-tail-skip") {
             options.expert_tail_skip = parse_u32(value("--expert-tail-skip"), "expert-tail-skip");
         } else if (arg == "--expert-ram-mib") {
@@ -491,22 +486,6 @@ BenchOptions parse_args(int argc, char** argv) {
                     throw std::invalid_argument("--expert-ram-mib must be a MiB count or auto");
                 }
                 options.expert_ram_bytes = static_cast<std::uint64_t>(mib) << 20;
-            }
-        } else if (arg == "--expert-pin-mib") {
-            const std::string text = value("--expert-pin-mib");
-            if (text == "auto") {
-                options.expert_pin_bytes.reset();
-            } else {
-                std::size_t used       = 0;
-                unsigned long long mib = 0;
-                try {
-                    mib = std::stoull(text, &used);
-                } catch (const std::exception&) { used = 0; }
-                if (used != text.size() || text.empty() || text.front() == '-' || mib == 0 ||
-                    mib > (std::numeric_limits<std::uint64_t>::max() >> 20)) {
-                    throw std::invalid_argument("--expert-pin-mib must be a MiB count or auto");
-                }
-                options.expert_pin_bytes = static_cast<std::uint64_t>(mib) << 20;
             }
         } else if (arg == "--vram-headroom-mib") {
             const std::string text = value("--vram-headroom-mib");
@@ -861,7 +840,6 @@ std::string format_table(const BenchEnvironment& env, const std::vector<TestResu
         << " ngram_residency=" << ngram_residency_name(env.ngram_residency)
         << " expert_stripe=" << (env.expert_stripe_path.empty() ? "none" : env.expert_stripe_path)
         << " expert_ram_mib=" << mib_or_auto(env.expert_ram_bytes)
-        << " expert_pin_mib=" << mib_or_auto(env.expert_pin_bytes)
         << " rope_yarn_factor=" << env.rope_yarn_factor
         << " kv_cache=" << kv_cache_name(env.kv_cache)
         << " logits_dtype=" << product::logits_dtype_name(env.logits_dtype)
@@ -1007,8 +985,6 @@ std::string format_json(const BenchEnvironment& env, const std::string& command,
         << "    \"expert_stripe\": \"" << json_escape(env.expert_stripe_path) << "\",\n"
         << "    \"expert_ram_mib\": "
         << (env.expert_ram_bytes ? std::to_string(*env.expert_ram_bytes >> 20) : "null") << ",\n"
-        << "    \"expert_pin_mib\": "
-        << (env.expert_pin_bytes ? std::to_string(*env.expert_pin_bytes >> 20) : "null") << ",\n"
         << "    \"kv_cache\": \"" << kv_cache_name(env.kv_cache) << "\",\n"
         << "    \"logits_dtype\": \"" << product::logits_dtype_name(env.logits_dtype) << "\",\n"
         << "    \"speculative_backend\": \""

@@ -110,7 +110,6 @@ std::string usage_text(const char* argv0) {
            std::to_string(kDefaultRamHeadroomBytes >> 20) +
            ")\n"
            "  --expert-ram-mib N|auto  Host RAM cap in MiB for routed experts (default auto)\n"
-           "  --expert-pin-mib N|auto  page-locked expert RAM cap in MiB (default auto)\n"
            "  --chat-template FILE     replace artifact chat template\n"
            "  --ngram-volume FILE      Qwen3.8-Flash-Next n-gram embedding volume\n"
            "  --ngram-residency auto|ram|volume\n"
@@ -123,7 +122,6 @@ std::string usage_text(const char* argv0) {
            "  --kv-dtype T             bf16 | int8 | fp8 | nvfp4 | k8v4 | vq2 | k4v2 (REQUIRED)\n"
            "  --vram-headroom-mib N|auto\n"
            "                           VRAM in MiB startup sizing leaves free (default auto)\n"
-           "  --vram-past-budget       Windows: allow expert cache into OS budget reserve\n"
            "  --expert-tail-skip R     Qwen3.8-Flash-Next approximate tail skip rank 1-9 (0 off)\n"
            "  --logits-dtype T         fp32 (default) | bf16\n"
            "  --prefill-split-workspace-mib N\n"
