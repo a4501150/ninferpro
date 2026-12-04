@@ -6,6 +6,7 @@
 #include "core/nvtx.h"
 #include "infernix/types.h"
 #include "runtime/contract/execution.h"
+#include "runtime/contract/model_family.h"
 #include "runtime/contract/resources.h"
 #include "runtime/engine/request_record.h"
 #include "runtime/engine/context_cache/hybrid_resource_manager.h"
@@ -44,6 +45,8 @@ namespace infernix::runtime {
 // (docs/maintainer/hybrid-prefix-cache-spec.md).
 template <class Instance>
 class EngineCore {
+    static_assert(ModelInstanceContract<Instance>,
+                  "Model family Instance must satisfy infernix::runtime::ModelInstanceContract");
 
 public:
     using ModelContract      = typename Instance::ModelContract;
@@ -94,14 +97,11 @@ public:
     EngineCore(Instance& instance, DeviceContext& device, const EngineOptions& options);
     ~EngineCore() noexcept;
 
-    // A Program with cache-tier work that advances outside requests (Qwen4Exp's prefix-cache Disk
-    // tier, hybrid-prefix-cache-spec §17.1 rule 6): polled at the start of every worker step and,
-    // while it reports work, every kBackgroundTick from the idle wait.
+    // A Program with cache-tier work that advances outside requests (prefix-cache Disk tier,
+    // hybrid-prefix-cache-spec §17.1 rule 6): polled at the start of every worker step and, while
+    // it reports work, every kBackgroundTick from the idle wait.
     static constexpr bool kProgramPollsBackground =
-        requires(typename Instance::ModelContract::Program& program) {
-            program.background_poll();
-            { program.background_pending() } -> std::convertible_to<bool>;
-        };
+        BackgroundPollingProgram<typename Instance::ModelContract::Program>;
     static constexpr auto kBackgroundTick = std::chrono::milliseconds(2);
 
     // Under the execution lock, on the worker.
@@ -112,13 +112,10 @@ public:
         }
     }
 
-    // A Program that resizes resources outside rounds (Qwen4Exp's expert cache, design §9.1)
-    // asks for maintain() through a waker; the idle worker runs it under the execution lock.
+    // A Program that resizes resources outside rounds asks for maintain() through a waker; the
+    // idle worker runs it under the execution lock.
     static constexpr bool kProgramMaintains =
-        requires(typename Instance::ModelContract::Program& program) {
-            program.maintain();
-            program.set_maintenance_waker(std::function<void()>{});
-        };
+        MaintainableProgram<typename Instance::ModelContract::Program>;
 
     void request_maintenance() noexcept {
         {
@@ -526,11 +523,7 @@ private:
 
     [[nodiscard]] std::uint32_t choose_free_lane(std::uint32_t free_mask,
                                                  const SourceCandidate& source) const noexcept {
-        if constexpr (requires(const typename ModelContract::Program& program) {
-                          {
-                              program.hybrid_choose_lane(free_mask, source)
-                          } -> std::convertible_to<std::uint32_t>;
-                      }) {
+        if constexpr (LaneChoosingProgram<typename ModelContract::Program, SourceCandidate>) {
             const std::uint32_t picked =
                 instance_.program->hybrid_choose_lane(free_mask, source);
             if (picked < max_concurrency_ && (free_mask & (1U << picked)) != 0U) { return picked; }

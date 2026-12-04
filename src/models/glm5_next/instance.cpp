@@ -518,6 +518,13 @@ std::optional<PrefixCacheSave> Glm5NextInstance::prefix_cache_shutdown_save() co
                            .seconds   = spill->seconds};
 }
 
+static_assert(ModelInstanceContract<Glm5NextInstance>);
+static_assert(ExpertPlacementInstance<Glm5NextInstance>);
+static_assert(PrefixDiskPersistenceInstance<Glm5NextInstance>);
+static_assert(BackgroundPollingProgram<models::glm5_next::Program>);
+static_assert(RecoverableProgram<models::glm5_next::Program>);
+static_assert(LaneChoosingProgram<models::glm5_next::Program, models::glm5_next::SourceCandidate>);
+
 ConstructedBackend construct_glm5_next_backend(EngineOptions& options, DeviceContext& device) {
     ConstructedGlm5Next constructed = construct_glm5_next(options, device);
     StartupPhaseScope finalize_phase(options.startup_observer, StartupPhase::EngineFinalize);

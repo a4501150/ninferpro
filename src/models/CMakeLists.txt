@@ -16,20 +16,27 @@ target_include_directories(infernix_model_runtime PRIVATE
 target_include_directories(infernix_model_runtime SYSTEM PRIVATE
   ${PROJECT_SOURCE_DIR}/third_party/xgrammar/3rdparty/picojson)
 
-# The families' tuned linear shapes compile into infernix_ops (the launch templates live there);
-# each family owns and lists its own shape files, and shapes.cpp registers every family's tables
-# with the linear dispatch.
-include(qwen3_5/shapes/sources.cmake)
-include(qwen4_exp/shapes/sources.cmake)
-target_sources(infernix_ops PRIVATE "${CMAKE_CURRENT_LIST_DIR}/shapes.cpp")
+# Uniform registration helper for every canonical model family: each family provides
+# `<family>/sources.cmake` (loading + runtime TUs) and `<family>/shapes/sources.cmake`
+# (tuned linear shapes compiled into infernix_ops).
+function(infernix_add_model_family family)
+  include("${CMAKE_CURRENT_LIST_DIR}/${family}/shapes/sources.cmake")
+  include("${CMAKE_CURRENT_LIST_DIR}/${family}/sources.cmake")
+endfunction()
 
+include(common/sources.cmake)
+include(offload/sources.cmake)
+include(qwen_common/sources.cmake)
+
+# Active canonical model families.
+infernix_add_model_family(qwen4_exp)
+infernix_add_model_family(glm5_next)
+
+# Legacy qwen3_5 family (scheduled for removal after Qwen4-35B-A3B lands).
+include(qwen3_5/shapes/sources.cmake)
 include(qwen3_5/loading_sources.cmake)
 include(qwen3_5/execution_sources.cmake)
 include(qwen3_5/program_sources.cmake)
 include(qwen3_5/instance_sources.cmake)
-include(common/sources.cmake)
-include(offload/sources.cmake)
-include(qwen_common/sources.cmake)
-include(qwen4_exp/program_sources.cmake)
-include(glm5_next/shapes/sources.cmake)
-include(glm5_next/sources.cmake)
+
+target_sources(infernix_ops PRIVATE "${CMAKE_CURRENT_LIST_DIR}/shapes.cpp")

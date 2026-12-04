@@ -4,7 +4,7 @@ namespace infernix::runtime {
 
 template <class Instance>
 bool EngineCore<Instance>::recover_locked(const std::exception_ptr& error) noexcept {
-    if constexpr (!requires { instance_.program->recover_after_failure(); }) {
+    if constexpr (!RecoverableProgram<typename ModelContract::Program>) {
         return false;
     } else {
         try {

@@ -672,6 +672,16 @@ std::optional<PrefixCacheSave> Qwen4ExpInstance::prefix_cache_shutdown_save() co
                            .seconds   = spill->seconds};
 }
 
+static_assert(ModelInstanceContract<Qwen4ExpInstance>);
+static_assert(ExpertPlacementInstance<Qwen4ExpInstance>);
+static_assert(PrefixDiskPersistenceInstance<Qwen4ExpInstance>);
+static_assert(BackgroundPollingProgram<models::qwen4_exp::Program>);
+static_assert(MaintainableProgram<models::qwen4_exp::Program>);
+static_assert(MixedRoundProgram<models::qwen4_exp::Program, models::qwen4_exp::SequenceHandle>);
+static_assert(RecoverableProgram<models::qwen4_exp::Program>);
+static_assert(GraphStatsProgram<models::qwen4_exp::Program>);
+static_assert(LaneChoosingProgram<models::qwen4_exp::Program, models::qwen4_exp::SourceCandidate>);
+
 ConstructedBackend construct_qwen4_exp_backend(EngineOptions& options, DeviceContext& device) {
     ConstructedQwen4Exp constructed = construct_qwen4_exp(options, device);
     options                         = std::move(constructed.options);

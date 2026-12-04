@@ -365,7 +365,7 @@ void EngineCore<Instance>::run_decode_round(
 
 template <class Instance>
 std::optional<std::uint32_t> EngineCore<Instance>::mixable_prefill() {
-    if constexpr (requires { instance_.program->can_mix(std::declval<const SequenceHandle&>()); }) {
+    if constexpr (MixedRoundProgram<typename ModelContract::Program, SequenceHandle>) {
         if (instance_.program->has_context_transaction()) { return std::nullopt; }
         auto prefill_slots = slots_;
         for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
@@ -392,7 +392,7 @@ template <class Instance>
 void EngineCore<Instance>::run_mixed_round(
     const RoundMembership& membership, std::uint32_t lane,
     const std::array<bool, kMaximumConcurrency>& cancelled_at_unit_start) {
-    if constexpr (requires { instance_.program->can_mix(std::declval<const SequenceHandle&>()); }) {
+    if constexpr (MixedRoundProgram<typename ModelContract::Program, SequenceHandle>) {
         nvtx::ScopedRange decode_range(nvtx::Name::Decode, nvtx::Category::Decode,
                                        static_cast<std::uint64_t>(membership.size));
         const auto request = slots_[lane];

@@ -17,7 +17,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 CPP_SUFFIXES = {".h", ".hpp", ".cpp", ".cu", ".cuh", ".inl"}
-FAMILIES = ("qwen3_5", "qwen4_exp", "glm5_next")
+ACTIVE_FAMILIES = ("qwen4_exp", "glm5_next")
+LEGACY_FAMILIES = ("qwen3_5",)
+FAMILIES = (*LEGACY_FAMILIES, *ACTIVE_FAMILIES)
+MODEL_INFRA_DIRS = frozenset({"common", "offload", "qwen_common"})
 SHARED_DIRS = ("src/runtime", "src/serve", "src/product", "src/core", "src/artifact", "src/text",
                "src/media", "src/ops", "include", "apps")
 FAMILY_NAMES = re.compile(r"qwen|flash_?next|27b|35b|glm", re.IGNORECASE)
@@ -208,3 +211,119 @@ def test_cuda_rdc_is_banned():
             if extern_device.search(line):
                 bad.append(f"{rel(p)}:{lineno}: {line.strip()}")
     assert not bad, "CUDA separable compilation (RDC) is banned:\n" + "\n".join(bad)
+
+
+def test_model_directories_are_registered():
+    """Every subdirectory under src/models/ is either a registered family or shared model infra."""
+    actual = {p.name for p in (ROOT / "src" / "models").iterdir() if p.is_dir()}
+    expected = set(FAMILIES) | MODEL_INFRA_DIRS
+    assert actual == expected, (
+        f"src/models/ directories {sorted(actual)} differ from registered {sorted(expected)}"
+    )
+    assert set(FAMILIES) == set(ACTIVE_FAMILIES) | set(LEGACY_FAMILIES)
+
+
+def test_model_families_follow_canonical_layout():
+    """Every active model family under src/models/<family>/ follows the canonical layout."""
+    required_files = (
+        "sources.cmake",
+        "config.h",
+        "config.cpp",
+        "options.h",
+        "options.cpp",
+        "sampling_defaults.h",
+        "weights.h",
+        "model.h",
+        "load.h",
+        "load.cpp",
+        "instance.h",
+        "instance.cpp",
+        "execution/parameters.h",
+        "execution/parameters.cpp",
+        "execution/forward.h",
+        "execution/forward.cpp",
+        "program/program.h",
+        "program/program.cpp",
+        "program/program_impl.h",
+        "program/binding.cpp",
+        "program/prefill_walk.cpp",
+        "program/constraint.cpp",
+        "program/score.cpp",
+        "program/prefix/state_image.h",
+        "program/prefix/state_image.cpp",
+        "program/prefix/prefix_program.cpp",
+        "shapes/shapes.h",
+        "shapes/sources.cmake",
+    )
+    forbidden_files = (
+        "program_sources.cmake",
+        "loading_sources.cmake",
+        "execution_sources.cmake",
+        "instance_sources.cmake",
+    )
+    bad = []
+    for family in ACTIVE_FAMILIES:
+        base = ROOT / "src" / "models" / family
+        for rel_file in required_files:
+            if not (base / rel_file).is_file():
+                bad.append(f"src/models/{family}/{rel_file}: missing required family file")
+        for rel_file in forbidden_files:
+            if (base / rel_file).exists():
+                bad.append(f"src/models/{family}/{rel_file}: forbidden split cmake file (use sources.cmake)")
+    assert not bad, "model family layout violations:\n" + "\n".join(bad)
+
+
+def test_model_families_use_shared_cores_and_contracts():
+    """Every active family composes shared cores, asserts ModelInstanceContract, and registers uniformly."""
+    cmake_text = (ROOT / "src" / "models" / "CMakeLists.txt").read_text(encoding="utf-8")
+    registry_incs = set(includes(ROOT / "src" / "models" / "registry.cpp"))
+    registry_engine_incs = set(includes(ROOT / "src" / "models" / "registry_engine.cpp"))
+    shapes_incs = set(includes(ROOT / "src" / "models" / "shapes.cpp"))
+
+    required_shared_headers = (
+        "models/common/prefix/tiered_cache.h",
+        "models/common/constraint_table.h",
+        "models/common/draft_length.h",
+        "models/common/vision/weight_stream.h",
+        "models/offload/expert_placement_runtime.h",
+    )
+    bad = []
+    for family in ACTIVE_FAMILIES:
+        family_incs: set[str] = set()
+        for p in sources(f"src/models/{family}"):
+            family_incs.update(includes(p))
+        for hdr in required_shared_headers:
+            if hdr not in family_incs:
+                bad.append(f"src/models/{family}: must compose shared core header {hdr}")
+        inst_code = strip_cpp((ROOT / "src" / "models" / family / "instance.cpp").read_text(encoding="utf-8"))
+        if "ModelInstanceContract<" not in inst_code:
+            bad.append(f"src/models/{family}/instance.cpp: missing static_assert(ModelInstanceContract<...>)")
+        if f"infernix_add_model_family({family})" not in cmake_text:
+            bad.append(f"src/models/CMakeLists.txt: missing infernix_add_model_family({family})")
+        if f"models/{family}/options.h" not in registry_incs:
+            bad.append(f"src/models/registry.cpp: missing models/{family}/options.h")
+        if f"models/{family}/instance.h" not in registry_engine_incs:
+            bad.append(f"src/models/registry_engine.cpp: missing models/{family}/instance.h")
+        if f"models/{family}/shapes/shapes.h" not in shapes_incs:
+            bad.append(f"src/models/shapes.cpp: missing models/{family}/shapes/shapes.h")
+    assert not bad, "model family wiring / shared-core violations:\n" + "\n".join(bad)
+
+
+def test_model_families_have_verification_tiers():
+    """Every active family provides T1 round bench, T2 smoke test + golden tokens, and a converter."""
+    convert_dir = ROOT / "tools" / "convert"
+    bad = []
+    for family in ACTIVE_FAMILIES:
+        for req in (
+            ROOT / "tests" / "models" / family / "tests.cmake",
+            ROOT / "tests" / "models" / family / "smoke_golden.txt",
+            ROOT / "bench" / "models" / family / "benchmarks.cmake",
+            ROOT / "bench" / "models" / family / "round_bench.cpp",
+            ROOT / "bench" / "models" / family / "round_hashes.txt",
+            ROOT / "bench" / "models" / family / "tiers.mk",
+        ):
+            if not req.is_file():
+                bad.append(f"{rel(req)}: missing required verification tier artifact")
+        if not list(convert_dir.glob(f"{family}*.py")):
+            bad.append(f"tools/convert/{family}*.py: missing converter module")
+    assert not bad, "model family verification tier violations:\n" + "\n".join(bad)

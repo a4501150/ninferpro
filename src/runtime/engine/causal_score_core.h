@@ -2,6 +2,7 @@
 
 #include "core/device.h"
 #include "infernix/types.h"
+#include "runtime/contract/model_family.h"
 #include "runtime/engine/kv_capacity.h"
 
 #include <condition_variable>
@@ -22,6 +23,9 @@ namespace infernix::runtime {
 // Scheduler, ResourceManager, continuation catalog, or batching policy.
 template <class Instance>
 class CausalScoreCore {
+    static_assert(ModelInstanceContract<Instance>,
+                  "Model family Instance must satisfy infernix::runtime::ModelInstanceContract");
+
 public:
     using ModelContract  = typename Instance::ModelContract;
     using PreparedPrompt = typename ModelContract::PreparedPrompt;

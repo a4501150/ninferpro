@@ -164,7 +164,7 @@ MemorySummary EngineCore<Instance>::memory_summary() const {
 
 template <class Instance>
 ExpertPlacementReport EngineCore<Instance>::expert_placement_status() const {
-    if constexpr (requires { instance_.expert_placement_status(); }) {
+    if constexpr (ExpertPlacementInstance<Instance>) {
         try {
             const auto lock = lock_between_steps();
             return instance_.expert_placement_status();
@@ -179,7 +179,7 @@ ExpertPlacementReport EngineCore<Instance>::expert_placement_status() const {
 template <class Instance>
 bool EngineCore<Instance>::request_expert_placement(const ExpertPlacementSwitch& request,
                                                     std::string* error) {
-    if constexpr (requires { instance_.request_expert_placement(request, error); }) {
+    if constexpr (ExpertPlacementInstance<Instance>) {
         try {
             const auto lock = lock_between_steps();
             return instance_.request_expert_placement(request, error);
@@ -195,7 +195,7 @@ bool EngineCore<Instance>::request_expert_placement(const ExpertPlacementSwitch&
 
 template <class Instance>
 bool EngineCore<Instance>::export_expert_placement_csv(std::string* csv, std::string* error) {
-    if constexpr (requires { instance_.export_expert_placement_csv(csv, error); }) {
+    if constexpr (ExpertPlacementInstance<Instance>) {
         try {
             const auto lock = lock_between_steps();
             return instance_.export_expert_placement_csv(csv, error);

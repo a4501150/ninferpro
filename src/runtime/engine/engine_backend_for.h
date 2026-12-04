@@ -7,6 +7,7 @@
 // `prefix_cache_shutdown_save`); a missing one reports the model has none.
 
 #include "core/device.h"
+#include "runtime/contract/model_family.h"
 #include "runtime/engine/causal_score_core.h"
 #include "runtime/engine/engine_backend.h"
 #include "runtime/engine/engine_core.h"
@@ -20,6 +21,8 @@ namespace infernix::runtime {
 
 template <class Instance, template <class> class CoreFor>
 class EngineBackendFor final : public EngineBackend {
+    static_assert(ModelInstanceContract<Instance>,
+                  "Model family Instance must satisfy infernix::runtime::ModelInstanceContract");
     using Core                     = CoreFor<Instance>;
     using Prompt                   = typename Instance::ModelContract::PreparedPrompt;
     static constexpr bool kScoring = std::is_same_v<Core, CausalScoreCore<Instance>>;
@@ -145,9 +148,7 @@ public:
 
     ExpertPlacementPreview
     preview_expert_placement(const std::string& experts_spec) const override {
-        if constexpr (requires(const ExpertPlacementReport& now) {
-                          instance_->preview_expert_placement(experts_spec, now);
-                      }) {
+        if constexpr (ExpertPlacementInstance<Instance>) {
             return instance_->preview_expert_placement(experts_spec, expert_placement_status());
         } else {
             throw std::invalid_argument("this model runs without the expert cache");
@@ -161,7 +162,7 @@ public:
     void release_core() noexcept override { core_.reset(); }
 
     std::string prefix_cache_save_notice(const EngineOptions& options) const override {
-        if constexpr (!kScoring && requires { instance_->prefix_cache_save_notice(options); }) {
+        if constexpr (!kScoring && PrefixDiskPersistenceInstance<Instance>) {
             return instance_->prefix_cache_save_notice(options);
         } else {
             return {};
@@ -169,7 +170,7 @@ public:
     }
 
     std::optional<PrefixCacheSave> prefix_cache_shutdown_save() const override {
-        if constexpr (requires { instance_->prefix_cache_shutdown_save(); }) {
+        if constexpr (PrefixDiskPersistenceInstance<Instance>) {
             return instance_->prefix_cache_shutdown_save();
         } else {
             return std::nullopt;
@@ -192,7 +193,7 @@ private:
 };
 
 // The backend for the options' purpose; the caller's EngineFinalize phase covers the core's start.
-template <class Instance>
+template <ModelInstanceContract Instance>
 [[nodiscard]] std::unique_ptr<EngineBackend> make_engine_backend(std::unique_ptr<Instance> instance,
                                                                  DeviceContext& device,
                                                                  const EngineOptions& options) {
