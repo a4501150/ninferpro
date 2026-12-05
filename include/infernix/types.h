@@ -279,6 +279,13 @@ struct EngineOptions {
     // Qwen4 per-layer n-gram embedding volume. Empty uses `<artifact>.ngram`.
     std::filesystem::path ngram_volume_path;
     NgramResidency ngram_residency = NgramResidency::Volume;
+    // Optional recurrent-depth loop adapter checkpoint (.safetensors with optional sibling .json).
+    // Empty disables looping.
+    std::filesystem::path loop_adapter_path;
+    // Total core passes when `loop_adapter_path` is set (0 = adapter metadata default; else [2, 8]).
+    std::uint32_t loop_passes = 0;
+    // Optional LoopCD-Hidden extrapolation strength override (nullopt = adapter metadata default).
+    std::optional<float> loop_cd_omega;
     // Saved expert-cache state: read at startup to fill the VRAM expert cache before the first
     // request (warm start), written at stop and every 10 minutes between requests.
     // Empty: no warm start (the cache starts empty and nothing is saved).

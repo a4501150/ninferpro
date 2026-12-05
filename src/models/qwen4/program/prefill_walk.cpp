@@ -58,7 +58,10 @@ std::size_t ProgramImpl::walk_bytes(std::uint32_t tokens, std::size_t chunks) co
 // walk span by span instead of both re-streaming every expert per call.
 std::size_t ProgramImpl::walk_span_end(const Lane& lane, std::uint32_t /*index*/) {
     const std::size_t first = lane.next_call;
-    if (!expert_stream_ || residency_->frames() == 0 || walk_.active) { return first; }
+    if (parameters_.model.config().looped() || !expert_stream_ || residency_->frames() == 0 ||
+        walk_.active) {
+        return first;
+    }
     std::size_t end     = first;
     std::uint32_t from  = lane.state_tokens;
     std::uint32_t total = 0;

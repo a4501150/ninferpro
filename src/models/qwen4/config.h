@@ -6,6 +6,8 @@
 // (docs/maintainer/qwen3_8-flash-next-design.md §2, §12).
 
 #include "infernix/ops/offloaded_sparse_moe.h"
+#include "models/common/loop/gated_workspace_adapter.h"
+#include "models/common/loop/schedule.h"
 #include "models/load_options.h"
 #include "models/qwen_common/vision_config.h"
 #include "models/offload/geometry.h"
@@ -217,6 +219,37 @@ struct Config {
     // The Vision tower (--vision): Qwen3.5's tower except its output width, which the merger's
     // bound fc2 gives (design §16).
     std::optional<qwen_common::VisionConfig> vision;
+    // Optional recurrent-depth loop adapter (--loop-adapter) and its execution-order virtual schedule.
+    std::optional<common::loop::LoopAdapterConfig> loop_adapter;
+    common::loop::LoopSchedule loop_schedule;
+
+    [[nodiscard]] bool looped() const noexcept { return loop_adapter.has_value(); }
+
+    [[nodiscard]] std::uint32_t virtual_layers() const noexcept {
+        return loop_schedule.steps.empty() ? text.num_hidden_layers : loop_schedule.virtual_layers();
+    }
+
+    [[nodiscard]] std::uint32_t state_gdn_layers() const noexcept {
+        return loop_schedule.steps.empty()
+                   ? text.gdn_layers
+                   : loop_schedule.state_count(static_cast<std::uint8_t>(MixerKind::Gdn));
+    }
+
+    [[nodiscard]] std::uint32_t state_attention_layers() const noexcept {
+        return loop_schedule.steps.empty()
+                   ? text.attention_layers
+                   : loop_schedule.state_count(static_cast<std::uint8_t>(MixerKind::Attention));
+    }
+
+    [[nodiscard]] std::vector<MixerKind> state_layer_types() const {
+        if (loop_schedule.steps.empty()) { return text.layer_types; }
+        std::vector<MixerKind> out;
+        out.reserve(loop_schedule.state_layer_kinds.size());
+        for (const std::uint8_t tag : loop_schedule.state_layer_kinds) {
+            out.push_back(static_cast<MixerKind>(tag));
+        }
+        return out;
+    }
 };
 
 [[nodiscard]] Config parse_config(const artifact::Directory& directory, const LoadOptions& options);

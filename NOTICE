@@ -112,6 +112,10 @@ Modifications made in this product (summary; see README.md for details):
   Qwen4ExpForCausalLM artifact compatibility) extended for Qwen4-35B-A3B in weight-only Q8 with
   extensible compile-time-specialized causal DFlash2 drafting (<QHeads, KVHeads, Causal>), and
   removal of the obsolete qwen3_5 model family and v2-to-v3 upgrade script.
+- Model-agnostic recurrent-depth loop infrastructure (src/ops/recurrent_loop/,
+  src/models/common/loop/) with pure-CUDA workspace-entry, cross-pass-mixer, pitched LoRA, and
+  LoopCD-Hidden kernels, generalized GDN replay folding, and Qwen3.8-Flash-Next drop-in adapter
+  support (--loop-adapter, --loop-passes, --loop-cd-omega) over frozen .infernix weights.
 
 Third-party components keep their own licenses; see third_party/ and
 third_party/THIRD_PARTY_NOTICES.md.

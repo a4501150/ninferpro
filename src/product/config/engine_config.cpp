@@ -23,6 +23,9 @@ constexpr std::array kEngineConfigOptions{
     ConfigOption{"--chat-template"},
     ConfigOption{"--ngram-volume"},
     ConfigOption{"--ngram-residency"},
+    ConfigOption{"--loop-adapter"},
+    ConfigOption{"--loop-passes"},
+    ConfigOption{"--loop-cd-omega"},
     ConfigOption{"--expert-state"},
     ConfigOption{"--expert-stripe"},
     ConfigOption{"--rope-yarn-factor"},
@@ -231,6 +234,28 @@ bool parse_engine_config_option(EngineConfig& config, std::string_view arg,
     } else if (arg == "--ngram-residency") {
         config.ngram_residency          = parse_ngram_residency(require_value("--ngram-residency"));
         config.required.ngram_residency = true;
+    } else if (arg == "--loop-adapter") {
+        config.loop_adapter_path = expand_user_path(require_value("--loop-adapter"));
+        if (config.loop_adapter_path.empty()) {
+            throw std::invalid_argument("--loop-adapter must not be empty");
+        }
+    } else if (arg == "--loop-passes") {
+        const std::uint32_t passes = parse_u32(require_value("--loop-passes"), "loop-passes");
+        if (passes < 2U || passes > 8U) {
+            throw std::invalid_argument("--loop-passes must be in [2,8]");
+        }
+        config.loop_passes = passes;
+    } else if (arg == "--loop-cd-omega") {
+        const char* text = require_value("--loop-cd-omega");
+        errno            = 0;
+        char* end        = nullptr;
+        const double val = std::strtod(text, &end);
+        if (errno == ERANGE || end == text || *end != '\0' || !std::isfinite(val) ||
+            val < -static_cast<double>(std::numeric_limits<float>::max()) ||
+            val > static_cast<double>(std::numeric_limits<float>::max())) {
+            throw std::invalid_argument(std::string("invalid loop-cd-omega: ") + text);
+        }
+        config.loop_cd_omega = static_cast<float>(val);
     } else if (arg == "--expert-state") {
         const std::string path = require_value("--expert-state");
         if (path == "off") {
@@ -481,6 +506,10 @@ void validate_engine_config_constraints(EngineConfig& config) {
     if (config.vision_offload && !config.enable_vision) {
         throw std::invalid_argument("--vision-offload on requires --vision");
     }
+    if (config.loop_adapter_path.empty() &&
+        (config.loop_passes != 0U || config.loop_cd_omega.has_value())) {
+        throw std::invalid_argument("--loop-passes and --loop-cd-omega require --loop-adapter");
+    }
 }
 
 void apply_engine_config(EngineOptions& out, const EngineConfig& config) {
@@ -488,6 +517,9 @@ void apply_engine_config(EngineOptions& out, const EngineConfig& config) {
     out.chat_template_path = config.chat_template_path;
     out.ngram_volume_path  = config.ngram_volume_path;
     out.ngram_residency    = config.ngram_residency;
+    out.loop_adapter_path  = config.loop_adapter_path;
+    out.loop_passes        = config.loop_passes;
+    out.loop_cd_omega      = config.loop_cd_omega;
     out.expert_stripe_path = config.expert_stripe_path;
     switch (config.expert_state_mode) {
     case ExpertStateMode::Default:

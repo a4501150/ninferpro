@@ -1494,6 +1494,9 @@ model-specific notes live in [GLM-5.3-Flash](glm5_3-flash.md) and
 | `--experts SPEC` | offloaded MoE three-tier placement (`vram=all`, or shares/counts; [Expert placement](expert-placement.md#startup-placement-forms)) | **required** (unless `--expert-placement` or `--expert-ram-mib`) |
 | `--expert-ram-mib N` | offloaded MoE Host RAM budget in MiB for routed experts (positive integer); cannot combine with `--experts` / `--expert-placement` ([Expert placement](expert-placement.md#startup-placement-forms)) | unset |
 | `--ngram-residency ram\|volume` | Qwen3.8-Flash-Next PLE n-gram table residency ([guide](qwen3_8-flash-next.md#ple-n-gram-table)) | **required** when `--ngram-volume` is set |
+| `--loop-adapter FILE` | Qwen3.8-Flash-Next gated-workspace recurrent-depth adapter safetensors checkpoint (reads optional sibling `.json` metadata; [guide](qwen3_8-flash-next.md#run)) | unset |
+| `--loop-passes N` | override recurrent core passes (`2..8`; `0` uses the adapter JSON default); requires `--loop-adapter` | adapter default |
+| `--loop-cd-omega F` | override post-core `LoopCD-Hidden` contrastive extrapolation weight (finite float); requires `--loop-adapter` | adapter default (`0`) |
 | `--cpu-expert-workers N` | offloaded MoE CPU expert worker threads (`0..256`; `0` disables CPU-served misses; clamped to host hardware threads; [Expert placement](expert-placement.md#cpu-expert-offload-tuning)) | **required** |
 | `--cpu-expert-jobs N` | offloaded MoE maximum CPU-served misses per layer call (`0..512`; `0` disables CPU-served misses) | **required** |
 | `--cpu-pcie-share SPEC` | offloaded MoE host-memory misses kept on PCIe staging (the rest go to CPU up to `--cpu-expert-jobs`): `N` (`0..256` 256ths), `P%` (`0%..100%`), or `narrow,wide[@cols]` (e.g. `128,104@4` or `50%,40.6%@4`) | **required** |

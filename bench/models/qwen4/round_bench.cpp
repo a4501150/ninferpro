@@ -134,7 +134,9 @@ struct Shape {
 };
 
 struct Options {
-    std::filesystem::path artifact, ngram;
+    std::filesystem::path artifact, ngram, loop_adapter;
+    std::uint32_t loop_passes = 0;
+    std::optional<float> loop_cd_omega;
     std::vector<Shape> shapes{{6, 1}, {6, 2}};
     std::vector<std::int32_t> contexts; // kLanes entries: each lane's tokens before the round
     std::int32_t prefill_chunk = kPrefillChunk;
@@ -227,6 +229,12 @@ Options parse(int argc, char** argv) {
             o.artifact = value();
         } else if (arg == "--ngram-volume") {
             o.ngram = value();
+        } else if (arg == "--loop-adapter") {
+            o.loop_adapter = value();
+        } else if (arg == "--loop-passes") {
+            o.loop_passes = static_cast<std::uint32_t>(std::stoul(value()));
+        } else if (arg == "--loop-cd-omega") {
+            o.loop_cd_omega = std::stof(value());
         } else if (arg == "--shape") {
             o.shapes = parse_shapes(value());
         } else if (arg == "--context") {
@@ -374,12 +382,15 @@ struct Harness {
     Harness(const q4::execution::Parameters& parameters, DeviceContext& device, const ExpertFrames& frames,
             std::span<const std::int32_t> row_tokens, std::int32_t columns, std::int32_t max_width, KvCacheStorage storage,
             bool no_fork, bool no_shared_stream, bool miss_route, std::int32_t staging_slots)
-        : config(parameters.model.config().text), rows(static_cast<std::int32_t>(row_tokens.size())) {
+        : full_config(parameters.model.config()), config(parameters.model.config().text),
+          rows(static_cast<std::int32_t>(row_tokens.size())) {
         const auto& c = config;
+        const std::uint32_t gdn_layers  = full_config.state_gdn_layers();
+        const std::uint32_t attn_layers = full_config.state_attention_layers();
         const std::int32_t context = *std::max_element(row_tokens.begin(), row_tokens.end());
         LayoutBuilder builder;
         const LinearAttentionStatePoolSpec gdn_spec{
-            .layers         = c.gdn_layers,
+            .layers         = gdn_layers,
             .conv_channels  = static_cast<std::int32_t>(c.gdn.conv_channels()),
             .conv_width     = static_cast<std::int32_t>(c.gdn.conv_kernel - 1),
             .value_heads    = static_cast<std::int32_t>(c.gdn.value_heads),
@@ -398,7 +409,7 @@ struct Harness {
         ple_backing.fill(0);
         di = static_cast<std::int32_t>(c.qsa.index_head_dim);
         r  = static_cast<std::int32_t>(c.qsa.compress_ratio);
-        tails_backing = DeviceBuffer(static_cast<std::size_t>(c.attention_layers) * di * (r - 1) * rows * 2);
+        tails_backing = DeviceBuffer(static_cast<std::size_t>(attn_layers) * di * (r - 1) * rows * 2);
         tails_backing.fill(0);
 
         const auto layout = paged_kv_storage_layout(storage, static_cast<std::int32_t>(c.attention.head_dim));
@@ -407,7 +418,7 @@ struct Harness {
             geometry.planes.push_back({dtype, extent, heads});
             per_token += dtype_size(dtype) * static_cast<std::uint64_t>(extent) * static_cast<std::uint64_t>(heads);
         };
-        for (std::uint32_t l = 0; l < c.attention_layers; ++l) {
+        for (std::uint32_t l = 0; l < attn_layers; ++l) {
             const auto kv_heads = static_cast<std::int32_t>(c.attention.kv_heads);
             add_plane(layout.key.data_dtype, layout.key.data_leading_extent, kv_heads, kv_token_bytes);
             if (layout.key.has_scale()) {
@@ -450,12 +461,12 @@ struct Harness {
         q4::execution::ForwardState state;
         state.gdn      = gdn.get();
         state.ple_conv = Tensor(ple_backing.p, DType::BF16, {width, span, rows});
-        for (std::uint32_t l = 0; l < c.attention_layers; ++l) {
+        for (std::uint32_t l = 0; l < attn_layers; ++l) {
             state.qsa_tails.push_back(Tensor(static_cast<std::byte*>(tails_backing.p) +
                                                  static_cast<std::size_t>(l) * di * (r - 1) * rows * 2,
                                              DType::BF16, {di, r - 1, rows}));
         }
-        window_geometry = q4::prefix::kv_window_geometry(c, storage, false, static_cast<std::uint32_t>(rows));
+        window_geometry = q4::prefix::kv_window_geometry(full_config, storage, false, static_cast<std::uint32_t>(rows));
         if (window_geometry.present()) {
             window_backing = DeviceBuffer(window_geometry.bytes());
             window_backing.fill(0);
@@ -464,7 +475,7 @@ struct Harness {
         kv.block_tables = tables->matrix();
         std::size_t plane   = 0;
         const auto kv_heads = static_cast<std::int32_t>(c.attention.kv_heads);
-        for (std::uint32_t l = 0; l < c.attention_layers; ++l) {
+        for (std::uint32_t l = 0; l < attn_layers; ++l) {
             ops::QsaKVLayer layer;
             layer.kv.storage      = storage;
             layer.kv.head_dim     = static_cast<std::int32_t>(c.attention.head_dim);
@@ -482,7 +493,7 @@ struct Harness {
         if (max_width > 1) {
             LayoutBuilder records_builder;
             const auto plan = ops::plan_gdn_replay_records(
-                records_builder, {.layers          = static_cast<std::int32_t>(c.gdn_layers),
+                records_builder, {.layers          = static_cast<std::int32_t>(gdn_layers),
                                   .record_capacity = rows,
                                   .width           = max_width,
                                   .conv_channels = static_cast<std::int32_t>(c.gdn.conv_channels()),
@@ -494,7 +505,7 @@ struct Harness {
             records =
                 ops::GdnReplayRecords(DeviceSpan{records_backing.p, records_backing.bytes}, plan);
             ple_records     = DeviceBuffer(2ULL * width * max_width * rows);
-            qsa_records     = DeviceBuffer(2ULL * di * max_width * rows * c.attention_layers);
+            qsa_records     = DeviceBuffer(2ULL * di * max_width * rows * attn_layers);
         }
 
         // Expert sources and streams as the Program sets them: its miss staging and landing tables
@@ -535,7 +546,8 @@ struct Harness {
             experts.shared_events = shared_events;
         }
 
-        work = std::make_unique<WorkspaceArena>(q4::execution::Forward::workspace_bytes(c, columns, context, storage));
+        work = std::make_unique<WorkspaceArena>(
+            q4::execution::Forward::workspace_bytes(full_config, columns, context, storage));
         forward = std::make_unique<q4::execution::Forward>(parameters, device, *work, std::move(state), std::move(kv),
                                                            std::move(experts), context);
         snapshot[0] = DeviceBuffer(state_backing.bytes);
@@ -560,10 +572,13 @@ struct Harness {
         q4::execution::ForwardVerify v;
         v.gdn        = records.narrowed(w);
         v.ple_inputs = Tensor(ple_records.p, DType::BF16, {width, w, batch});
-        v.qsa_keys   = Tensor(qsa_records.p, DType::BF16, {di, w, batch, static_cast<std::int32_t>(config.attention_layers)});
+        v.qsa_keys =
+            Tensor(qsa_records.p, DType::BF16,
+                   {di, w, batch, static_cast<std::int32_t>(full_config.state_attention_layers())});
         return v;
     }
 
+    const q4::Config& full_config;
     const q4::TextConfig& config;
     std::int32_t rows = 0, width = 0, span = 0, di = 0, r = 0;
     // Over all attention layers, per token: the K/V planes (codes and scales) and the pooled index keys.
@@ -763,6 +778,12 @@ std::uint64_t dense_weight_bytes(const q4::execution::Parameters& p) {
     mixer(p.final_mixer);
     tensor(p.output_head);
     if (p.output_head_q8) { linear(*p.output_head_q8); }
+    if (const auto& lc = p.model.config().loop_adapter) {
+        // Core layers execute (num_passes - 1) additional times, plus the loop adapter weights.
+        const std::uint64_t per_layer_avg = total / std::max<std::size_t>(1U, p.layers.size());
+        total += static_cast<std::uint64_t>(lc->extra_passes()) * lc->core_len() * per_layer_avg +
+                 lc->device_bytes;
+    }
     return total;
 }
 
@@ -819,7 +840,7 @@ RoundBytes round_bytes(const Options& o, const Shape& shape, Harness& h, const C
                        DeviceContext& device, const q4::execution::Parameters& parameters, std::uint64_t dense) {
     const auto& c        = h.config;
     const std::int32_t T = shape.rows * shape.width;
-    const auto L         = static_cast<std::int32_t>(c.num_hidden_layers);
+    const auto L         = static_cast<std::int32_t>(h.full_config.virtual_layers());
     const auto K         = static_cast<std::int32_t>(c.moe.top_k);
     DeviceBuffer route_buffer(static_cast<std::size_t>(L) * K * T * sizeof(std::int32_t));
     std::vector<Tensor> routes;
@@ -839,10 +860,13 @@ RoundBytes round_bytes(const Options& o, const Shape& shape, Harness& h, const C
     out.dense = static_cast<double>(dense);
     std::size_t distinct = 0;
     for (std::int32_t l = 0; l < L; ++l) {
+        const std::uint32_t phys =
+            h.full_config.looped() ? h.full_config.loop_schedule.steps[static_cast<std::size_t>(l)].physical_layer
+                                   : static_cast<std::uint32_t>(l);
         const auto first = ids.begin() + static_cast<std::ptrdiff_t>(l) * K * T;
         const std::set<std::int32_t> layer(first, first + static_cast<std::ptrdiff_t>(K) * T);
         distinct += layer.size();
-        out.experts += static_cast<double>(layer.size()) * static_cast<double>(parameters.layers[l].moe.bank->planes.record_stride);
+        out.experts += static_cast<double>(layer.size()) * static_cast<double>(parameters.layers[phys].moe.bank->planes.record_stride);
     }
     out.distinct = static_cast<double>(distinct) / L;
     const auto selected = static_cast<std::int64_t>(c.qsa.max_selected());
@@ -895,7 +919,7 @@ std::string run_shape(const Options& o, const Shape& shape, Harness& h, DeviceCo
         if (!verify) { return; }
         fold->execute(fold_rows, s);
         const Tensor columns(commit_device.p, DType::I32, {R});
-        const auto layers = static_cast<std::int32_t>(c.attention_layers);
+        const auto layers = static_cast<std::int32_t>(h.full_config.state_attention_layers());
         Tensor tails(h.tails_backing.p, DType::BF16, {h.di, h.r - 1, h.rows, layers});
         ops::qsa_commit_tails(Tensor(h.qsa_records.p, DType::BF16, {h.di, W, R, layers}), call.batch.positions.view({W, R}),
                               columns, tails, call.batch.slots, q4::execution::qsa_geometry(c), s);
@@ -1005,7 +1029,7 @@ std::string run_shape(const Options& o, const Shape& shape, Harness& h, DeviceCo
                   static_cast<unsigned long long>(hashes[0][1]));
     const std::string result = value;
 
-    if (!o.sections) { return result; }
+    if (!o.sections || h.full_config.looped()) { return result; }
     // Sections: each its own graph, so the breakdown holds kernels only (no launch gaps).
     const auto L = static_cast<std::int32_t>(c.num_hidden_layers);
     const auto S = static_cast<std::int32_t>(c.hc.streams), H = static_cast<std::int32_t>(c.hidden_size);
@@ -1143,7 +1167,7 @@ std::string run_mixed(const Options& o, const Shape& shape, Harness& h, DeviceCo
         if (!verify) { return; }
         fold->execute(fold_rows, s);
         const Tensor columns(commit_device.p, DType::I32, {R});
-        const auto layers = static_cast<std::int32_t>(c.attention_layers);
+        const auto layers = static_cast<std::int32_t>(h.full_config.state_attention_layers());
         Tensor tails(h.tails_backing.p, DType::BF16, {h.di, h.r - 1, h.rows, layers});
         ops::qsa_commit_tails(Tensor(h.qsa_records.p, DType::BF16, {h.di, W, R, layers}),
                               decode.batch.positions.view({W, R}), columns, tails, decode.batch.slots,
@@ -1258,6 +1282,9 @@ std::string hash_key(const Options& o, const Shape& shape) {
     if (o.prefill_chunk != kPrefillChunk) { key << " chunk=" << o.prefill_chunk; }
     key << " kv=" << o.kv_name << " experts=" << (o.sample_experts == 0 ? std::string("all") : std::to_string(o.sample_experts))
         << " accept=" << (o.accept < 0 ? shape.width : std::clamp(o.accept, 0, shape.width));
+    if (!o.loop_adapter.empty()) {
+        key << " loop=" << o.loop_adapter.filename().string() << ":T=" << o.loop_passes;
+    }
     return key.str();
 }
 
@@ -1317,12 +1344,21 @@ int main(int argc, char** argv) {
         artifact::Reader reader(o.artifact);
         if (!q4::is_qwen4(reader)) { throw std::invalid_argument(o.artifact.string() + " is not a Qwen4 artifact"); }
         models::LoadOptions load;
-        load.stream_experts = true;
+        load.stream_experts    = true;
+        load.loop_adapter_path = o.loop_adapter;
+        load.loop_passes       = o.loop_passes;
+        load.loop_cd_omega     = o.loop_cd_omega;
         auto model = q4::materialize_model(q4::plan_load(reader, load), device);
         device.synchronize();
         const q4::execution::Parameters parameters(*model);
         const auto& c = model->config().text;
         reporting.dense_bytes = dense_weight_bytes(parameters);
+        if (const auto& lc = model->config().loop_adapter) {
+            std::printf("loop adapter: %s (%s), core [%u,%u), passes=%u, hooks=%u, adapter VRAM=%llu MiB\n",
+                        lc->path.filename().string().c_str(), lc->format.c_str(), lc->core_start,
+                        lc->core_end, lc->num_passes, lc->total_lora_hooks,
+                        static_cast<unsigned long long>(lc->device_bytes >> 20));
+        }
         std::printf("dense weights loaded in %.1f s (%.2f GiB device, %.3f GB read per round)\n", seconds_since(t0),
                     model->storage_stats().device_capacity_bytes / 1073741824.0, reporting.dense_bytes * 1e-9);
 

@@ -436,9 +436,32 @@ void test_page_records(const TextConfig& c, KvCacheStorage storage, std::size_t 
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     try {
-        const TextConfig c = flash_next();
-        test_layout(c);
-        test_draft_ring_layout(c);
+    const TextConfig c = flash_next();
+    test_layout(c);
+    test_draft_ring_layout(c);
+    {
+        // Looped Config (T=2, core [16, 32)): 64 virtual layers (48 GDN, 16 QSA).
+        infernix::models::qwen4::Config looped;
+        looped.text = c;
+        infernix::models::common::loop::LoopAdapterConfig lc;
+        lc.core_start = 16;
+        lc.core_end   = 32;
+        lc.num_passes = 2;
+        looped.loop_adapter = lc;
+        std::vector<std::uint8_t> tags;
+        tags.reserve(c.layer_types.size());
+        for (const auto k : c.layer_types) { tags.push_back(static_cast<std::uint8_t>(k)); }
+        looped.loop_schedule = infernix::models::common::loop::build_loop_schedule(
+            c.num_hidden_layers, tags, {16, 32, 2});
+        require(looped.virtual_layers() == 64U && looped.state_gdn_layers() == 48U &&
+                    looped.state_attention_layers() == 16U,
+                "looped T=2 virtual counts");
+        const StateImageLayout l_img =
+            plan_state_image(state_image_spec(looped, false, KvCacheStorage::Int8Group64));
+        const KvPageGeometry l_kv = kv_page_geometry(looped, KvCacheStorage::Int8Group64, false);
+        require(l_img.groups() == 65U, "looped T=2 state image has 64 layer groups + 1 drafter group");
+        require(l_kv.kv_layers == 16U, "looped T=2 KV geometry has 16 attention layers");
+    }
         if (cuda_unavailable()) {
             std::printf("SKIP: no usable CUDA device\n");
             return 77;

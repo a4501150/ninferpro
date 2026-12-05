@@ -379,6 +379,7 @@ Parameters::Parameters(const Model& source) : model(source) {
             throw std::invalid_argument("Qwen4 vision: the merger's output width differs from the text hidden size");
         }
     }
+    if (source.loop_adapter()) { loop_adapter = &*source.loop_adapter(); }
 }
 
 Parameters::~Parameters() = default;

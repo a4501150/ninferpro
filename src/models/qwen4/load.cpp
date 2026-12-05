@@ -6,6 +6,7 @@
 #include "core/ggml_format.h"
 #include "artifact/views.h"
 #include "models/common/vision/overlay_layout.h"
+#include "models/qwen4/loop_targets.h"
 #include "models/registry.h"
 
 #include <cmath>
@@ -429,7 +430,8 @@ std::uint64_t LoadPlan::pinned_other_bytes() const {
 
 std::uint64_t LoadPlan::device_bytes() const {
     return impl_->materialization.device_capacity_bytes +
-           (impl_->draft_materialization ? impl_->draft_materialization->device_capacity_bytes : 0);
+           (impl_->draft_materialization ? impl_->draft_materialization->device_capacity_bytes : 0) +
+           (impl_->config.loop_adapter ? impl_->config.loop_adapter->device_bytes : 0);
 }
 
 std::uint32_t LoadPlan::public_token_count() const {
@@ -471,6 +473,16 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     if (options.dflash2() && options.purpose == EnginePurpose::Generation) {
         out->draft_reader   = std::make_unique<artifact::Reader>(options.draft_model);
         out->config.dflash2 = parse_dflash2_config(out->draft_reader->directory(), out->config.text);
+    }
+    if (!options.loop_adapter_path.empty()) {
+        const auto targets = qwen4_loop_targets(out->config.text);
+        const auto geom    = qwen4_loop_geometry(out->config.text);
+        out->config.loop_adapter = common::loop::probe_loop_adapter(
+            options.loop_adapter_path, options.loop_passes, options.loop_cd_omega, geom, targets);
+        const auto& lc = *out->config.loop_adapter;
+        out->config.loop_schedule = common::loop::build_loop_schedule(
+            out->config.text.num_hidden_layers, qwen4_layer_kind_tags(out->config.text),
+            {.core_start = lc.core_start, .core_end = lc.core_end, .num_passes = lc.num_passes});
     }
     artifact::Binder binder(reader);
     out->resources = bind_resources(binder, out->config);
@@ -608,12 +620,13 @@ Model::Model(Config config, LoadOptions options, TextWeights weights,
              std::optional<common::VisionOverlayAssets> overlay_vision,
              artifact::MaterializedArtifact backing,
              std::optional<offload::ExpertStore> expert_store,
-             std::optional<artifact::MaterializedArtifact> draft_backing)
+             std::optional<artifact::MaterializedArtifact> draft_backing,
+             std::optional<common::loop::LoopAdapterWeights> loop_adapter)
     : backing_(std::move(backing)), draft_backing_(std::move(draft_backing)),
-      expert_store_(std::move(expert_store)), config_(std::move(config)), options_(options),
-      weights_(std::move(weights)), bound_(std::move(bound)), banks_(std::move(banks)),
-      resources_(std::move(resources)), info_(std::move(info)),
-      overlay_vision_(std::move(overlay_vision)) {}
+      loop_adapter_(std::move(loop_adapter)), expert_store_(std::move(expert_store)),
+      config_(std::move(config)), options_(options), weights_(std::move(weights)),
+      bound_(std::move(bound)), banks_(std::move(banks)), resources_(std::move(resources)),
+      info_(std::move(info)), overlay_vision_(std::move(overlay_vision)) {}
 
 Model::~Model() = default;
 
@@ -713,11 +726,20 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
                                               .ladder_bytes = 0,
                                               .layout       = std::move(*data->vision_overlay)};
     }
+    std::optional<common::loop::LoopAdapterWeights> loop_adapter;
+    if (data->config.loop_adapter) {
+        const auto targets = qwen4_loop_targets(data->config.text);
+        const auto geom    = qwen4_loop_geometry(data->config.text);
+        loop_adapter = common::loop::load_loop_adapter(
+            data->options.loop_adapter_path, *data->config.loop_adapter, geom, targets,
+            kLoopLoraSlotCount);
+    }
     return std::unique_ptr<Model>(new Model(std::move(data->config), data->options,
                                             std::move(data->weights), std::move(bound),
                                             std::move(banks), std::move(data->resources),
                                             std::move(data->info), std::move(overlay), std::move(backing),
-                                            std::move(store), std::move(draft_backing)));
+                                            std::move(store), std::move(draft_backing),
+                                            std::move(loop_adapter)));
 }
 
 std::unique_ptr<Model> load_model(const std::filesystem::path& path, LoadOptions options,

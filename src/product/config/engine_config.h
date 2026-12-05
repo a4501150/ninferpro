@@ -35,6 +35,9 @@ struct EngineConfig {
     std::filesystem::path chat_template_path;
     std::filesystem::path ngram_volume_path;
     NgramResidency ngram_residency = NgramResidency::Volume;
+    std::filesystem::path loop_adapter_path;
+    std::uint32_t loop_passes = 0;
+    std::optional<float> loop_cd_omega;
 
     ExpertStateMode expert_state_mode = ExpertStateMode::Default;
     std::filesystem::path expert_state_path;

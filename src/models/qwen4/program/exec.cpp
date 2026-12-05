@@ -58,7 +58,8 @@ void ProgramImpl::release(std::uint32_t index) noexcept {
 
 void ProgramImpl::reset_slot(std::uint32_t slot) {
     const cudaStream_t s = device_.stream;
-    for (std::uint32_t l = 0; l < c_.gdn_layers; ++l) {
+    const auto& cfg      = parameters_.model.config();
+    for (std::uint32_t l = 0; l < cfg.state_gdn_layers(); ++l) {
         Tensor conv      = gdn_->conv_slot(l, static_cast<std::int32_t>(slot));
         Tensor recurrent = gdn_->recurrent_slot(l, static_cast<std::int32_t>(slot));
         CUDA_CHECK(cudaMemsetAsync(conv.data, 0, conv.bytes(), s));
@@ -68,7 +69,7 @@ void ProgramImpl::reset_slot(std::uint32_t slot) {
     CUDA_CHECK(cudaMemsetAsync(static_cast<std::byte*>(ple_backing_.p) + slot * ple_bytes, 0, ple_bytes, s));
     const auto lanes            = static_cast<std::size_t>(options_.max_concurrency);
     const std::size_t tail_bytes = static_cast<std::size_t>(di_) * (r_ - 1) * 2;
-    for (std::uint32_t l = 0; l < c_.attention_layers + (mtp_ ? 1U : 0U); ++l) {
+    for (std::uint32_t l = 0; l < cfg.state_attention_layers() + (mtp_ ? 1U : 0U); ++l) {
         CUDA_CHECK(cudaMemsetAsync(static_cast<std::byte*>(tails_backing_.p) + (l * lanes + slot) * tail_bytes, 0,
                                    tail_bytes, s));
         if (window_geometry_.present()) { // the window's tags: no earlier history's row is read
@@ -336,7 +337,10 @@ runtime::prefix_cache::CallCost ProgramImpl::call_cost() const {
 }
 
 bool ProgramImpl::stream_chunk(std::int32_t width, std::size_t walk_bytes) {
-    if (!expert_stream_ || width < kStreamMinColumns || residency_->frames() == 0) { return false; }
+    if (parameters_.model.config().looped() || !expert_stream_ || width < kStreamMinColumns ||
+        residency_->frames() == 0) {
+        return false;
+    }
     if (!stream_lease_.valid()) {
         const std::int32_t* table = residency_->host_table();
         const std::uint32_t E     = c_.moe.experts;
@@ -407,12 +411,15 @@ void ProgramImpl::fit_wide_work_to_free(std::uint64_t free_bytes) {
     std::int32_t chunk           = chunk_ / 2;
     while (chunk > plan_.static_columns &&
            (chunk > plan_.static_columns
-                ? workspace_bytes(c_, options_, plan_, plan_.lanes, chunk)
+                ? workspace_bytes(parameters_.model.config(), options_, plan_, plan_.lanes, chunk)
                 : 0) > room) {
         chunk /= 2;
     }
-    chunk_     = std::max(chunk, plan_.static_columns);
-    wide_work_ = chunk_ > plan_.static_columns ? workspace_bytes(c_, options_, plan_, plan_.lanes, chunk_) : 0;
+    chunk_ = std::max(chunk, plan_.static_columns);
+    wide_work_ =
+        chunk_ > plan_.static_columns
+            ? workspace_bytes(parameters_.model.config(), options_, plan_, plan_.lanes, chunk_)
+            : 0;
     diagnostic("prefill chunk " + std::to_string(requested) + " needs a workspace beyond what the resident expert "
                    "placement leaves free (" + std::to_string(room >> 20) + " MiB); prefilling at " +
                    std::to_string(chunk_) + " tokens (the output is the same)",
@@ -427,11 +434,14 @@ void ProgramImpl::fit_wide_work_to_cache(std::uint64_t lendable, std::uint64_t s
     const std::size_t needed     = wide_work_;
     std::int32_t chunk           = chunk_ / 2;
     while (chunk > plan_.static_columns &&
-           frames_for(workspace_bytes(c_, options_, plan_, plan_.lanes, chunk)) >= lendable) {
+           frames_for(workspace_bytes(parameters_.model.config(), options_, plan_, plan_.lanes, chunk)) >= lendable) {
         chunk /= 2;
     }
-    chunk_     = std::max(chunk, plan_.static_columns);
-    wide_work_ = chunk_ > plan_.static_columns ? workspace_bytes(c_, options_, plan_, plan_.lanes, chunk_) : 0;
+    chunk_ = std::max(chunk, plan_.static_columns);
+    wide_work_ =
+        chunk_ > plan_.static_columns
+            ? workspace_bytes(parameters_.model.config(), options_, plan_, plan_.lanes, chunk_)
+            : 0;
     diagnostic("prefill chunk " + std::to_string(requested) + " needs " + std::to_string(needed >> 20) +
                    " MiB of workspace, more than the expert cache can lend (" +
                    std::to_string((lendable * stride) >> 20) + " MiB); prefilling at " + std::to_string(chunk_) +

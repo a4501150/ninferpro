@@ -60,23 +60,23 @@ DeviceLayout ProgramImpl::plan_device(const ProgramOptions& o, const Config& con
     // layer, and one more for the MTP block.
     LayoutBuilder state_builder;
     d.gdn       = plan_linear_attention_state_pool(state_builder, {
-                                                                .layers         = c.gdn_layers,
-                                                                .conv_channels  = dim(c.gdn.conv_channels()),
-                                                                .conv_width     = dim(c.gdn.conv_kernel - 1),
-                                                                .value_heads    = dim(c.gdn.value_heads),
-                                                                .value_head_dim = dim(c.gdn.value_head_dim),
-                                                                .key_head_dim   = dim(c.gdn.key_head_dim),
-                                                                .slot_count     = lanes,
-                                                            });
+                                                               .layers         = config.state_gdn_layers(),
+                                                               .conv_channels  = dim(c.gdn.conv_channels()),
+                                                               .conv_width     = dim(c.gdn.conv_kernel - 1),
+                                                               .value_heads    = dim(c.gdn.value_heads),
+                                                               .value_head_dim = dim(c.gdn.value_head_dim),
+                                                               .key_head_dim   = dim(c.gdn.key_head_dim),
+                                                               .slot_count     = lanes,
+                                                           });
     d.gdn_bytes = state_builder.finish(256);
     d.ple       = width * c.ple.conv_span() * lanes * 2;
-    d.kv_layers = c.attention_layers + (d.mtp ? 1U : 0U);
+    d.kv_layers = config.state_attention_layers() + (d.mtp ? 1U : 0U);
     d.tails     = d.kv_layers * di * (r - 1) * lanes * 2;
-    d.window    = prefix::kv_window_geometry(c, o.kv_cache, d.mtp, static_cast<std::uint32_t>(lanes)).bytes();
+    d.window    = prefix::kv_window_geometry(config, o.kv_cache, d.mtp, static_cast<std::uint32_t>(lanes)).bytes();
 
     // Paged KV: one page group holds 64 positions of every attention layer.
     // The page group's planes, in the order the prefix cache's records also use.
-    const prefix::KvPageGeometry kv_geometry = prefix::kv_page_geometry(c, o.kv_cache, d.mtp);
+    const prefix::KvPageGeometry kv_geometry = prefix::kv_page_geometry(config, o.kv_cache, d.mtp);
     LayoutBuilder kv_builder;
     d.pool   = plan_device_kv_page_pool(kv_builder, {.page_group_count = d.kv_pages, .geometry = kv_geometry.geometry});
     d.tables = plan_kv_execution_tables(
@@ -128,14 +128,14 @@ DeviceLayout ProgramImpl::plan_device(const ProgramOptions& o, const Config& con
     // decode, verification and calls of up to kStaticWorkColumns columns; a wider prefill call
     // swaps in an arena of the chunk's size lent from expert frames (design §13.1, VRAM item 1).
     d.static_columns = std::max(lanes * W, std::min(d.chunk, kStaticWorkColumns));
-    d.work           = workspace_bytes(c, o, d, lanes, d.static_columns);
-    d.wide_work      = d.chunk > d.static_columns ? workspace_bytes(c, o, d, lanes, d.chunk) : 0;
+    d.work           = workspace_bytes(config, o, d, lanes, d.static_columns);
+    d.wide_work      = d.chunk > d.static_columns ? workspace_bytes(config, o, d, lanes, d.chunk) : 0;
 
     // Verification (W > 1): GDN replay records, PLE and QSA records, the round's I32 arrays.
     if (W > 1) {
         LayoutBuilder records_builder;
         d.records       = ops::plan_gdn_replay_records(records_builder,
-                                                       {.layers          = dim(c.gdn_layers),
+                                                       {.layers          = dim(config.state_gdn_layers()),
                                                         .record_capacity = lanes,
                                                         .width           = W,
                                                         .conv_channels   = dim(c.gdn.conv_channels()),
@@ -145,7 +145,7 @@ DeviceLayout ProgramImpl::plan_device(const ProgramOptions& o, const Config& con
                                                         .value_dim       = dim(c.gdn.value_head_dim)});
         d.records_bytes = records_builder.finish(256);
         d.ple_records   = 2ULL * width * W * lanes;
-        d.qsa_records   = 2ULL * di * W * lanes * c.attention_layers;
+        d.qsa_records   = 2ULL * di * W * lanes * config.state_attention_layers();
         const std::size_t cells = static_cast<std::size_t>(lanes) * W;
         std::size_t at          = 0;
         const auto take         = [&](std::size_t words) {
@@ -277,7 +277,7 @@ DeviceLayout ProgramImpl::plan_device(const ProgramOptions& o, const Config& con
             ring.v_bytes       = d.dflash_ring_layout.v.at(0).region.bytes / lanes32;
         }
         const prefix::StateImageLayout image =
-            prefix::plan_state_image(prefix::state_image_spec(c, d.mtp, o.kv_cache, ring));
+            prefix::plan_state_image(prefix::state_image_spec(config, d.mtp, o.kv_cache, ring));
         const common::prefix::TieredHostLayout host_layout =
             common::prefix::plan_tiered_host_layout(kv_geometry.geometry, image.image_bytes, 0);
         b.prefix_slab_bytes  = host_layout.slab_bytes;
@@ -309,11 +309,12 @@ std::size_t ProgramImpl::kv_mapped_bytes(const DeviceLayout& d, std::uint32_t pa
     return static_cast<std::size_t>(std::count(need.begin(), need.end(), std::uint8_t{1})) * kKvChunkBytes;
 }
 
-std::size_t ProgramImpl::workspace_bytes(const TextConfig& c, const ProgramOptions& o, const DeviceLayout& d,
+std::size_t ProgramImpl::workspace_bytes(const Config& config, const ProgramOptions& o, const DeviceLayout& d,
                                          std::int32_t lanes, std::int32_t columns) {
+    const TextConfig& c  = config.text;
     const std::int32_t W = d.max_width;
     std::size_t bytes =
-        execution::Forward::workspace_bytes(c, std::max(columns, lanes * W), dim(o.max_context), o.kv_cache) +
+        execution::Forward::workspace_bytes(config, std::max(columns, lanes * W), dim(o.max_context), o.kv_cache) +
         ops::sampling_workspace_capacity_bytes(d.token_domain, 1, lanes);
     if (W > 1) {
         std::size_t accept =
@@ -400,14 +401,14 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
     // The zero-token resume's saved head residual: one residual column per lane (the MTP saved
     // column's counterpart for a non-MTP Program); the prompt-end snapshot carries it.
     if (!mtp_) { allocate(head_saved_, 2ULL * static_cast<std::size_t>(width_) * lanes, allocated); }
-    window_geometry_ = prefix::kv_window_geometry(c_, options_.kv_cache, mtp_,
+    window_geometry_ = prefix::kv_window_geometry(parameters_.model.config(), options_.kv_cache, mtp_,
                                                   static_cast<std::uint32_t>(options_.max_concurrency));
     if (window_geometry_.present()) {
         allocate(window_backing_, plan_.window, allocated);
         window_backing_.fill(0); // zero tags never match a row's (tags are odd)
     }
 
-    kv_geometry_ = prefix::kv_page_geometry(c_, options_.kv_cache, mtp_);
+    kv_geometry_ = prefix::kv_page_geometry(parameters_.model.config(), options_.kv_cache, mtp_);
     if (plan_.kv_elastic) {
         kv_vmm_  = std::make_unique<VmmRange>(device_.device, plan_.kv, kKvChunkBytes);
         kv_span_ = DeviceSpan{kv_vmm_->base(), plan_.kv};
@@ -456,10 +457,11 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
                             static_cast<std::size_t>(lanes * max_width_));
     publish_pinned_word(gate_ready(), 0); // pinned memory starts undefined; 0 is never a round's word
 
+    const std::uint32_t state_attn_layers = parameters_.model.config().state_attention_layers();
     execution::ForwardState state;
     state.gdn      = gdn_.get();
     state.ple_conv = Tensor(ple_backing_.p, DType::BF16, {width_, span_, lanes});
-    for (std::uint32_t l = 0; l < c_.attention_layers; ++l) {
+    for (std::uint32_t l = 0; l < state_attn_layers; ++l) {
         state.qsa_tails.push_back(Tensor(static_cast<std::byte*>(tails_backing_.p) +
                                              static_cast<std::size_t>(l) * di_ * (r_ - 1) * lanes * 2,
                                          DType::BF16, {di_, r_ - 1, lanes}));
@@ -482,7 +484,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
         layer.pooled_pages = pool_->plane(plane++);
         if (window_geometry_.present()) { layer.kv.window = prefix::kv_window_view(window_geometry_, window_backing_.p, l); }
         if (plane != planes.end) { throw std::logic_error("Qwen4: KV planes do not match the page geometry"); }
-        if (l < c_.attention_layers) {
+        if (l < state_attn_layers) {
             kv.layers.push_back(layer);
         } else {
             kv.mtp = layer;
@@ -490,7 +492,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
     }
     if (mtp_) {
         state.mtp_tails = Tensor(static_cast<std::byte*>(tails_backing_.p) +
-                                     static_cast<std::size_t>(c_.attention_layers) * di_ * (r_ - 1) * lanes * 2,
+                                     static_cast<std::size_t>(state_attn_layers) * di_ * (r_ - 1) * lanes * 2,
                                  DType::BF16, {di_, r_ - 1, lanes});
         allocate_mtp(lanes, allocated);
         state.mtp_ones = Tensor(mtp_ones_.p, DType::FP32, {dim(c_.hc.streams), mtp_columns_});

@@ -152,13 +152,12 @@ void validate_replay_record(const Tensor& q, const Tensor& k, const Tensor& v, c
 }
 
 bool is_registered_fold_geometry(const GdnReplayRecordSpec& spec) {
-    const bool geometry_48 = spec.layers == 48 && spec.qk_heads == 16 && spec.value_heads == 48 &&
-                             spec.conv_channels == 10240;
-    const bool geometry_30 = spec.layers == 30 && spec.qk_heads == 16 && spec.value_heads == 32 &&
-                             spec.conv_channels == 8192;
-    const bool geometry_36 = spec.layers == 36 && spec.qk_heads == 16 && spec.value_heads == 48 &&
-                             spec.conv_channels == 10240;
-    return geometry_48 || geometry_30 || geometry_36;
+    if (spec.layers <= 0 || spec.layers > 256) { return false; }
+    const bool profile_48 =
+        spec.qk_heads == 16 && spec.value_heads == 48 && spec.conv_channels == 10240;
+    const bool profile_32 =
+        spec.qk_heads == 16 && spec.value_heads == 32 && spec.conv_channels == 8192;
+    return profile_48 || profile_32;
 }
 
 void validate_fold_records(const GdnReplayRecords& records) {

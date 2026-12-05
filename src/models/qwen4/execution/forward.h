@@ -12,6 +12,7 @@
 #include "core/tensor.h"
 #include "models/offload/expert_stream.h"
 #include "models/qwen4/execution/parameters.h"
+#include "models/qwen4/loop_targets.h"
 #include "infernix/ops/gated_delta_net.h"
 #include "infernix/ops/linear.h"
 #include "infernix/ops/offloaded_sparse_moe.h"
@@ -339,6 +340,8 @@ public:
 
     [[nodiscard]] static std::size_t workspace_bytes(const TextConfig& config, std::int32_t columns,
                                                      std::int32_t max_context, KvCacheStorage storage);
+    [[nodiscard]] static std::size_t workspace_bytes(const Config& config, std::int32_t columns,
+                                                     std::int32_t max_context, KvCacheStorage storage);
     // Extra workspace of the MTP drafter: K/V-only calls over up to `kv_columns` columns (chunks
     // run them inside run()) and full steps over `draft_columns` sequences.
     [[nodiscard]] static std::size_t mtp_workspace_bytes(const TextConfig& config, std::int32_t kv_columns,
@@ -346,6 +349,12 @@ public:
                                                          std::int32_t max_context, KvCacheStorage storage);
 
 private:
+    [[nodiscard]] std::uint32_t virtual_layers() const noexcept;
+    [[nodiscard]] const common::loop::LoraPairView*
+    loop_lora(std::uint32_t pass, std::uint32_t physical_layer, LoopLoraSlot slot) const noexcept;
+    void layer_step(std::uint32_t virtual_layer, std::uint32_t physical_layer, std::uint32_t state_slot,
+                    std::uint32_t pass, std::uint32_t next_physical_layer, bool capture_tap,
+                    const ForwardBatch& batch, Tensor& residual, const ForwardTap* tap);
     void ple(const PleParameters& p, Tensor& residual, const ForwardBatch& batch);
     // The block's mixed input (into `into` when given, else the workspace).
     // `pending` (a mixer output) is first injected into `residual` with `inject`'s injects
@@ -353,8 +362,10 @@ private:
     Tensor mix(const HyperConnectionParameters& p, const Tensor& residual, Tensor* inject, Tensor* into = nullptr,
                const Tensor* pending = nullptr);
     // The layer's token mixer (GDN or QSA attention) over its mixed input.
-    Tensor mixer(std::uint32_t layer, const ForwardBatch& batch, const Tensor& xa);
-    Tensor gdn(const GdnParameters& p, const Tensor& x, std::uint32_t index, const ForwardBatch& batch);
+    Tensor mixer(std::uint32_t physical_layer, std::uint32_t state_slot, std::uint32_t pass,
+                 const ForwardBatch& batch, const Tensor& xa);
+    Tensor gdn(const GdnParameters& p, const Tensor& x, std::uint32_t state_index,
+               std::uint32_t physical_layer, std::uint32_t pass, const ForwardBatch& batch);
     // One QSA block's attention through `layer` and `tails`. Index keys go to `key_records` when
     // set (verification and MTP catch-up: tails unchanged) or advance the tails when update_tails;
     // kv_only stops after the K/V and index-key writes and returns an empty tensor.
@@ -374,11 +385,13 @@ private:
     // With `prefill` (a mixed call): `call` holds the decode rows' leading columns and `prefill` the
     // prefill row's trailing ones; the projections run once, the attention per part.
     Tensor attention(const AttentionParameters& p, const Tensor& x, const AttentionCall& call,
+                     std::uint32_t physical_layer, std::uint32_t pass,
                      const AttentionCall* prefill = nullptr);
     // `route_columns` >= 0: a layer walk's grouped call, whose route log keeps its last that many
     // columns. With inject and residual, the output is injected into the residual streams (and not
     // returned).
-    Tensor moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer, Tensor* route_tap,
+    Tensor moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer, std::uint32_t pass,
+               std::uint32_t next_physical_layer, Tensor* route_tap,
                const ForwardBatch* batch = nullptr, std::int32_t route_columns = -1, const Tensor* inject = nullptr,
                Tensor* residual = nullptr);
     void wait_layer(const ForwardBatch& batch, std::size_t entry);

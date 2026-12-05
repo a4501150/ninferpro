@@ -42,7 +42,8 @@ void ProgramImpl::create_prefix_cache() {
             ring_v.push_back(static_cast<std::byte*>(view.v.data));
         }
     }
-    image_layout_    = prefix::plan_state_image(prefix::state_image_spec(c_, mtp_, options_.kv_cache, ring));
+    image_layout_ = prefix::plan_state_image(
+        prefix::state_image_spec(parameters_.model.config(), mtp_, options_.kv_cache, ring));
     lane_image_      = std::make_unique<prefix::LaneStateImage>(
         image_layout_,
         prefix::LaneStateBuffers{.gdn       = gdn_.get(),

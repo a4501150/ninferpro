@@ -161,6 +161,15 @@ Model-specific options:
 - **Approximate tail skip (`--expert-tail-skip R`, `1..9`, off by default).** On decode/verify
   misses, skips non-resident experts routed only at rank `R` or lower (top-10). Trades quality for
   speed on memory-constrained placements.
+- **Recurrent-depth loop adapter (`--loop-adapter FILE`, `--loop-passes T`, `--loop-cd-omega F`).**
+  Loads a safetensors gated-workspace recurrent-depth adapter (such as `Looped-Qwen3.8-Flash-Next`
+  `ckpt_final.safetensors` with sibling `ckpt_final.json`, supporting both `alesha-v3` and
+  `looped-*-v1` schemas) onto an existing `.infernix` artifact with zero base-weight edits or
+  reconversion. Loops core layers `L16..31` `T` times (`2..8`, adapter JSON default `2`) with
+  isolated virtual GDN/QSA state slots, pre-folded per-pass Core/Coda LoRAs, and DFlash2 target
+  feature capture from the final core pass. `configs/Qwen3.8-Flash-Next-Looped.toml` configures a
+  ready-to-serve `T=2` profile (`kv-capacity = 1048576` across 16 virtual QSA layers so 100% of
+  routed experts remain resident in 96 GB VRAM).
 
 ## PLE n-gram table
 
@@ -197,7 +206,7 @@ default 64 GiB) adds a persistent cuFile-backed SSD tier (GPUDirect Storage with
 else compatibility mode). With a Host tier, a background writer copies retained snapshots to SSD so
 RAM drops backed copies first; with `--host-context-mib 0`, captures write through to SSD using
 354 MiB of VRAM staging. Restarts rebuild the index from its journal; changing artifact, n-gram
-volume, KV format, drafter, size, or server binary resets the directory.
+volume, loop adapter/passes, KV format, drafter, size, or server binary resets the directory.
 
 ## Expert placement and VRAM
 

@@ -25,3 +25,10 @@ set_tests_properties(infernix_models_prefix_tiered_cache_test PROPERTIES
 infernix_add_test(infernix_models_prefix_disk_store_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_prefix_disk_store.cpp"
   LIBRARIES infernix_model_runtime)
+
+# Centralized model-agnostic loop schedule, safetensors reader, and gated-workspace LoRA adapter.
+infernix_add_test(infernix_models_loop_adapter_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_loop_adapter.cpp"
+  LIBRARIES infernix_model_loading infernix::json)
+set_tests_properties(infernix_models_loop_adapter_test PROPERTIES
+  LABELS "gpu" SKIP_RETURN_CODE 77)

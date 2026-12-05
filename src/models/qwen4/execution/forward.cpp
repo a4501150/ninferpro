@@ -14,6 +14,7 @@
 #include "infernix/ops/linear_swiglu.h"
 #include "infernix/ops/ple.h"
 #include "infernix/ops/projection_fp32.h"
+#include "infernix/ops/recurrent_loop.h"
 #include "infernix/ops/argmax.h"
 #include "infernix/ops/top_logprobs.h"
 #include "ops/offloaded_sparse_moe/cpu/miss_request.h"
@@ -110,34 +111,34 @@ void text_head_logits(const Parameters& parameters, const Tensor& x, Tensor& log
 }
 
 // The shared expert's SiLU(gate) * up: one fused call for Q8 weights (gate and up stay FP32); BF16
-// weights (recipe A) project, split and multiply.
+// weights (recipe A) or LoRA-active layers project, split, add LoRA deltas and multiply.
 void shared_swiglu(const Tensor& x, const LinearParameters& gate_up, Tensor& out, WorkspaceArena& work,
-                   cudaStream_t s, ops::LinearRoutes routes) {
+                   cudaStream_t s, ops::LinearRoutes routes,
+                   const common::loop::LoraPairView* lora_gate = nullptr,
+                   const common::loop::LoraPairView* lora_up   = nullptr) {
+    const bool has_lora = lora_gate != nullptr || lora_up != nullptr;
     // Q8 (Dense8) at every width; BF16 (the bit-exact artifact) on its register-streamed route at decode
     // and verification widths, the tuned GEMM then SwiGLU beyond.
-    if (gate_up.weight.qtype == QType::Q8_G32_FP16 ||
-        (gate_up.weight.qtype == QType::BF16 && x.ne[1] <= 16)) {
+    if (!has_lora && (gate_up.weight.qtype == QType::Q8_G32_FP16 ||
+                      (gate_up.weight.qtype == QType::BF16 && x.ne[1] <= 16))) {
         ops::linear_swiglu(x, gate_up.weight, out, gate_up.policy, work, s);
         return;
     }
     auto scope = work.scope();
     const std::int32_t I = out.ne[0], T = out.ne[1];
+    Tensor gate = work.alloc(DType::BF16, {I, T});
+    Tensor up   = work.alloc(DType::BF16, {I, T});
     if (gate_up.is_ggml() && gate_up.input_perm == nullptr) {
         // A GGUF import: the gate and up rows straight into their own tensors (no split copy).
-        Tensor gate = work.alloc(DType::BF16, {I, T});
-        Tensor up   = work.alloc(DType::BF16, {I, T});
         const std::int32_t bounds[] = {0, I, 2 * I};
         Tensor* parts[]             = {&gate, &up};
         ops::ggml_linear(x, ops::ggml_split_segments(gate_up.ggml, x.ne[0], bounds), parts, nullptr, 0, work, s, routes);
-        ops::silu_mul(gate, up, out, s);
-        return;
-    }
-    Tensor gate = work.alloc(DType::BF16, {I, T});
-    Tensor up   = work.alloc(DType::BF16, {I, T});
-    {
+    } else {
         Tensor* parts[] = {&gate, &up};
         project_rows(x, gate_up, parts, work, s, routes);
     }
+    if (lora_gate != nullptr) { ops::lora_add(x, lora_gate->a, lora_gate->b_eff, gate, work, s); }
+    if (lora_up != nullptr) { ops::lora_add(x, lora_up->a, lora_up->b_eff, up, work, s); }
     ops::silu_mul(gate, up, out, s);
 }
 
@@ -181,8 +182,10 @@ Forward::Forward(const Parameters& parameters, DeviceContext& device, WorkspaceA
       gdn_arithmetic_(gdn_arithmetic_for(parameters)),
       rope_(ops::prepare_rope(dim(config_.rope.rotary_dim), config_.rope.theta,
                               {config_.rope.yarn_factor, config_.max_position_embeddings})) {
-    if (state_.gdn == nullptr || state_.gdn->layer_count() != config_.gdn_layers ||
-        state_.qsa_tails.size() != config_.attention_layers || kv_.layers.size() != config_.attention_layers ||
+    const auto& full_config = parameters_.model.config();
+    if (state_.gdn == nullptr || state_.gdn->layer_count() != full_config.state_gdn_layers() ||
+        state_.qsa_tails.size() != full_config.state_attention_layers() ||
+        kv_.layers.size() != full_config.state_attention_layers() ||
         experts_.frames.size() != config_.num_hidden_layers) {
         throw std::invalid_argument("Qwen4 forward: state, KV or expert residency is incomplete");
     }
@@ -340,6 +343,51 @@ std::size_t Forward::workspace_bytes(const TextConfig& c, std::int32_t columns, 
     return plane(w, t, bf) + phase + (64ULL << 20);
 }
 
+std::size_t Forward::workspace_bytes(const Config& config, std::int32_t columns, std::int32_t max_context,
+                                     KvCacheStorage storage) {
+    std::size_t bytes = workspace_bytes(config.text, columns, max_context, storage);
+    if (!config.loop_adapter) { return bytes; }
+    const TextConfig& c = config.text;
+    const auto& lc      = *config.loop_adapter;
+    const std::size_t t = static_cast<std::size_t>(std::max(columns, 1));
+    const std::size_t w = c.residual_width(), bf = 2;
+    const auto align    = [](std::size_t n) { return (n + 255) / 256 * 256; };
+    const auto plane    = [align](std::size_t rows, std::size_t width, std::size_t elem) {
+        return align(rows * width * elem);
+    };
+    std::size_t extra = 2 * plane(w, t, bf); // anchor + m_prev
+    if (lc.cd_omega != 0.0F && lc.cd_ref_first && lc.num_passes >= 3U) {
+        extra += plane(w, t, bf); // s_0
+    }
+    if (!lc.mixer_core_exit) {
+        extra += static_cast<std::size_t>(lc.core_len()) * plane(w, t, bf); // v1 layer_taps
+    }
+    std::size_t op_scratch = 0;
+    if (lc.entry_rank > 0) {
+        op_scratch = std::max(op_scratch, ops::recurrent_workspace_entry_workspace_bytes(
+                                              dim(c.hc.streams), dim(c.hidden_size),
+                                              dim(lc.entry_rank), dim(t)));
+    }
+    if (lc.mixer_rank > 0) {
+        op_scratch = std::max(op_scratch, ops::recurrent_cross_pass_mixer_workspace_bytes(
+                                              dim(c.hc.streams), dim(c.hidden_size),
+                                              dim(lc.mixer_rank), dim(t)));
+    }
+    const std::size_t lora_scratch =
+        lc.max_lora_rank > 0 ? 2 * ops::lora_add_workspace_bytes(dim(lc.max_lora_rank), dim(t)) : 0;
+    return bytes + extra + op_scratch + lora_scratch + 16 * 256;
+}
+
+std::uint32_t Forward::virtual_layers() const noexcept {
+    return parameters_.model.config().virtual_layers();
+}
+
+const common::loop::LoraPairView*
+Forward::loop_lora(std::uint32_t pass, std::uint32_t physical_layer, LoopLoraSlot slot) const noexcept {
+    if (parameters_.loop_adapter == nullptr) { return nullptr; }
+    return parameters_.loop_adapter->lora(pass, physical_layer, static_cast<std::uint16_t>(slot));
+}
+
 void Forward::begin_call(const ForwardBatch& batch, const Tensor* logits) {
     const std::int32_t T = batch.ids.ne[0];
     if (batch.verify != nullptr && (batch.width < 2 || batch.verify->gdn.spec.width != batch.width ||
@@ -364,8 +412,9 @@ void Forward::begin_call(const ForwardBatch& batch, const Tensor* logits) {
         batch.block_start_rope.ne[0] != batch.batch || batch.block_start_rope.ne[1] != 3) {
         throw std::invalid_argument("Qwen4 forward: RoPE positions must be [T, 3] and block starts [batch, 3]");
     }
+    const std::uint32_t vlayers = virtual_layers();
     for (const auto& events : batch.layer_waits) {
-        if (!events.empty() && events.size() != config_.num_hidden_layers + 1U) {
+        if (!events.empty() && events.size() != vlayers + 1U) {
             throw std::invalid_argument("Qwen4 forward: layer waits do not match the layers");
         }
     }
@@ -383,10 +432,95 @@ void Forward::wait_layer(const ForwardBatch& batch, std::size_t entry) {
 
 void Forward::run(const ForwardBatch& batch, Tensor& logits, const ForwardTap* tap) {
     begin_call(batch, &logits);
-    Tensor residual = work_.alloc(DType::BF16, {dim(config_.residual_width()), batch.ids.ne[0]});
+    const std::int32_t T = batch.ids.ne[0];
+    const std::int32_t W = dim(config_.residual_width());
+    Tensor residual = work_.alloc(DType::BF16, {W, T});
     embed(batch, residual);
-    for (std::uint32_t l = 0; l < config_.num_hidden_layers; ++l) {
-        layer(l, batch, residual, tap);
+    if (parameters_.loop_adapter == nullptr) {
+        for (std::uint32_t l = 0; l < config_.num_hidden_layers; ++l) {
+            layer(l, batch, residual, tap);
+        }
+        finish(batch, residual, &logits);
+        return;
+    }
+
+    const cudaStream_t s         = device_.stream;
+    const std::int32_t H         = dim(config_.hidden_size);
+    const std::int32_t S         = dim(config_.hc.streams);
+    constexpr float kLoopNormEps = 1.0e-6F;
+
+    const auto& full_cfg = parameters_.model.config();
+    const auto& lc       = *full_cfg.loop_adapter;
+    const auto& sched    = full_cfg.loop_schedule;
+    const auto& adapter  = *parameters_.loop_adapter;
+
+    Tensor anchor = work_.alloc(DType::BF16, {W, T});
+    Tensor m_prev = work_.alloc(DType::BF16, {W, T});
+    Tensor s_0;
+    if (lc.cd_omega != 0.0F && lc.cd_ref_first && lc.num_passes >= 3U) {
+        s_0 = work_.alloc(DType::BF16, {W, T});
+    }
+    std::vector<Tensor> layer_taps;
+    if (!lc.mixer_core_exit) {
+        layer_taps.reserve(lc.core_len());
+        for (std::uint32_t i = 0; i < lc.core_len(); ++i) {
+            layer_taps.push_back(work_.alloc(DType::BF16, {W, T}));
+        }
+    }
+
+    const std::size_t n_steps = sched.steps.size();
+    for (std::size_t v = 0; v < n_steps; ++v) {
+        const auto& step = sched.steps[v];
+        const std::uint32_t next_phys =
+            (v + 1U < n_steps) ? sched.steps[v + 1U].physical_layer : ~std::uint32_t{0};
+
+        if (step.run_workspace_entry) {
+            const auto we = adapter.workspace_entry(step.pass - 1U);
+            ops::recurrent_workspace_entry(anchor, m_prev, we.norm_s_w, we.norm_a_w, we.entry_a,
+                                           we.entry_b, we.gs_eff, we.gm_eff, S, H, kLoopNormEps,
+                                           lc.mul_ref_rms, residual, work_, s);
+        }
+        if (step.core_step >= 0) {
+            if (const auto* mx = adapter.cross_pass_mixer(step.pass - 1U, step.physical_layer)) {
+                const Tensor& prev_src =
+                    lc.mixer_core_exit ? m_prev
+                                       : layer_taps[static_cast<std::size_t>(step.core_step)];
+                ops::recurrent_cross_pass_mixer(residual, prev_src, mx->norm_w, mx->mix_a,
+                                                mx->mix_b, mx->g_eff, mx->dk_eff, S, H,
+                                                kLoopNormEps, residual, work_, s);
+            }
+        }
+        if (!lc.mixer_core_exit && step.physical_layer >= lc.core_start &&
+            step.physical_layer < lc.core_end && !step.is_final_core_pass) {
+            Tensor& tap_dst =
+                layer_taps[static_cast<std::size_t>(step.physical_layer - lc.core_start)];
+            CUDA_CHECK(cudaMemcpyAsync(tap_dst.data, residual.data, residual.bytes(),
+                                       cudaMemcpyDeviceToDevice, s));
+        }
+
+        layer_step(step.virtual_layer, step.physical_layer, step.state_slot, step.pass, next_phys,
+                   step.is_final_pass_for_layer, batch, residual, tap);
+
+        if (step.save_anchor_after) {
+            CUDA_CHECK(cudaMemcpyAsync(anchor.data, residual.data, residual.bytes(),
+                                       cudaMemcpyDeviceToDevice, s));
+        }
+        if (step.save_mprev_after) {
+            if (step.is_final_core_pass) {
+                if (lc.cd_omega != 0.0F) {
+                    const Tensor& ref = (s_0.data != nullptr) ? s_0 : m_prev;
+                    ops::loop_cd_hidden(residual, ref, lc.cd_omega, S, H, lc.cd_global_rms,
+                                        kLoopNormEps, residual, s);
+                }
+            } else {
+                CUDA_CHECK(cudaMemcpyAsync(m_prev.data, residual.data, residual.bytes(),
+                                           cudaMemcpyDeviceToDevice, s));
+                if (step.pass == 0U && s_0.data != nullptr) {
+                    CUDA_CHECK(cudaMemcpyAsync(s_0.data, residual.data, residual.bytes(),
+                                               cudaMemcpyDeviceToDevice, s));
+                }
+            }
+        }
     }
     finish(batch, residual, &logits);
 }
@@ -404,55 +538,77 @@ void Forward::embed(const ForwardBatch& batch, Tensor& residual) {
 }
 
 void Forward::layer(std::uint32_t layer, const ForwardBatch& batch, Tensor& residual, const ForwardTap* tap) {
+    const std::uint32_t next_phys =
+        layer + 1U < config_.num_hidden_layers ? layer + 1U : ~std::uint32_t{0};
+    layer_step(layer, layer, config_.compact_layer_indices[layer], 0U, next_phys, true, batch,
+               residual, tap);
+}
+
+void Forward::layer_step(std::uint32_t virtual_layer, std::uint32_t physical_layer,
+                         std::uint32_t state_slot, std::uint32_t pass,
+                         std::uint32_t next_physical_layer, bool capture_tap,
+                         const ForwardBatch& batch, Tensor& residual, const ForwardTap* tap) {
     const cudaStream_t s = device_.stream;
     const std::int32_t T = batch.ids.ne[0];
-    const auto& block    = parameters_.layers[layer];
-    wait_layer(batch, layer);
+    const auto& block    = parameters_.layers[physical_layer];
+    const std::uint32_t vlayers = virtual_layers();
+    const auto tap_slot = [&](const std::vector<Tensor>* vec) -> Tensor* {
+        if (vec == nullptr) { return nullptr; }
+        if (vec->size() == vlayers) { return const_cast<Tensor*>(&vec->at(virtual_layer)); }
+        if (!capture_tap) { return nullptr; }
+        return const_cast<Tensor*>(&vec->at(physical_layer));
+    };
+    wait_layer(batch, virtual_layer);
     try {
         auto scope = work_.scope();
-        if (block.ple) { ple(*block.ple, residual, batch); }
+        if (block.ple && pass == 0U) { ple(*block.ple, residual, batch); }
         Tensor inject = work_.alloc(DType::FP32, {dim(config_.hc.streams), T});
         Tensor xa     = mix(block.attn_hc, residual, &inject);
-        Tensor y      = mixer(layer, batch, xa);
+        Tensor y      = mixer(physical_layer, state_slot, pass, batch, xa);
         Tensor xm     = mix(block.mlp_hc, residual, &inject, nullptr, &y);
         // The combine injects its output directly unless a tap records it.
-        const bool fused_inject = tap == nullptr || tap->moe_outputs == nullptr;
-        Tensor ym = moe(block.moe, xm, layer,
-                        tap != nullptr && tap->routes != nullptr ? &tap->routes->at(layer) : nullptr, &batch, -1,
+        Tensor* moe_out_tap     = tap != nullptr ? tap_slot(tap->moe_outputs) : nullptr;
+        const bool fused_inject = moe_out_tap == nullptr;
+        Tensor ym = moe(block.moe, xm, physical_layer, pass, next_physical_layer,
+                        tap != nullptr ? tap_slot(tap->routes) : nullptr, &batch, -1,
                         fused_inject ? &inject : nullptr, fused_inject ? &residual : nullptr);
         if (!fused_inject) { ops::hyper_connection_inject(ym, inject, residual, s); }
         if (tap != nullptr) {
             const std::pair<std::vector<Tensor>*, const Tensor*> copies[] = {
                 {tap->mixer_inputs, &xa}, {tap->mixer_outputs, &y}, {tap->moe_inputs, &xm}, {tap->moe_outputs, &ym}};
             for (const auto& [targets, source] : copies) {
-                if (targets != nullptr &&
-                    cudaMemcpyAsync(targets->at(layer).data, source->data, source->bytes(),
+                Tensor* dst = tap_slot(targets);
+                if (dst != nullptr &&
+                    cudaMemcpyAsync(dst->data, source->data, source->bytes(),
                                     cudaMemcpyDeviceToDevice, s) != cudaSuccess) {
                     throw std::runtime_error("Qwen4 forward: block tap copy failed");
                 }
             }
         }
     } catch (const std::exception& error) {
-        throw std::runtime_error("qwen4/layers/" + std::to_string(layer) + ": " + error.what());
+        throw std::runtime_error("qwen4/layers/" + std::to_string(physical_layer) + ": " + error.what());
     }
-    // A mixed call's decode rows end at its prefill part; each part's features are its last n columns.
-    const ForwardPrefillPart* part = batch.prefill_part;
-    const std::int32_t D           = residual.ne[1] - (part != nullptr ? part->width : 0);
-    if (batch.draft_features.data != nullptr) {
-        const std::int32_t n = batch.draft_features.ne[1];
-        if (n > D) { throw std::invalid_argument("Qwen4 forward: DFlash2 features exceed the call"); }
-        capture_draft_features(layer, residual.slice(1, D - n, n), batch.draft_features);
+    if (capture_tap) {
+        // A mixed call's decode rows end at its prefill part; each part's features are its last n columns.
+        const ForwardPrefillPart* part = batch.prefill_part;
+        const std::int32_t D           = residual.ne[1] - (part != nullptr ? part->width : 0);
+        if (batch.draft_features.data != nullptr) {
+            const std::int32_t n = batch.draft_features.ne[1];
+            if (n > D) { throw std::invalid_argument("Qwen4 forward: DFlash2 features exceed the call"); }
+            capture_draft_features(physical_layer, residual.slice(1, D - n, n), batch.draft_features);
+        }
+        if (part != nullptr && part->draft_features.data != nullptr) {
+            const std::int32_t n = part->draft_features.ne[1];
+            if (n > part->width) { throw std::invalid_argument("Qwen4 forward: DFlash2 features exceed the call"); }
+            capture_draft_features(physical_layer, residual.slice(1, residual.ne[1] - n, n), part->draft_features);
+        }
     }
-    if (part != nullptr && part->draft_features.data != nullptr) {
-        const std::int32_t n = part->draft_features.ne[1];
-        if (n > part->width) { throw std::invalid_argument("Qwen4 forward: DFlash2 features exceed the call"); }
-        capture_draft_features(layer, residual.slice(1, residual.ne[1] - n, n), part->draft_features);
-    }
-    if (tap != nullptr && tap->residuals != nullptr) {
-        Tensor& copy = tap->residuals->at(layer);
-        if (cudaMemcpyAsync(copy.data, residual.data, residual.bytes(), cudaMemcpyDeviceToDevice, s) !=
-            cudaSuccess) {
-            throw std::runtime_error("Qwen4 forward: residual tap copy failed");
+    if (tap != nullptr) {
+        if (Tensor* copy = tap_slot(tap->residuals)) {
+            if (cudaMemcpyAsync(copy->data, residual.data, residual.bytes(), cudaMemcpyDeviceToDevice, s) !=
+                cudaSuccess) {
+                throw std::runtime_error("Qwen4 forward: residual tap copy failed");
+            }
         }
     }
 }
@@ -469,21 +625,21 @@ void Forward::capture_draft_features(std::uint32_t layer, const Tensor& residual
     ops::hyper_connection_stream_mean(residual, dim(config_.hc.streams), out, device_.stream);
 }
 
-Tensor Forward::mixer(std::uint32_t layer, const ForwardBatch& batch, const Tensor& xa) {
-    const auto& block           = parameters_.layers[layer];
-    const std::int32_t T        = batch.ids.ne[0];
-    const std::uint32_t compact = config_.compact_layer_indices[layer];
-    if (config_.layer_types[layer] == MixerKind::Gdn) {
-        return gdn(std::get<GdnParameters>(block.mixer), xa, compact, batch);
+Tensor Forward::mixer(std::uint32_t physical_layer, std::uint32_t state_slot, std::uint32_t pass,
+                      const ForwardBatch& batch, const Tensor& xa) {
+    const auto& block    = parameters_.layers[physical_layer];
+    const std::int32_t T = batch.ids.ne[0];
+    if (config_.layer_types[physical_layer] == MixerKind::Gdn) {
+        return gdn(std::get<GdnParameters>(block.mixer), xa, state_slot, physical_layer, pass, batch);
     }
     // A verification call records the raw index keys for the tail commit.
     const ForwardPrefillPart* part = batch.prefill_part;
     const std::int32_t D           = part != nullptr ? T - part->width : T;
     const Tensor positions         = part != nullptr ? batch.positions.slice(0, 0, D) : batch.positions;
-    const AttentionCall call{.layer       = kv_.layers.at(compact),
-                             .tails       = state_.qsa_tails.at(compact),
+    const AttentionCall call{.layer       = kv_.layers.at(state_slot),
+                             .tails       = state_.qsa_tails.at(state_slot),
                              .key_records = batch.verify != nullptr
-                                                ? batch.verify->qsa_keys.slice(3, static_cast<std::int32_t>(compact), 1)
+                                                ? batch.verify->qsa_keys.slice(3, static_cast<std::int32_t>(state_slot), 1)
                                                       .view({dim(config_.qsa.index_head_dim), D})
                                                 : Tensor{},
                              .update_tails     = batch.verify == nullptr,
@@ -494,10 +650,12 @@ Tensor Forward::mixer(std::uint32_t layer, const ForwardBatch& batch, const Tens
                              .table_rows       = batch.table_rows,
                              .batch            = batch.batch,
                              .width            = batch.width};
-    if (part == nullptr) { return attention(std::get<AttentionParameters>(block.mixer), xa, call); }
+    if (part == nullptr) {
+        return attention(std::get<AttentionParameters>(block.mixer), xa, call, physical_layer, pass);
+    }
     const Tensor prefill_positions = batch.positions.slice(0, D, part->width);
-    const AttentionCall prefill{.layer            = kv_.layers.at(compact),
-                                .tails            = state_.qsa_tails.at(compact),
+    const AttentionCall prefill{.layer            = kv_.layers.at(state_slot),
+                                .tails            = state_.qsa_tails.at(state_slot),
                                 .positions        = prefill_positions,
                                 .rope_positions   = part->rope_positions,
                                 .block_start_rope = part->block_start_rope,
@@ -505,7 +663,7 @@ Tensor Forward::mixer(std::uint32_t layer, const ForwardBatch& batch, const Tens
                                 .table_rows       = part->table_rows,
                                 .batch            = 1,
                                 .width            = part->width};
-    return attention(std::get<AttentionParameters>(block.mixer), xa, call, &prefill);
+    return attention(std::get<AttentionParameters>(block.mixer), xa, call, physical_layer, pass, &prefill);
 }
 
 void Forward::layer_mixer(std::uint32_t layer, const ForwardBatch& batch, Tensor& residual, Tensor& xm, Tensor& inject) {
@@ -515,7 +673,7 @@ void Forward::layer_mixer(std::uint32_t layer, const ForwardBatch& batch, Tensor
         auto scope = work_.scope();
         if (block.ple) { ple(*block.ple, residual, batch); }
         Tensor xa = mix(block.attn_hc, residual, &inject);
-        Tensor y  = mixer(layer, batch, xa);
+        Tensor y  = mixer(layer, config_.compact_layer_indices[layer], 0U, batch, xa);
         (void)mix(block.mlp_hc, residual, &inject, &xm, &y);
     } catch (const std::exception& error) {
         throw std::runtime_error("qwen4/layers/" + std::to_string(layer) + ": " + error.what());
@@ -525,9 +683,11 @@ void Forward::layer_mixer(std::uint32_t layer, const ForwardBatch& batch, Tensor
 void Forward::layer_moe(std::uint32_t layer, const ForwardBatch& batch, const Tensor& xm, const Tensor& inject,
                         Tensor& residual, std::int32_t route_columns) {
     const cudaStream_t s = device_.stream;
+    const std::uint32_t next_phys =
+        layer + 1U < config_.num_hidden_layers ? layer + 1U : ~std::uint32_t{0};
     try {
         auto scope = work_.scope();
-        Tensor ym  = moe(parameters_.layers[layer].moe, xm, layer, nullptr, &batch, route_columns);
+        Tensor ym  = moe(parameters_.layers[layer].moe, xm, layer, 0U, next_phys, nullptr, &batch, route_columns);
         ops::hyper_connection_inject(ym, inject, residual, s);
     } catch (const std::exception& error) {
         throw std::runtime_error("qwen4/layers/" + std::to_string(layer) + ": " + error.what());
@@ -555,7 +715,7 @@ void Forward::finish(const ForwardBatch& batch, Tensor& residual, Tensor* logits
     if (batch.residual_out.data != nullptr) {
         CUDA_CHECK(cudaMemcpyAsync(batch.residual_out.data, residual.data, residual.bytes(), cudaMemcpyDeviceToDevice, s));
     }
-    wait_layer(batch, config_.num_hidden_layers);
+    wait_layer(batch, virtual_layers());
     if (batch.mtp_chunk != nullptr) {
         // The chunk's MTP cells from its live residuals, then its last residual becomes pending.
         const MtpChunk& chunk = *batch.mtp_chunk;
@@ -734,23 +894,29 @@ void Forward::ple(const PleParameters& p, Tensor& residual, const ForwardBatch& 
                          prefill_residual, s);
 }
 
-Tensor Forward::gdn(const GdnParameters& p, const Tensor& x, std::uint32_t index, const ForwardBatch& batch) {
+Tensor Forward::gdn(const GdnParameters& p, const Tensor& x, std::uint32_t index,
+                    std::uint32_t physical_layer, std::uint32_t pass, const ForwardBatch& batch) {
     const cudaStream_t s = device_.stream;
     const auto& g        = config_.gdn;
     const std::int32_t T = x.ne[1], H = dim(config_.hidden_size);
     const std::int32_t C = dim(g.conv_channels()), KW = dim(g.key_width()), VW = dim(g.value_width());
     const std::int32_t NV = dim(g.value_heads), NK = dim(g.key_heads), DK = dim(g.key_head_dim),
                        DV = dim(g.value_head_dim);
+    const auto* lora_qkv = loop_lora(pass, physical_layer, LoopLoraSlot::GdnQkv);
+    const auto* lora_z   = loop_lora(pass, physical_layer, LoopLoraSlot::GdnZ);
+    const auto* lora_a   = loop_lora(pass, physical_layer, LoopLoraSlot::GdnA);
+    const auto* lora_b   = loop_lora(pass, physical_layer, LoopLoraSlot::GdnB);
+    const auto* lora_out = loop_lora(pass, physical_layer, LoopLoraSlot::GdnOut);
     // A verification call projects its convolution inputs straight into the replay records (a
     // mixed call copies its decode rows' columns there).
     const ForwardPrefillPart* part = batch.prefill_part;
     ops::GdnReplayRecordLayer records;
     if (batch.verify != nullptr) { records = batch.verify->gdn.layer(static_cast<std::int32_t>(index), batch.batch); }
     // gdn-conv-fused: a decode call's Q8 projection runs the causal convolution in its epilogue, from
-    // the FP32 projection rather than its BF16 rounding. Verification, prefill and mixed calls stay
-    // composed.
+    // the FP32 projection rather than its BF16 rounding. Verification, prefill, mixed, and LoRA-active
+    // calls stay composed so LoRA deltas are added to qkv before causal_conv1d_silu.
     const bool decode     = batch.verify == nullptr && batch.width <= 1 && part == nullptr;
-    const bool fused_conv = decode && p.projection.weight.qtype == QType::Q8_G32_FP16;
+    const bool fused_conv = decode && p.projection.weight.qtype == QType::Q8_G32_FP16 && lora_qkv == nullptr;
     Tensor qkv;
     if (!fused_conv) {
         qkv = batch.verify != nullptr && part == nullptr ? records.conv.view({C, T}) : work_.alloc(DType::BF16, {C, T});
@@ -801,6 +967,16 @@ Tensor Forward::gdn(const GdnParameters& p, const Tensor& x, std::uint32_t index
         if (ggml || p.projection.weight.qtype == QType::Q8_G32_FP16) {
             project(x, p.control, ab, work_, s, ops::LinearRoutes::Exact);
         }
+    }
+    if (lora_qkv != nullptr) { ops::lora_add(x, lora_qkv->a, lora_qkv->b_eff, qkv, work_, s); }
+    if (lora_z != nullptr) { ops::lora_add(x, lora_z->a, lora_z->b_eff, z, work_, s); }
+    if (lora_a != nullptr) {
+        Tensor a_view = ab.slice(0, 0, NV);
+        ops::lora_add(x, lora_a->a, lora_a->b_eff, a_view, work_, s);
+    }
+    if (lora_b != nullptr) {
+        Tensor b_view = ab.slice(0, NV, NV);
+        ops::lora_add(x, lora_b->a, lora_b->b_eff, b_view, work_, s);
     }
     // A one-row pure verification call of at most kGdnReplayConvMaxWidth columns evaluates its
     // convolution and gates inside the recurrence (gated_delta_net_replay_record_conv, the same
@@ -919,10 +1095,14 @@ Tensor Forward::gdn(const GdnParameters& p, const Tensor& x, std::uint32_t index
                        config_.rms_norm_eps, normed, device_.execution_view().on_stream(s));
     Tensor y = work_.alloc(DType::BF16, {H, T});
     project(normed.view({VW, T}), p.output, y, work_, s, dense_routes());
+    if (lora_out != nullptr) {
+        ops::lora_add(normed.view({VW, T}), lora_out->a, lora_out->b_eff, y, work_, s);
+    }
     return y;
 }
 
 Tensor Forward::attention(const AttentionParameters& p, const Tensor& x, const AttentionCall& call,
+                          std::uint32_t physical_layer, std::uint32_t pass,
                           const AttentionCall* prefill) {
     const cudaStream_t s = device_.stream;
     const auto& a        = config_.attention;
@@ -966,6 +1146,26 @@ Tensor Forward::attention(const AttentionParameters& p, const Tensor& x, const A
             Tensor* parts[] = {&qf, &gate, &kf, &vf, &iqf, &ik};
             project_rows(x, p.projection, parts, work_, s, dense_routes());
         }
+    }
+    const auto* lora_q = loop_lora(pass, physical_layer, LoopLoraSlot::AttnQ);
+    const auto* lora_k = loop_lora(pass, physical_layer, LoopLoraSlot::AttnK);
+    const auto* lora_v = loop_lora(pass, physical_layer, LoopLoraSlot::AttnV);
+    const auto* lora_o = loop_lora(pass, physical_layer, LoopLoraSlot::AttnO);
+    if (lora_q != nullptr) {
+        Tensor qf = q.view({QW, T});
+        if (lora_q->is_split()) {
+            ops::lora_add_pair(x, lora_q->a, lora_q->b_eff, lora_q->b_eff_split, qf, gate, work_, s);
+        } else {
+            ops::lora_add(x, lora_q->a, lora_q->b_eff, qf, work_, s);
+        }
+    }
+    if (lora_k != nullptr) {
+        Tensor kf = k.view({KW, T});
+        ops::lora_add(x, lora_k->a, lora_k->b_eff, kf, work_, s);
+    }
+    if (lora_v != nullptr) {
+        Tensor vf = v.view({KW, T});
+        ops::lora_add(x, lora_v->a, lora_v->b_eff, vf, work_, s);
     }
     if (prefill != nullptr && call.key_records.data != nullptr) {
         // A mixed verification call: its decode rows' raw index keys lead the call's columns.
@@ -1059,10 +1259,12 @@ Tensor Forward::attention(const AttentionParameters& p, const Tensor& x, const A
     ops::sigmoid_mul(gate, gated, s);
     Tensor y = work_.alloc(DType::BF16, {H, T});
     project(gated, p.output, y, work_, s, dense_routes());
+    if (lora_o != nullptr) { ops::lora_add(gated, lora_o->a, lora_o->b_eff, y, work_, s); }
     return y;
 }
 
-Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer, Tensor* route_tap,
+Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer, std::uint32_t pass,
+                    std::uint32_t next_physical_layer, Tensor* route_tap,
                     const ForwardBatch* batch, std::int32_t route_columns, const Tensor* inject, Tensor* residual) {
     const cudaStream_t s = device_.stream;
     const auto& m        = config_.moe;
@@ -1090,6 +1292,17 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
     const std::int32_t I = dim(m.shared_intermediate);
     Tensor product = work_.alloc(DType::BF16, {I, T});
     Tensor shared  = work_.alloc(DType::BF16, {H, T});
+    const auto* lora_router  = loop_lora(pass, layer, LoopLoraSlot::MoeRouter);
+    const auto* lora_sh_gate = loop_lora(pass, layer, LoopLoraSlot::SharedGate);
+    const auto* lora_sh_up   = loop_lora(pass, layer, LoopLoraSlot::SharedUp);
+    const auto* lora_sh_down = loop_lora(pass, layer, LoopLoraSlot::SharedDown);
+    // Pre-allocate router LoRA scratch before forking `shared_stream`, so the main stream does not
+    // touch `work_` while `shared_stream` allocates from it.
+    Tensor router_lora_tmp;
+    if (lora_router != nullptr) {
+        const std::int32_t chunk = std::min(T, ops::kRecurrentLoopChunkTokens);
+        router_lora_tmp          = work_.alloc(DType::FP32, {lora_router->a.ne[1], chunk});
+    }
     // The shared expert reads only x. In decode and verification calls it runs on its own stream from
     // here (forked below, after the routed experts' activation encoding), beside the router, the
     // route and the routed experts; every buffer the routed experts use is allocated above, so its
@@ -1164,8 +1377,8 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
     // 40 MiB, a wider call keeps the smaller set of both mixer projections and 16 MiB of the input
     // (the per-size measurements are design §8.6). A GGUF import's
     // projections warm their segments in order.
-    if (source.cpu.max_jobs > 0 && layer + 1 < config_.num_hidden_layers) {
-        const auto& next = parameters_.layers[layer + 1];
+    if (source.cpu.max_jobs > 0 && next_physical_layer < config_.num_hidden_layers) {
+        const auto& next = parameters_.layers[next_physical_layer];
         const bool whole_chain = T == 1;
         constexpr std::size_t kChainWarm = 40ULL << 20, kInputWarm = 16ULL << 20;
         std::array<std::pair<const void*, std::size_t>, 16> chain{};
@@ -1192,7 +1405,7 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
         const LinearParameters* output = nullptr;
         const LinearParameters* extra  = nullptr; // GDN control or the separate QSA index projection
         std::int32_t output_k          = 0;
-        if (config_.layer_types[layer + 1] == MixerKind::Gdn) {
+        if (config_.layer_types[next_physical_layer] == MixerKind::Gdn) {
             const auto& g = std::get<GdnParameters>(next.mixer);
             input = &g.projection, extra = &g.control, output = &g.output;
             output_k = dim(config_.gdn.value_width());
@@ -1258,12 +1471,21 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
     if (side) {
         CUDA_CHECK(cudaEventRecord(experts_.shared_events[0], s));
         CUDA_CHECK(cudaStreamWaitEvent(experts_.shared_stream, experts_.shared_events[0], 0));
-        shared_swiglu(x, p.shared_gate_up, product, work_, experts_.shared_stream, dense_routes());
+        shared_swiglu(x, p.shared_gate_up, product, work_, experts_.shared_stream, dense_routes(),
+                      lora_sh_gate, lora_sh_up);
         project(product, p.shared_down, shared, work_, experts_.shared_stream, dense_routes());
+        if (lora_sh_down != nullptr) {
+            ops::lora_add(product, lora_sh_down->a, lora_sh_down->b_eff, shared, work_,
+                          experts_.shared_stream);
+        }
         CUDA_CHECK(cudaEventRecord(experts_.shared_events[1], experts_.shared_stream));
     }
     const Tensor* rows[] = {&p.router, &p.shared_score};
     ops::projection_fp32(x, rows, logits, s);
+    if (lora_router != nullptr) {
+        Tensor router_logits = logits.slice(0, 0, E);
+        ops::lora_add(x, lora_router->a, lora_router->b_eff, router_logits, router_lora_tmp, s);
+    }
     if (!route_plans) { ops::moe_route_dispatch(logits, K, routing, dispatch, route_log, s); }
     if (route_tap != nullptr &&
         cudaMemcpyAsync(route_tap->data, routing.ids.data, routing.ids.bytes(), cudaMemcpyDeviceToDevice, s) !=
@@ -1329,8 +1551,11 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
                      /*x_prepared=*/early);
     if (streaming != nullptr && batch->release_stream) { streaming->after_experts(layer, s); }
     if (!side) {
-        shared_swiglu(x, p.shared_gate_up, product, work_, s, dense_routes());
+        shared_swiglu(x, p.shared_gate_up, product, work_, s, dense_routes(), lora_sh_gate, lora_sh_up);
         project(product, p.shared_down, shared, work_, s, dense_routes());
+        if (lora_sh_down != nullptr) {
+            ops::lora_add(product, lora_sh_down->a, lora_sh_down->b_eff, shared, work_, s);
+        }
     }
     ops::moe_experts_cpu_wait(x, dispatch, source, max_jobs, expert_ws.data, outputs, s);
     if (side) { CUDA_CHECK(cudaStreamWaitEvent(s, experts_.shared_events[1], 0)); }
@@ -1402,7 +1627,7 @@ void Forward::mtp_block(const MtpCall& call, Tensor& rows) {
                                            .table_rows   = call.table_rows,
                                            .batch        = call.batch,
                                            .width        = call.width};
-        Tensor y = attention(p.attention, xa, attention_call);
+        Tensor y = attention(p.attention, xa, attention_call, ~std::uint32_t{0}, 0U);
         if (call.kv_only) { return; }
 
         // MoE over the device-resident experts, with the shared expert.

@@ -64,6 +64,15 @@ KvWindowGeometry kv_window_geometry(const TextConfig& c, KvCacheStorage storage,
     return g;
 }
 
+KvWindowGeometry kv_window_geometry(const Config& config, KvCacheStorage storage, bool mtp, std::uint32_t lanes) {
+    KvWindowGeometry g;
+    if (!kv_storage_has_exact_window(storage)) { return g; }
+    g.kv_heads  = static_cast<std::int32_t>(config.text.attention.kv_heads);
+    g.kv_layers = config.state_attention_layers() + (mtp ? 1U : 0U);
+    g.lanes     = lanes;
+    return g;
+}
+
 std::size_t KvWindowGeometry::lane_bytes(int plane) const {
     const std::size_t rows = static_cast<std::size_t>(kKVWindowSlots) * static_cast<std::size_t>(kv_heads);
     switch (plane) {
@@ -123,6 +132,18 @@ StateImageSpec state_image_spec(const TextConfig& c, bool mtp, KvCacheStorage st
     const KvWindowGeometry window = kv_window_geometry(c, storage, mtp, 1);
     if (window.present()) {
         for (int p = 0; p < KvWindowGeometry::kPlanes; ++p) { spec.window_bytes[p] = window.lane_bytes(p); }
+    }
+    return spec;
+}
+
+StateImageSpec state_image_spec(const Config& config, bool mtp, KvCacheStorage storage, DraftRingGeometry draft_ring) {
+    StateImageSpec spec = state_image_spec(config.text, mtp, storage, draft_ring);
+    if (config.looped()) {
+        spec.layer_types              = config.state_layer_types();
+        const KvWindowGeometry window = kv_window_geometry(config, storage, mtp, 1);
+        if (window.present()) {
+            for (int p = 0; p < KvWindowGeometry::kPlanes; ++p) { spec.window_bytes[p] = window.lane_bytes(p); }
+        }
     }
     return spec;
 }
@@ -447,11 +468,13 @@ bool Qwen4StateImageAdapter::verify_packed_header(
            actual->draft_frontier == want->draft_frontier;
 }
 
-KvPageGeometry kv_page_geometry(const TextConfig& c, KvCacheStorage storage, bool mtp) {
+namespace {
+
+KvPageGeometry build_kv_page_geometry(const TextConfig& c, KvCacheStorage storage, std::uint32_t kv_layers) {
     const auto layout   = paged_kv_storage_layout(storage, static_cast<std::int32_t>(c.attention.head_dim));
     const auto kv_heads = static_cast<std::int32_t>(c.attention.kv_heads);
     KvPageGeometry out;
-    out.kv_layers = c.attention_layers + (mtp ? 1U : 0U);
+    out.kv_layers = kv_layers;
     for (std::uint32_t l = 0; l < out.kv_layers; ++l) {
         out.geometry.planes.push_back({layout.key.data_dtype, layout.key.data_leading_extent, kv_heads});
         if (layout.key.has_scale()) {
@@ -466,6 +489,16 @@ KvPageGeometry kv_page_geometry(const TextConfig& c, KvCacheStorage storage, boo
     }
     out.planes_per_layer = out.kv_layers == 0 ? 0U : static_cast<std::uint32_t>(out.geometry.planes.size()) / out.kv_layers;
     return out;
+}
+
+} // namespace
+
+KvPageGeometry kv_page_geometry(const TextConfig& c, KvCacheStorage storage, bool mtp) {
+    return build_kv_page_geometry(c, storage, c.attention_layers + (mtp ? 1U : 0U));
+}
+
+KvPageGeometry kv_page_geometry(const Config& config, KvCacheStorage storage, bool mtp) {
+    return build_kv_page_geometry(config.text, storage, config.state_attention_layers() + (mtp ? 1U : 0U));
 }
 
 PlaneRange kv_layer_planes(const KvPageGeometry& geometry, std::uint32_t kv_layer) {

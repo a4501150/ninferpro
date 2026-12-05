@@ -3,6 +3,7 @@
 #include "infernix/types.h"
 
 #include <filesystem>
+#include <optional>
 #include <string_view>
 
 namespace infernix::models {
@@ -20,6 +21,10 @@ struct LoadOptions {
     bool stream_experts = false;
     // Qwen4Exp DFlash2: the companion artifact of the drafter (SpeculativeOptions::draft_model).
     std::filesystem::path draft_model;
+    // Optional recurrent-depth loop adapter checkpoint and runtime overrides.
+    std::filesystem::path loop_adapter_path;
+    std::uint32_t loop_passes = 0;
+    std::optional<float> loop_cd_omega;
 
     bool operator==(const LoadOptions&) const = default;
 
@@ -73,7 +78,10 @@ struct LoadOptions {
             .speculative              = options.speculative.backend,
             .proposal_head            = options.speculative.proposal_head,
             .rope_yarn_factor         = options.rope_yarn_factor,
-            .draft_model              = options.speculative.draft_model};
+            .draft_model              = options.speculative.draft_model,
+            .loop_adapter_path        = options.loop_adapter_path,
+            .loop_passes              = options.loop_passes,
+            .loop_cd_omega            = options.loop_cd_omega};
 }
 
 } // namespace infernix::models

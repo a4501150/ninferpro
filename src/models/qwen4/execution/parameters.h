@@ -139,6 +139,8 @@ public:
     std::optional<DFlash2Parameters> dflash2;
     DraftHeadParameters draft_head;
     std::optional<qwen_common::execution::VisionParameters> vision; // --vision (shared tower types)
+    // Borrowed from Model when --loop-adapter is loaded; null when unlooped.
+    const common::loop::LoopAdapterWeights* loop_adapter = nullptr;
 
 private:
     // Device copy of every layer's ExpertScales, [layers][E].
