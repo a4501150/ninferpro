@@ -16,6 +16,7 @@ add_library(infernix_offload ${INFERNIX_LIB_TYPE}
   "${CMAKE_CURRENT_LIST_DIR}/expert_state.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/expert_store.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/expert_stream.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/frame_scratch.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/host_expert_tier.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/host_tier.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/memory_plan.cpp"

@@ -310,7 +310,13 @@ run. Graphs address experts through the tables, so a lease invalidates none. `gi
 restores the capacity and refills the run best-first while the policy has room, so a prefill's
 leases do not leave decode a cache short of what it evicted. Each pool always keeps a quarter
 of its frames; a lease is one contiguous run, so an earlier lease in the middle of a pool
-splits what remains. Under a resident placement (§4.8) `lend()` refuses.
+splits what remains. Under a resident placement (§4.8) `lend()` refuses. Call sites that fall back
+to a `DeviceBuffer` when `lend()` refuses (wide prefill workspaces and vision windows across
+families) compose the shared `FrameScratch` helper (`src/models/offload/frame_scratch.{h,cpp}`):
+it lends frames stream-ordered when available, warns only on unexpected non-resident pressure
+fallbacks, caches reusable resident fallback buffers across back-to-back prompts without stream
+synchronization or allocator churn, and trims cached fallback buffers on idle grace expiry, VRAM
+pressure, or before a placement switch.
 
 **Shared vision weight streaming (`src/models/common/vision/`).** With `--vision-offload on`,
 the vision tower binds `HostPinned` and streams through
@@ -706,9 +712,11 @@ the streaming threshold keep decode's staging and the gated CPU split (§5.7).
 ### 7.2 Chunk sizing against the cache
 
 The prefill chunk trades link bytes against kernel width; a family measures its optimum and
-the wider-call routes it selects. The wide workspace is lent from the frame pools in order —
-the stream lease's own part, a frame lease beside it, or, when nothing is lendable, a
-temporary allocation with a warning (a resident placement lends nothing). A chunk whose wide
+the wider-call routes it selects. The wide workspace is acquired through the stream lease's own
+part or the shared `FrameScratch` helper (`src/models/offload/frame_scratch.h`): lent from the
+frame pools when lendable, cached in free VRAM without warning under a resident placement (freed
+on idle grace expiry, VRAM pressure, or before a placement switch), or allocated temporarily with
+a warning if a non-resident cache shrank under VRAM pressure. A chunk whose wide
 workspace the cache could never lend is halved repeatedly until it fits, with a warning; the
 output is the same. Leases taken for a prefill return before decode: `give_back` refills
 best-first while the policy has room (§4.5).

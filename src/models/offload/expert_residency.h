@@ -187,8 +187,8 @@ public:
     [[nodiscard]] bool tiered() const noexcept { return tier_ != nullptr; }
 
     // Resident placement (moe-offload-design.md §4.8; --vram-experts auto / the resident default): the pools
-    // hold every routed expert and nothing may take a frame -- no lease (the wide workspace falls
-    // back to a temporary allocation), no resize (the VRAM monitor is off) and no KV growth from
+    // hold every routed expert and nothing may take a frame -- no lease (callers fall back through
+    // FrameScratch), no resize (the VRAM monitor is off) and no KV growth from
     // the frames (the KV pool is fully mapped at startup). lend() returns an invalid lease.
     void mark_resident() noexcept { resident_ = true; }
     // The per-round swap policy (promotions into free frames, evictions of the coldest), on by

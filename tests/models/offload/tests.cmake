@@ -18,3 +18,8 @@ infernix_add_test(infernix_offload_expert_placement_startup_test
 infernix_add_test(infernix_offload_cpu_policy_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_cpu_offload_policy.cpp"
   LIBRARIES infernix_offload)
+
+# Shared FrameScratch lease/fallback lifecycle (models/offload/frame_scratch.h).
+infernix_add_test(infernix_offload_frame_scratch_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_frame_scratch.cpp"
+  LIBRARIES infernix_offload)

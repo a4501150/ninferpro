@@ -454,30 +454,8 @@ void ProgramImpl::enter_wide() {
     if (stream_lease_.valid() && stream_wide_bytes_ >= wide_work_) {
         span = {stream_wide_lease_.memory.data, wide_work_};
     } else {
-        if (!work_lease_.valid() && wide_fallback_.p == nullptr) {
-            if (residency_->can_lend(wide_work_)) {
-                const cudaStream_t writers[] = {device_.stream};
-                work_lease_ = residency_->lend(wide_work_, device_.stream, writers);
-            } else {
-                // The cache shrank under VRAM pressure: a failed allocation fails this prompt's
-                // requests, not the Engine.
-                try {
-                    wide_fallback_ = DeviceBuffer(wide_work_);
-                    char where[64];
-                    std::snprintf(where, sizeof(where), " at %p", wide_fallback_.p);
-                    diagnostic("the prefill workspace could not be lent from the expert cache; " +
-                                   std::to_string(wide_work_ >> 20) + " MiB are allocated for the prompt" + where,
-                               DiagnosticLevel::Warning);
-                } catch (const std::exception& error) {
-                    throw runtime::RecoverableExecutionError(
-                        "the prefill workspace (" + std::to_string(wide_work_ >> 20) +
-                        " MiB) could neither be lent from the expert cache nor allocated (" + error.what() +
-                        "); a smaller --prefill-chunk needs less");
-                }
-            }
-        }
-        span = work_lease_.valid() ? DeviceSpan{work_lease_.memory.data, wide_work_}
-                                   : DeviceSpan{wide_fallback_.p, wide_work_};
+        const cudaStream_t writers[] = {device_.stream};
+        span = wide_scratch_->acquire(wide_work_, device_.stream, writers);
     }
     wide_arena_ = std::make_unique<WorkspaceArena>(span);
     std::swap(*work_, *wide_arena_);
@@ -490,12 +468,7 @@ void ProgramImpl::leave_wide() noexcept {
 }
 
 void ProgramImpl::return_wide_work() {
-    if (work_lease_.valid()) { residency_->give_back(work_lease_, device_.stream); }
-    work_lease_ = {};
-    if (wide_fallback_.p != nullptr) {
-        device_.synchronize();
-        wide_fallback_ = DeviceBuffer{};
-    }
+    if (wide_scratch_) { wide_scratch_->release(device_.stream); }
 }
 
 void ProgramImpl::return_stream_lease() {

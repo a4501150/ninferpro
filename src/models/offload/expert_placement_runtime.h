@@ -147,13 +147,17 @@ public:
         // `rebuilt`: an existing tier was replaced -- whatever captured the old tier's records
         // (the prefill expert stream's callbacks) must retarget to the new one.
         std::function<void(HostExpertTier* tier, bool rebuilt)> on_tier_changed;
+        // Before a valid placement switch touches the RAM tier or resizes VRAM frames: the family
+        // releases idle cached fallback scratch or returnable leases so the switch sees full VRAM.
+        std::function<void()> on_before_switch;
         // A placement switch (or its resident refill) settled: the family drops state that
         // depended on the previous placement (a failed switch may still have moved experts).
         std::function<void(const char* reason)> on_switch_settled;
         // Whether every execution lane is free (a placement settle runs on an idle engine only).
         std::function<bool()> all_lanes_idle;
-        // The elastic KV pool's idle state (the VRAM monitor's snapshot wakes an idle engine).
-        std::function<bool()> kv_idle_due;
+        // Whether idle maintenance should wake the engine (elastic KV shrink or cached fallback
+        // scratch trim). Called from the VRAM monitor thread with the current pressure flag.
+        std::function<bool(bool vram_pressure)> idle_maintenance_due;
         // VRAM the KV cache maps now (the placement status reports it).
         std::function<std::uint64_t()> kv_bytes;
         // The monitor's start hands the sizing baseline to the family (the spare-demand inputs
@@ -246,10 +250,15 @@ public:
     }
     // The explicit placement's ceiling (0: automatic); only a switch moves the pool past it.
     [[nodiscard]] std::uint32_t placement_ceiling() const noexcept { return placement_ceiling_; }
+    // True when the latest VRAM monitor reading saw free VRAM below half the headroom.
+    [[nodiscard]] bool vram_pressure() const noexcept { return vram_pressure_.load(std::memory_order_relaxed); }
     // The monitor's waker: the engine thread's maintenance tick also advances the fills while
     // the engine idles, when no round would apply the placement.
     void set_maintenance_waker(std::function<void()> waker);
     void wake_maintenance();
+    // Stops and joins the VRAM monitor thread early during Program teardown so monitor callbacks
+    // cannot race with members destroyed before ExpertPlacementRuntime. Idempotent.
+    void stop_vram_monitor() noexcept;
     // The control path's mutex: the family's elastic KV control resizes the residency with it
     // held, as the runtime's own placement path does. Recursive.
     [[nodiscard]] std::recursive_mutex& vram_mutex() const noexcept { return vram_mutex_; }
@@ -487,7 +496,8 @@ private:
     std::function<void()> waker_;
     // The explicit placement's frame ceiling, updated by each applied placement switch.
     std::uint32_t placement_ceiling_ = 0;
-    bool pressure_warned_     = false;
+    bool pressure_warned_            = false;
+    std::atomic<bool> vram_pressure_{false};
 
     DeviceContext& device_;
     VramBudgetSource& vram_;

@@ -611,7 +611,7 @@ bool ProgramImpl::leases_returnable() const noexcept {
     if (!kv_vmm_ || !residency_ || walk_.active || wide_active_) { return false; }
     const std::uint64_t lent = residency_->stats().lent_frames;
     const std::uint64_t returnable = (stream_lease_.valid() ? stream_lease_.count : 0U) +
-                                     (work_lease_.valid() ? work_lease_.count : 0U);
+                                     (wide_scratch_ ? wide_scratch_->lent_frames() : 0U);
     return lent != 0 && lent == returnable;
 }
 

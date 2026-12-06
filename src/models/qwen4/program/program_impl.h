@@ -101,6 +101,7 @@ public:
     static void allocate(DeviceBuffer& buffer, std::size_t bytes, std::uint64_t& tally);
 
     ProgramImpl(const execution::Parameters& parameters, DeviceContext& device, ProgramOptions options);
+    ~ProgramImpl();
 
     const DeviceLayout& device_layout() const noexcept { return plan_; }
     const VramSizing& vram_sizing() const noexcept { return sizing_; }
@@ -700,9 +701,10 @@ private:
 
     // ---- the wide workspace (design §13.1, VRAM item 1) ----
     // A call wider than the static arena's columns runs in the wide arena: the stream lease's part
-    // when it has one, else frames lent for it alone, else (no lendable frames: the VRAM monitor
-    // shrank the cache, or there are no frames) a temporary device allocation, with a warning. The
-    // Forward keeps its arena reference; the arenas' contents are swapped for the call.
+    // when it has one, else wide_scratch_ (lent from expert frames when available, or a resident
+    // fallback cached until idle / pressure / placement switch, or a temporary fallback with a
+    // warning when a non-resident cache shrank). The Forward keeps its arena reference; the arenas'
+    // contents are swapped for the call.
     class WideWork {
     public:
         WideWork(ProgramImpl& program, std::int32_t columns) : program_(program) {
@@ -1224,10 +1226,9 @@ private:
     // The stream's leases: the ring, the wide arena and a walk's area (each a run of one pool).
     offload::ExpertResidency::FrameLease stream_lease_, stream_wide_lease_, stream_walk_lease_;
     std::size_t stream_ring_bytes_ = 0, stream_wide_bytes_ = 0, stream_walk_bytes_ = 0;
-    std::size_t wide_work_ = 0;              // the plan's wide arena bytes (0: none)
-    offload::ExpertResidency::FrameLease work_lease_; // the wide arena lent alone (no stream lease)
-    DeviceBuffer wide_fallback_;             // the wide arena when nothing could be lent
-    std::unique_ptr<WorkspaceArena> wide_arena_; // the arena swapped with *work_ around a wide call
+    std::size_t wide_work_ = 0;                       // the plan's wide arena bytes (0: none)
+    std::unique_ptr<offload::FrameScratch> wide_scratch_; // the wide arena when no stream lease covers it
+    std::unique_ptr<WorkspaceArena> wide_arena_;      // the arena swapped with *work_ around a wide call
     offload::ExpertStream::Stats stream_at_lease_;
     execution::Forward::SplitStats split_at_lease_;
 

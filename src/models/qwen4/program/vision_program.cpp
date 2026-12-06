@@ -86,26 +86,13 @@ void ProgramImpl::vision_step(Lane& lane) {
         // waited for by compute and the weight stream's transfer stream.
         const cudaStream_t writers[] = {device_.transfer_stream};
         return_stream_lease(); // a prefill ring is lent again by the next streamed chunk
-        if (residency_->can_lend(window.lease_bytes)) {
-            v.lease = residency_->lend(window.lease_bytes, s, writers);
-        }
-        DeviceSpan span{};
-        if (v.lease.valid()) {
-            span = v.lease.memory;
-        } else {
-            // The resident placement holds every expert and lends no frame, and a window larger
-            // than the lendable bytes cannot be lent either: the handoff (W) or handoff and
-            // window (L) is allocated for the encode's lifetime instead (enter_wide's fallback
-            // pattern; a failed allocation fails this prompt's requests, not the Engine).
-            try {
-                v.fallback = DeviceBuffer(window.lease_bytes);
-            } catch (const std::exception& error) {
-                throw runtime::RecoverableExecutionError(
-                    "the Vision window (" + std::to_string(window.lease_bytes >> 20) +
-                        " MiB) could neither be lent from the expert cache nor allocated (" + error.what() + ")");
-            }
-            span = {v.fallback.p, window.lease_bytes};
-        }
+        v.scratch.emplace(
+            *residency_, device_,
+            offload::FrameScratch::Config{.label               = "Vision window",
+                                          .warn_on_pressure    = false,
+                                          .cache_when_resident = false},
+            [this](const std::string& text, DiagnosticLevel level) { diagnostic(text, level); });
+        const DeviceSpan span = v.scratch->acquire(window.lease_bytes, s, writers);
         v.handoff = Tensor(span.data, DType::BF16, {out, static_cast<std::int32_t>(window.encoded_tokens)});
         DeviceSpan memory;
         if (window.lease) {
@@ -158,11 +145,8 @@ void ProgramImpl::vision_step(Lane& lane) {
     if (!v.pass->done()) { return; }
     if (v.stream) { v.stream->finish(s); }
     v.timer->record_stop();
-    if (v.lease.valid()) {
-        // Only the handoff stays lent; the window's frames go back once compute reaches here.
-        auto tail = residency_->split(v.lease, align(window.handoff_bytes));
-        residency_->give_back(tail, s);
-    }
+    // Only the handoff stays lent; the window's frames go back once compute reaches here.
+    if (v.scratch) { v.scratch->release_tail(align(window.handoff_bytes), s); }
     v.pass.reset();
     v.layout.reset();
     v.weights.reset();
@@ -190,12 +174,9 @@ void ProgramImpl::vision_release(Lane& lane) noexcept {
         v.layout.reset();
         v.weights.reset();
         v.stream.reset();
-        if (v.lease.valid()) { residency_->give_back(v.lease, s); }
-        if (v.fallback.p != nullptr) {
-            // The fallback's free is a blocking cudaFree: like return_wide_work, it waits for the
-            // enqueued compute that still reads the handoff.
-            device_.synchronize();
-            v.fallback = DeviceBuffer{};
+        if (v.scratch) {
+            v.scratch->release(s);
+            v.scratch.reset();
         }
     } catch (...) {}
     lane.vision.reset();

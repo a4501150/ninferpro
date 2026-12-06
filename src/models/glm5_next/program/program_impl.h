@@ -31,6 +31,7 @@
 #include "models/glm5_next/program/prefix/state_image.h"
 #include "runtime/prefix_cache/call_plan.h"
 #include "models/offload/expert_residency.h"
+#include "models/offload/frame_scratch.h"
 #include "models/offload/host_expert_tier.h"
 #include "models/offload/route_trace.h"
 #include "ops/offloaded_sparse_moe/cpu/fetch_channel.h"
@@ -171,8 +172,7 @@ struct LaneVision {
     std::size_t handoff_bytes = 0;
     std::size_t total_bytes   = 0;
     std::size_t total_items   = 0;
-    offload::ExpertResidency::FrameLease lease;
-    DeviceBuffer fallback;
+    std::optional<offload::FrameScratch> scratch;
     Tensor handoff;
     std::unique_ptr<common::VisionWeightStream> stream;
     std::optional<execution::VisionParameters> streamed;

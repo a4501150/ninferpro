@@ -566,6 +566,12 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
     placement_hooks.on_tier_changed = [this](offload::HostExpertTier* tier, bool rebuilt) {
         on_tier_changed(tier, rebuilt);
     };
+    placement_hooks.on_before_switch = [this] {
+        if (!wide_active_) {
+            return_wide_work();
+            if (wide_scratch_) { wide_scratch_->trim(device_.stream); }
+        }
+    };
     placement_hooks.on_switch_settled = [this](const char* reason) {
         reset_round_costs(reason);
         update_prefix_cost();
@@ -573,7 +579,10 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
     placement_hooks.all_lanes_idle = [this] {
         return std::all_of(lanes_.begin(), lanes_.end(), [](const Lane& l) { return l.phase == Phase::Free; });
     };
-    placement_hooks.kv_idle_due = [this] { return kv_idle_due(); };
+    placement_hooks.idle_maintenance_due = [this](bool vram_pressure) {
+        return kv_idle_due() ||
+               (wide_scratch_ && (vram_pressure ? wide_scratch_->has_cached() : wide_scratch_->idle_due()));
+    };
     placement_hooks.kv_bytes = [this] { return kv_vmm_ != nullptr ? kv_vmm_->mapped_bytes() : plan_.kv; };
     placement_hooks.capture_sizing = [this](const VramDemand& demand) {
         capture_sizing_inputs(demand);
@@ -587,6 +596,14 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
     experts.staging_slots = plan_.staging_slots;
     // The expert cache's tables and route log; its frames come last (below).
     residency_ = &placement_runtime_->create_residency(std::move(banks), record_stride, columns_, host_strides);
+    wide_scratch_ = std::make_unique<offload::FrameScratch>(
+        *residency_, device_,
+        offload::FrameScratch::Config{.label               = "prefill workspace",
+                                      .oom_hint            = "; a smaller --prefill-chunk needs less",
+                                      .warn_on_pressure    = true,
+                                      .cache_when_resident = true,
+                                      .idle_release        = kKvIdleShrink},
+        [this](const std::string& text, DiagnosticLevel level) { diagnostic(text, level); });
     allocated += plan_.bytes.residency;
     if (allocated != plan_.bytes.fixed_bytes()) {
         throw std::logic_error("Qwen4: the Program's device allocations differ from its device plan");
@@ -749,6 +766,14 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
     if (dflash2_) { create_dflash2_drafter(); }
     device_.synchronize();
     report_lane_cost(lanes, residency_->frame_bytes());
+}
+
+ProgramImpl::~ProgramImpl() {
+    if (placement_runtime_) { placement_runtime_->stop_vram_monitor(); }
+    for (Lane& lane : lanes_) {
+        if (lane.vision) { vision_release(lane); }
+    }
+    wide_scratch_.reset();
 }
 
 } // namespace infernix::models::qwen4::detail

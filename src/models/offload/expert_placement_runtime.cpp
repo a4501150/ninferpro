@@ -26,6 +26,7 @@ ExpertPlacementRuntime::ExpertPlacementRuntime(DeviceContext& device, VramBudget
     : device_(device), vram_(vram), options_(std::move(options)), hooks_(std::move(hooks)) {}
 
 ExpertPlacementRuntime::~ExpertPlacementRuntime() {
+    stop_vram_monitor();
     // Both hold tiers that read the stores and the fetch channel destroyed after this body.
     try {
         cancel_tier_rebuild();
@@ -176,9 +177,10 @@ void ExpertPlacementRuntime::start_vram_monitor(const VramDemand& demand) {
 
 void ExpertPlacementRuntime::on_vram_snapshot(const VramSnapshot& snapshot) {
     const std::lock_guard<std::recursive_mutex> lock(vram_mutex_);
-    if (hooks_.kv_idle_due && hooks_.kv_idle_due() && waker_) { waker_(); }
     const std::uint64_t headroom = options_.vram_headroom;
     const bool pressure = snapshot.device_free < headroom / 2;
+    vram_pressure_.store(pressure, std::memory_order_relaxed);
+    if (hooks_.idle_maintenance_due && hooks_.idle_maintenance_due(pressure) && waker_) { waker_(); }
     if (pressure && !pressure_warned_) {
         const std::uint64_t short_by = headroom > snapshot.device_free ? headroom - snapshot.device_free : 0;
         diagnostic("free VRAM is " + std::to_string(snapshot.device_free >> 20) + " MiB, below the " +
@@ -198,6 +200,11 @@ void ExpertPlacementRuntime::set_maintenance_waker(std::function<void()> waker) 
 void ExpertPlacementRuntime::wake_maintenance() {
     const std::lock_guard<std::recursive_mutex> lock(vram_mutex_);
     if (waker_) { waker_(); }
+}
+
+void ExpertPlacementRuntime::stop_vram_monitor() noexcept {
+    // Join without vram_mutex_ held: on_vram_snapshot acquires vram_mutex_ on the monitor thread.
+    monitor_.reset();
 }
 
 void ExpertPlacementRuntime::warm_start_experts() {
@@ -903,6 +910,7 @@ void ExpertPlacementRuntime::apply_pending_placement() {
         return;
     }
     try {
+        if (hooks_.on_before_switch) { hooks_.on_before_switch(); }
         const std::uint32_t ram_target =
             request.has_ram_target ? effective_ram_target(target, request.ram_target) : tier_resident_slots();
         record_switch(true, "applied: " + std::to_string(target) + " VRAM frames, RAM tier target " +

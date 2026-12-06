@@ -384,9 +384,11 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
 }
 
 ProgramImpl::~ProgramImpl() {
+    if (placement_) { placement_->stop_vram_monitor(); }
     try {
         device_.synchronize();
     } catch (...) {}
+    for (Lane& lane : lanes_) { vision_release(lane); }
     forward_.reset();
     placement_.reset();
     if (overlap_stream_ != nullptr) {

@@ -38,6 +38,7 @@
 #include "models/qwen4/frontend/ngram_hash.h"
 #include "models/qwen4/memory_plan.h"
 #include "models/offload/expert_residency.h"
+#include "models/offload/frame_scratch.h"
 #include "models/offload/expert_placement_runtime.h"
 #include "models/offload/host_expert_tier.h"
 #include "models/qwen4/calibrated_order.h"
@@ -181,8 +182,7 @@ struct LaneVision {
     qwen_common::VisionControl control;            // the encoded items' controls
     std::vector<std::shared_ptr<const qwen_common::PreparedMediaPayload>> payloads; // per encoded item
     std::vector<std::uint32_t> visual;         // the encoded visual tokens' positions, ascending
-    offload::ExpertResidency::FrameLease lease;         // the handoff (W), or handoff and window (L)
-    DeviceBuffer fallback;                     // the same bytes when the residency lends no frame
+    std::optional<offload::FrameScratch> scratch; // the handoff (W), or handoff and window (L)
     Tensor handoff;                            // BF16 [out, V_encoded]
     std::unique_ptr<common::VisionWeightStream> stream;
     std::optional<qwen_common::execution::VisionParameters> weights; // the stream's rebased view

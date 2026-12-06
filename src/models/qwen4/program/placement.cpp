@@ -99,12 +99,18 @@ void ProgramImpl::check_device_error() {
 }
 
 void ProgramImpl::apply_vram_target(bool idle) {
+    const bool all_idle =
+        std::all_of(lanes_.begin(), lanes_.end(), [](const Lane& l) { return l.phase == Phase::Free; });
+    if (wide_scratch_ && !wide_active_) {
+        if (placement_runtime_->vram_pressure() || (idle && all_idle && wide_scratch_->idle_due())) {
+            wide_scratch_->trim(device_.stream);
+        }
+    }
     // The placement switches, the fills and the idle settle are the shared placement runtime's;
     // it returns whether the elastic KV control law may run (the pools hold every expert, or an
     // explicit placement names the pool's size and only its switches move it).
     if (!placement_runtime_->apply_placement(idle)) { return; }
-    if (idle && kv_idle_due() &&
-        std::all_of(lanes_.begin(), lanes_.end(), [](const Lane& l) { return l.phase == Phase::Free; })) {
+    if (idle && kv_idle_due() && all_idle) {
         kv_busy(); // one attempt per idle period: blocks without host copies may still hold the top
         shrink_kv(true);
     }

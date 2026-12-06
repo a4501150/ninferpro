@@ -406,8 +406,9 @@ struct ProgramOptions {
     bool expert_cache = true;
     // Expert placement (design §9.6; --vram-experts / --ram-experts / --expert-placement).
     // resident_experts holds every routed expert in the frame pool and lets nothing take a frame:
-    // the KV pool is fully mapped at startup (kv_elastic off), the wide workspace falls back to a
-    // temporary allocation, and the VRAM monitor does not resize the pools. The counts and file
+    // the KV pool is fully mapped at startup (kv_elastic off), the wide workspace uses a cached
+    // free-VRAM fallback (models/offload/frame_scratch.h), and the VRAM monitor does not resize
+    // the pools. The counts and file
     // forms instead name an exact frame pool: expert_frame_target average frames (0: the sizing
     // function's), expert_pinned_keys its vram set (never eviction victims) and expert_tier_order
     // its fill order (empty: the saved ranking's own).
