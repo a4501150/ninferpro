@@ -501,8 +501,20 @@ sampling_tile_topk_scan(const Logit* logits, std::int64_t base, std::int32_t tok
                         std::int32_t num_tiles, std::int32_t tile, const SamplingConfig& cfg,
                         int cap, bool greedy, const std::int32_t* overlay, int overlay_len,
                         SamplingWorkspace workspace, int col) {
-    const int tile_len       = div_up(div_up(token_domain, num_tiles), 256) * 256;
-    const int t_begin        = tile * tile_len;
+    const int tile_len = div_up(div_up(token_domain, num_tiles), 256) * 256;
+    const int t_begin  = tile * tile_len;
+    // Rounding tile_len up to 256 can leave trailing empty tiles; exit before signed tail masking.
+    if (t_begin >= token_domain) {
+        const int tid = static_cast<int>(threadIdx.x);
+        if (greedy) {
+            if (tid == 0) {
+                workspace.partial_keys[sampling_partial_offset(workspace, col, tile, 0)] = 0ull;
+            }
+        } else if (tid < cap) {
+            workspace.partial_keys[sampling_partial_offset(workspace, col, tile, tid)] = 0ull;
+        }
+        return;
+    }
     const int t_end          = min(token_domain, t_begin + tile_len);
     const bool adjusts       = sampling_adjusts(cfg);
     const bool needs_adjust  = adjusts || cfg.mask.words != nullptr;

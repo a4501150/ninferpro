@@ -1049,6 +1049,74 @@ int bitonic_edge_cases_contract() {
     return failures;
 }
 
+// Vocabularies not divisible by 128/256 leave overflow tiles (t_begin >= token_domain) when
+// tile_len rounds up to 256. A top-ranked token in the tail must never be rescanned or duplicated
+// into the top-k candidate set, with or without a grammar mask.
+int overflow_tile_tail_contract() {
+    struct Shape {
+        int token_domain;
+        int physical_rows;
+        const char* label;
+    };
+    const Shape shapes[] = {
+        {154856, 154880, "GLM-5.3-Flash"},
+        {248077, 248320, "Qwen3.8-Flash-Next"},
+    };
+    int failures = 0;
+    for (const Shape& shape : shapes) {
+        const int tail_a = shape.token_domain - 13;
+        const int tail_b = shape.token_domain - 1;
+        for (const DType dtype : {DType::FP32, DType::BF16}) {
+            std::vector<float> column(static_cast<std::size_t>(shape.physical_rows), -20.0f);
+            column[17]                  = 3.0f;
+            column[tail_a]              = 3.0f;
+            column[tail_b]              = 2.5f;
+            column[7919]                = 2.0f;
+            column[65537]               = 1.0f;
+            column[shape.token_domain]  = 100.0f;
+            if (dtype == DType::BF16) { round_to_bf16(column); }
+
+            ops::SamplingConfig cfg;
+            cfg.temperature           = 1.0f;
+            cfg.top_k                 = 20;
+            cfg.top_p                 = 0.95f;
+            cfg.seed                  = 4242421u + static_cast<unsigned long long>(shape.token_domain);
+            const Distribution oracle = distribution_oracle(column, shape.token_domain, cfg);
+            for (const int batch : {1, 8}) {
+                const RunResult run =
+                    run_repeated(column, shape.token_domain, 4096, batch, cfg, 5000 + batch,
+                                 ops::kSamplePurposeDecode, dtype);
+                const std::string tag = std::string("overflow tail ") + shape.label +
+                                        (dtype == DType::FP32 ? " FP32 B=" : " BF16 B=") +
+                                        std::to_string(batch);
+                failures += run.integrity_failures +
+                            verify_distribution(tag.c_str(), run.tokens, oracle);
+            }
+
+            // Mixed grammar mask: one early-tile token and one tail token with equal logits.
+            std::vector<std::uint32_t> mask(static_cast<std::size_t>((shape.token_domain + 31) / 32), 0u);
+            for (const int tok : {17, tail_a}) { mask[tok / 32] |= 1u << (tok % 32); }
+            DeviceBuffer d_mask = to_device(mask);
+            ops::SamplingConfig masked_cfg;
+            masked_cfg.temperature = 1.0f;
+            masked_cfg.top_k       = 20;
+            masked_cfg.seed        = 88881u + static_cast<unsigned long long>(shape.token_domain);
+            masked_cfg.mask        = {static_cast<const std::uint32_t*>(d_mask.p),
+                                      static_cast<int>(mask.size())};
+            const Distribution masked_oracle =
+                distribution_oracle(column, shape.token_domain, masked_cfg, nullptr, &mask);
+            const RunResult masked_run =
+                run_repeated(column, shape.token_domain, 4096, 1, masked_cfg, 6000,
+                             ops::kSamplePurposeDecode, dtype);
+            const std::string masked_tag = std::string("overflow tail masked ") + shape.label +
+                                           (dtype == DType::FP32 ? " FP32" : " BF16");
+            failures += masked_run.integrity_failures +
+                        verify_distribution(masked_tag.c_str(), masked_run.tokens, masked_oracle);
+        }
+    }
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -1087,6 +1155,7 @@ int main() {
     failures += grammar_mask_contract();
     failures += nonfinite_contract();
     failures += bitonic_edge_cases_contract();
+    failures += overflow_tile_tail_contract();
 
     std::cout << (failures == 0 ? "OK" : "FAIL") << " sample public contract\n";
     return failures == 0 ? 0 : 1;

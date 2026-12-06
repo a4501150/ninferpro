@@ -932,6 +932,56 @@ struct SparseAcceptSuite {
                                           extents, lengths, anchors, configs, history, {false});
     }
 
+    // Competing early-tile and tail tokens on narrow speculative batches (total_columns <= 8 ->
+    // num_tiles = 64 with overflow tiles): duplicate tail scans would distort both pd and residual.
+    int tail_token_case() {
+        int failures   = 0;
+        const int head = 17;
+        const int tail = kSparseTokenDomain - 5;
+        for (int trial = 0; trial < 8; ++trial) {
+            std::vector<int> targets(kSparseColumns * kSparseBatch, head),
+                drafts(kSparseDrafts * kSparseBatch),
+                ids(kSparseCandidates * kSparseDrafts * kSparseBatch),
+                extents(kSparseBatch, kSparseDrafts), lengths(kSparseBatch, 4000 + 19 * trial),
+                anchors(kSparseBatch, -1);
+            std::vector<std::uint16_t> logits(static_cast<std::size_t>(kSparsePhysicalRows) *
+                                                  kSparseColumns * kSparseBatch,
+                                              f32_to_bf16(-20.0f));
+            std::vector<float> q(ids.size(), 0.0f);
+            std::vector<ops::SamplingConfig> configs(kSparseBatch);
+            std::vector<int> history(kSparseTokenDomain * kSparseBatch, 0);
+            for (int row = 0; row < kSparseBatch; ++row) {
+                configs[row].temperature = 1.0f;
+                configs[row].top_k       = 20;
+                configs[row].top_p       = 0.95f;
+                configs[row].seed        = 91001u + 97u * trial + 13u * row;
+                for (int col = 0; col < kSparseColumns; ++col) {
+                    logits[sparse_logit_index(row, col, head)] = f32_to_bf16(3.0f);
+                    logits[sparse_logit_index(row, col, tail)] = f32_to_bf16(3.0f);
+                    logits[sparse_logit_index(row, col, 19)]   = f32_to_bf16(2.0f);
+                    logits[sparse_logit_index(row, col, 23)]   = f32_to_bf16(1.5f);
+                    logits[sparse_logit_index(row, col, 29)]   = f32_to_bf16(1.0f);
+                    if (col < kSparseDrafts) {
+                        const int base = sparse_candidate_index(row, col, 0);
+                        for (int c = 0; c < 16; ++c) ids[base + c] = 100 + c;
+                        ids[base]     = tail;
+                        ids[base + 1] = head;
+                        q[base]       = 0.5f;
+                        q[base + 1]   = 0.5f;
+                        drafts[row * kSparseDrafts + col] =
+                            ((col + trial) & 1) == 0 ? tail : head;
+                    }
+                }
+            }
+            failures += execute_sparse_accept_case(
+                "sparse tail token K=" + std::to_string(kSparseDrafts) +
+                    " trial=" + std::to_string(trial),
+                targets, logits, drafts, ids, q, extents, lengths, anchors, configs, history,
+                {false});
+        }
+        return failures;
+    }
+
     int repeated_history_case(bool stochastic, bool mtp_onehot = false) {
         std::vector<int> targets(kSparseColumns * kSparseBatch, 100),
             drafts(kSparseDrafts * kSparseBatch, 100);
@@ -2291,6 +2341,7 @@ int main(int argc, char** argv) {
         failures += SparseAcceptSuite(k, 1).repeated_history_case(false);
         failures += SparseAcceptSuite(k, 1).repeated_history_case(true);
     }
+    for (int k : {5, 7}) { failures += SparseAcceptSuite(k, 1).tail_token_case(); }
     failures += nonfinite_column_case(64);
     failures += nonfinite_column_case(257);
     failures += nonfinite_unreached_column_case();
