@@ -26,7 +26,7 @@ vision-offload = "on"
 chat-template = "tools/chat_templates/qwen3_8.jinja"
 
 [serve]
-served-model-name = ["qwen3.8-flash-next-looped"]
+served-model-name = ["qwen3.8-flash-next"]
 max-concurrency = 6
 prefill-chunk-beside-decode = 1024
 host-context-mib = 8192
