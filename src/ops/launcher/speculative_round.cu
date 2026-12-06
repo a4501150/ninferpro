@@ -1,7 +1,7 @@
 // Implements: include/infernix/ops/speculative_round.h
 // Match: validated speculative state and FP32 or BF16 verification logits.
 // Algorithm assumptions: the shared sampling layout selects either one block
-// or a two-launch partial/group pipeline without host reads of device config.
+// or a two-launch partial/finalize pipeline without host reads of device config.
 #include "ops/launcher/speculative_round.h"
 
 #include "ops/common/math.h"
@@ -96,24 +96,21 @@ void accept_greedy_drafts(const Tensor& target_tokens, const Tensor& logits, con
         CUDA_CHECK(cudaGetLastError());
         return;
     }
-    const std::int32_t partial_blocks = div_up(token_domain, kSamplerPartialTileItems);
-    const std::int32_t groups         = sampler_group_count(partial_blocks);
-    const SamplingWorkspace scratch   = layout.bind(workspace);
-    const dim3 partial_grid(static_cast<unsigned int>(partial_blocks),
+    const std::int32_t num_tiles    = sampler_tile_count(token_domain, cols * batch);
+    const SamplingWorkspace scratch = layout.bind(workspace);
+    const dim3 partial_grid(static_cast<unsigned int>(num_tiles),
                             static_cast<unsigned int>(cols), static_cast<unsigned int>(batch));
     CUDA_CHECK(pdl::launch_consumer(
         {dim3(partial_grid), dim3(kSamplerBlock), 0, stream},
         speculative_sampling_partial_topk_kernel<Logit>, static_cast<const Logit*>(logits.data),
         static_cast<const std::int32_t*>(drafts.data),
         static_cast<const std::int32_t*>(current_extents.data), configs, token_domain,
-        physical_rows, cols, drafts.ne[0], scratch, layout.bytes));
+        physical_rows, cols, drafts.ne[0], num_tiles, scratch, layout.bytes));
     CUDA_CHECK(cudaGetLastError());
-    const dim3 batched_group_grid(static_cast<unsigned int>(groups),
-                                  static_cast<unsigned int>(cols),
-                                  static_cast<unsigned int>(batch));
+    const dim3 final_grid(1u, static_cast<unsigned int>(cols), static_cast<unsigned int>(batch));
     CUDA_CHECK(pdl::launch_consumer(
-        {dim3(batched_group_grid), dim3(kSamplerGroupBlock), 0, stream},
-        speculative_sampling_group_finalize_kernel<false, Logit>,
+        {dim3(final_grid), dim3(kSamplerGroupBlock), 0, stream},
+        speculative_sampling_finalize_kernel<false, Logit>,
         static_cast<const std::int32_t*>(target_tokens.data),
         static_cast<const std::int32_t*>(drafts.data), nullptr, nullptr,
         static_cast<const std::int32_t*>(current_extents.data),
@@ -121,7 +118,7 @@ void accept_greedy_drafts(const Tensor& target_tokens, const Tensor& logits, con
         static_cast<std::int32_t*>(licensed_tokens.data),
         static_cast<std::int32_t*>(licensed_counts.data), static_cast<std::int32_t*>(accepted.data),
         configs, static_cast<const Logit*>(logits.data), token_domain, physical_rows, cols,
-        partial_blocks, groups, scratch, layout.bytes));
+        num_tiles, scratch, layout.bytes));
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -150,24 +147,23 @@ void accept_sparse_drafts(const Tensor& target_tokens, const Tensor& logits, con
 
     const SamplingWorkspaceLayout layout =
         make_sampling_workspace_layout(token_domain, cols, kSpeculativeSamplerMaxColumns);
-    const std::int32_t partial_blocks = div_up(token_domain, kSamplerPartialTileItems);
-    const std::int32_t groups         = sampler_group_count(partial_blocks);
-    const SamplingWorkspace scratch   = layout.bind(workspace);
-    const dim3 partial_grid(static_cast<unsigned int>(partial_blocks),
+    const std::int32_t num_tiles    = sampler_tile_count(token_domain, cols * batch);
+    const SamplingWorkspace scratch = layout.bind(workspace);
+    const dim3 partial_grid(static_cast<unsigned int>(num_tiles),
                             static_cast<unsigned int>(cols), static_cast<unsigned int>(batch));
     CUDA_CHECK(pdl::launch_consumer({dim3(partial_grid), dim3(kSamplerBlock), 0, stream},
                                     speculative_sampling_partial_topk_kernel<Logit>,
                                     static_cast<const Logit*>(logits.data),
                                     static_cast<const std::int32_t*>(drafts.data),
                                     static_cast<const std::int32_t*>(current_extents.data), configs,
-                                    token_domain, logits.ne[0], cols, k, scratch, layout.bytes));
+                                    token_domain, logits.ne[0], cols, k, num_tiles, scratch,
+                                    layout.bytes));
     CUDA_CHECK(cudaGetLastError());
 
-    const dim3 group_grid(static_cast<unsigned int>(groups), static_cast<unsigned int>(cols),
-                          static_cast<unsigned int>(batch));
+    const dim3 final_grid(1u, static_cast<unsigned int>(cols), static_cast<unsigned int>(batch));
 
-    CUDA_CHECK(pdl::launch_consumer({dim3(group_grid), dim3(kSamplerGroupBlock), 0, stream},
-                                    speculative_sampling_group_finalize_kernel<true, Logit>,
+    CUDA_CHECK(pdl::launch_consumer({dim3(final_grid), dim3(kSamplerGroupBlock), 0, stream},
+                                    speculative_sampling_finalize_kernel<true, Logit>,
                                     static_cast<const std::int32_t*>(target_tokens.data),
                                     static_cast<const std::int32_t*>(drafts.data),
                                     static_cast<const std::int32_t*>(candidate_ids.data),
@@ -179,8 +175,8 @@ void accept_sparse_drafts(const Tensor& target_tokens, const Tensor& logits, con
                                     static_cast<std::int32_t*>(licensed_counts.data),
                                     static_cast<std::int32_t*>(accepted_drafts.data), configs,
                                     static_cast<const Logit*>(logits.data), token_domain,
-                                    static_cast<std::int32_t>(logits.ne[0]), cols, partial_blocks,
-                                    groups, scratch, layout.bytes));
+                                    static_cast<std::int32_t>(logits.ne[0]), cols, num_tiles,
+                                    scratch, layout.bytes));
 
     CUDA_CHECK(cudaGetLastError());
 }
@@ -271,24 +267,22 @@ void accept_sparse_tree(const Tensor& target_tokens, const Tensor& logits, const
 
     const SamplingWorkspaceLayout layout =
         make_sampling_workspace_layout(token_domain, cols, kSpeculativeSamplerMaxColumns);
-    const std::int32_t partial_blocks = div_up(token_domain, kSamplerPartialTileItems);
-    const std::int32_t groups         = sampler_group_count(partial_blocks);
-    const SamplingWorkspace scratch   = layout.bind(workspace);
-    const dim3 partial_grid(static_cast<unsigned int>(partial_blocks),
+    const std::int32_t num_tiles    = sampler_tile_count(token_domain, cols * batch);
+    const SamplingWorkspace scratch = layout.bind(workspace);
+    const dim3 partial_grid(static_cast<unsigned int>(num_tiles),
                             static_cast<unsigned int>(cols), static_cast<unsigned int>(batch));
     CUDA_CHECK(pdl::launch_consumer({dim3(partial_grid), dim3(kSamplerBlock), 0, stream},
                                     speculative_tree_sampling_partial_topk_kernel<Logit>,
                                     static_cast<const Logit*>(logits.data),
                                     static_cast<const std::int32_t*>(drafts.data),
                                     static_cast<const std::int32_t*>(current_extents.data), configs,
-                                    token_domain, logits.ne[0], scratch, layout.bytes, trees,
-                                    static_cast<int>(cols)));
+                                    token_domain, logits.ne[0], num_tiles, scratch, layout.bytes,
+                                    trees, static_cast<int>(cols)));
     CUDA_CHECK(cudaGetLastError());
 
-    const dim3 group_grid(static_cast<unsigned int>(groups), static_cast<unsigned int>(cols),
-                          static_cast<unsigned int>(batch));
-    CUDA_CHECK(pdl::launch_consumer({dim3(group_grid), dim3(kSamplerGroupBlock), 0, stream},
-                                    speculative_tree_sampling_group_finalize_kernel<Logit>,
+    const dim3 final_grid(1u, static_cast<unsigned int>(cols), static_cast<unsigned int>(batch));
+    CUDA_CHECK(pdl::launch_consumer({dim3(final_grid), dim3(kSamplerGroupBlock), 0, stream},
+                                    speculative_tree_sampling_finalize_kernel<Logit>,
                                     static_cast<const std::int32_t*>(target_tokens.data),
                                     static_cast<const Logit*>(logits.data),
                                     static_cast<const std::int32_t*>(drafts.data),
@@ -303,8 +297,8 @@ void accept_sparse_tree(const Tensor& target_tokens, const Tensor& logits, const
                                     static_cast<std::int32_t*>(accepted_path.data),
                                     static_cast<std::int32_t*>(accepted_branch.data), configs,
                                     token_domain, static_cast<std::int32_t>(logits.ne[0]),
-                                    partial_blocks, groups, scratch, layout.bytes,
-                                    trees, static_cast<int>(cols)));
+                                    num_tiles, scratch, layout.bytes, trees,
+                                    static_cast<int>(cols)));
     CUDA_CHECK(cudaGetLastError());
 }
 

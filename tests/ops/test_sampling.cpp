@@ -929,6 +929,126 @@ int increment_licensed_counts_contract() {
     return failures;
 }
 
+int bitonic_edge_cases_contract() {
+    int failures = 0;
+
+    // 1. Strictly ascending logits (exercises n_pass > 12, deferred flushes, and cap = 1/12/13/20).
+    for (DType dtype : {DType::BF16, DType::FP32}) {
+        constexpr int kDomain = 16384;
+        std::vector<float> col(kDomain);
+        for (int i = 0; i < kDomain; ++i) {
+            const float v = static_cast<float>(i) * 1e-4f;
+            col[static_cast<std::size_t>(i)] =
+                dtype == DType::BF16 ? bf16_to_f32(f32_to_bf16(v)) : v;
+        }
+        for (int top_k : {1, 12, 13, 20}) {
+            ops::SamplingConfig cfg;
+            cfg.temperature = 1.0f;
+            cfg.top_k       = top_k;
+            cfg.seed        = 9100u + static_cast<unsigned long long>(top_k);
+            const auto run  = run_repeated(col, kDomain, 256, 4, cfg, 0, ops::kSamplePurposeDecode, dtype);
+            failures += run.integrity_failures;
+            const Distribution expected = distribution_oracle(col, kDomain, cfg);
+            for (int tok : run.tokens) {
+                if (std::find(expected.tokens.begin(), expected.tokens.end(), tok) == expected.tokens.end()) {
+                    std::cerr << "ascending logits drew out-of-support token " << tok
+                              << " for top_k=" << top_k << '\n';
+                    ++failures;
+                    break;
+                }
+            }
+        }
+    }
+
+    // 2. All-tied logits (including alternating -0.0 / +0.0) must pick strictly from [0, cap).
+    for (DType dtype : {DType::BF16, DType::FP32}) {
+        constexpr int kDomain = 16384;
+        std::vector<float> col(kDomain);
+        for (int i = 0; i < kDomain; ++i) { col[static_cast<std::size_t>(i)] = (i & 1) ? -0.0f : 0.0f; }
+        ops::SamplingConfig cfg;
+        cfg.temperature = 1.0f;
+        cfg.top_k       = 15;
+        cfg.seed        = 7777u;
+        const auto run  = run_repeated(col, kDomain, 256, 4, cfg, 10, ops::kSamplePurposeDecode, dtype);
+        failures += run.integrity_failures;
+        for (int tok : run.tokens) {
+            if (tok < 0 || tok >= 15) {
+                std::cerr << "all-tied +/-0 logits broke lower-id tie-break: " << tok << '\n';
+                ++failures;
+                break;
+            }
+        }
+    }
+
+    // 3. Negative penalties boost a low raw logit into top-1 (must disable non-negative prefilter).
+    for (DType dtype : {DType::BF16, DType::FP32}) {
+        constexpr int kDomain = 16384;
+        constexpr int kWinner = 13579;
+        std::vector<float> col(kDomain, -4.0f);
+        col[kWinner] = -5.0f;
+        std::vector<int> counts(kDomain, 0);
+        counts[kWinner] = 2; // adjusted = -5 - (-2) - 2*(-1) = -1.0 > -4.0
+        ops::SamplingConfig cfg;
+        cfg.temperature       = 1.0f;
+        cfg.top_k             = 1;
+        cfg.presence_penalty  = -2.0f;
+        cfg.frequency_penalty = -1.0f;
+        cfg.seed              = 12345u;
+        const auto run = run_homogeneous_batch(col, kDomain, kDomain, 1, cfg, 0,
+                                               ops::kSamplePurposeDecode, &counts, dtype);
+        failures += run.integrity_failures;
+        failures += verify_exact("negative penalties boost winner", run.tokens, {kWinner});
+    }
+
+    // 4. Negative NaN (0xffc00000) with positive presence_penalty canonicalizes to +NaN and must
+    //    not be skipped by the finite threshold prefilter.
+    {
+        constexpr int kDomain = 16384;
+        constexpr int kBad    = 12345;
+        std::uint32_t neg_nan_bits = 0xffc00000u;
+        float neg_nan              = 0.0f;
+        std::memcpy(&neg_nan, &neg_nan_bits, sizeof(float));
+        std::vector<float> col(kDomain, 0.0f);
+        col[kBad] = neg_nan;
+        std::vector<int> counts(kDomain, 0);
+        counts[kBad] = 1;
+
+        DeviceBuffer d_logits = to_device(col);
+        DeviceBuffer d_counts = to_device(counts);
+        GuardedDeviceBuffer d_out(sizeof(std::int32_t));
+        GuardedDeviceBuffer d_flag(sizeof(std::int32_t));
+        const int zero = 0;
+        d_flag.copy_from_host(&zero, sizeof(int));
+
+        ops::SamplingConfig cfg;
+        cfg.temperature      = 1.0f;
+        cfg.top_k            = 20;
+        cfg.presence_penalty = 1.0f;
+        cfg.token_counts     = static_cast<std::int32_t*>(d_counts.p);
+        cfg.nonfinite        = static_cast<std::int32_t*>(d_flag.data());
+        DeviceBuffer d_cfg   = to_device(std::vector<ops::SamplingConfig>{cfg});
+        DeviceBuffer d_pos   = to_device(std::vector<std::int32_t>{0});
+
+        Tensor t_logits(d_logits.p, DType::FP32, {kDomain, 1});
+        Tensor t_out(d_out.data(), DType::I32, {1});
+        Tensor t_pos(d_pos.p, DType::I32, {1});
+        WorkspaceArena workspace(std::max<std::size_t>(
+            256, ops::sampling_workspace_capacity_bytes(kDomain, 1, 1)));
+        ops::sample(t_logits, t_out, kDomain, static_cast<const ops::SamplingConfig*>(d_cfg.p),
+                    t_pos, ops::kSamplePurposeDecode, workspace, nullptr);
+        cuda_synchronize();
+
+        failures += verify_exact("negative NaN with penalty publishes token 0",
+                                 from_device<int>(d_out.data(), 1), {0});
+        failures += verify_exact("negative NaN with penalty flags nonfinite",
+                                 from_device<int>(d_flag.data(), 1), {1});
+        failures += d_out.verify_guards("negative NaN out");
+        failures += d_flag.verify_guards("negative NaN flag");
+    }
+
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -966,6 +1086,7 @@ int main() {
     failures += increment_licensed_counts_contract();
     failures += grammar_mask_contract();
     failures += nonfinite_contract();
+    failures += bitonic_edge_cases_contract();
 
     std::cout << (failures == 0 ? "OK" : "FAIL") << " sample public contract\n";
     return failures == 0 ? 0 : 1;

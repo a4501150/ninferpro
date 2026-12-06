@@ -3,8 +3,8 @@
 // Implements: include/infernix/ops/sampling.h
 // Match: contiguous FP32 or BF16 logits, physical stride >= token domain, and at most
 // sixteen columns on the multi-block route.
-// Algorithm assumptions: 256-thread/2-item partial tiles feed bounded top-20
-// group merges through caller-owned workspace; unsupported finite geometries
+// Algorithm assumptions: <= kSamplerMaxTiles threshold-filtered warp-bitonic top-20 tiles feed
+// one finalize CTA per column through caller-owned workspace; unsupported finite geometries
 // use the semantically identical single-block fallback.
 
 #include "ops/kernel/sampling_device.cuh"
@@ -66,13 +66,8 @@ __launch_bounds__(kSamplerBlock) __global__
         return;
     }
 
-    const int partial_blocks = div_up(token_domain, kSamplerPartialTileItems);
-    const int group_count    = sampler_group_count(partial_blocks);
-    // No-op when the scratch/group path owns this shape (see sample_batch_launch).
-    if (sampler_multiblock_ok(token_domain, static_cast<int>(gridDim.x), partial_blocks,
-                              group_count)) {
-        return;
-    }
+    // No-op when the multi-block path owns this shape (see sample_batch_launch).
+    if (sampler_multiblock_ok(token_domain, static_cast<int>(gridDim.x))) { return; }
 
     __shared__ float cand_val[kSamplerCandidateCap];
     __shared__ int cand_idx[kSamplerCandidateCap];
@@ -109,176 +104,43 @@ template <class Logit>
 __launch_bounds__(kSamplerBlock) __global__
     void sampling_partial_topk_kernel(const Logit* logits, const SamplingConfig* cfg_ptr,
                                       std::int32_t token_domain, std::int32_t physical_rows,
-                                      SamplingWorkspace workspace) {
+                                      std::int32_t num_tiles, SamplingWorkspace workspace) {
     const int col            = static_cast<int>(blockIdx.y);
-    const int partial        = static_cast<int>(blockIdx.x);
+    const int tile           = static_cast<int>(blockIdx.x);
     const SamplingConfig cfg = cfg_ptr[col];
-    if (partial == 0 && threadIdx.x == 0) { workspace.group_done[col] = 0; }
-
-    __shared__ typename SamplingPartialSort::TempStorage sort_storage;
-    __shared__ unsigned long long greedy_warp_keys[kSamplerBlock / 32];
-    unsigned long long keys[kSamplerItemsPerThread];
-
-    const bool greedy       = !(cfg.temperature > 0.0f);
-    const bool penalties    = sampling_adjusts(cfg);
-    const int cap           = greedy ? 1 : sampling_candidate_cap(cfg, token_domain);
-    const std::int64_t base = static_cast<std::int64_t>(col) * physical_rows;
-    const int tile_start    = partial * kSamplerPartialTileItems;
-#pragma unroll
-    for (int item = 0; item < kSamplerItemsPerThread; ++item) {
-        const int v = tile_start + item * blockDim.x + threadIdx.x;
-        if (v < token_domain) {
-            const float raw = sampling_logit(logits[base + v]);
-            const float x =
-                (penalties || cfg.mask.words) ? sampling_adjusted_logit(raw, v, cfg) : raw;
-            keys[item]      = sampling_sort_key(x, v);
-        } else {
-            keys[item] = 0ull;
-        }
-    }
-    if (greedy) {
-        unsigned long long best = keys[0];
-#pragma unroll
-        for (int item = 1; item < kSamplerItemsPerThread; ++item) {
-            if (keys[item] > best) { best = keys[item]; }
-        }
-        best = sampling_block_max_key(best, greedy_warp_keys);
-        if (threadIdx.x == 0) {
-            const int off               = sampling_partial_offset(workspace, col, partial, 0);
-            workspace.partial_keys[off] = best;
-        }
-        return;
-    }
-    SamplingPartialSort(sort_storage).Sort(keys, SamplingKeyGreater{});
-
-#pragma unroll
-    for (int item = 0; item < kSamplerItemsPerThread; ++item) {
-        const int rank = threadIdx.x * kSamplerItemsPerThread + item;
-        if (rank < cap) {
-            const int off               = sampling_partial_offset(workspace, col, partial, rank);
-            workspace.partial_keys[off] = keys[item];
-        }
-    }
+    const bool greedy        = !(cfg.temperature > 0.0f);
+    const int cap            = greedy ? 1 : sampling_candidate_cap(cfg, token_domain);
+    const std::int64_t base  = static_cast<std::int64_t>(col) * physical_rows;
+    sampling_tile_topk_scan(logits, base, token_domain, num_tiles, tile, cfg, cap, greedy, nullptr,
+                            0, workspace, col);
 }
 
-__launch_bounds__(kSamplerGroupBlock) __global__ void sampling_group_finalize_sample_kernel(
+__launch_bounds__(kSamplerGroupBlock) __global__ void sampling_finalize_sample_kernel(
     std::int32_t* out, const SamplingConfig* cfg_ptr, const std::int32_t* logical_positions,
-    std::int32_t purpose, std::int32_t token_domain, std::int32_t partial_blocks,
-    std::int32_t group_count, SamplingWorkspace workspace) {
-    const int group          = static_cast<int>(blockIdx.x);
+    std::int32_t purpose, std::int32_t token_domain, std::int32_t num_tiles,
+    SamplingWorkspace workspace) {
     const int col            = static_cast<int>(blockIdx.y);
-    const int tid            = threadIdx.x;
+    const int tid            = static_cast<int>(threadIdx.x);
     const SamplingConfig cfg = cfg_ptr[col];
-    __shared__ typename SamplingGroupSort::TempStorage sort_storage;
+    const bool greedy        = !(cfg.temperature > 0.0f);
+    const int cap            = greedy ? 1 : sampling_candidate_cap(cfg, token_domain);
+
     __shared__ float cand_val[kSamplerCandidateCap];
     __shared__ int cand_idx[kSamplerCandidateCap];
     __shared__ float prob[kSamplerCandidateCap];
     __shared__ int n_support;
-    __shared__ int is_last;
-    __shared__ unsigned long long greedy_warp_keys[kSamplerGroupBlock / 32];
-    unsigned long long keys[kSamplerGroupItemsPerThread];
 
-    const bool greedy = !(cfg.temperature > 0.0f);
-    const int cap     = greedy ? 1 : sampling_candidate_cap(cfg, token_domain);
-    // The preceding partial launch initializes group_done[col], so caller-owned
-    // workspace does not rely on prior contents or a separate memset launch.
-
-    const int group_begin = group * kSamplerPartialsPerGroup;
-    int group_partials    = partial_blocks - group_begin;
-    if (group_partials < 0) { group_partials = 0; }
-    if (group_partials > kSamplerPartialsPerGroup) { group_partials = kSamplerPartialsPerGroup; }
+    sampling_merge_partial_tiles(workspace, col, num_tiles, cap, greedy, cand_val, cand_idx);
 
     if (greedy) {
-        unsigned long long best = 0ull;
-        for (int p = tid; p < group_partials; p += blockDim.x) {
-            const int off = sampling_partial_offset(workspace, col, group_begin + p, 0);
-            if (workspace.partial_keys[off] > best) { best = workspace.partial_keys[off]; }
-        }
-        best = sampling_block_max_key(best, greedy_warp_keys);
-        if (tid == 0) {
-            const int out_off = sampling_partial_offset(workspace, col, partial_blocks + group, 0);
-            workspace.partial_keys[out_off] = best;
-            __threadfence();
-            const int done = atomicAdd(&workspace.group_done[col], 1) + 1;
-            is_last        = (done == group_count) ? 1 : 0;
-        }
-        __syncthreads();
-        if (!is_last) { return; }
-
-        best = 0ull;
-        for (int p = tid; p < group_count; p += blockDim.x) {
-            const int off = sampling_partial_offset(workspace, col, partial_blocks + p, 0);
-            if (workspace.partial_keys[off] > best) { best = workspace.partial_keys[off]; }
-        }
-        best = sampling_block_max_key(best, greedy_warp_keys);
         if (tid == 0) {
             const int picked =
-                isfinite(sampling_key_float(best)) ? sampling_key_index(best) : sampling_report_nonfinite(cfg);
+                isfinite(cand_val[0]) ? cand_idx[0] : sampling_report_nonfinite(cfg);
             out[col] = picked;
             if (cfg.token_counts != nullptr) { atomicAdd(&cfg.token_counts[picked], 1); }
-            workspace.group_done[col] = 0;
         }
         return;
     }
-
-    const int group_n = group_partials * cap;
-#pragma unroll
-    for (int item = 0; item < kSamplerGroupItemsPerThread; ++item) {
-        const int p = item * blockDim.x + tid;
-        if (p < group_n) {
-            const int partial = group_begin + p / cap;
-            const int j       = p - (p / cap) * cap;
-            const int off     = sampling_partial_offset(workspace, col, partial, j);
-            keys[item]        = workspace.partial_keys[off];
-        } else {
-            keys[item] = 0ull;
-        }
-    }
-    SamplingGroupSort(sort_storage).Sort(keys, SamplingKeyGreater{});
-
-#pragma unroll
-    for (int item = 0; item < kSamplerGroupItemsPerThread; ++item) {
-        const int rank = tid * kSamplerGroupItemsPerThread + item;
-        if (rank < cap) {
-            const int out_off =
-                sampling_partial_offset(workspace, col, partial_blocks + group, rank);
-            workspace.partial_keys[out_off] = keys[item];
-        }
-    }
-    __syncthreads();
-
-    if (tid == 0) {
-        __threadfence();
-        const int done = atomicAdd(&workspace.group_done[col], 1) + 1;
-        is_last        = (done == group_count) ? 1 : 0;
-    }
-    __syncthreads();
-    if (!is_last) { return; }
-
-    const int final_n = group_count * cap;
-#pragma unroll
-    for (int item = 0; item < kSamplerGroupItemsPerThread; ++item) {
-        const int p = item * blockDim.x + tid;
-        if (p < final_n) {
-            const int partial = partial_blocks + p / cap;
-            const int j       = p - (p / cap) * cap;
-            const int off     = sampling_partial_offset(workspace, col, partial, j);
-            keys[item]        = workspace.partial_keys[off];
-        } else {
-            keys[item] = 0ull;
-        }
-    }
-    SamplingGroupSort(sort_storage).Sort(keys, SamplingKeyGreater{});
-
-#pragma unroll
-    for (int item = 0; item < kSamplerGroupItemsPerThread; ++item) {
-        const int rank = tid * kSamplerGroupItemsPerThread + item;
-        if (rank < cap) {
-            cand_val[rank] = sampling_key_float(keys[item]);
-            cand_idx[rank] = sampling_key_index(keys[item]);
-        }
-    }
-    __syncthreads();
 
     sampling_normalize_support(cfg, cand_val, cand_idx, prob, &n_support, cap);
     if (tid == 0) {
@@ -295,7 +157,6 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void sampling_group_finalize_sa
         }
         out[col] = picked;
         if (cfg.token_counts != nullptr) { atomicAdd(&cfg.token_counts[picked], 1); }
-        workspace.group_done[col] = 0;
     }
 }
 

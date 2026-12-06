@@ -13,34 +13,39 @@
 
 namespace infernix::ops {
 
-inline constexpr int kSamplerBlock               = 256;
-inline constexpr int kSamplerTileItems           = 256;
-inline constexpr int kSamplerItemsPerThread      = 2;
-inline constexpr int kSamplerPartialTileItems    = kSamplerBlock * kSamplerItemsPerThread;
-inline constexpr int kSamplerGroupBlock          = 256;
-inline constexpr int kSamplerGroupItemsPerThread = 2;
-inline constexpr int kSamplerGroupTileItems      = kSamplerGroupBlock * kSamplerGroupItemsPerThread;
-inline constexpr int kSamplerPartialsPerGroup    = 25;
-inline constexpr int kSamplerFastCandidates      = 20;
-inline constexpr int kSamplerCandidateCap        = kSamplerFastCandidates;
-inline constexpr int kSamplerMaxColumns          = 16;
+inline constexpr int kSamplerBlock                 = 256;
+inline constexpr int kSamplerTileItems             = 256;
+inline constexpr int kSamplerGroupBlock            = 256;
+inline constexpr int kSamplerFastCandidates        = 20;
+inline constexpr int kSamplerCandidateCap          = kSamplerFastCandidates;
+inline constexpr int kSamplerMaxTiles              = 64;
+inline constexpr int kSamplerMaxColumns            = 16;
 inline constexpr int kSpeculativeSamplerMaxColumns = 64;
 
-static_assert(kSamplerPartialsPerGroup * kSamplerCandidateCap <= kSamplerGroupTileItems,
-              "group merge tile must hold one group's candidates");
-
-__host__ __device__ inline int sampler_group_count(int partial_blocks) {
-    return div_up(partial_blocks, kSamplerPartialsPerGroup);
+__host__ __device__ inline int sampler_max_tiles(int vocab) {
+    const int blocks = div_up(vocab, kSamplerBlock);
+    return blocks < kSamplerMaxTiles ? blocks : kSamplerMaxTiles;
 }
 
-// The multi-block route is deliberately finite. A single final merge tile must
-// hold every group candidate. Ordinary sampling retains its 16-column route;
+// Tile count per column for a given vocabulary and total column count (batch * cols).
+// Keeps the grid saturated (~512-1024 CTAs) on small batches while limiting partial-key traffic
+// and finalize merge work on wide speculative rounds. Always bounded by sampler_max_tiles(vocab).
+__host__ __device__ inline int sampler_tile_count(int vocab, int total_columns) {
+    const int max_tiles = sampler_max_tiles(vocab);
+    if (total_columns <= 0 || max_tiles <= 1) { return max_tiles > 0 ? max_tiles : 1; }
+    constexpr int kTargetGridCtas = 512;
+    constexpr int kMinTilesPerCol = 8;
+    int tiles                     = div_up(kTargetGridCtas, total_columns);
+    if (tiles < kMinTilesPerCol) { tiles = kMinTilesPerCol; }
+    if (tiles > max_tiles) { tiles = max_tiles; }
+    return tiles;
+}
+
+// The multi-block route is deliberately finite. Ordinary sampling retains its 16-column route;
 // speculative verification explicitly opts into up to 64 columns.
-__host__ __device__ inline bool sampler_multiblock_ok(int vocab, int cols, int partial_blocks,
-                                                      int group_count,
+__host__ __device__ inline bool sampler_multiblock_ok(int vocab, int cols,
                                                       int max_columns = kSamplerMaxColumns) {
-    return vocab > kSamplerTileItems && cols > 0 && cols <= max_columns && partial_blocks > 0 &&
-           group_count > 0 && (group_count * kSamplerCandidateCap) <= kSamplerGroupTileItems;
+    return vocab > kSamplerTileItems && cols > 0 && cols <= max_columns;
 }
 
 struct SamplingWorkspace {
@@ -48,7 +53,6 @@ struct SamplingWorkspace {
     std::int32_t* dist_idx                   = nullptr;
     float* dist_prob                         = nullptr;
     std::int32_t* dist_support               = nullptr;
-    std::int32_t* group_done                 = nullptr;
     std::int32_t* speculative_finalize_count = nullptr;
     std::int32_t partial_stride              = 0;
 };
@@ -58,7 +62,6 @@ struct SamplingWorkspaceLayout {
     TensorRegion dist_idx;
     TensorRegion dist_prob;
     TensorRegion dist_support;
-    TensorRegion group_done;
     TensorRegion speculative_finalize_count;
     std::size_t bytes           = 0;
     std::int32_t partial_stride = 0;
@@ -71,7 +74,6 @@ struct SamplingWorkspaceLayout {
             static_cast<std::int32_t*>(dist_idx.bind(backing).data),
             static_cast<float*>(dist_prob.bind(backing).data),
             static_cast<std::int32_t*>(dist_support.bind(backing).data),
-            static_cast<std::int32_t*>(group_done.bind(backing).data),
             static_cast<std::int32_t*>(speculative_finalize_count.bind(backing).data),
             partial_stride,
         };
@@ -84,14 +86,10 @@ make_sampling_workspace_layout(std::int32_t token_domain, std::int32_t columns,
     SamplingWorkspaceLayout out;
     if (token_domain <= 0 || columns <= 0) { return out; }
 
-    const std::int32_t partial_blocks = div_up(token_domain, kSamplerPartialTileItems);
-    const std::int32_t groups         = sampler_group_count(partial_blocks);
-    if (!sampler_multiblock_ok(token_domain, columns, partial_blocks, groups, max_columns)) {
-        return out;
-    }
+    if (!sampler_multiblock_ok(token_domain, columns, max_columns)) { return out; }
 
     out.multiblock     = true;
-    out.partial_stride = partial_blocks + groups;
+    out.partial_stride = sampler_max_tiles(token_domain);
 
     LayoutBuilder layout;
     out.partial_keys =
@@ -103,7 +101,6 @@ make_sampling_workspace_layout(std::int32_t token_domain, std::int32_t columns,
                                       "sampling speculative distribution probabilities");
     out.dist_support =
         layout.add_tensor(DType::I32, {columns}, 256, "sampling speculative support sizes");
-    out.group_done = layout.add_tensor(DType::I32, {columns}, 256, "sampling group counters");
     out.speculative_finalize_count =
         layout.add_tensor(DType::I32, {1}, 256, "sampling speculative finalize counter");
     // Speculative acceptance replicates this complete layout once per batch row. Preserve the

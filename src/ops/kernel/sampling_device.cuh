@@ -10,9 +10,6 @@
 #include "ops/common/score_id_order.cuh"
 #include "infernix/ops/sampling.h"
 
-#include <cub/block/block_merge_sort.cuh>
-#include <cub/warp/warp_merge_sort.cuh>
-
 #include <cuda_bf16.h>
 #include <climits>
 #include <cstdint>
@@ -20,44 +17,74 @@
 
 namespace infernix::ops {
 
-using SamplingPartialSort =
-    cub::BlockMergeSort<unsigned long long, kSamplerBlock, kSamplerItemsPerThread>;
-using SamplingGroupSort =
-    cub::BlockMergeSort<unsigned long long, kSamplerGroupBlock, kSamplerGroupItemsPerThread>;
-inline constexpr int kSamplingTileWarps              = kSamplerBlock / 32;
-inline constexpr int kSamplingTileIndexBits          = 9;
-inline constexpr unsigned int kSamplingTileIndexMask = (1u << kSamplingTileIndexBits) - 1u;
-static_assert(kSamplerPartialTileItems == (1 << kSamplingTileIndexBits));
-
-using SamplingTileWarpSort     = cub::WarpMergeSort<unsigned long long, kSamplerItemsPerThread>;
-using SamplingBf16TileWarpSort = cub::WarpMergeSort<unsigned int, kSamplerItemsPerThread>;
-
-struct SamplingTileTopKStorage {
-    typename SamplingTileWarpSort::TempStorage warp[kSamplingTileWarps];
-    unsigned long long candidates[kSamplingTileWarps * kSamplerCandidateCap];
-};
-
-struct SamplingBf16TileTopKStorage {
-    typename SamplingBf16TileWarpSort::TempStorage warp[kSamplingTileWarps];
-    unsigned int candidates[kSamplingTileWarps * kSamplerCandidateCap];
-};
-
-union SamplingPartialTopKStorage {
-    SamplingTileTopKStorage fp32;
-    SamplingBf16TileTopKStorage bf16;
-};
-
-struct SamplingKeyGreater {
-    __device__ __forceinline__ bool operator()(unsigned long long a, unsigned long long b) const {
-        return a > b;
+// Exact descending 32-lane bitonic warp sort and threshold-filtered top-20 merge.
+// Kept intra-TU __noinline__ so multiple merge sites share one compact bitonic network in I-cache.
+static __device__ __noinline__ unsigned long long sampling_warp_sort32_desc(unsigned long long v,
+                                                                            int lane) {
+#pragma unroll
+    for (int size = 2; size <= 32; size <<= 1) {
+        const bool asc = ((lane & size) != 0);
+#pragma unroll
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            const unsigned long long o = __shfl_xor_sync(0xffffffffu, v, stride);
+            const bool lo_lane         = ((lane & stride) == 0);
+            const bool take_max        = (lo_lane != asc);
+            v                          = take_max ? (v > o ? v : o) : (v < o ? v : o);
+        }
     }
-};
+    return v;
+}
 
-struct SamplingUintGreater {
-    __device__ __forceinline__ bool operator()(unsigned int a, unsigned int b) const {
-        return a > b;
+__device__ __forceinline__ unsigned long long
+sampling_warp_merge_top20_from32(unsigned long long top20, unsigned long long in_key,
+                                 unsigned int mask, int lane) {
+    const int n_pass = __popc(mask);
+    if (n_pass <= 12) {
+        const int r = lane - 20;
+        const unsigned int s_lane =
+            (r >= 0 && r < n_pass) ? __fns(mask, 0u, r + 1) : 0u;
+        const unsigned long long s = __shfl_sync(0xffffffffu, in_key, static_cast<int>(s_lane));
+        return sampling_warp_sort32_desc((lane < 20) ? top20 : ((r < n_pass) ? s : 0ull), lane);
     }
-};
+    if (mask & 0x00000FFFu) {
+        const unsigned long long s =
+            __shfl_sync(0xffffffffu, in_key, (lane >= 20) ? (lane - 20) : 0);
+        top20 = sampling_warp_sort32_desc((lane < 20) ? top20 : s, lane);
+    }
+    if (mask & 0x00FFF000u) {
+        const unsigned long long s =
+            __shfl_sync(0xffffffffu, in_key, (lane >= 20) ? (lane - 8) : 0);
+        top20 = sampling_warp_sort32_desc((lane < 20) ? top20 : s, lane);
+    }
+    if (mask & 0xFF000000u) {
+        const unsigned long long s =
+            __shfl_sync(0xffffffffu, in_key, (lane >= 20 && lane < 28) ? (lane + 4) : 0);
+        top20 = sampling_warp_sort32_desc((lane < 20) ? top20 : ((lane < 28) ? s : 0ull), lane);
+    }
+    return top20;
+}
+
+__device__ __forceinline__ unsigned long long
+sampling_warp_merge_top20(unsigned long long top20, unsigned long long cand20, int cap, int lane) {
+    const unsigned long long thresh   = __shfl_sync(0xffffffffu, top20, cap - 1);
+    const unsigned long long cand_max = __shfl_sync(0xffffffffu, cand20, 0);
+    if (cand_max <= thresh) { return top20; }
+    const unsigned long long lo12 =
+        __shfl_sync(0xffffffffu, cand20, (lane >= 20) ? (lane - 20) : 0);
+    top20 =
+        sampling_warp_sort32_desc((lane < 20) ? top20 : ((lane - 20 < cap) ? lo12 : 0ull), lane);
+    if (cap > 12) {
+        const unsigned long long new_thresh = __shfl_sync(0xffffffffu, top20, cap - 1);
+        const unsigned long long c12        = __shfl_sync(0xffffffffu, cand20, 12);
+        if (c12 > new_thresh) {
+            const unsigned long long hi8 =
+                __shfl_sync(0xffffffffu, cand20, (lane >= 20 && lane < 28) ? (lane - 8) : 0);
+            top20 = sampling_warp_sort32_desc(
+                (lane < 20) ? top20 : ((lane < 28 && lane - 8 < cap) ? hi8 : 0ull), lane);
+        }
+    }
+    return top20;
+}
 
 __device__ inline unsigned long long sampling_block_max_key(unsigned long long key,
                                                             unsigned long long* warp_keys) {
@@ -116,25 +143,6 @@ __device__ __forceinline__ unsigned long long sampling_sort_key(float v, int idx
     return score_id_order_key(v, idx);
 }
 
-__device__ __forceinline__ unsigned int sampling_bf16_tile_sort_key(__nv_bfloat16 v,
-                                                                    int tile_index) {
-    unsigned int bits = __bfloat16_as_ushort(v);
-    if ((bits & 0x7fffu) == 0u) { bits = 0u; }
-    const unsigned int ordered = (bits & 0x8000u) ? ((~bits) & 0xffffu) : (bits ^ 0x8000u);
-    return (ordered << kSamplingTileIndexBits) |
-           (kSamplingTileIndexMask - static_cast<unsigned int>(tile_index));
-}
-
-__device__ __forceinline__ unsigned long long sampling_expand_bf16_tile_sort_key(unsigned int key,
-                                                                                 int tile_start) {
-    if (key == 0u) { return 0ull; }
-    const unsigned int ordered = key >> kSamplingTileIndexBits;
-    const unsigned int bits    = (ordered & 0x8000u) ? (ordered ^ 0x8000u) : ((~ordered) & 0xffffu);
-    const int token            = tile_start + static_cast<int>(kSamplingTileIndexMask) -
-                      static_cast<int>(key & kSamplingTileIndexMask);
-    return sampling_sort_key(__uint_as_float(bits << 16), token);
-}
-
 __device__ __forceinline__ float sampling_key_float(unsigned long long key) {
     return score_from_order_key(key);
 }
@@ -156,80 +164,6 @@ __device__ __forceinline__ int sampling_candidate_cap(const SamplingConfig& cfg,
 __device__ __forceinline__ int sampling_partial_offset(const SamplingWorkspace& workspace, int col,
                                                        int partial, int j) {
     return ((col * workspace.partial_stride + partial) * kSamplerCandidateCap) + j;
-}
-
-__device__ inline void sampling_store_tile_topk(unsigned long long (&keys)[kSamplerItemsPerThread],
-                                                int cap, SamplingWorkspace workspace, int col,
-                                                int partial, SamplingTileTopKStorage& storage) {
-    const int warp = static_cast<int>(threadIdx.x) >> 5;
-    const int lane = static_cast<int>(threadIdx.x) & 31;
-    SamplingTileWarpSort(storage.warp[warp]).Sort(keys, SamplingKeyGreater{});
-#pragma unroll
-    for (int item = 0; item < kSamplerItemsPerThread; ++item) {
-        const int rank = lane * kSamplerItemsPerThread + item;
-        if (rank < kSamplerCandidateCap) {
-            storage.candidates[warp * kSamplerCandidateCap + rank] = keys[item];
-        }
-    }
-    __syncthreads();
-
-    if (warp != 0) { return; }
-    if (lane < kSamplingTileWarps) {
-        constexpr unsigned int kMergeMask = (1u << kSamplingTileWarps) - 1u;
-        int position                      = 0;
-        for (int rank = 0; rank < cap; ++rank) {
-            const unsigned long long key =
-                storage.candidates[lane * kSamplerCandidateCap + position];
-            const unsigned int high     = static_cast<unsigned int>(key >> 32);
-            const unsigned int max_high = __reduce_max_sync(kMergeMask, high);
-            const unsigned int low      = high == max_high ? static_cast<unsigned int>(key) : 0u;
-            const unsigned int max_low  = __reduce_max_sync(kMergeMask, low);
-            const unsigned int winners =
-                __ballot_sync(kMergeMask, high == max_high && low == max_low);
-            const int source = __ffs(static_cast<int>(winners)) - 1;
-            if (lane == 0) {
-                const int off = sampling_partial_offset(workspace, col, partial, rank);
-                workspace.partial_keys[off] =
-                    (static_cast<unsigned long long>(max_high) << 32) | max_low;
-            }
-            if (lane == source) { ++position; }
-        }
-    }
-}
-
-__device__ inline void sampling_store_bf16_tile_topk(unsigned int (&keys)[kSamplerItemsPerThread],
-                                                     int cap, int tile_start,
-                                                     SamplingWorkspace workspace, int col,
-                                                     int partial,
-                                                     SamplingBf16TileTopKStorage& storage) {
-    const int warp = static_cast<int>(threadIdx.x) >> 5;
-    const int lane = static_cast<int>(threadIdx.x) & 31;
-    SamplingBf16TileWarpSort(storage.warp[warp]).Sort(keys, SamplingUintGreater{});
-#pragma unroll
-    for (int item = 0; item < kSamplerItemsPerThread; ++item) {
-        const int rank = lane * kSamplerItemsPerThread + item;
-        if (rank < kSamplerCandidateCap) {
-            storage.candidates[warp * kSamplerCandidateCap + rank] = keys[item];
-        }
-    }
-    __syncthreads();
-
-    if (warp != 0) { return; }
-    if (lane < kSamplingTileWarps) {
-        constexpr unsigned int kMergeMask = (1u << kSamplingTileWarps) - 1u;
-        int position                      = 0;
-        for (int rank = 0; rank < cap; ++rank) {
-            const unsigned int key     = storage.candidates[lane * kSamplerCandidateCap + position];
-            const unsigned int best    = __reduce_max_sync(kMergeMask, key);
-            const unsigned int winners = __ballot_sync(kMergeMask, key == best);
-            const int source           = __ffs(static_cast<int>(winners)) - 1;
-            if (lane == 0) {
-                const int off = sampling_partial_offset(workspace, col, partial, rank);
-                workspace.partial_keys[off] = sampling_expand_bf16_tile_sort_key(best, tile_start);
-            }
-            if (lane == source) { ++position; }
-        }
-    }
 }
 
 __device__ __forceinline__ int sampling_dist_offset(int col, int j) {
@@ -447,6 +381,421 @@ __device__ inline void sampling_build_truncated_block_fast(
     }
     __syncthreads();
     sampling_normalize_support(cfg, cand_val, cand_idx, prob, n_support, fast_cap);
+}
+
+// Per-warp running top-`cap` accumulator with a 12-lane deferred sort buffer in lanes [20, 32).
+// Every element in lanes [0, cap) came from strictly earlier chunks, so for non-negative
+// adjustments any subsequent raw logit <= thresh_val cannot enter top-`cap` even on tie-break.
+struct SamplingWarpTopK {
+    unsigned long long top20  = 0ull;
+    unsigned long long thresh = 0ull;
+    float thresh_val          = 0.0f;
+    __nv_bfloat162 thresh_bf162{};
+    bool initialized          = false;
+    bool thresh_finite        = false;
+    int pending               = 0;
+    int cap                   = kSamplerCandidateCap;
+    int lane                  = 0;
+
+    __device__ __forceinline__ void init(int c, int l) {
+        thresh_val = -CUDART_INF_F;
+        cap        = c;
+        lane       = l;
+    }
+
+    __device__ __forceinline__ void refresh_thresh() {
+        thresh        = __shfl_sync(0xffffffffu, top20, cap - 1);
+        thresh_val    = (thresh != 0ull) ? sampling_key_float(thresh) : -CUDART_INF_F;
+        thresh_finite = (thresh != 0ull) && isfinite(thresh_val);
+        if (thresh_finite) {
+            thresh_bf162 = __bfloat162bfloat162(__float2bfloat16_rd(thresh_val));
+        }
+    }
+
+    __device__ __forceinline__ void flush() {
+        if (pending > 0) {
+            top20   = sampling_warp_sort32_desc((lane < 20 + pending) ? top20 : 0ull, lane);
+            pending = 0;
+            refresh_thresh();
+        }
+    }
+
+    __device__ __forceinline__ void push32(unsigned long long in_key) {
+        if (!initialized) {
+            top20       = sampling_warp_sort32_desc(in_key, lane);
+            initialized = true;
+            refresh_thresh();
+            return;
+        }
+        unsigned int mask = __ballot_sync(0xffffffffu, in_key > thresh);
+        if (mask == 0u) { return; }
+        int n_pass = __popc(mask);
+        if (pending + n_pass <= 12) {
+            const int r = lane - (20 + pending);
+            const unsigned int src =
+                (r >= 0 && r < n_pass) ? __fns(mask, 0u, r + 1) : 0u;
+            const unsigned long long s = __shfl_sync(0xffffffffu, in_key, static_cast<int>(src));
+            if (r >= 0 && r < n_pass) { top20 = s; }
+            pending += n_pass;
+            if (pending == 12) { flush(); }
+            return;
+        }
+        if (pending > 0) {
+            flush();
+            mask = __ballot_sync(0xffffffffu, in_key > thresh);
+            if (mask == 0u) { return; }
+            n_pass = __popc(mask);
+            if (n_pass <= 12) {
+                const int r = lane - 20;
+                const unsigned int src =
+                    (r >= 0 && r < n_pass) ? __fns(mask, 0u, r + 1) : 0u;
+                const unsigned long long s =
+                    __shfl_sync(0xffffffffu, in_key, static_cast<int>(src));
+                if (r >= 0 && r < n_pass) { top20 = s; }
+                pending = n_pass;
+                if (pending == 12) { flush(); }
+                return;
+            }
+        }
+        top20 = sampling_warp_merge_top20_from32(top20, in_key, mask, lane);
+        refresh_thresh();
+    }
+};
+
+// 3-step parallel tree merge of 8 warps' sorted top-`cap` lists into smem[0][0..cap-1].
+// Returns warp 0's final merged lane key; other warps' return values are unused.
+template <int NumWarps>
+__device__ __forceinline__ unsigned long long
+sampling_block_merge_warps(unsigned long long my_top20, int cap, int warp, int lane,
+                           unsigned long long (&smem)[NumWarps][kSamplerCandidateCap]) {
+    static_assert(NumWarps == 8);
+    if (lane < kSamplerCandidateCap) { smem[warp][lane] = (lane < cap) ? my_top20 : 0ull; }
+    __syncthreads();
+#pragma unroll 1
+    for (int stride = NumWarps / 2; stride > 0; stride >>= 1) {
+        if (warp < stride) {
+            const unsigned long long cand = (lane < cap) ? smem[warp + stride][lane] : 0ull;
+            my_top20                      = sampling_warp_merge_top20(my_top20, cand, cap, lane);
+            if (lane < kSamplerCandidateCap) { smem[warp][lane] = (lane < cap) ? my_top20 : 0ull; }
+        }
+        __syncthreads();
+    }
+    return my_top20;
+}
+
+__device__ __forceinline__ float sampling_extract_bf16_u4(const uint4& raw4, int e) {
+    const std::uint32_t w = (e < 4) ? ((e < 2) ? raw4.x : raw4.y) : ((e < 6) ? raw4.z : raw4.w);
+    const std::uint16_t h = static_cast<std::uint16_t>((e & 1) ? (w >> 16) : (w & 0xffffu));
+    return __bfloat162float(__ushort_as_bfloat16(h));
+}
+
+__device__ __forceinline__ float sampling_extract_f32_f4(const float4& raw4, int e) {
+    return (e < 2) ? ((e == 0) ? raw4.x : raw4.y) : ((e == 2) ? raw4.z : raw4.w);
+}
+
+// Scans one vocab tile [t_begin, t_end) and stores its top-`cap` keys into
+// workspace.partial_keys[col, tile, 0..cap-1] (or [0] when greedy).
+template <class Logit>
+__device__ inline void
+sampling_tile_topk_scan(const Logit* logits, std::int64_t base, std::int32_t token_domain,
+                        std::int32_t num_tiles, std::int32_t tile, const SamplingConfig& cfg,
+                        int cap, bool greedy, const std::int32_t* overlay, int overlay_len,
+                        SamplingWorkspace workspace, int col) {
+    const int tile_len       = div_up(div_up(token_domain, num_tiles), 256) * 256;
+    const int t_begin        = tile * tile_len;
+    const int t_end          = min(token_domain, t_begin + tile_len);
+    const bool adjusts       = sampling_adjusts(cfg);
+    const bool needs_adjust  = adjusts || cfg.mask.words != nullptr;
+    const bool can_prefilter = !needs_adjust ||
+                               (isfinite(cfg.presence_penalty) && isfinite(cfg.frequency_penalty) &&
+                                cfg.presence_penalty >= 0.0f && cfg.frequency_penalty >= 0.0f);
+
+    if (greedy) {
+        __shared__ unsigned long long greedy_warp_keys[kSamplerBlock / 32];
+        unsigned long long best = 0ull;
+        float best_val          = -CUDART_INF_F;
+        bool best_finite        = false;
+        const int tid           = static_cast<int>(threadIdx.x);
+        int scalar_begin        = t_begin;
+
+        if constexpr (std::is_same_v<Logit, __nv_bfloat16>) {
+            const bool aligned =
+                (reinterpret_cast<std::uintptr_t>(logits + base + t_begin) & 15u) == 0u;
+            if (aligned) {
+                const int vec_end = t_begin + ((t_end - t_begin) & ~255);
+                for (int block = t_begin; block < vec_end; block += kSamplerBlock * 8) {
+                    const int v0 = block + tid * 8;
+                    if (v0 < vec_end) {
+                        const uint4 raw4 =
+                            *reinterpret_cast<const uint4*>(logits + base + v0);
+                        const std::uint32_t words[4] = {raw4.x, raw4.y, raw4.z, raw4.w};
+                        if (can_prefilter && best_finite) {
+                            const __nv_bfloat162 b2 =
+                                __bfloat162bfloat162(__float2bfloat16_rd(best_val));
+                            const unsigned int m0 = __hgtu2_mask(
+                                *reinterpret_cast<const __nv_bfloat162*>(&words[0]), b2);
+                            const unsigned int m1 = __hgtu2_mask(
+                                *reinterpret_cast<const __nv_bfloat162*>(&words[1]), b2);
+                            const unsigned int m2 = __hgtu2_mask(
+                                *reinterpret_cast<const __nv_bfloat162*>(&words[2]), b2);
+                            const unsigned int m3 = __hgtu2_mask(
+                                *reinterpret_cast<const __nv_bfloat162*>(&words[3]), b2);
+                            if ((m0 | m1 | m2 | m3) == 0u) { continue; }
+                        }
+                        const auto* bf = reinterpret_cast<const __nv_bfloat16*>(words);
+#pragma unroll
+                        for (int e = 0; e < 8; ++e) {
+                            const float raw = __bfloat162float(bf[e]);
+                            if (can_prefilter && best_finite && raw <= best_val) { continue; }
+                            const int v = v0 + e;
+                            const float x =
+                                needs_adjust
+                                    ? sampling_adjusted_logit(raw, v, cfg, overlay, overlay_len)
+                                    : raw;
+                            const unsigned long long key = sampling_sort_key(x, v);
+                            if (key > best) {
+                                best        = key;
+                                best_val    = x;
+                                best_finite = isfinite(x);
+                            }
+                        }
+                    }
+                }
+                scalar_begin = vec_end;
+            }
+        }
+
+        for (int v = scalar_begin + tid; v < t_end; v += kSamplerBlock) {
+            const float raw = sampling_logit(logits[base + v]);
+            if (can_prefilter && best_finite && raw <= best_val) { continue; }
+            const float x =
+                needs_adjust ? sampling_adjusted_logit(raw, v, cfg, overlay, overlay_len) : raw;
+            const unsigned long long key = sampling_sort_key(x, v);
+            if (key > best) {
+                best        = key;
+                best_val    = x;
+                best_finite = isfinite(x);
+            }
+        }
+        best = sampling_block_max_key(best, greedy_warp_keys);
+        if (tid == 0) {
+            workspace.partial_keys[sampling_partial_offset(workspace, col, tile, 0)] = best;
+        }
+        return;
+    }
+
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    SamplingWarpTopK state;
+    state.init(cap, lane);
+
+    int scalar_begin = t_begin;
+
+    if constexpr (std::is_same_v<Logit, __nv_bfloat16>) {
+        const bool aligned =
+            (reinterpret_cast<std::uintptr_t>(logits + base + t_begin) & 15u) == 0u;
+        if (aligned) {
+            const int vec_end = t_begin + ((t_end - t_begin) & ~255);
+            for (int block = t_begin + warp * 256; block < vec_end; block += kSamplerBlock * 8) {
+                const uint4 raw4 =
+                    reinterpret_cast<const uint4*>(logits + base + block)[lane];
+                const int v_base = block + lane * 8;
+                if (can_prefilter && state.thresh_finite) {
+                    const unsigned int m0 = __hgtu2_mask(
+                        *reinterpret_cast<const __nv_bfloat162*>(&raw4.x), state.thresh_bf162);
+                    const unsigned int m1 = __hgtu2_mask(
+                        *reinterpret_cast<const __nv_bfloat162*>(&raw4.y), state.thresh_bf162);
+                    const unsigned int m2 = __hgtu2_mask(
+                        *reinterpret_cast<const __nv_bfloat162*>(&raw4.z), state.thresh_bf162);
+                    const unsigned int m3 = __hgtu2_mask(
+                        *reinterpret_cast<const __nv_bfloat162*>(&raw4.w), state.thresh_bf162);
+                    if (__ballot_sync(0xffffffffu, (m0 | m1 | m2 | m3) != 0u) == 0u) { continue; }
+                    const unsigned int pass8 =
+                        ((m0 & 0xffffu) ? 1u : 0u) | ((m0 >> 16) ? 2u : 0u) |
+                        ((m1 & 0xffffu) ? 4u : 0u) | ((m1 >> 16) ? 8u : 0u) |
+                        ((m2 & 0xffffu) ? 16u : 0u) | ((m2 >> 16) ? 32u : 0u) |
+                        ((m3 & 0xffffu) ? 64u : 0u) | ((m3 >> 16) ? 128u : 0u);
+#pragma unroll 1
+                    for (int e = 0; e < 8; ++e) {
+                        const bool me = (pass8 & (1u << e)) != 0u;
+                        if (__ballot_sync(0xffffffffu, me) == 0u) { continue; }
+                        unsigned long long key = 0ull;
+                        if (me) {
+                            const int v     = v_base + e;
+                            const float raw = sampling_extract_bf16_u4(raw4, e);
+                            const float x   = needs_adjust ? sampling_adjusted_logit(
+                                                               raw, v, cfg, overlay, overlay_len)
+                                                           : raw;
+                            key             = sampling_sort_key(x, v);
+                        }
+                        state.push32(key);
+                    }
+                } else {
+#pragma unroll 1
+                    for (int e = 0; e < 8; ++e) {
+                        const int v     = v_base + e;
+                        const float raw = sampling_extract_bf16_u4(raw4, e);
+                        if (can_prefilter && state.thresh_finite) {
+                            const bool may_pass = !(raw < state.thresh_val);
+                            if (__ballot_sync(0xffffffffu, may_pass) == 0u) { continue; }
+                            unsigned long long key = 0ull;
+                            if (may_pass) {
+                                const float x = needs_adjust
+                                                    ? sampling_adjusted_logit(raw, v, cfg, overlay,
+                                                                              overlay_len)
+                                                    : raw;
+                                key           = sampling_sort_key(x, v);
+                            }
+                            state.push32(key);
+                        } else {
+                            const float x = needs_adjust ? sampling_adjusted_logit(
+                                                               raw, v, cfg, overlay, overlay_len)
+                                                         : raw;
+                            state.push32(sampling_sort_key(x, v));
+                            if (can_prefilter && !state.thresh_finite) { state.flush(); }
+                        }
+                    }
+                }
+            }
+            scalar_begin = vec_end;
+        }
+    } else if constexpr (std::is_same_v<Logit, float>) {
+        const bool aligned =
+            (reinterpret_cast<std::uintptr_t>(logits + base + t_begin) & 15u) == 0u;
+        if (aligned) {
+            const int vec_end = t_begin + ((t_end - t_begin) & ~127);
+            for (int block = t_begin + warp * 128; block < vec_end; block += kSamplerBlock * 4) {
+                const float4 raw4 = reinterpret_cast<const float4*>(logits + base + block)[lane];
+                const int v_base  = block + lane * 4;
+                if (can_prefilter && state.thresh_finite) {
+                    const float tv = state.thresh_val;
+                    const unsigned int pass4 =
+                        (!(raw4.x <= tv) ? 1u : 0u) | (!(raw4.y <= tv) ? 2u : 0u) |
+                        (!(raw4.z <= tv) ? 4u : 0u) | (!(raw4.w <= tv) ? 8u : 0u);
+                    if (__ballot_sync(0xffffffffu, pass4 != 0u) == 0u) { continue; }
+#pragma unroll 1
+                    for (int e = 0; e < 4; ++e) {
+                        const bool pe = (pass4 & (1u << e)) != 0u;
+                        if (__ballot_sync(0xffffffffu, pe) == 0u) { continue; }
+                        unsigned long long key = 0ull;
+                        if (pe) {
+                            const int v     = v_base + e;
+                            const float raw = sampling_extract_f32_f4(raw4, e);
+                            const float x   = needs_adjust ? sampling_adjusted_logit(
+                                                               raw, v, cfg, overlay, overlay_len)
+                                                           : raw;
+                            key             = sampling_sort_key(x, v);
+                        }
+                        state.push32(key);
+                    }
+                } else {
+#pragma unroll 1
+                    for (int e = 0; e < 4; ++e) {
+                        const int v     = v_base + e;
+                        const float raw = sampling_extract_f32_f4(raw4, e);
+                        if (can_prefilter && state.thresh_finite) {
+                            const bool may_pass = !(raw < state.thresh_val);
+                            if (__ballot_sync(0xffffffffu, may_pass) == 0u) { continue; }
+                            unsigned long long key = 0ull;
+                            if (may_pass) {
+                                const float x = needs_adjust
+                                                    ? sampling_adjusted_logit(raw, v, cfg, overlay,
+                                                                              overlay_len)
+                                                    : raw;
+                                key           = sampling_sort_key(x, v);
+                            }
+                            state.push32(key);
+                        } else {
+                            const float x = needs_adjust ? sampling_adjusted_logit(
+                                                               raw, v, cfg, overlay, overlay_len)
+                                                         : raw;
+                            state.push32(sampling_sort_key(x, v));
+                            if (can_prefilter && !state.thresh_finite) { state.flush(); }
+                        }
+                    }
+                }
+            }
+            scalar_begin = vec_end;
+        }
+    }
+
+    for (int chunk = scalar_begin + warp * 32; chunk < t_end; chunk += kSamplerBlock) {
+        const int v       = chunk + lane;
+        const bool in_rng = v < t_end;
+        const float raw   = in_rng ? sampling_logit(logits[base + v]) : -CUDART_INF_F;
+        if (can_prefilter && state.thresh_finite) {
+            const bool may_pass = in_rng && !(raw <= state.thresh_val);
+            if (__ballot_sync(0xffffffffu, may_pass) == 0u) { continue; }
+            unsigned long long key = 0ull;
+            if (may_pass) {
+                const float x = needs_adjust
+                                    ? sampling_adjusted_logit(raw, v, cfg, overlay, overlay_len)
+                                    : raw;
+                key           = sampling_sort_key(x, v);
+            }
+            state.push32(key);
+        } else {
+            unsigned long long key = 0ull;
+            if (in_rng) {
+                const float x = needs_adjust
+                                    ? sampling_adjusted_logit(raw, v, cfg, overlay, overlay_len)
+                                    : raw;
+                key           = sampling_sort_key(x, v);
+            }
+            state.push32(key);
+            if (can_prefilter && !state.thresh_finite) { state.flush(); }
+        }
+    }
+
+    state.flush();
+
+    __shared__ unsigned long long smem[kSamplerBlock / 32][kSamplerCandidateCap];
+    const unsigned long long merged =
+        sampling_block_merge_warps(state.top20, cap, warp, lane, smem);
+    if (warp == 0 && lane < cap) {
+        workspace.partial_keys[sampling_partial_offset(workspace, col, tile, lane)] = merged;
+    }
+}
+
+// Merges all `num_tiles` partial candidate lists for column `col` in one CTA into `cand_val`/`cand_idx`.
+__device__ inline void sampling_merge_partial_tiles(SamplingWorkspace workspace, int col,
+                                                    int num_tiles, int cap, bool greedy,
+                                                    float* cand_val, int* cand_idx) {
+    const int tid = static_cast<int>(threadIdx.x);
+    if (greedy) {
+        __shared__ unsigned long long greedy_warp_keys[kSamplerGroupBlock / 32];
+        unsigned long long best = 0ull;
+        for (int t = tid; t < num_tiles; t += kSamplerGroupBlock) {
+            const unsigned long long key =
+                workspace.partial_keys[sampling_partial_offset(workspace, col, t, 0)];
+            if (key > best) { best = key; }
+        }
+        best = sampling_block_max_key(best, greedy_warp_keys);
+        if (tid == 0) {
+            cand_val[0] = sampling_key_float(best);
+            cand_idx[0] = sampling_key_index(best);
+        }
+        __syncthreads();
+        return;
+    }
+
+    const int warp           = tid >> 5;
+    const int lane           = tid & 31;
+    unsigned long long top20 = 0ull;
+    for (int t = warp; t < num_tiles; t += (kSamplerGroupBlock / 32)) {
+        const unsigned long long cand =
+            (lane < cap) ? workspace.partial_keys[sampling_partial_offset(workspace, col, t, lane)]
+                         : 0ull;
+        top20 = (t == warp) ? cand : sampling_warp_merge_top20(top20, cand, cap, lane);
+    }
+
+    __shared__ unsigned long long smem[kSamplerGroupBlock / 32][kSamplerCandidateCap];
+    const unsigned long long merged = sampling_block_merge_warps(top20, cap, warp, lane, smem);
+    if (warp == 0 && lane < cap) {
+        cand_val[lane] = sampling_key_float(merged);
+        cand_idx[lane] = sampling_key_index(merged);
+    }
+    __syncthreads();
 }
 
 // thread-0 helper: inverse-CDF pick over a normalized `prob[0..n-1]` support,

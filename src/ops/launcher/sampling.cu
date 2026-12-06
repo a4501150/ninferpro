@@ -49,19 +49,18 @@ void sample_batch(const Logit* logits, Tensor& out, std::int32_t token_domain,
         CUDA_CHECK(cudaGetLastError());
         return;
     }
-    const std::int32_t partial_blocks = div_up(token_domain, kSamplerPartialTileItems);
-    const std::int32_t groups         = sampler_group_count(partial_blocks);
-    const SamplingWorkspace scratch   = layout.bind(workspace);
-    const dim3 partial_grid(static_cast<unsigned int>(partial_blocks),
+    const std::int32_t num_tiles    = sampler_tile_count(token_domain, batch);
+    const SamplingWorkspace scratch = layout.bind(workspace);
+    const dim3 partial_grid(static_cast<unsigned int>(num_tiles),
                             static_cast<unsigned int>(batch));
     sampling_partial_topk_kernel<Logit>
         <<<partial_grid, kSamplerBlock, 0, stream>>>(logits, configs, token_domain, physical_rows,
-                                                    scratch);
+                                                    num_tiles, scratch);
     CUDA_CHECK(cudaGetLastError());
-    const dim3 group_grid(static_cast<unsigned int>(groups), static_cast<unsigned int>(batch));
-    sampling_group_finalize_sample_kernel<<<group_grid, kSamplerGroupBlock, 0, stream>>>(
-        static_cast<std::int32_t*>(out.data), configs, positions, purpose, token_domain,
-        partial_blocks, groups, scratch);
+    const dim3 final_grid(1u, static_cast<unsigned int>(batch));
+    sampling_finalize_sample_kernel<<<final_grid, kSamplerGroupBlock, 0, stream>>>(
+        static_cast<std::int32_t*>(out.data), configs, positions, purpose, token_domain, num_tiles,
+        scratch);
     CUDA_CHECK(cudaGetLastError());
 }
 
