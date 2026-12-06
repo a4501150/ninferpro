@@ -255,3 +255,34 @@ neither cleared the bar (OSFP4 smoothing 3.94 % median reduction, OSFP4 scale se
 2.57 %, DualQuant −3.75 %, 0/25 wins) because `nvfp4_mse` already runs an exhaustive E4M3FN group
 scale search. Both methods also require per-channel runtime activation scales unsupported by the
 closed `nvfp4` scalar-divisor format. Not adopted.
+
+### 7.6 SealKV Q6/Q8 KV cache (arXiv:2612.02036 — not adopted)
+
+Evaluated 2026-12-06 on RTX PRO 6000 via an in-place BF16 KV hook in `infernix-perplexity`
+(`wikitext/00.txt`, 8K context, 4K stride, 15 windows, KL against BF16 KV; simulated `INT8-G64`
+calibrated within 0.6–1.5 % of native `int8`, `p >= 0.29`). SealKV's CPTC `L = 10` (and `L = 16`)
+codebook indexes a 64-entry symmetric E2M5 table (127 distinct levels), hard-capping Gaussian
+accuracy at 5.94 effective bits (`b = 6`: 5.41, `b = 8`: 5.94) vs. `INT8-G64`'s 7.40 effective bits
+(it beats `FP8-E4M3` only because FP8 has 5.26 effective bits).
+
+| Variant (KL `×10⁻³` vs. BF16 KV) | Qwen3.8-Flash-Next (65K tok, chunk 128, sink 128 / win 256+) | GLM-5.3-Flash (63K tok, chunk 2048, sink 128 / win 0) |
+|---|---:|---:|
+| Native `int8` (`INT8-G64`, unprotected) | 9.00 | 6.73 |
+| Native `fp8` / `nvfp4` / `k4v2` | 12.02 / 22.57 / 22.30 | — |
+| SealKV `K4V4` (protected) | 9.93 | 8.53 |
+| SealKV `K6V6` / `K8V8` (unprotected) | 10.06 / 9.76 | 7.26 / 6.98 |
+| SealKV `K6V6` / `K8V8` (protected) | 8.47 / 8.68 | 6.73 / 6.62 |
+| Scalar `INT6-G64` + RHT + BMS (protected) | 8.43 | — |
+| Our `INT8-G64` + same BF16 protection | 8.40 | 6.37 |
+| `INT8-row` / `INT8-G64` + RHT + BMS (protected) | 8.12 / 8.20 | — / 6.34 |
+
+- **At 6–8 bits, RHT + BMS + BF16 sink/window drives the gain, not CPTC:** unprotected `K6V6`/`K8V8`
+  lose to native `int8` on both models, and matched-protection `INT8-G64` beats both (plain
+  `INT6-G64` also ties `K6V6` with no Viterbi search). BF16 protection accounts for most of the drop
+  (−5.9 % on Qwen, −4.8 % on GLM); RHT + BMS adds −3.4 % on Qwen (`INT8-row`, 12/15 windows,
+  `p = 0.011`; −9.1 % total vs. native `int8`, 15/15, `p = 0.0009`) and −1.0 % on GLM (`p = 0.43`),
+  with top-1 agreement changing `< 0.05` points and perplexity flat.
+- **Where SealKV wins is 4 bits:** `K4V4` (4.32 b/v, `9.93 × 10⁻³` KL on Qwen) cuts KL more than 2×
+  below `nvfp4` and `k4v2` and beats `fp8`. Not adopted to replace `INT8-G64`; worth revisiting only
+  if a 4-bit serving tier becomes a requirement.
+
