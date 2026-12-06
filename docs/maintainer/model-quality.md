@@ -282,7 +282,12 @@ accuracy at 5.94 effective bits (`b = 6`: 5.41, `b = 8`: 5.94) vs. `INT8-G64`'s 
   (−5.9 % on Qwen, −4.8 % on GLM); RHT + BMS adds −3.4 % on Qwen (`INT8-row`, 12/15 windows,
   `p = 0.011`; −9.1 % total vs. native `int8`, 15/15, `p = 0.0009`) and −1.0 % on GLM (`p = 0.43`),
   with top-1 agreement changing `< 0.05` points and perplexity flat.
+- **Why `INT6 + RHT + BMS + sink/window` is not adopted for the fleet:** once FP16 scales, INT4
+  block means, and unchanged BF16 pooled index keys (64 B/tok/layer) are counted, it cuts KV VRAM
+  by only ~19 % (~1.2 GiB on GLM-5.3-Flash's 1M pool, +0.7–1.1 % resident experts; ~3.3–3.8 GiB on
+  Qwen3.8-Flash-Next, where all experts already fit in VRAM). That does not pay for non-byte-aligned
+  6-bit unpacking, breaking 1-token KV independence across prefix snapshots/forks/Replay, or the
+  mismatch between 16-token BMS blocks and 4-token sparse QSA/DSA selection.
 - **Where SealKV wins is 4 bits:** `K4V4` (4.32 b/v, `9.93 × 10⁻³` KL on Qwen) cuts KL more than 2×
   below `nvfp4` and `k4v2` and beats `fp8`. Not adopted to replace `INT8-G64`; worth revisiting only
   if a 4-bit serving tier becomes a requirement.
-
