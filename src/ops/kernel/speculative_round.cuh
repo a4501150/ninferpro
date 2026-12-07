@@ -517,17 +517,14 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_final
     int extent      = current_extents[row];
     extent          = extent < 0 ? 0 : (extent > k ? k : extent);
     if (col > extent) { return; }
-    const SamplingConfig cfg        = configs[row];
-    const std::int32_t* row_targets = target_tokens + row * cols;
-    const std::int32_t* row_drafts  = drafts + row * k;
-    std::int32_t* row_tokens        = licensed_tokens + row * cols;
-    const Logit* row_logits =
-        logits + static_cast<std::int64_t>(row) * cols * physical_rows;
+    const SamplingConfig cfg = configs[row];
     if (token_domain <= kSamplerTileItems) { return; }
     const bool greedy    = !(cfg.temperature > 0.0f);
     const bool penalties = sampling_adjusts(cfg);
 
     if (greedy && !penalties && cfg.mask.words == nullptr) {
+        const Logit* row_logits =
+            logits + static_cast<std::int64_t>(row) * cols * physical_rows;
         if constexpr (SparseProposal) {
             if (tid < 32 && col == 0)
                 speculative_sparse_warp_greedy(target_tokens, drafts, lengths, anchors,
@@ -536,7 +533,10 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_final
                                                cfg.nonfinite);
         } else {
             if (tid == 0 && col == 0) {
-                int a = 0;
+                const std::int32_t* row_targets = target_tokens + row * cols;
+                const std::int32_t* row_drafts  = drafts + row * k;
+                std::int32_t* row_tokens        = licensed_tokens + row * cols;
+                int a                           = 0;
                 while (a < extent && row_targets[a] == row_drafts[a]) { ++a; }
                 const int t_star = row_targets[a];
                 speculative_store_accept_result<!SparseProposal>(row_drafts, k, row, a, t_star,
@@ -565,38 +565,33 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_final
     if constexpr (SparseProposal) {
         __shared__ int last_column;
         if (greedy) {
+            if (tid == 0) { workspace.dist_idx[sampling_dist_offset(col, 0)] = cand_idx[0]; }
+        } else {
+            sampling_normalize_support(cfg, cand_val, cand_idx, prob, &n_support, cap);
             if (tid == 0) {
-                workspace.dist_idx[sampling_dist_offset(col, 0)] = cand_idx[0];
-                __threadfence();
-                last_column = atomicAdd(workspace.speculative_finalize_count, 1) + 1 == extent + 1;
+                workspace.dist_support[col] = n_support;
+                for (int j = 0; j < n_support; ++j) {
+                    const int at            = sampling_dist_offset(col, j);
+                    workspace.dist_idx[at]  = cand_idx[j];
+                    workspace.dist_prob[at] = prob[j];
+                }
             }
-            __syncthreads();
-            if (last_column && tid < 32)
-                speculative_sparse_warp_accept(workspace, drafts, candidate_ids, proposal_q, cfg, k,
-                                               row, extent, true, lengths, anchors, licensed_tokens,
-                                               licensed_counts, accepted);
-            if (last_column && tid == 0) *workspace.speculative_finalize_count = 0;
-            return;
         }
-        sampling_normalize_support(cfg, cand_val, cand_idx, prob, &n_support, cap);
         if (tid == 0) {
-            workspace.dist_support[col] = n_support;
-            for (int j = 0; j < n_support; ++j) {
-                const int at            = sampling_dist_offset(col, j);
-                workspace.dist_idx[at]  = cand_idx[j];
-                workspace.dist_prob[at] = prob[j];
-            }
             __threadfence();
-            last_column = atomicAdd(workspace.speculative_finalize_count, 1) + 1 == extent + 1;
+            const bool is_last = atomicAdd(workspace.speculative_finalize_count, 1) + 1 == extent + 1;
+            last_column        = is_last;
+            if (is_last) { *workspace.speculative_finalize_count = 0; }
         }
         __syncthreads();
         if (last_column && tid < 32)
             speculative_sparse_warp_accept(workspace, drafts, candidate_ids, proposal_q, cfg, k,
-                                           row, extent, false, lengths, anchors, licensed_tokens,
+                                           row, extent, greedy, lengths, anchors, licensed_tokens,
                                            licensed_counts, accepted);
-        if (last_column && tid == 0) *workspace.speculative_finalize_count = 0;
         return;
     } else {
+        const std::int32_t* row_drafts = drafts + row * k;
+        std::int32_t* row_tokens       = licensed_tokens + row * cols;
         if (greedy) {
             if (tid == 0) {
                 workspace.dist_idx[sampling_dist_offset(col, 0)] = cand_idx[0];
@@ -926,9 +921,8 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_tree_sampling_parti
     const int row                  = static_cast<int>(blockIdx.z);
     const int col                  = static_cast<int>(blockIdx.y);
     const int tile                 = static_cast<int>(blockIdx.x);
-    const int k                    = cols - 1;
-    const SpeculativeTreeRow& tree = trees[row];
-    if (col >= speculative_tree_live_columns(tree, current_extents[row], k)) { return; }
+    const int k = cols - 1;
+    if (col >= speculative_tree_live_columns(trees[row], current_extents[row], k)) { return; }
     const SamplingConfig cfg = configs[row];
     const bool greedy        = !(cfg.temperature > 0.0f);
     const bool penalties     = sampling_adjusts(cfg);
@@ -938,17 +932,16 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_tree_sampling_parti
 
     __shared__ std::int32_t overlay[kSpeculativeTreeMaxPathLength];
     __shared__ int overlay_len;
-    if (penalties) {
-        if (threadIdx.x == 0)
-            overlay_len = speculative_tree_overlay(tree, drafts + row * k, col, overlay);
-        __syncthreads();
+    if (threadIdx.x == 0) {
+        overlay_len =
+            penalties ? speculative_tree_overlay(trees[row], drafts + row * k, col, overlay) : 0;
     }
+    __syncthreads();
 
     const int cap           = greedy ? 1 : sampling_candidate_cap(cfg, token_domain);
     const std::int64_t base = (static_cast<std::int64_t>(row) * cols + col) * physical_rows;
-    sampling_tile_topk_scan(logits, base, token_domain, num_tiles, tile, cfg, cap, greedy,
-                            penalties ? overlay : nullptr, penalties ? overlay_len : 0, workspace,
-                            col);
+    sampling_tile_topk_scan(logits, base, token_domain, num_tiles, tile, cfg, cap, greedy, overlay,
+                            overlay_len, workspace, col);
 }
 
 template <class Logit>
