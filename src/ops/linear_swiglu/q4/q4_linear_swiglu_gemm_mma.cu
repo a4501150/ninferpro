@@ -1,61 +1,33 @@
 #include "core/weight.h"
+#include "ops/linear/q4/q4_mma_launch.cuh"
 #include "ops/linear_swiglu/q4/q4_linear_swiglu_kernels.h"
-
-#include "ops/linear_swiglu/q4/q4_linear_swiglu_gemm_mma.cuh"
-
-#include "core/device.h"
-#include "ops/common/math.h"
-#include "ops/common/token_slices.h"
+#include "ops/linear_swiglu/row_major_mma_epilogue.cuh"
 
 #include <cstdint>
 
 namespace infernix::ops::detail {
 namespace {
 
-using GateUpC40Cfg  = GemmCfg<64, 40, 64, 64, 8, 2, 1, false, true, true>;
-using GateUpC128Cfg = GemmCfg<64, 128, 64, 64, 16, 2, 1, false, true, true>;
+using GateUpC40Schedule =
+    Q4A16MmaSchedule<64, 40, 64, 64, 8, 2, 1, Q4MmaFragmentPipeline::Serial, Cache::cg, Cache::cg,
+                     Q4ScaleLoad::Pair32>;
+using GateUpC128Schedule =
+    Q4A16MmaSchedule<64, 128, 64, 64, 16, 2, 1, Q4MmaFragmentPipeline::Serial, Cache::cg, Cache::cg,
+                     Q4ScaleLoad::Pair32>;
 
-template <class Cfg, bool Full>
-void launch_folded(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
-    constexpr int PM = Cfg::BM / 2;
-    const int t      = x.ne[1];
-    const dim3 grid(static_cast<unsigned>(div_up(out.ne[0], PM)),
-                    static_cast<unsigned>(div_up(t, Cfg::BN)));
-    if constexpr (Full) {
-        q4_linear_swiglu_mma_split_half_pair_kernel<Cfg, true><<<grid, Cfg::THREADS, 0, stream>>>(
-            static_cast<const __nv_bfloat16*>(x.data),
-            static_cast<const std::uint8_t*>(weight.qdata),
-            static_cast<const std::uint8_t*>(weight.scales), static_cast<__nv_bfloat16*>(out.data),
-            out.ne[0], x.ne[0], t, weight.padded_shape[1]);
-    } else {
-        q4_linear_swiglu_mma_split_half_pair_kernel<Cfg, false><<<grid, Cfg::THREADS, 0, stream>>>(
-            static_cast<const __nv_bfloat16*>(x.data),
-            static_cast<const std::uint8_t*>(weight.qdata),
-            static_cast<const std::uint8_t*>(weight.scales), static_cast<__nv_bfloat16*>(out.data),
-            out.ne[0], x.ne[0], t, weight.padded_shape[1]);
-    }
-    CUDA_CHECK(cudaGetLastError());
-}
-
-template <class Cfg>
+template <class Schedule>
 void launch_route(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
-    const bool full = (x.ne[1] % Cfg::BN) == 0;
-    for_each_token_slice(x.ne[1], Cfg::BN, [&](std::int32_t offset, std::int32_t count) {
-        const Tensor x_slice = x.slice(1, offset, count);
-        Tensor out_slice     = out.slice(1, offset, count);
-        if (full) {
-            launch_folded<Cfg, true>(x_slice, weight, out_slice, stream);
-        } else {
-            launch_folded<Cfg, false>(x_slice, weight, out_slice, stream);
-        }
-    });
+    launch_q4_a16_mma<Schedule, SwiGluRowMajorMmaRows<Schedule>>(
+        q4_linear_operands(x, weight),
+        LinearBf16Output{static_cast<__nv_bfloat16*>(out.data), out.ne[0]},
+        SwiGluRowMajorMmaEpilogue{}, stream);
 }
 
 } // namespace
 
 void q4_linear_swiglu_mma_split_half_pair_r32_c128_launch(const Tensor& x, const Weight& weight,
                                                           Tensor& out, cudaStream_t stream) {
-    launch_route<GateUpC128Cfg>(x, weight, out, stream);
+    launch_route<GateUpC128Schedule>(x, weight, out, stream);
 }
 
 void q4_linear_swiglu_mma_split_half_pair_r32_c128_tail_launch(const Tensor& x,
@@ -66,7 +38,7 @@ void q4_linear_swiglu_mma_split_half_pair_r32_c128_tail_launch(const Tensor& x,
     // most kNarrowTailCols columns measured cheaper on the narrow routes than a second 128-wide
     // tile that would be almost entirely empty, so that remainder is launched on its own; any wider
     // remainder keeps the single wide launch.
-    constexpr std::int32_t kBlockCols     = GateUpC128Cfg::BN;
+    constexpr std::int32_t kBlockCols      = GateUpC128Schedule::kBlockTokens;
     constexpr std::int32_t kNarrowTailCols = 40;
     constexpr std::int32_t kExactTailCols  = 24;
 
@@ -79,8 +51,8 @@ void q4_linear_swiglu_mma_split_half_pair_r32_c128_tail_launch(const Tensor& x,
     }
 
     const std::int32_t wide_cols = blocks * kBlockCols;
-    const Tensor x_wide = x.slice(1, 0, wide_cols);
-    Tensor out_wide     = out.slice(1, 0, wide_cols);
+    const Tensor x_wide          = x.slice(1, 0, wide_cols);
+    Tensor out_wide              = out.slice(1, 0, wide_cols);
     q4_linear_swiglu_mma_split_half_pair_r32_c128_launch(x_wide, weight, out_wide, stream);
     const Tensor x_tail = x.slice(1, wide_cols, tail);
     Tensor out_tail     = out.slice(1, wide_cols, tail);
@@ -90,7 +62,7 @@ void q4_linear_swiglu_mma_split_half_pair_r32_c128_tail_launch(const Tensor& x,
     } else if (tail <= kExactTailCols) {
         q4_linear_swiglu_small_t_tiled_launch(x_tail, weight, out_tail, stream);
     } else {
-        launch_route<GateUpC40Cfg>(x_tail, weight, out_tail, stream);
+        launch_route<GateUpC40Schedule>(x_tail, weight, out_tail, stream);
     }
 }
 

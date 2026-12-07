@@ -4,7 +4,7 @@
 #include "ops/linear/q8/q8_a16_gemv.cuh"
 
 namespace infernix::ops::detail {
-template <class Schedule, class Output, class Epilogue>
+template <class Schedule, class RowPolicy = Q8GemvIdentityRows, class Output, class Epilogue>
 void launch_q8_a16_gemv(const Q8LinearOperands& operands, Output output, Epilogue epilogue,
                         cudaStream_t stream) {
     validate_q8_operands(operands);
@@ -15,13 +15,14 @@ void launch_q8_a16_gemv(const Q8LinearOperands& operands, Output output, Epilogu
             throw std::invalid_argument(
                 "Q8 GEMV static K requires matching, padding-free operands");
     }
-    const auto launch = [&]<bool FullRows>() {
-        q8_a16_gemv_kernel<Schedule, FullRows>
-            <<<div_up(operands.rows, Schedule::kBlockRows), Schedule::kThreads, 0, stream>>>(
+    const std::int32_t out_rows = RowPolicy::kPaired ? operands.rows / 2 : operands.rows;
+    const auto launch           = [&]<bool FullRows>() {
+        q8_a16_gemv_kernel<Schedule, FullRows, Output, Epilogue, RowPolicy>
+            <<<div_up(out_rows, Schedule::kBlockRows), Schedule::kThreads, 0, stream>>>(
                 operands, output, epilogue);
         CUDA_CHECK(cudaGetLastError());
     };
-    if (operands.rows % Schedule::kBlockRows == 0)
+    if (out_rows % Schedule::kBlockRows == 0)
         launch.template operator()<true>();
     else
         launch.template operator()<false>();

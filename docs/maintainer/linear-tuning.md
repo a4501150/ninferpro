@@ -49,14 +49,18 @@ the speculative workload priorities solely because they share a Linear geometry.
 
 Reusable templates live in the format directories under [src/ops/linear/](../../src/ops/linear/).
 Schedules describe computation organization, operands provide explicit inputs, launchers validate
-constraints and launch kernels, and Output/Epilogue define output mapping and fused computation.
-Each semantic Op selects its own production instances. A template's availability neither registers
-a public shape nor implies that production dispatch uses it.
+constraints and launch kernels, and `Output`, `Epilogue`, and `RowPolicy` define output mapping,
+paired row folding (such as `linear_swiglu`), and fused computation. Each semantic Op selects its
+own production instances. A template's availability neither registers a public shape nor implies
+that production dispatch uses it.
 
-The tuned (n, k) instantiations are owned by the family that needs them: each family's set lives
-under `src/models/<family>/shapes/<dtype>/`, one `<dtype>_shapes.cpp` extern table per format that
-the format's dispatch in the ops directory scans beside its selectors; the shared templates, the
-general fallback and the dispatch stay in the format directories.
+The tuned `(n, k)` instantiations and composed `linear_group` block pairs (`blocks::launch_composed`)
+are owned by the family that needs them: each family's set lives under
+`src/models/<family>/shapes/`, registered through neutral extern tables in `src/models/shapes.cpp`
+that `src/ops/linear/` scans first. The shared templates, hardware-principled runtime-`K` general
+fallbacks (including runtime-`K` GEMV, sliced-K MMA, SM-occupancy row-tile selection, and TMA for
+BF16, Q8, FP8, and NVFP4), and dispatch stay in the format directories so unregistered shapes run
+near peak hardware speed out of the box without hardcoded model tables in `src/ops/`.
 
 CTA-local sliced-K reduces partial sums within a block. Cross-CTA split-K requires caller-owned
 workspace and a final reduction; apply the epilogue once, after the complete reduction.

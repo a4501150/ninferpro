@@ -277,7 +277,7 @@ Op tests (`tests/ops/test_speculative_tree.cpp`, `tests/ops/softmax_attention/ca
    columns at K=7; idle columns zero; records exact.
 5. Compaction: record-plane columns and every KV storage's planes, exact.
 
-Host (`tests/models/qwen3_5/test_tree_width_controller.cpp`): the controller's same-text gains are
+Host (retired alongside the `qwen3_5` family; formerly `test_tree_width_controller.cpp`): the controller's same-text gains are
 the exact token ratios of known accepted paths (and a narrower round measures no wider width),
 widths are timed widest first in every new context bucket, a simulated engine settles on the width
 with the most tokens per second in each bucket (16 columns at short context, the chain where

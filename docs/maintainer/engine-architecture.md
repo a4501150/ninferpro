@@ -30,9 +30,10 @@ Scoring-only staging is allocated only when CausalScoring starts.
 
 Model code owns the mathematical formulas, call order, component handoffs and state transitions. The
 config provides instance parameters such as layer count, dimensions, the Attention/GDN distribution and
-expert geometry. The architecture entry points are `Qwen3_5ForCausalLM`, `Qwen3_5MoeForCausalLM`,
-`Qwen4ExpForCausalLM` (Qwen3.8-Flash-Next) and `Glm5NextForCausalLM` (GLM-5.3-Flash); training
-instances and physical weight assignments enter the corresponding implementation as data.
+expert geometry. The architecture entry points are `Qwen4ForCausalLM`,
+`Qwen4MoeForConditionalGeneration`, `Qwen4ExpForCausalLM` (Qwen3.8-Flash-Next) and
+`Glm5NextForCausalLM` (GLM-5.3-Flash); training instances and physical weight assignments enter the
+corresponding implementation as data.
 
 A v3 artifact stores the config, physical objects, logical parameter Bindings, per-use-site Uses and
 Frontend resources. The Converter handles source mapping, quantized or value-preserving import, fused
@@ -466,7 +467,7 @@ no cached prefix that external requests could hit.
 | Request lifecycle, scheduling and observation | `src/runtime/engine/engine_core.h`, `engine_core_*.inl`, `request_record.h`, `scheduler.h`, `engine_metrics.inl` |
 | Shared artifact-free option checks, defaults and the hybrid-cache fingerprint | `src/runtime/engine/engine_options.*` |
 | The Engine's handle on a family (`EngineBackend`, `EngineBackendFor`) | `src/runtime/engine/engine_backend*.h` |
-| Family instance construction, Engine backend, structural contract, and option rules | `src/models/family_contract.h`, `src/models/<family>/instance.*`, `options.*` (`qwen4`, `glm5_next`) |
+| Family instance construction, Engine backend, structural contract, and option rules | `src/runtime/contract/model_family.h`, `src/models/<family>/instance.*`, `options.*` (`qwen4`, `glm5_next`) |
 | Artifact architecture detection and the family entry points (the only shared code that names families) | `src/models/registry.*` |
 | Engine connection to the prefix cache | `src/runtime/engine/context_cache/` |
 | Model-agnostic prefix index, call plan, tap planner and cost model | `src/runtime/prefix_cache/` |
@@ -475,10 +476,10 @@ no cached prefix that external requests could hit.
 | Native parameters and fixed model calls | `src/models/<family>/execution/` |
 | Program planning, stores, context and model transactions | `src/models/<family>/program/` |
 | Model-independent pieces shared across families (frontend: BPE tokenizer core, chat template driver, media preprocess cache, output session, reasoning-loop guard, SHA-256, tool contract/grammar/decoder; prefix block keys; constrained-generation table; speculative draft-length policy; vision overlay layout and weight stream for `--vision-offload`); names and includes no family | `src/models/common/` |
-| Shared Qwen frontend dialects, n-gram archive and vision pieces | `src/models/qwen_common/` |
+| Shared Qwen frontend dialects, n-gram archive and vision pieces (used by `qwen4`) | `src/models/qwen_common/` |
 | Shared expert-offload tier (placement, store, host cache, host and SSD tiers, residency, prefill `ExpertStream`, route trace, VRAM monitor; the placement runtime, startup resolution and host/VRAM memory plans every offloaded family composes), parameterized by `ExpertBankGeometry` | `src/models/offload/` |
 | Model state layout | `src/models/<family>/program/` with the state image under `program/prefix/` (`qwen4`, `glm5_next`) |
-| Family-owned linear shape tuning, registered with the Ops dispatch's neutral per-format registries by `src/models/shapes.cpp` | `src/models/<family>/shapes/` |
+| Family-owned linear shape tuning and composed `linear_group` pairs, registered with the Ops dispatch's neutral registries by `src/models/shapes.cpp` | `src/models/<family>/shapes/` |
 | Tensors, arenas, graphs, physical KV and raw transfers | `src/core/` |
 | Generic artifact framing and materialization | `src/artifact/` |
 | Closed compute and state-transition Ops | `src/ops/`, `include/infernix/ops/` |

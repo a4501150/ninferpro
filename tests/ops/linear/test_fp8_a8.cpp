@@ -95,11 +95,12 @@ int run_fp8_a8() {
         Invocation{2, CallForm::Policy, ops::LinearPolicy::AllowA8},
         Invocation{3, CallForm::Policy, ops::LinearPolicy::AllowA8},
         Invocation{4, CallForm::Policy, ops::LinearPolicy::AllowA8, true},
+        Invocation{16, CallForm::Policy, ops::LinearPolicy::AllowA8},
     };
     failures += run_shape("FP8_A16", ActivationCompute::A16, make_fp8_weight,
                           {34816, 5120, 851U, Comparison::Sampled, true, mlp_decode_invocations});
     constexpr std::array mlp_invocations{
-        Invocation{5, CallForm::Policy, ops::LinearPolicy::AllowA8},
+        Invocation{17, CallForm::Policy, ops::LinearPolicy::AllowA8},
         Invocation{48, CallForm::Policy, ops::LinearPolicy::AllowA4},
         Invocation{65, CallForm::Policy, ops::LinearPolicy::AllowA8},
         Invocation{128, CallForm::Policy, ops::LinearPolicy::AllowA8},
@@ -107,6 +108,17 @@ int run_fp8_a8() {
     };
     failures += run_shape("FP8_A8", ActivationCompute::A8, make_fp8_weight,
                           {34816, 5120, 853U, Comparison::Sampled, true, mlp_invocations});
+    // Arbitrary runtime-shape A8 fallback (including non-5120 K and N%128 != 0).
+    constexpr std::array general_a8_invocations{
+        Invocation{17, CallForm::Policy, ops::LinearPolicy::AllowA8},
+        Invocation{64, CallForm::Policy, ops::LinearPolicy::AllowA8},
+        Invocation{129, CallForm::Policy, ops::LinearPolicy::AllowA8, true},
+        Invocation{385, CallForm::Policy, ops::LinearPolicy::AllowA8},
+    };
+    failures += run_shape("FP8_A8 General", ActivationCompute::A8, make_fp8_weight,
+                          {3072, 4096, 854U, Comparison::Sampled, true, general_a8_invocations});
+    failures += run_shape("FP8_A8 General N64", ActivationCompute::A8, make_fp8_weight,
+                          {320, 640, 856U, Comparison::Sampled, true, general_a8_invocations});
 
     constexpr std::array mlp_bulk_invocations{
         Invocation{129, CallForm::Policy, ops::LinearPolicy::AllowA8, true},

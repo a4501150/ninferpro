@@ -5,7 +5,7 @@
 #include "ops/linear/fp8/fp8_shapes.h"
 #include "ops/linear/fp8/fp8_launch.cuh"
 #include "ops/linear/fp8/fp8_a8_pair_tma_mma.cuh"
-#include "ops/linear/fp8/fp8_decode_routes.cuh"
+#include "models/qwen4/shapes/decode_routes.cuh"
 
 namespace infernix::ops::detail {
 namespace {

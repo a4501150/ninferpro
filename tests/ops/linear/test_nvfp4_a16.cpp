@@ -29,8 +29,13 @@ int run_nvfp4_a16() {
                           {5120, 6144, 705U, Comparison::Sampled, true, invocations});
     failures += run_shape("NVFP4_A16", ActivationCompute::A16, make_nvfp4_weight,
                           {5120, 17408, 707U, Comparison::Sampled, true, invocations});
+    failures += run_shape("NVFP4_A16 General", ActivationCompute::A16, make_nvfp4_weight,
+                          {3072, 4096, 709U, Comparison::Sampled, true, invocations});
+    const std::vector<Invocation> small_general_calls{{1}, {8}, {16}, {32}, {64}, {129}};
+    failures += run_shape("NVFP4_A16 General K64", ActivationCompute::A16, make_nvfp4_weight,
+                          {256, 320, 711U, Comparison::Sampled, true, small_general_calls});
     for (auto [n, k] : {std::pair{14336, 5120}, std::pair{16384, 5120}, std::pair{34816, 5120},
-                        std::pair{5120, 6144}, std::pair{5120, 17408}}) {
+                        std::pair{5120, 6144}, std::pair{5120, 17408}, std::pair{3072, 4096}}) {
         failures += verify_workspace_envelopes(QType::NVFP4, n, k);
     }
     return failures;

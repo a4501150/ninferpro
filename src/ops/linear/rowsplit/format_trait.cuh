@@ -122,7 +122,7 @@ struct Q4RowSplitFormat {
     }
 
     // Epilogues may take over the tile finish (finish_tile).
-    static constexpr bool kFinishTile = false;
+    static constexpr bool kFinishTile = true;
 
     // --- sliced-K family ---
 

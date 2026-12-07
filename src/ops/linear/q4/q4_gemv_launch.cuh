@@ -6,7 +6,7 @@
 
 namespace infernix::ops::detail {
 template <class Schedule, bool TriggerPdl = false, bool JoinPdl = false, bool Dependent = false,
-          class Output, class Epilogue>
+          class RowPolicy = Q4GemvIdentityRows, class Output, class Epilogue>
 void launch_q4_a16_gemv(const Q4LinearOperands& operands, Output output, Epilogue epilogue,
                         cudaStream_t stream) {
     validate_q4_operands(operands);
@@ -15,22 +15,26 @@ void launch_q4_a16_gemv(const Q4LinearOperands& operands, Output output, Epilogu
         if (operands.k != Schedule::kStaticGroupsPerRow * 64)
             throw std::invalid_argument("Q4 GEMV static K differs from operands");
     }
-    const dim3 grid(div_up(operands.rows, Schedule::kBlockRows));
+    const std::int32_t out_rows = RowPolicy::kPaired ? operands.rows / 2 : operands.rows;
+    const dim3 grid(div_up(out_rows, Schedule::kBlockRows));
     const dim3 block(Schedule::kThreads);
     const std::size_t shared_bytes =
         Schedule::kActivationAccess == Q4GemvActivationAccess::CtaSharedFullK
             ? static_cast<std::size_t>(operands.k) * sizeof(__nv_bfloat16)
             : 0;
-    if (Schedule::kSharedBytes + shared_bytes > 48 * 1024)
+    const std::size_t static_shared =
+        RowPolicy::kPaired ? static_cast<std::size_t>(2 * Schedule::kStagingBytes)
+                           : static_cast<std::size_t>(Schedule::kSharedBytes);
+    if (static_shared + shared_bytes > 48 * 1024)
         throw std::invalid_argument("Q4 GEMV shared memory exceeds 48 KiB");
     if constexpr (Dependent) {
         CUDA_CHECK(pdl::launch_dependent(
             {grid, block, shared_bytes, stream},
-            q4_a16_gemv_kernel<Schedule, Output, Epilogue, TriggerPdl, JoinPdl>, operands.x,
-            operands.codes, operands.scales, output, epilogue, operands.rows, operands.k,
-            operands.padded_k));
+            q4_a16_gemv_kernel<Schedule, Output, Epilogue, TriggerPdl, JoinPdl, RowPolicy>,
+            operands.x, operands.codes, operands.scales, output, epilogue, operands.rows,
+            operands.k, operands.padded_k));
     } else {
-        q4_a16_gemv_kernel<Schedule, Output, Epilogue, TriggerPdl, JoinPdl>
+        q4_a16_gemv_kernel<Schedule, Output, Epilogue, TriggerPdl, JoinPdl, RowPolicy>
             <<<grid, block, shared_bytes, stream>>>(operands.x, operands.codes, operands.scales,
                                                     output, epilogue, operands.rows, operands.k,
                                                     operands.padded_k);

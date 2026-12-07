@@ -262,9 +262,9 @@ The 35B-A3B Vision backbone shares the first six geometries with 27B, and the me
 | `35b.vision_merger_fc2` | Q8 | `(2048,4608)` | VisionStep4 | merger output |
 
 The 35B routed expert `[262144,2048]` gate/up and `[524288,512]` down are not added to the pure Linear
-suite. They belong to the `sparse_moe` execution contract and are currently not geometries registered
-with the pure Linear selector either. Likewise, Attention/GDN/DFlash layer projections remain the
-responsibility of their fused Op benchmarks.
+suite. They belong to the routed MoE execution contract (`offloaded_sparse_moe` / `resident_moe`)
+and are not geometries registered with the pure Linear selector either. Likewise, Attention/GDN/DFlash
+layer projections remain the responsibility of their fused Op benchmarks.
 
 ### 2.4 `all`
 

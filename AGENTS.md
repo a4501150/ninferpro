@@ -37,7 +37,7 @@ commit from Infernix commit `accbd1e3` ([Wallawalla47/Infernix](https://github.c
     zero-token prompt-end resume, and optional cuFile Disk prefix tier (`--prefix-cache-disk`).
   - **Serving & platform fixes**: `--served-model-name` aliases, tool-call grammar preventing
     unquoted openers in reasoning/Markdown code, compile-time and test-enforced model-family
-    structure (`src/models/family_contract.h`, `tests/test_layering.py`), and standalone
+    structure (`src/runtime/contract/model_family.h`, `tests/test_layering.py`), and standalone
     Linux-only platform architecture (no Windows/WDDM/DXGI/unpinned host tiers or legacy
     `qwen3_5` family).
 
@@ -127,17 +127,19 @@ Keep these ownership boundaries visible when selecting a design:
   queries and execution enforce actual Op support; there is no whole-artifact capability registry.
 - Runtime owns common execution contracts and Engine publication policy; product/serving own input
   acquisition and protocol translation. Model code does not acquire media or own transport.
-- Placement and family structure are strict (no exceptions; `src/models/family_contract.h` and
-  `tests/test_layering.py` enforce both). Every family under `src/models/<family>/` exposes
+- Placement and family structure are strict (no exceptions; `src/runtime/contract/model_family.h`
+  and `tests/test_layering.py` enforce both). Every family under `src/models/<family>/` exposes
   `options.{h,cpp}`, `instance.{h,cpp}`, `config.{h,cpp}`, `model.h`, `weights.h`, `program/`,
-  `execution/`, and `shapes/`, satisfies `infernix::models::ModelFamilyContract`, and registers
+  `execution/`, and `shapes/`, satisfies `infernix::runtime::ModelInstanceContract`, and registers
   through `src/models/registry.*` and `src/models/shapes.cpp`. Family code lives only in
   `src/models/<family>/` and `tools/convert/<family>*.py`. Shared code (runtime, serve, product,
   core, artifact, text, media, ops, `include/`, `apps/`) never includes, names or branches on a
   family; it reaches one through `src/models/registry.*` (the artifact probe, `FamilyOptionRules`,
-  `construct_engine_backend`), and `src/models/shapes.cpp` registers the families' linear shape
-  tables. A family never includes another family; model-independent pieces every family uses
-  unchanged live in `src/models/common/`, which names and includes no family. Ops identifiers name no model, caller or
+  `construct_engine_backend`), and `src/models/shapes.cpp` registers the families' per-format linear
+  shape and `linear_group` composition tables. A family never includes another family;
+  model-independent pieces every family uses unchanged live in `src/models/common/`, which names and
+  includes no family, while shared Qwen frontend dialects, n-gram archive and vision pieces used by
+  `qwen4` live in `src/models/qwen_common/`. Ops identifiers name no model, caller or
   speculative backend (`mtp_*` is an Op family name). Model code uses an Op's public contract,
   never `ops/kernel/`, `ops/launcher/` or `ops/common/` (a family's `shapes/` files instantiate the
   linear launch templates); tests and benchmarks never include `ops/kernel/` or `ops/launcher/`.

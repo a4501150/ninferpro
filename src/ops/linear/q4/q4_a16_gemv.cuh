@@ -6,20 +6,143 @@
 
 namespace infernix::ops::detail {
 
-template <class Schedule, Q4GemvScaleAccess ScaleAccess = Schedule::kScaleAccess>
+struct Q4GemvIdentityRows {
+    static constexpr bool kPaired = false;
+};
+
+struct Q4GemvPairedRows {
+    static constexpr bool kPaired = true;
+
+    __device__ __forceinline__ int paired_row(int row, int rows) const { return row + rows / 2; }
+};
+
+template <class Schedule, Q4GemvScaleAccess ScaleAccess = Schedule::kScaleAccess,
+          bool Paired = false>
 struct Q4GemvTileStorage;
 
 template <class Schedule>
-struct Q4GemvTileStorage<Schedule, Q4GemvScaleAccess::Scalar16Shuffle> {
+struct Q4GemvTileStorage<Schedule, Q4GemvScaleAccess::Scalar16Shuffle, false> {
     __align__(16) uint4 codes[Schedule::kWarps][Schedule::kStages][Schedule::kCodeVectorsPerTile];
 };
 
 template <class Schedule>
-struct Q4GemvTileStorage<Schedule, Q4GemvScaleAccess::SharedPair32> {
+struct Q4GemvTileStorage<Schedule, Q4GemvScaleAccess::SharedPair32, false> {
     __align__(16) uint4 codes[Schedule::kWarps][Schedule::kStages][Schedule::kCodeVectorsPerTile];
     __align__(16) std::uint32_t
         scale_pairs[Schedule::kWarps][Schedule::kStages][Schedule::kScalePairsPerTile];
 };
+
+template <class Schedule>
+struct Q4GemvTileStorage<Schedule, Q4GemvScaleAccess::SharedPair32, true> {
+    static constexpr int kScaleVectors = Schedule::kGroupsPerWarpTile * 2 / sizeof(uint4);
+    static_assert(Schedule::kGroupsPerWarpTile * 2 % sizeof(uint4) == 0);
+    __align__(16) uint4 codes[Schedule::kWarps][Schedule::kStages][2][Schedule::kCodeVectorsPerTile];
+    __align__(16) uint4 scales[Schedule::kWarps][Schedule::kStages][2][kScaleVectors];
+};
+
+template <class Schedule>
+__device__ __forceinline__ void q4_gemv_issue_pair_tile(
+    uint4 (*__restrict__ s_code)[Schedule::kCodeVectorsPerTile],
+    uint4 (*__restrict__ s_scale)[Q4GemvTileStorage<Schedule, Q4GemvScaleAccess::SharedPair32, true>::kScaleVectors],
+    const std::uint8_t* __restrict__ gate_code_row,
+    const std::uint8_t* __restrict__ gate_scale_row,
+    const std::uint8_t* __restrict__ up_code_row, const std::uint8_t* __restrict__ up_scale_row,
+    int tile, int lane) {
+    constexpr int kGroupsPerTile = Schedule::kGroupsPerWarpTile;
+    constexpr int kScaleVectors =
+        Q4GemvTileStorage<Schedule, Q4GemvScaleAccess::SharedPair32, true>::kScaleVectors;
+    const int g0 = tile * kGroupsPerTile;
+    for (int vec = lane; vec < Schedule::kCodeVectorsPerTile; vec += 32) {
+        pipe_copy<16>(&s_code[0][vec],
+                      reinterpret_cast<const uint4*>(
+                          gate_code_row + g0 * Q4RowSplitStorage::kCodeBytesPerGroup) +
+                          vec);
+        pipe_copy<16>(&s_code[1][vec],
+                      reinterpret_cast<const uint4*>(
+                          up_code_row + g0 * Q4RowSplitStorage::kCodeBytesPerGroup) +
+                          vec);
+    }
+    if (lane < kScaleVectors) {
+        pipe_copy<16>(&s_scale[0][lane],
+                      reinterpret_cast<const uint4*>(gate_scale_row + g0 * 2) + lane);
+        pipe_copy<16>(&s_scale[1][lane],
+                      reinterpret_cast<const uint4*>(up_scale_row + g0 * 2) + lane);
+    }
+    pipe_commit();
+}
+
+template <class Schedule>
+__device__ __forceinline__ float2 q4_gemv_dot_byte_pair_async(
+    Q4GemvTileStorage<Schedule, Q4GemvScaleAccess::SharedPair32, true>& shared_tiles, int cta_warp,
+    const __nv_bfloat16* __restrict__ activation, const std::uint8_t* __restrict__ gate_code_row,
+    const std::uint8_t* __restrict__ gate_scale_row, const std::uint8_t* __restrict__ up_code_row,
+    const std::uint8_t* __restrict__ up_scale_row, int groups_per_row, int lane) {
+    constexpr int kGroupsPerTile = Schedule::kGroupsPerWarpTile;
+    constexpr int kStages        = Schedule::kStages;
+    constexpr int kPrefetch      = kStages - 1;
+    const int tiles              = groups_per_row / kGroupsPerTile;
+    const auto* x2               = reinterpret_cast<const __nv_bfloat162*>(activation);
+
+    float gate_acc = 0.0f;
+    float up_acc   = 0.0f;
+#pragma unroll
+    for (int p = 0; p < kPrefetch; ++p) {
+        if (p < tiles) {
+            q4_gemv_issue_pair_tile<Schedule>(shared_tiles.codes[cta_warp][p],
+                                              shared_tiles.scales[cta_warp][p], gate_code_row,
+                                              gate_scale_row, up_code_row, up_scale_row, p, lane);
+        } else {
+            pipe_commit();
+        }
+    }
+
+#pragma unroll 1
+    for (int tile = 0; tile < tiles; ++tile) {
+        const int fetch = tile + kPrefetch;
+        if (fetch < tiles) {
+            const int buf = fetch % kStages;
+            q4_gemv_issue_pair_tile<Schedule>(shared_tiles.codes[cta_warp][buf],
+                                              shared_tiles.scales[cta_warp][buf], gate_code_row,
+                                              gate_scale_row, up_code_row, up_scale_row, fetch,
+                                              lane);
+        } else {
+            pipe_commit();
+        }
+        pipe_wait<kPrefetch>();
+        __syncwarp();
+
+        const int buf           = tile % kStages;
+        const auto* gate_codes  = reinterpret_cast<const std::uint8_t*>(shared_tiles.codes[cta_warp][buf][0]);
+        const auto* up_codes    = reinterpret_cast<const std::uint8_t*>(shared_tiles.codes[cta_warp][buf][1]);
+        const auto* gate_scales = reinterpret_cast<const std::uint16_t*>(shared_tiles.scales[cta_warp][buf][0]);
+        const auto* up_scales   = reinterpret_cast<const std::uint16_t*>(shared_tiles.scales[cta_warp][buf][1]);
+#pragma unroll
+        for (int tile_group = 0; tile_group < kGroupsPerTile; ++tile_group) {
+            const float gate_scale =
+                __half2float(__ushort_as_half(static_cast<std::uint16_t>(gate_scales[tile_group])));
+            const float up_scale =
+                __half2float(__ushort_as_half(static_cast<std::uint16_t>(up_scales[tile_group])));
+
+            const int gate_packed =
+                static_cast<int>(gate_codes[tile_group * Q4RowSplitStorage::kCodeBytesPerGroup + lane]);
+            const int gate_q0 = sign_extend<4>(gate_packed & 0x0f);
+            const int gate_q1 = sign_extend<4>(gate_packed >> 4);
+            const int up_packed =
+                static_cast<int>(up_codes[tile_group * Q4RowSplitStorage::kCodeBytesPerGroup + lane]);
+            const int up_q0 = sign_extend<4>(up_packed & 0x0f);
+            const int up_q1 = sign_extend<4>(up_packed >> 4);
+            const int k0 =
+                (tile * kGroupsPerTile + tile_group) * Q4RowSplitStorage::kGroupK + lane * 2;
+            const float2 xv = __bfloat1622float2(x2[k0 >> 1]);
+            gate_acc        = fmaf(static_cast<float>(gate_q0) * gate_scale, xv.x, gate_acc);
+            gate_acc        = fmaf(static_cast<float>(gate_q1) * gate_scale, xv.y, gate_acc);
+            up_acc          = fmaf(static_cast<float>(up_q0) * up_scale, xv.x, up_acc);
+            up_acc          = fmaf(static_cast<float>(up_q1) * up_scale, xv.y, up_acc);
+        }
+        __syncwarp();
+    }
+    return make_float2(gate_acc, up_acc);
+}
 
 template <class Schedule>
 __device__ __forceinline__ void q4_gemv_issue_async_tile(
@@ -280,7 +403,7 @@ __device__ __forceinline__ float q4_gemv_dot_byte_sync(Q4GemvTileStorage<Schedul
 }
 
 template <class Schedule, class Output, class Epilogue, bool TriggerPdl = false,
-          bool JoinPdl = false>
+          bool JoinPdl = false, class RowPolicy = Q4GemvIdentityRows>
 __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void q4_a16_gemv_kernel(
     const __nv_bfloat16* __restrict__ x, const std::uint8_t* __restrict__ codes,
     const std::uint8_t* __restrict__ scales, Output output, Epilogue epilogue, std::int32_t rows,
@@ -293,7 +416,7 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
         if (threadIdx.x == 0) { pdl::trigger_dependents(); }
     }
 
-    __shared__ Q4GemvTileStorage<Schedule> shared_tiles;
+    __shared__ Q4GemvTileStorage<Schedule, Schedule::kScaleAccess, RowPolicy::kPaired> shared_tiles;
     __shared__ float row_partials[kBlockRows][kWarpsPerRow];
     extern __shared__ __align__(16) unsigned char dynamic_shared[];
 
@@ -319,70 +442,100 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
 
     const int groups_per_row = Schedule::kStaticGroupsPerRow > 0 ? Schedule::kStaticGroupsPerRow
                                                                  : k / Q4RowSplitStorage::kGroupK;
-    int group_begin;
-    int group_end;
-    if constexpr (Schedule::kStaticGroupsPerRow > 0) {
-        constexpr int kPairsPerRow = Schedule::kStaticGroupsPerRow / 2;
-        static_assert((kPairsPerRow % kWarpsPerRow) == 0,
-                      "static Q4 GEMV ownership must divide scale pairs across row warps");
-        constexpr int kGroupsPerWarp = Schedule::kStaticGroupsPerRow / kWarpsPerRow;
-        group_begin                  = warp_in_row * kGroupsPerWarp;
-        group_end                    = group_begin + kGroupsPerWarp;
-    } else {
-        const int pairs_per_row = groups_per_row / 2;
-        const int pair_begin    = pairs_per_row * warp_in_row / kWarpsPerRow;
-        const int pair_end      = pairs_per_row * (warp_in_row + 1) / kWarpsPerRow;
-        group_begin             = pair_begin * 2;
-        group_end               = pair_end * 2;
-    }
-
-    const std::uint8_t* code_row = codes + static_cast<std::int64_t>(row < rows ? row : 0) *
-                                               (padded_k / 64) *
-                                               Q4RowSplitStorage::kCodeBytesPerGroup;
-    const std::uint8_t* scale_row = scales + static_cast<std::int64_t>(row < rows ? row : 0) *
-                                                 (padded_k / 64) *
-                                                 Q4RowSplitStorage::kScaleBytesPerGroup;
     const __nv_bfloat16* activation =
         Schedule::kActivationAccess == Q4GemvActivationAccess::CtaSharedFullK ? shared_x : x;
 
-    float accumulator = 0.0f;
-    if constexpr (Schedule::kLaneMapping == Q4GemvLaneMapping::PackedByte2 &&
-                  Schedule::kStaticGroupsPerRow > 0) {
-        constexpr int kGroupsPerWarp = Schedule::kStaticGroupsPerRow / kWarpsPerRow;
-        accumulator                  = q4_gemv_dot_byte_static<Schedule, kGroupsPerWarp>(
-            shared_tiles, cta_warp, activation, code_row, scale_row, group_begin, lane);
+    if constexpr (RowPolicy::kPaired) {
+        static_assert(kWarpsPerRow == 1, "Paired Q4 GEMV requires one warp per row pair");
+        const RowPolicy row_policy{};
+        const int out_rows = rows / 2;
+        const int safe_row = row < out_rows ? row : 0;
+        const int up_row   = row_policy.paired_row(safe_row, rows);
+        const std::int64_t row_stride_groups = padded_k / 64;
+        const std::uint8_t* gate_code_row =
+            codes + static_cast<std::int64_t>(safe_row) * row_stride_groups *
+                        Q4RowSplitStorage::kCodeBytesPerGroup;
+        const std::uint8_t* gate_scale_row =
+            scales + static_cast<std::int64_t>(safe_row) * row_stride_groups *
+                         Q4RowSplitStorage::kScaleBytesPerGroup;
+        const std::uint8_t* up_code_row =
+            codes + static_cast<std::int64_t>(up_row) * row_stride_groups *
+                        Q4RowSplitStorage::kCodeBytesPerGroup;
+        const std::uint8_t* up_scale_row =
+            scales + static_cast<std::int64_t>(up_row) * row_stride_groups *
+                         Q4RowSplitStorage::kScaleBytesPerGroup;
+        const float2 acc = q4_gemv_dot_byte_pair_async<Schedule>(
+            shared_tiles, cta_warp, activation, gate_code_row, gate_scale_row, up_code_row,
+            up_scale_row, groups_per_row, lane);
+        const float gate_acc = warp_reduce_sum(acc.x);
+        const float up_acc   = warp_reduce_sum(acc.y);
+        if (lane == 0 && row < out_rows) {
+            output.store(row, 0, epilogue.apply_pair(row, 0, gate_acc, up_acc));
+        }
     } else {
-        if (group_begin < group_end) {
-            if constexpr (Schedule::kLaneMapping == Q4GemvLaneMapping::PackedByte2) {
-                accumulator =
-                    q4_gemv_dot_byte_sync<Schedule>(shared_tiles, cta_warp, activation, code_row,
-                                                    scale_row, group_begin, group_end, lane);
-            } else {
-                accumulator =
-                    q4_gemv_dot_word_async<Schedule>(shared_tiles, cta_warp, activation, code_row,
-                                                     scale_row, group_begin, group_end, lane);
+        int group_begin;
+        int group_end;
+        if constexpr (Schedule::kStaticGroupsPerRow > 0) {
+            constexpr int kPairsPerRow = Schedule::kStaticGroupsPerRow / 2;
+            static_assert((kPairsPerRow % kWarpsPerRow) == 0,
+                          "static Q4 GEMV ownership must divide scale pairs across row warps");
+            constexpr int kGroupsPerWarp = Schedule::kStaticGroupsPerRow / kWarpsPerRow;
+            group_begin                  = warp_in_row * kGroupsPerWarp;
+            group_end                    = group_begin + kGroupsPerWarp;
+        } else {
+            const int pairs_per_row = groups_per_row / 2;
+            const int pair_begin    = pairs_per_row * warp_in_row / kWarpsPerRow;
+            const int pair_end      = pairs_per_row * (warp_in_row + 1) / kWarpsPerRow;
+            group_begin             = pair_begin * 2;
+            group_end               = pair_end * 2;
+        }
+
+        const std::uint8_t* code_row = codes + static_cast<std::int64_t>(row < rows ? row : 0) *
+                                                   (padded_k / 64) *
+                                                   Q4RowSplitStorage::kCodeBytesPerGroup;
+        const std::uint8_t* scale_row = scales + static_cast<std::int64_t>(row < rows ? row : 0) *
+                                                     (padded_k / 64) *
+                                                     Q4RowSplitStorage::kScaleBytesPerGroup;
+
+        float accumulator = 0.0f;
+        if constexpr (Schedule::kLaneMapping == Q4GemvLaneMapping::PackedByte2 &&
+                      Schedule::kStaticGroupsPerRow > 0) {
+            constexpr int kGroupsPerWarp = Schedule::kStaticGroupsPerRow / kWarpsPerRow;
+            accumulator                  = q4_gemv_dot_byte_static<Schedule, kGroupsPerWarp>(
+                shared_tiles, cta_warp, activation, code_row, scale_row, group_begin, lane);
+        } else {
+            if (group_begin < group_end) {
+                if constexpr (Schedule::kLaneMapping == Q4GemvLaneMapping::PackedByte2) {
+                    accumulator =
+                        q4_gemv_dot_byte_sync<Schedule>(shared_tiles, cta_warp, activation, code_row,
+                                                        scale_row, group_begin, group_end, lane);
+                } else {
+                    accumulator =
+                        q4_gemv_dot_word_async<Schedule>(shared_tiles, cta_warp, activation, code_row,
+                                                         scale_row, group_begin, group_end, lane);
+                }
             }
         }
-    }
 
-    accumulator = warp_reduce_sum(accumulator);
-    if constexpr (kWarpsPerRow == 1) {
-        if (lane == 0 && row < rows) {
-            const float values[1]{accumulator};
-            linear_finish_row(output, epilogue, row, 0, values, 1);
-        }
-    } else {
-        if (lane == 0) { row_partials[row_in_cta][warp_in_row] = accumulator; }
-        __syncthreads();
+        accumulator = warp_reduce_sum(accumulator);
+        if constexpr (kWarpsPerRow == 1) {
+            if (lane == 0 && row < rows) {
+                const float values[1]{accumulator};
+                linear_finish_row(output, epilogue, row, 0, values, 1);
+            }
+        } else {
+            if (lane == 0) { row_partials[row_in_cta][warp_in_row] = accumulator; }
+            __syncthreads();
 
-        if (warp_in_row == 0 && lane == 0 && row < rows) {
-            float row_accumulator = 0.0f;
+            if (warp_in_row == 0 && lane == 0 && row < rows) {
+                float row_accumulator = 0.0f;
 #pragma unroll
-            for (int warp = 0; warp < kWarpsPerRow; ++warp) {
-                row_accumulator += row_partials[row_in_cta][warp];
+                for (int warp = 0; warp < kWarpsPerRow; ++warp) {
+                    row_accumulator += row_partials[row_in_cta][warp];
+                }
+                const float values[1]{row_accumulator};
+                linear_finish_row(output, epilogue, row, 0, values, 1);
             }
-            const float values[1]{row_accumulator};
-            linear_finish_row(output, epilogue, row, 0, values, 1);
         }
     }
     if constexpr (JoinPdl) { pdl::wait_for_dependencies(); }

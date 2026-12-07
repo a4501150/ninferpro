@@ -19,6 +19,9 @@
 
 namespace infernix::ops::detail {
 
+inline constexpr int kBf16SkinnyWarps       = 8;
+inline constexpr int kBf16SkinnyRowsPerWarp = 2;
+
 __device__ __forceinline__ float2 skinny_bf16x2_to_float2(std::uint32_t bits) {
     return make_float2(__uint_as_float(bits << 16), __uint_as_float(bits & 0xFFFF0000U));
 }

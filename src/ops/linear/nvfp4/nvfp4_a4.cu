@@ -167,8 +167,50 @@ void launch_nvfp4_a4_quantize(const Tensor& x, const Weight& weight, Nvfp4A4Work
         launch_quantize_exact<Nvfp4Activation17408Geometry>(x, weight, workspace, layout, stream,
                                                             reciprocal_quotient);
         return;
-    default:
-        throw std::invalid_argument("nvfp4 A4 quantize: unsupported K");
+    default: {
+        if (weight.k <= 0 || (weight.k % 16) != 0) {
+            throw std::invalid_argument("nvfp4 A4 quantize: K must be a positive multiple of 16");
+        }
+        const std::int32_t tokens         = x.ne[1];
+        constexpr int kThreads            = 256;
+        const auto* input                 = static_cast<const __nv_bfloat16*>(x.data);
+        const std::int32_t groups_per_row = weight.k / 16;
+        const std::int32_t written_tokens =
+            layout != Nvfp4ScaleLayout::RowMajor ? nvfp4_a4_padded_tokens(tokens, layout) : tokens;
+        const int blocks = (written_tokens * groups_per_row + kThreads - 1) / kThreads;
+        if (layout != Nvfp4ScaleLayout::RowMajor) {
+            if ((groups_per_row % kNvfp4ScaleTileGroups) != 0) {
+                throw std::invalid_argument("nvfp4 A4 tiled scales need K groups in whole tiles");
+            }
+            if (layout == Nvfp4ScaleLayout::Tiled128) {
+                nvfp4_a4_quantize_dynamic_kernel<kThreads, Nvfp4ScaleLayout::Tiled128>
+                    <<<blocks, kThreads, 0, stream>>>(input, workspace.codes, workspace.scales,
+                                                      tokens, written_tokens, weight.k,
+                                                      weight.input_scale_divisor);
+            } else {
+                nvfp4_a4_quantize_dynamic_kernel<kThreads, Nvfp4ScaleLayout::Tiled256>
+                    <<<blocks, kThreads, 0, stream>>>(input, workspace.codes, workspace.scales,
+                                                      tokens, written_tokens, weight.k,
+                                                      weight.input_scale_divisor);
+            }
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+        if (reciprocal_quotient) {
+            CUDA_CHECK(pdl::launch_consumer(
+                {dim3(blocks), dim3(kThreads), 0, stream},
+                nvfp4_a4_quantize_dynamic_kernel<kThreads, Nvfp4ScaleLayout::RowMajor, true>,
+                input, workspace.codes, workspace.scales, tokens, written_tokens, weight.k,
+                weight.input_scale_divisor));
+            return;
+        }
+        CUDA_CHECK(pdl::launch_consumer(
+            {dim3(blocks), dim3(kThreads), 0, stream},
+            nvfp4_a4_quantize_dynamic_kernel<kThreads, Nvfp4ScaleLayout::RowMajor, false>,
+            input, workspace.codes, workspace.scales, tokens, written_tokens, weight.k,
+            weight.input_scale_divisor));
+        return;
+    }
     }
 }
 

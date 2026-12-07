@@ -16,7 +16,6 @@ set(infernix_op_tests
   embedding
   argmax
   gdn_gating
-  gdn_gating_proj
   rope
   vision_pos_embed
   sampling
@@ -123,10 +122,6 @@ infernix_add_op_test(infernix_prepare_masked_block_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_prepare_masked_block.cpp"
   LIBRARIES infernix_ops)
 
-infernix_add_op_test(infernix_sparse_moe_test
-  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_sparse_moe.cpp"
-  LIBRARIES infernix_ops)
-
 infernix_add_op_test(infernix_mtp_pack_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_mtp_pack.cpp"
   LIBRARIES infernix_ops)
@@ -195,7 +190,6 @@ infernix_add_op_test(infernix_gdn_replay_fold_test
 
 include("${CMAKE_CURRENT_LIST_DIR}/linear/tests.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/linear_add/tests.cmake")
-include("${CMAKE_CURRENT_LIST_DIR}/linear_pair/tests.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/linear_swiglu/tests.cmake")
 
 foreach(kv_dtype bf16 int8 fp8 nvfp4 k8v4)
@@ -204,11 +198,6 @@ foreach(kv_dtype bf16 int8 fp8 nvfp4 k8v4)
   set_tests_properties(infernix_softmax_attention_wide_${kv_dtype}_test
     PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800 COST 25)
 endforeach()
-
-add_test(NAME infernix_sparse_moe_wide_test
-  COMMAND infernix_sparse_moe_test --wide-only)
-set_tests_properties(infernix_sparse_moe_wide_test
-  PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600 RUN_SERIAL TRUE)
 
 foreach(mode IN ITEMS ngram-only onehot-distribution mtp-onehot mtp-distribution ngram-negative-penalties wide-accept wide-distribution)
   string(REPLACE "-" "_" test_suffix "${mode}")

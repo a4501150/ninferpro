@@ -10,7 +10,8 @@ struct SwiGluRowMajorMmaRows {
 
     __device__ __forceinline__ int weight_row(int row0, int local_row, int rows) const {
         return row0 + local_row % kOutputRowsPerCta +
-               (local_row >= kOutputRowsPerCta ? rows / 2 : 0);
+               (local_row >= kOutputRowsPerCta ? static_cast<int>(static_cast<unsigned>(rows) >> 1)
+                                               : 0);
     }
 };
 

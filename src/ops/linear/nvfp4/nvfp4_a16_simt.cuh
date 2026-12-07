@@ -92,9 +92,11 @@ compute_nvfp4_simt_rows(const __nv_bfloat16* __restrict__ x, const std::uint8_t*
         Nvfp4CodePack<Schedule::kValuesPerLane> row_codes[Schedule::kRowsPerWarp];
 #pragma unroll
         for (int local_row = 0; local_row < Schedule::kRowsPerWarp; ++local_row) {
-            load_nvfp4_coefficients<Geometry, Schedule>(
-                scales, shared.gemv, parent_rows[local_row], flat_row0 + local_row, warp_phase,
-                lane, inverse_weight_divisor, coefficients[local_row]);
+            using Extent = Nvfp4GemvExtent<Geometry::kInputRows>;
+            load_nvfp4_coefficients<Extent, Schedule>(
+                scales, shared.gemv.raw_scales, Extent{0}, parent_rows[local_row],
+                flat_row0 + local_row, warp_phase, lane, inverse_weight_divisor,
+                coefficients[local_row]);
             const std::int64_t code_offset =
                 static_cast<std::int64_t>(parent_rows[local_row]) * Geometry::kCodeBytesPerRow +
                 phase * (kValuesPerPhase / 2) + warp_in_row * (kValuesPerWarpPhase / 2) +
@@ -237,7 +239,9 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a16_
     }
     const int token0 = tt * Schedule::kBlockTokens;
     __shared__ Nvfp4A16SimtSharedStorage<Geometry, ActiveTokens, Schedule> shared;
-    nvfp4_stage_a16_scales<Geometry, Schedule>(scales, shared.gemv, rb, rows, policy);
+    using Extent = Nvfp4GemvExtent<Geometry::kInputRows>;
+    nvfp4_stage_a16_scales<Extent, Schedule>(scales, shared.gemv.raw_scales, Extent{0}, rb, rows,
+                                             policy);
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int rg = warp / Schedule::kWarpsPerRow, wr = warp % Schedule::kWarpsPerRow;
     const int local0 = rg * Schedule::kRowsPerWarp;

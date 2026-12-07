@@ -46,8 +46,19 @@ struct RowSplitMmaShared<Schedule, Format, false> {
                       [Schedule::kBlockRows * Schedule::kGroupsPerK * Schedule::kScaleBytes];
 };
 
+template <class Schedule>
+struct RowSplitMmaIdentityRows {
+    static constexpr bool kPaired          = false;
+    static constexpr int kOutputRowsPerCta = Schedule::kBlockRows;
+
+    __device__ __forceinline__ int weight_row(int row0, int local_row, int) const {
+        return row0 + local_row;
+    }
+};
+
 // clang-format off
-template <class Schedule, class Format, bool Full, class Output, class Epilogue>
+template <class Schedule, class Format, bool Full, class Output, class Epilogue,
+          class RowPolicy = RowSplitMmaIdentityRows<Schedule>>
 __device__ __forceinline__
 void rowsplit_a16_mma_body(
     int tid,
@@ -100,8 +111,9 @@ void rowsplit_a16_mma_body(
     const int mma_row        = lane >> 2;
     const int mma_col        = lane & 3;
 
-    const int row0 = static_cast<int>(blockIdx.x) * BM;
+    const int row0 = static_cast<int>(blockIdx.x) * RowPolicy::kOutputRowsPerCta;
     const int col0 = static_cast<int>(blockIdx.y) * BN;
+    const RowPolicy row_policy{};
 
     float accum[MT][NT][4];
 #pragma unroll
@@ -156,7 +168,11 @@ void rowsplit_a16_mma_body(
             const int half      = item & 1;
             const int local_row = row_group / GPB;
             const int group     = row_group - local_row * GPB;
-            const int row       = row0 + local_row;
+            const int row =
+                RowPolicy::kPaired ? row_policy.weight_row(row0, local_row, rows) : row0 + local_row;
+            const bool row_valid =
+                RowPolicy::kPaired ? (row0 + (local_row % RowPolicy::kOutputRowsPerCta) < rows / 2)
+                                   : (row < rows);
             auto* dst =
                 &shared.Cr[stage][row_group * Format::Storage::kCodeBytesPerGroup + half * 16];
             if constexpr (kFull) {
@@ -165,8 +181,8 @@ void rowsplit_a16_mma_body(
                 cp_async<16, Schedule::kWeightCache>(
                     dst, &codes[group_index * Format::Storage::kCodeBytesPerGroup + half * 16]);
             } else {
-                if (Format::kBoundGroups ? (row < rows && group0 + group < (k + 63) / 64)
-                                         : row < rows) {
+                if (Format::kBoundGroups ? (row_valid && group0 + group < (k + 63) / 64)
+                                         : row_valid) {
                     const std::int64_t group_index =
                         static_cast<std::int64_t>(row) * groups_per_row + group0 + group;
                     cp_async<16, Schedule::kWeightCache>(
@@ -186,7 +202,11 @@ void rowsplit_a16_mma_body(
         for (int row_group = tid; row_group < BM * GPB; row_group += Schedule::kThreads) {
             const int local_row   = row_group / GPB;
             const int group       = row_group - local_row * GPB;
-            const int row         = row0 + local_row;
+            const int row =
+                RowPolicy::kPaired ? row_policy.weight_row(row0, local_row, rows) : row0 + local_row;
+            const bool row_valid =
+                RowPolicy::kPaired ? (row0 + (local_row % RowPolicy::kOutputRowsPerCta) < rows / 2)
+                                   : (row < rows);
             const int scale_group = group0 + group;
             auto* dst             = &shared.Sr[stage][row_group * SB];
             if constexpr (kFull) {
@@ -211,8 +231,8 @@ void rowsplit_a16_mma_body(
                             &scales[group_index * Format::Storage::kScaleBytesPerGroup]);
                 }
             } else {
-                if (Format::kBoundGroups ? (row < rows && group0 + group < (k + 63) / 64)
-                                         : row < rows) {
+                if (Format::kBoundGroups ? (row_valid && group0 + group < (k + 63) / 64)
+                                         : row_valid) {
                     const std::int64_t group_index =
                         static_cast<std::int64_t>(row) * groups_per_row + scale_group;
                     if constexpr (Schedule::kScaleLoadMode == RowSplitScaleLoad::Pair32) {
@@ -252,7 +272,7 @@ void rowsplit_a16_mma_body(
 
     auto decode_weight = [&](int stage, int k_tile) {
         const int scale_group = (k_tile * BK) / Format::Storage::kGroupK;
-        for (int local_row = warp; local_row < BM; local_row += Schedule::kWarps) {
+        auto decode_row       = [&](int local_row) {
             auto* dst = &shared.As[local_row * BK];
 #pragma unroll
             for (int group = 0; group < GPB; ++group) {
@@ -268,6 +288,16 @@ void rowsplit_a16_mma_body(
                 const int shared_col = rowsplit_mma_swizzle_k64(
                     local_row, group * Format::Storage::kGroupK + 2 * lane);
                 store_vec(&dst[shared_col], weights);
+            }
+        };
+        if constexpr (RowPolicy::kPaired && (BM % Schedule::kWarps) == 0) {
+            constexpr int kRowsPerWarp = BM / Schedule::kWarps;
+            for (int step = 0; step < kRowsPerWarp; ++step) {
+                decode_row(warp + step * Schedule::kWarps);
+            }
+        } else {
+            for (int local_row = warp; local_row < BM; local_row += Schedule::kWarps) {
+                decode_row(local_row);
             }
         }
     };
@@ -382,6 +412,14 @@ void rowsplit_a16_mma_body(
                   }) {
         epilogue.template finish_tile<Schedule, Full>(output, shared.Bs[0], accum, row0,
                                                       token_begin + col0, rows, token_begin + cols);
+    } else if constexpr (Format::kFinishTile && requires {
+                             epilogue.template finish_tile<Schedule, Full>(
+                                 output, reinterpret_cast<unsigned char*>(shared.Bs[0]), accum,
+                                 row0, token_begin + col0, rows, token_begin + cols);
+                         }) {
+        epilogue.template finish_tile<Schedule, Full>(
+            output, reinterpret_cast<unsigned char*>(shared.Bs[0]), accum, row0, token_begin + col0,
+            rows, token_begin + cols);
     } else {
 #pragma unroll
         for (int mi = 0; mi < MT; ++mi) {
@@ -428,7 +466,8 @@ void rowsplit_a16_mma_kernel(
 }
 
 // clang-format off
-template <class Schedule, class Format, bool Full, class Output, class Epilogue>
+template <class Schedule, class Format, bool Full, class Output, class Epilogue,
+          class RowPolicy = RowSplitMmaIdentityRows<Schedule>>
 __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm)
 void rowsplit_a16_mma_kernel_no_high(
     const __nv_bfloat16* __restrict__ x,
@@ -441,7 +480,7 @@ void rowsplit_a16_mma_kernel_no_high(
     std::int32_t padded_k, std::int32_t token_begin) {
     // clang-format on
     static_assert(!Format::kHasHigh);
-    rowsplit_a16_mma_body<Schedule, Format, Full, Output, Epilogue>(
+    rowsplit_a16_mma_body<Schedule, Format, Full, Output, Epilogue, RowPolicy>(
         static_cast<int>(threadIdx.x), x, codes, nullptr, scales, output, epilogue, rows, k, cols,
         padded_k, token_begin);
 }

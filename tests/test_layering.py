@@ -325,3 +325,36 @@ def test_model_families_have_verification_tiers():
         if not list(convert_dir.glob(f"{family}*.py")):
             bad.append(f"tools/convert/{family}*.py: missing converter module")
     assert not bad, "model family verification tier violations:\n" + "\n".join(bad)
+
+
+def test_linear_group_contains_no_hardcoded_family_shapes():
+    """Family-owned linear_group compositions live in src/models/<family>/shapes/, not src/ops/linear/group/."""
+    shape_ident = re.compile(r"\b(?:n\d+_k\d+|N\d+K\d+)\b")
+    qtype_dims = re.compile(r"QType::[A-Z0-9_]+\s*,\s*\d{3,}\s*,\s*\d{3,}")
+    bad = []
+    for p in sources("src/ops/linear/group"):
+        code = strip_cpp(p.read_text(encoding="utf-8", errors="replace"))
+        for lineno, line in enumerate(code.splitlines(), 1):
+            if shape_ident.search(line) or qtype_dims.search(line):
+                bad.append(f"{rel(p)}:{lineno}: {line.strip()}")
+    assert not bad, "hardcoded family shapes leaked into src/ops/linear/group/:\n" + "\n".join(bad)
+
+
+def test_linear_shape_headers_have_no_dead_selectors_or_builtin_shapes():
+    """Every select_*_n*_k* declaration in src/ops/linear/*/*_shapes.h has a definition, and no builtin shapes/ dirs remain."""
+    bad = []
+    for p in sorted((ROOT / "src/ops/linear").rglob("shapes")):
+        if p.is_dir():
+            bad.append(f"{rel(p)}: legacy hardcoded shapes/ directory under src/ops/linear/")
+    all_defs = "\n".join(
+        p.read_text(encoding="utf-8", errors="replace")
+        for p in sources("src")
+        if p.suffix in {".cu", ".cpp"}
+    )
+    selector_decl = re.compile(r"\b(select_(?:bf16|q4|q5|q6|q8)_n\d+_k\d+\w*)\s*\(")
+    for hdr in sorted((ROOT / "src/ops/linear").rglob("*_shapes.h")):
+        code = strip_cpp(hdr.read_text(encoding="utf-8", errors="replace"))
+        for name in selector_decl.findall(code):
+            if not re.search(rf"\b{name}\s*\([^;]*\)\s*\{{", all_defs):
+                bad.append(f"{rel(hdr)}: unimplemented dead selector declaration {name}")
+    assert not bad, "src/ops/linear shape hygiene violations:\n" + "\n".join(bad)

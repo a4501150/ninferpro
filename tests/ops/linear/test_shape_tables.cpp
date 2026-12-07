@@ -6,6 +6,7 @@
 // the linked registries themselves: across every table of a dtype, no (n, k) key repeats.
 #include "ops/linear/bf16/bf16_shapes.h"
 #include "ops/linear/fp8/fp8_shapes.h"
+#include "ops/linear/group/linear_group.h"
 #include "ops/linear/nvfp4/nvfp4_shapes.h"
 #include "ops/linear/q4/q4_shapes.h"
 #include "ops/linear/q5/q5_shapes.h"
@@ -14,6 +15,7 @@
 
 #include <cstdio>
 #include <map>
+#include <tuple>
 #include <utility>
 
 namespace {
@@ -50,6 +52,28 @@ int unique_keys(const char* dtype, const LinearShapeSet<Row>* sets, std::size_t 
     return failures;
 }
 
+int unique_group_keys(const LinearShapeSet<infernix::ops::detail::LinearGroupCompositionEntry>* sets,
+                      std::size_t count) {
+    using GroupKey = std::tuple<int, std::int32_t, std::int32_t, int, std::int32_t, std::int32_t>;
+    std::map<GroupKey, std::size_t> owner;
+    int failures = 0;
+    for (std::size_t s = 0; s < count; ++s) {
+        if (sets[s].rows == nullptr || sets[s].count == nullptr) continue;
+        for (std::size_t i = 0; i < *sets[s].count; ++i) {
+            const auto& e = sets[s].rows[i];
+            const GroupKey key{static_cast<int>(e.first_qtype),  e.first_n,  e.first_k,
+                               static_cast<int>(e.second_qtype), e.second_n, e.second_k};
+            const auto [it, inserted] = owner.emplace(key, s);
+            if (inserted) continue;
+            std::printf("FAIL linear_group: pair (%d,%d,%d)+(%d,%d,%d) repeats in table %zu and %zu\n",
+                        std::get<0>(key), std::get<1>(key), std::get<2>(key),
+                        std::get<3>(key), std::get<4>(key), std::get<5>(key), it->second, s);
+            ++failures;
+        }
+    }
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -62,6 +86,7 @@ int main() {
     failures += unique_keys("q5", d::q5_linear_shape_sets, d::q5_linear_shape_set_count);
     failures += unique_keys("q6", d::q6_linear_shape_sets, d::q6_linear_shape_set_count);
     failures += unique_keys("q8", d::q8_linear_shape_sets, d::q8_linear_shape_set_count);
+    failures += unique_group_keys(d::linear_group_composition_sets, d::linear_group_composition_set_count);
     if (failures == 0) std::puts("OK linear shape tables disjoint");
     return failures == 0 ? 0 : 1;
 }

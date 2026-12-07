@@ -100,7 +100,7 @@ other profiles'.
 
 ### 3.2 State image
 
-Fixed per-sequence state (qwen3_5-model "State and numerical boundaries", dflash "Backend storage"):
+Fixed per-sequence state (see `qwen3_8-flash-next-design.md` and `dflash.md` "Backend storage"; historical 27B/35B-A3B sizing):
 
 | component | 27B | 35B-A3B |
 |---|---:|---:|
@@ -963,8 +963,9 @@ Uncalibrated terms keep the index's generic defaults. No separate calibration ru
 
 ## 13. Test specification
 
-`infernix_prefix_cache_index_test` implements §13.1 and `infernix_qwen3_5_hybrid_prefix_real_test`
-§13.2 (see Status); the Op qualification of the unbuilt Ops is with their design in §16.7.2.
+`infernix_prefix_cache_index_test` implements §13.1 and `infernix_qwen4_prefix_cache_real_test` /
+`infernix_glm5_next_prefix_real_test` cover the real-artifact §13.2 integration checks; the Op
+qualification of the unbuilt Ops is with their design in §16.7.2.
 
 ### 13.1 Host-only unit tests (`tests/runtime/test_prefix_cache_index.cpp`)
 

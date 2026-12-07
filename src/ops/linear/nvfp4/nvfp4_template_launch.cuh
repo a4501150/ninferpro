@@ -17,10 +17,24 @@ void launch_nvfp4_a16_gemv(const Nvfp4A16Operands& p, Output output, Epilogue ep
     if (p.tokens != 1 || p.rows % Schedule::kBlockRows || (Rows::kPaired && p.rows % 256) ||
         p.k % (32 * Schedule::kValuesPerLane))
         throw std::invalid_argument("NVFP4 GEMV requires T=1 and complete row/K tiles");
-    static_assert(Schedule::kStaticK > 0, "SIMT phase specialization requires a static K instance");
-    CUDA_CHECK(pdl::launch_consumer({dim3(p.rows / Schedule::kBlockRows), dim3(Schedule::kThreads), 0, stream},
-                                    nvfp4_a16_gemv_kernel<Schedule, Output, Epilogue, Rows>, p.x, p.codes, p.scales,
-                                    p.alpha, output, epilogue, rows, p.rows));
+    if constexpr (Schedule::kStaticK > 0) {
+        CUDA_CHECK(pdl::launch_consumer(
+            {dim3(p.rows / Schedule::kBlockRows), dim3(Schedule::kThreads), 0, stream},
+            nvfp4_a16_gemv_kernel<Schedule, Output, Epilogue, Rows>, p.x, p.codes, p.scales,
+            p.alpha, output, epilogue, rows, p.rows));
+    } else {
+        const std::size_t shared_bytes =
+            Schedule::kScaleAccess == Nvfp4ScaleAccess::StagedRaw
+                ? static_cast<std::size_t>(Schedule::kBlockRows) * (p.k / 16)
+                : 0;
+        if (shared_bytes > 48 * 1024) {
+            throw std::invalid_argument("NVFP4 dynamic GEMV staged scales exceed 48 KiB");
+        }
+        CUDA_CHECK(pdl::launch_consumer(
+            {dim3(p.rows / Schedule::kBlockRows), dim3(Schedule::kThreads), shared_bytes, stream},
+            nvfp4_a16_gemv_dynamic_kernel<Schedule, Output, Epilogue, Rows>, p.x, p.codes, p.scales,
+            p.alpha, output, epilogue, rows, p.rows, p.k));
+    }
 }
 
 template <class Schedule, class Output, class Epilogue, class Rows = Nvfp4IdentityRows>

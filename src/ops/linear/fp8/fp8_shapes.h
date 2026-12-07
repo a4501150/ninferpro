@@ -32,12 +32,15 @@ struct Fp8LinearShape {
 extern const LinearShapeSet<const Fp8LinearShape*> fp8_linear_shape_sets[];
 extern const std::size_t fp8_linear_shape_set_count;
 
-extern const Fp8LinearShape kFp8N14336K5120;
-extern const Fp8LinearShape kFp8N16384K5120;
-extern const Fp8LinearShape kFp8N34816K5120;
-extern const Fp8LinearShape kFp8N5120K6144;
-extern const Fp8LinearShape kFp8N5120K17408;
-extern const Fp8LinearShape kFp8N248320K5120;
+// Runtime-shape fallback for any (n, k) not specialized by a family table above.
+void fp8_general_launch_a16(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream);
+[[nodiscard]] bool fp8_general_uses_a8(std::int32_t n, std::int32_t k, std::int32_t min_tokens,
+                                       std::int32_t max_tokens);
+[[nodiscard]] std::size_t fp8_general_partial_capacity_bytes(std::int32_t n, std::int32_t k,
+                                                             std::int32_t max_tokens);
+void fp8_general_launch_a8(const Tensor& x, const Weight& weight, Tensor& out,
+                           Fp8A8Workspace scratch, cudaStream_t stream);
+
 // Qwen3.8-Flash-Next (recipe C, W8A16: A16 routes, plus the fp8-a8-pair route).
 extern const Fp8LinearShape kFp8N16384K2560;
 extern const Fp8LinearShape kFp8N13312K2560;

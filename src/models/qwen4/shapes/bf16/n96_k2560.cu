@@ -1,7 +1,7 @@
 #include "ops/linear/bf16/bf16_instances.cuh"
 #include "ops/linear/bf16/bf16_shapes.h"
 #include "ops/linear/bf16/bf16_launch.cuh"
-#include "ops/linear/bf16/bf16_decode_routes.cuh"
+#include "models/qwen4/shapes/decode_routes.cuh"
 
 namespace infernix::ops::detail {
 // NInfer's tuned routes for this shape (NInfer 81c8ce09), used where they measured fastest.

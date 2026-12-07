@@ -198,51 +198,46 @@ The Python suites exercise conversion, encoded output and measurement tools with
 The maintained environment uses Python 3.11 with the dependencies for those suites. C++ binding and Engine tests
 cover consumption of their resulting representation.
 
-The real loading test accepts an explicit artifact path and optional component selection:
+Real-artifact tests are opt-in and carry the `real` label and `RUN_SERIAL` so CTest skips them
+without their artifact environment variables and runs them alone when configured. Run directly
+invoked GPU integration tests serially.
+
+The Qwen4 (`qwen4`) artifact tests read `INFERNIX_QWEN4_ARTIFACT` (the first shard of a `.infernix`
+artifact) and, when the n-gram volume or companion drafter is not beside it, `INFERNIX_QWEN4_NGRAM`
+and `INFERNIX_QWEN4_DFLASH2`:
 
 ```bash
-./build/tests/infernix_qwen3_5_loading_real_test \
-  --artifact out/qwen3_6_27b.ninfer --vision --speculative mtp --proposal optimized
-```
-
-Add `--host-only` to check semantic binding without uploading weights. This does not construct a
-Program or establish native Op support.
-
-The C++ prefix/MTP integration test is separately opt-in because it loads the full artifact and
-runs the real engine:
-
-```bash
-INFERNIX_TEST_ARTIFACT=$PWD/out/qwen3_6_27b.ninfer \
-  ctest --test-dir build -R infernix_qwen3_5_prefix_real_test --output-on-failure
-```
-
-The causal-scoring integration test uses the same artifact variable and checks a full 1,024-column
-score tile, overlapping target suffixes, and repeated-window State/KV isolation:
-
-```bash
-INFERNIX_TEST_ARTIFACT=$PWD/out/qwen3_8_27b_nvfp4.ninfer \
-  ctest --test-dir build -R infernix_qwen3_5_score_real_test --output-on-failure
-```
-
-Run the 35B-A3B MoE route independently:
-
-```bash
-INFERNIX_TEST_ARTIFACT=$PWD/out/qwen3_6_35b_a3b.ninfer \
-  ctest --test-dir build -R infernix_qwen3_5_moe_real_test --output-on-failure
-```
-
-The Qwen3.8-Flash-Next (`qwen4`) artifact tests read `INFERNIX_QWEN4_ARTIFACT` instead (the first
-shard of a `.infernix` artifact) and, when the n-gram volume is not beside it,
-`INFERNIX_QWEN4_NGRAM`:
-
-```bash
-INFERNIX_QWEN4_ARTIFACT=D:/out/qwen3_8_flash_next-00001-of-00003.infernix \
-INFERNIX_QWEN4_NGRAM=G:/out/qwen3_8_flash_next.ninfer.ngram \
+INFERNIX_QWEN4_ARTIFACT=$HOME/models/infernix/Qwen3.8-Flash-Next-recipeC-00001-of-00003.infernix \
+INFERNIX_QWEN4_NGRAM=$HOME/models/infernix/Qwen3.8-Flash-Next-BF16.ngram \
   ctest --test-dir build -R "infernix_qwen4_.*real" --output-on-failure
 ```
 
-They cover the forward pass against the FP64 reference, the SSD tier's records, the route trace, VRAM
-pressure, the prefix cache, preemption, `/v1/decide` and recovery from a failed expert read.
+They cover the forward pass against the FP64 reference (`infernix_qwen4_forward_real_test`),
+workspace peak bounds (`infernix_qwen4_forward_work_peak_real_test`), causal scoring
+(`infernix_qwen4_score_real_test`), the SSD tier's records (`infernix_qwen4_expert_store_real_test`),
+the route trace (`infernix_qwen4_route_trace_real_test`), prefix-cache resume
+(`infernix_qwen4_prefix_cache_real_test`), walk interleaving
+(`infernix_qwen4_walk_interleave_real_test`), preemption and Replay recovery
+(`infernix_qwen4_preemption_real_test`), sampled MTP drafts
+(`infernix_qwen4_sampled_drafts_real_test`), companion DFlash2 drafting
+(`infernix_qwen4_dflash2_real_test`), `/v1/decide` (`infernix_qwen4_decide_real_test`), and
+recovery from a failed expert read (`infernix_qwen4_expert_fault_real_test`).
+
+The GLM-5.3-Flash (`glm5_next`) artifact tests read `INFERNIX_GLM_ARTIFACT` (plus optional
+`INFERNIX_GLM_DRAFT`, `INFERNIX_GLM_REFERENCE`, `INFERNIX_GLM_VISION_REFERENCE`, and
+`GLM_TOKENIZER_RESOURCES`):
+
+```bash
+INFERNIX_GLM_ARTIFACT=$HOME/models/infernix/GLM-5.3-Flash-NVFP4.infernix \
+  ctest --test-dir build -R "infernix_glm5_next_.*real" --output-on-failure
+```
+
+They cover load planning (`infernix_glm5_next_load_real_test`), forward and program validation
+(`infernix_glm5_next_forward_real_test`, `infernix_glm5_next_program_real_test`), Engine greedy
+generation, placement switching, DFlash2 drafting, and causal scoring
+(`infernix_glm5_next_engine_real_test`), prefix-cache resume (`infernix_glm5_next_prefix_real_test`),
+and multimodal vision (`infernix_glm5_next_vision_real_test`,
+`infernix_glm5_next_vision_engine_real_test`).
 
 The multimodal wiring oracle (`infernix_qwen4_vision_oracle_real_test`) runs in two steps. The
 CTest entry dumps the prepared media prompt's token ids, M-RoPE positions, Vision patches and patch
@@ -267,58 +262,9 @@ shards). The orcarouter export's packed expert layout is one the FP64 reference 
 the production artifact has no FP64 vision comparison of its own; both artifacts run the same
 vision kernels.
 
-Without their artifact variable, CTest marks these real Engine tests as skipped. Real-artifact targets
-carry the `real` label and `RUN_SERIAL` so CTest runs them alone. Run directly invoked GPU
-integration tests serially. `INFERNIX_PREFIX_REAL_SCENARIO` selects a focused prefix scenario such as
-`vision`, `late-instructions` or `concurrent`; the default is `all`. These integration checks
-use behavior and state accounting rather than another numerical path's generated tokens as a golden.
-
-The `attention` scenario checks the selected KV type, chunked prefill, concurrent Graph decode
-across a resource tier, prefix continuation, and workspace bounds:
-
-```bash
-INFERNIX_TEST_ARTIFACT=$PWD/out/qwen3_6_27b.ninfer \
-INFERNIX_PREFIX_REAL_SCENARIO=attention INFERNIX_TEST_KV_DTYPE=fp8 \
-INFERNIX_TEST_SPECULATIVE=mtp INFERNIX_TEST_BATCH=2 \
-  ./build/tests/infernix_qwen3_5_prefix_real_test
-```
-
-KV choices are `bf16`, `int8`, `fp8`, `nvfp4`, `k8v4`, `vq2`, and `k4v2`; backend choices are
-`none`, `mtp`, `dflash`, and `dflash2`, requiring an artifact with the selected component. Batch
-defaults to 2; `INFERNIX_TEST_DRAFT_TOKENS` overrides the default MTP3 or DFlash7 block. The
-DFlash2-specific integration executable, the n-gram lifecycle test (fifth argument) and the hybrid
-prefix test (`INFERNIX_HYBRID_KV_DTYPE`) accept the same KV names and reject unknown ones.
-
-Continuation and pressure recovery have dedicated entries:
-
-```bash
-INFERNIX_TEST_ARTIFACT=$PWD/out/qwen3_8_27b_nvfp4.ninfer \
-  ctest --test-dir build -R infernix_qwen3_5_agent_continuation_real_test --output-on-failure
-
-INFERNIX_TEST_ARTIFACT=$PWD/out/qwen3_8_27b_nvfp4.ninfer \
-INFERNIX_TEST_BACKEND=dflash2 \
-  ctest --test-dir build -R infernix_qwen3_5_preemption_real_test --output-on-failure
-
-INFERNIX_TEST_ARTIFACT=$PWD/out/qwen3_8_27b_nvfp4.ninfer \
-  ./build/tests/infernix_qwen3_5_native_transactions_test dflash2
-```
-
-The agent entry checks multi-turn continuation and branching. The preemption entry exercises
-Replay recovery and cancellation while paused or replaying; `INFERNIX_PREEMPTION_REAL_SCENARIO`
-selects `all`, `replay`, `cancel-paused`, `cancel-replay` or `cache-replay` (the prefix cache on,
-each resume binding from a snapshot of its own prompt; skipped by `all` under a test constraint). Native transaction tests cover pause and
-Replay with the exact ledger splits, grammar-row failure and replayed sampling counts; their
-positional backend is `none`, `mtp`, `dflash` or `dflash2`. Each backend requires an artifact containing that component.
 Public-HTTP latency and output gaps are measured separately by the
 [TTFT campaign](../tools/bench/ttft/README.md).
 
-`infernix_qwen3_5_tools_real_test [none|mtp|dflash|dflash2] [graph|eager|basic|replay|cancel] [concurrency]`
-uses `INFERNIX_TEST_ARTIFACT` for strict tools, thinking, raw continuation, mixed batches, and
-call/result prefix reuse, and required-tool → JSON continuation with committed constraint observations.
-`basic` checks default constraints with open/complex schemas, continuation,
-streaming and mixed strict/basic/free rows. The `replay` mode forces resource pressure and
-validates the completed argument value after recovery; `cancel` interrupts the paused request.
-`INFERNIX_TEST_TOOL_REPORT` appends schema/output/timing JSONL.
 `python3 tests/models/qwen_common/test_tool_schema.py` checks the native Qwen grammar and decoder against
 `jsonschema` (dependencies in `tests/text/requirements.txt`), including string pattern/Unicode-length
 intersections. The JSON Schema oracle also covers finite-value filtering, reference/union siblings,
@@ -326,17 +272,11 @@ closed-object and positional-array intersections, draft-07 tuples, recursive con
 numeric endpoints and JSON publication rounding. HTTP parsing tests check schema-number precision
 before protocol adapters serialize the schema.
 
-`infernix_qwen3_5_grammar_real_test [none|mtp|dflash|dflash2] [graph|eager] [concurrency] [vision]` uses
-`INFERNIX_TEST_DRAFT_TOKENS` to override the default draft count of three,
-`INFERNIX_TEST_NGRAM_DRAFT_TOKENS` to add n-gram copy rounds, `INFERNIX_TEST_DRAFT_TREE_NODES` to give
-DFlash2 a tree width for every batch size (constrained rounds still verify chains), and
-`INFERNIX_TEST_ARTIFACT` to check GBNF/JSON/schema/choice/regex content, sampling, thinking, continuation, prefix reuse
-and mixed batches. `infernix_regex_choice_test` checks literal-set prefix masks and regex edge cases;
+`infernix_regex_choice_test` checks literal-set prefix masks and regex edge cases;
 `python3 tests/text/test_regex_choice.py` compares regex membership with independent fullmatch semantics.
-Set `INFERNIX_TEST_CONSTRAINT=grammar` or `json_schema` on the preemption test to
-check matcher continuity through Replay and cancellation. `infernix_grammar_test` and
-`infernix_json_schema_test` cover CPU language semantics. `infernix_json_schema_oracle_test` compares
-supported schemas with the independent Python `jsonschema` validator; install its dependency with
+`infernix_grammar_test` and `infernix_json_schema_test` cover CPU language semantics.
+`infernix_json_schema_oracle_test` compares supported schemas with the independent Python
+`jsonschema` validator; install its dependency with
 `python3 -m pip install -r tests/text/requirements.txt` in the selected test environment.
 The sampling and speculative Op tests qualify masks against independent mathematical oracles.
 
@@ -380,11 +320,11 @@ The shared messages are in
 
 ## Start-up and correctness smoke test (T2)
 
-`infernix_qwen4_smoke_real_test` starts the public Engine in process with production's options
-on the real artifacts (`INFERNIX_QWEN4_ARTIFACT`, `INFERNIX_QWEN4_DFLASH2`, `INFERNIX_QWEN4_NGRAM`)
-and checks start-up, concurrent DFlash2 generation, a prefix-cache resume and an expert-placement
-switch, then deterministic greedy tokens (without the drafter) against `models/qwen4/smoke_golden.txt`
-plus placement-switch bit-exactness. `make t2` runs it with production's artifact paths, `make t2-record`
+`infernix_qwen4_smoke_real_test` and `infernix_glm5_next_smoke_real_test` start the public Engine in
+process with production's options on the real artifacts and check start-up, concurrent DFlash2
+generation, a prefix-cache resume, and an expert-placement switch, then deterministic greedy tokens
+(without the drafter) against each family's `smoke_golden.txt` plus placement-switch bit-exactness.
+`make t2 [FAMILY=qwen4|glm5_next]` runs them with production's artifact paths; `make t2-record`
 rewrites the golden tokens.
 
 ## What belongs here
@@ -404,63 +344,9 @@ broad additions without a concrete regression risk do not belong in the permanen
 
 ## DFlash2 Engine integration
 
-The DFlash prefill regression checks actual KV contents after a StateImage fork and a conflicting
-decode binding, including shortened chunks and oversized local/full KV appends. It uses native
-Program storage and the production prefill route; select the draft component stored in the artifact:
-
-```bash
-cmake --build build -j --target infernix_qwen3_5_dflash_prefill_real_test
-INFERNIX_TEST_ARTIFACT=out/qwen3_8_27b_nvfp4.ninfer \
-  build/tests/infernix_qwen3_5_dflash_prefill_real_test dflash2
-INFERNIX_TEST_ARTIFACT=out/qwen3_6_35b_a3b.ninfer \
-  build/tests/infernix_qwen3_5_dflash_prefill_real_test dflash
-```
-
-The Engine test uses an artifact containing DFlash2 and checks output budgets, speculative activity,
-forced thinking-control append, penalty-enabled sampling, compact batches with unequal budgets,
-same-route same-seed replay, retained/fresh prefix behavior and absence of a full backend KV pool.
-A shared DFlash/DFlash2 fixture starts decode at token 63, verifies across the page boundary, stops
-after one target column at token 64, and checks the exact retained frontier and subsequent generation
-with and without reuse.
-The KV Store test checks exact mapping and reservation accounting for the same transition.
-K>=7 also exercises a stop inside a licensed block; K=15 additionally checks oversized prefill,
-local ring wrap, and the logical context-capacity tail. Optional Vision runs image/video capture
-and prefix restore. Zero extra Device StateImage slots exercise Host snapshot/restore.
-
-```bash
-cmake --build build -j --target infernix_qwen3_5_dflash2_real_test
-INFERNIX_TEST_ARTIFACT=out/qwen3_8_27b.ninfer \
-  build/tests/infernix_qwen3_5_dflash2_real_test 15 1 1 8
-INFERNIX_TEST_ARTIFACT=out/qwen3_8_27b.ninfer \
-  build/tests/infernix_qwen3_5_dflash2_real_test 7 1 0 2 bf16 1 0
-INFERNIX_TEST_ARTIFACT=out/qwen3_8_27b_nvfp4.ninfer \
-  build/tests/infernix_qwen3_5_dflash2_real_test 2 0 0 2 int8
-```
-
-Arguments are K, Graph enabled, optimized head enabled, maximum B, target KV (`bf16`, `int8`,
-`fp8`, `nvfp4`, `k8v4`, `vq2` or `k4v2`), Vision enabled, and extra Device StateImage slots. Defaults are
-`15 1 1 8 bf16 0 3`. An optional eighth argument, a `--draft-tree-nodes` table such as
-`16,12,12,10` or `auto`, runs the fixture through DFlash2 tree verification (with `auto`, the
-same-seed replay check is skipped because the chosen widths follow measured round time); CTest
-runs a table on INT8, K8V4, NVFP4, VQ2 and K4V2 as `infernix_qwen3_5_dflash2_tree_<kv>_real_test`. Run
-GPU integration tests serially. The
-individual Op suites remain the numerical/state-transition oracle; the fixed Engine fixture does
-not define bit parity across arbitrary floating-point routes.
-
-The tree greedy test decodes six prompts greedily (160 tokens each) with a 16-column tree and
-compares every committed token with a fresh one-token greedy prefill of the exact committed prefix,
-scoring each disagreement on a CausalScoring Engine. A context built by decode rounds rounds
-differently from one prefill, so chain decoding disagrees with this oracle too (about 3 % of the
-positions, at low-confidence tokens). A state or compaction error after a side branch would leave
-the target's choice at most later positions; the test fails above 10 % disagreements or when a
-committed token is more than 6 nats below the oracle's.
-
-```bash
-cmake --build build -j --target infernix_qwen3_5_dflash2_tree_greedy_real_test
-INFERNIX_TEST_ARTIFACT=out/qwen3_8_27b_nvfp4.ninfer \
-  build/tests/infernix_qwen3_5_dflash2_tree_greedy_real_test int8 16
-```
-
-Arguments are the target KV, the tree table (`auto` for automatic widths, `0` runs chain decoding
-against the same oracle), output tokens per prompt and K; defaults are `int8 16 160 7`. CTest
-runs it on INT8, K8V4, NVFP4, VQ2 and K4V2.
+`infernix_qwen4_dflash2_real_test` (`INFERNIX_QWEN4_ARTIFACT`, `INFERNIX_QWEN4_DFLASH2`) and
+`infernix_glm5_next_engine_real_test` (`INFERNIX_GLM_ARTIFACT`, `INFERNIX_GLM_DRAFT`) exercise
+companion DFlash2 drafting through the public Engine, including greedy parity, concurrent requests,
+prefix-cache resume, and sampling distribution checks. Individual Op suites remain the numerical and
+state-transition oracle; Engine fixtures do not define bit parity across arbitrary floating-point
+routes.

@@ -87,6 +87,63 @@ __global__ __launch_bounds__(Threads,
     if (tid == 0) { scales[token] = scale; }
 }
 
+template <int Threads = 256>
+__global__ __launch_bounds__(Threads, 2) void fp8_a8_quantize_general_kernel(
+    const __nv_bfloat16* __restrict__ input, std::uint8_t* __restrict__ codes,
+    float* __restrict__ scales, std::uint8_t* __restrict__ residual, std::int32_t k) {
+    constexpr int warps = Threads / 32;
+    __shared__ float warp_maxima[warps];
+    __shared__ float token_scale;
+
+    pdl::enter();
+    const int token         = static_cast<int>(blockIdx.x);
+    const int tid           = static_cast<int>(threadIdx.x);
+    const int lane          = tid & 31;
+    const int warp          = tid >> 5;
+    const int pairs         = k / 2;
+    const auto* input_pairs = reinterpret_cast<const std::uint32_t*>(
+        input + static_cast<std::int64_t>(token) * k);
+    auto* output_pairs = reinterpret_cast<std::uint16_t*>(
+        codes + static_cast<std::int64_t>(token) * k);
+
+    float maximum = 0.0F;
+    for (int pair = tid; pair < pairs; pair += Threads) {
+        const float2 v = bf16x2_bits_to_float2(input_pairs[pair]);
+        maximum        = fmaxf(maximum, fabsf(v.x));
+        maximum        = fmaxf(maximum, fabsf(v.y));
+    }
+    maximum = warp_max(maximum);
+    if (lane == 0) { warp_maxima[warp] = maximum; }
+    __syncthreads();
+    if (warp == 0) {
+        maximum = lane < warps ? warp_maxima[lane] : 0.0F;
+        maximum = warp_max(maximum);
+        if (lane == 0) { token_scale = maximum > 0.0F ? maximum / 448.0F : 0.0F; }
+    }
+    __syncthreads();
+
+    const float scale   = token_scale;
+    const float inverse = scale > 0.0F ? 1.0F / scale : 0.0F;
+    auto* residual_pairs =
+        residual == nullptr
+            ? nullptr
+            : reinterpret_cast<std::uint16_t*>(residual + static_cast<std::int64_t>(token) * k);
+    for (int pair = tid; pair < pairs; pair += Threads) {
+        const float2 v      = bf16x2_bits_to_float2(input_pairs[pair]);
+        const float2 scaled = make_float2(v.x * inverse, v.y * inverse);
+        const __nv_fp8x2_storage_t code =
+            __nv_cvt_float2_to_fp8x2(scaled, __NV_SATFINITE, __NV_E4M3);
+        output_pairs[pair] = code;
+        if (residual_pairs != nullptr) {
+            const float2 decoded = __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2(code, __NV_E4M3)));
+            const float2 left    = make_float2(__fmul_rn(__fsub_rn(scaled.x, decoded.x), 16.0F),
+                                               __fmul_rn(__fsub_rn(scaled.y, decoded.y), 16.0F));
+            residual_pairs[pair] = __nv_cvt_float2_to_fp8x2(left, __NV_SATFINITE, __NV_E4M3);
+        }
+    }
+    if (tid == 0) { scales[token] = scale; }
+}
+
 template <class ActivationGeometry>
 void launch_quantize_exact(const Tensor& x, Fp8A8Workspace workspace, cudaStream_t stream) {
     constexpr int kThreads = 256;
@@ -114,7 +171,14 @@ void launch_fp8_a8_quantize(const Tensor& x, const Weight& weight, Fp8A8Workspac
         launch_quantize_exact<Fp8Activation17408Geometry>(x, workspace, stream);
         return;
     default:
-        throw std::invalid_argument("fp8 A8 quantize: unsupported K");
+        if (weight.k <= 0 || (weight.k % 2) != 0) {
+            throw std::invalid_argument("fp8 A8 quantize: K must be positive and even");
+        }
+        CUDA_CHECK(pdl::launch_consumer({dim3(x.ne[1]), dim3(256), 0, stream},
+                                        fp8_a8_quantize_general_kernel<256>,
+                                        static_cast<const __nv_bfloat16*>(x.data), workspace.codes,
+                                        workspace.scales, workspace.residual, weight.k));
+        return;
     }
 }
 

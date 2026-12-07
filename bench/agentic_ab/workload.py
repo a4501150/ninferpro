@@ -40,8 +40,9 @@ CHARS_PER_TOKEN = 3.1
 
 AREAS = {
     # Session A: C++ engine work on the context cache.
-    "engine": (r"^src/(runtime|core|serve|models/qwen3_5/program)/.*\.(cpp|h)$",
-               ["src/runtime", "src/core", "src/serve", "src/models/qwen3_5/program"]),
+    "engine": (r"^src/(runtime|core|serve|models/(?:qwen4|glm5_next)/program)/.*\.(cpp|h)$",
+               ["src/runtime", "src/core", "src/serve", "src/models/qwen4/program",
+                "src/models/glm5_next/program"]),
     # Session B: Python tooling (the eval harness and artifact tools).
     "python": (r"^(eval|tools/artifact|tools/convert|tools/bench)/.*\.py$",
                ["eval", "tools/artifact", "tools/convert", "tools/bench"]),

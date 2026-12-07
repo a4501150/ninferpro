@@ -44,10 +44,10 @@ int run_fp8_a16() {
         Invocation{8, CallForm::Policy, ops::LinearPolicy::AllowA8},
         Invocation{9, CallForm::Policy, ops::LinearPolicy::AllowA4},
         Invocation{24, CallForm::Policy, ops::LinearPolicy::A16Only},
-        Invocation{25, CallForm::Policy, ops::LinearPolicy::AllowA8},
+        Invocation{25, CallForm::Policy, ops::LinearPolicy::A16Only},
         Invocation{41, CallForm::Policy, ops::LinearPolicy::A16Only},
-        Invocation{42, CallForm::Policy, ops::LinearPolicy::AllowA8},
-        Invocation{48, CallForm::Policy, ops::LinearPolicy::AllowA4},
+        Invocation{42, CallForm::Policy, ops::LinearPolicy::A16Only},
+        Invocation{48, CallForm::Policy, ops::LinearPolicy::A16Only},
         Invocation{49, CallForm::Policy, ops::LinearPolicy::A16Only},
         Invocation{64, CallForm::Policy, ops::LinearPolicy::A16Only},
         Invocation{65, CallForm::Policy, ops::LinearPolicy::A16Only},
@@ -63,7 +63,7 @@ int run_fp8_a16() {
         Invocation{257, CallForm::Policy, ops::LinearPolicy::A16Only},
         Invocation{288, CallForm::Policy, ops::LinearPolicy::A16Only},
         Invocation{289, CallForm::Policy, ops::LinearPolicy::A16Only},
-        Invocation{1024, CallForm::Policy, ops::LinearPolicy::AllowA4},
+        Invocation{1024, CallForm::Policy, ops::LinearPolicy::A16Only},
     };
     // Every width of the sliced-K route.
     for (int t = 1; t <= 64; ++t)
@@ -72,24 +72,23 @@ int run_fp8_a16() {
         vocabulary_invocations.push_back({t, CallForm::Policy, ops::LinearPolicy::A16Only, true});
     failures += run_shape("FP8_A16", ActivationCompute::A16, make_fp8_weight,
                           {248320, 5120, 823U, Comparison::Sampled, true, vocabulary_invocations});
-    constexpr std::array vocabulary_policies{
-        ops::LinearPolicy::A16Only,
-        ops::LinearPolicy::AllowA8,
-        ops::LinearPolicy::AllowA4,
-    };
-    for (const ops::LinearPolicy policy : vocabulary_policies) {
-        try {
-            const std::size_t capacity = ops::linear_workspace_capacity_bytes(
-                QType::FP8_E4M3FN_ROW_BF16, 248320, 5120, policy, 1, 2048);
-            if (capacity != 0) {
-                std::cerr << "FP8 vocabulary A16 route reported nonzero workspace\n";
-                ++failures;
-            }
-        } catch (const std::exception& error) {
-            std::cerr << "FP8 vocabulary policy was rejected: " << error.what() << '\n';
+    try {
+        const std::size_t capacity = ops::linear_workspace_capacity_bytes(
+            QType::FP8_E4M3FN_ROW_BF16, 248320, 5120, ops::LinearPolicy::A16Only, 1, 2048);
+        if (capacity != 0) {
+            std::cerr << "FP8 A16Only route reported nonzero workspace\n";
             ++failures;
         }
+    } catch (const std::exception& error) {
+        std::cerr << "FP8 A16Only policy was rejected: " << error.what() << '\n';
+        ++failures;
     }
+    // General runtime-shape fallback on unregistered arbitrary shapes (including K%512 != 0).
+    failures += run_shape("FP8_A16 General", ActivationCompute::A16, make_fp8_weight,
+                          {3072, 4096, 833U, Comparison::Sampled, true, a16_capacity_calls()});
+    const std::vector<Invocation> small_general_calls{{1}, {4}, {16}, {32}, {64}, {129}};
+    failures += run_shape("FP8_A16 General", ActivationCompute::A16, make_fp8_weight,
+                          {192, 320, 835U, Comparison::Sampled, true, small_general_calls});
     const auto residual6144_invocations = a16_capacity_calls();
     failures += run_shape("FP8_A16", ActivationCompute::A16, make_fp8_weight,
                           {5120, 6144, 827U, Comparison::Sampled, true, residual6144_invocations});

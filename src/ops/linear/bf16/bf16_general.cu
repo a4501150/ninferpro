@@ -2,7 +2,6 @@
 #include "core/device.h"
 #include "ops/linear/bf16/bf16_dispatch.h"
 #include "ops/linear/bf16/bf16_skinny.cuh"
-#include "ops/linear/bf16/bf16_decode_routes.cuh"
 
 #include <algorithm>
 #include <cstddef>

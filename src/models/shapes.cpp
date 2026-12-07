@@ -41,4 +41,9 @@ const LinearShapeSet<Q8ShapeEntry> q8_linear_shape_sets[] = {
 };
 const std::size_t q8_linear_shape_set_count = std::size(q8_linear_shape_sets);
 
+const LinearShapeSet<LinearGroupCompositionEntry> linear_group_composition_sets[] = {
+    {models::qwen4::linear_group_compositions, &models::qwen4::linear_group_compositions_count},
+};
+const std::size_t linear_group_composition_set_count = std::size(linear_group_composition_sets);
+
 } // namespace infernix::ops::detail

@@ -2,7 +2,6 @@
 
 #include "core/weight_view.h"
 #include "infernix/ops/linear.h"
-#include "infernix/ops/sparse_moe.h"
 
 #include <optional>
 #include <span>
@@ -44,14 +43,7 @@ using ProjectionWeights = std::variant<SingleProjectionWeight, PairedProjectionW
                                                                const WeightInput& key,
                                                                const WeightInput& value,
                                                                const WeightInput& z);
-[[nodiscard]] ProjectionWeights prepare_gdn_gating_proj_weights(const WeightInput& a,
-                                                                const WeightInput& b);
 [[nodiscard]] SingleProjectionWeight prepare_linear_swiglu_weight(const WeightInput& gate,
                                                                   const WeightInput& up);
-[[nodiscard]] SparseMoeWeights
-prepare_sparse_moe_weights(const WeightInput& router, const WeightInput& shared_score,
-                           std::span<const WeightInput> expert_gate_up,
-                           std::span<const WeightInput> expert_down, const WeightInput& shared_gate,
-                           const WeightInput& shared_up, const WeightInput& shared_down);
 
 } // namespace infernix::ops

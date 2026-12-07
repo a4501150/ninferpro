@@ -81,12 +81,13 @@ Modifications made in this product (summary; see README.md for details):
   (T2), and standalone perplexity/KL evaluation, with INT8-G64 KV preferred
   across all models.
 - A model-layer restructure: each family owns its instance construction, option branches
-  and linear shape tuning under src/models/<family>/ (the shapes as extern tables the
-  ops dispatch scans), the shared expert-offload tier lives in src/models/offload/
-  (infernix_offload, parameterized by ExpertBankGeometry), and the Qwen frontend both
-  families share lives in src/models/qwen_common/; the runtime engine keeps only
-  family-neutral code (src/runtime/engine/engine_options.* holds the shared
-  artifact-free checks and defaults, and the registry detects the artifact architecture).
+  and linear shape tuning under src/models/<family>/ (the shapes and linear_group
+  compositions as extern tables the ops dispatch scans), the shared expert-offload tier
+  lives in src/models/offload/ (infernix_offload, parameterized by ExpertBankGeometry),
+  and the shared Qwen frontend dialects, n-gram archive, and vision pieces used by qwen4
+  live in src/models/qwen_common/; the runtime engine keeps only family-neutral code
+  (src/runtime/engine/engine_options.* holds the shared artifact-free checks and defaults,
+  and the registry detects the artifact architecture).
 - The mhc Op family (include/infernix/ops/mhc.h): a manifold-constrained
   hyper-connection residual's per-block mixer (RMS over the whole residual,
   fn . r gate row, sigmoid pre/post gates, Sinkhorn-normalized S x S comb) and
@@ -107,11 +108,15 @@ Modifications made in this product (summary; see README.md for details):
   both a web UI and CLI control subcommands; its page is adapted from Basalt
   (https://github.com/jesdga95/basalt, MIT License; the notice is kept in
   tools/monitor/LICENSE.basalt and the copied files).
-- Compile-time and layering-enforced model-family contract (src/models/family_contract.h,
+- Compile-time and layering-enforced model-family contract (src/runtime/contract/model_family.h,
   tests/test_layering.py), unified qwen4 model family (renamed from qwen4_exp while preserving
   Qwen4ExpForCausalLM artifact compatibility) extended for Qwen4-35B-A3B in weight-only Q8 with
-  extensible compile-time-specialized causal DFlash2 drafting (<QHeads, KVHeads, Causal>), and
-  removal of the obsolete qwen3_5 model family and v2-to-v3 upgrade script.
+  extensible compile-time-specialized causal DFlash2 drafting (<QHeads, KVHeads, Causal>),
+  composable-Op alignment (neutral linear_group composition registry, runtime-K general FP8 and
+  NVFP4 linear dispatch with dynamic-shared NVFP4 GEMV and SM-occupancy A4 tile selection,
+  paired RowPolicy unification of Q4/Q8 linear_swiglu onto base linear templates, and retirement
+  of model-locked legacy Ops gdn_gating_proj, linear_pair, and sparse_moe), and removal of the
+  obsolete qwen3_5 model family and v2-to-v3 upgrade script.
 
 Third-party components keep their own licenses; see third_party/ and
 third_party/THIRD_PARTY_NOTICES.md.

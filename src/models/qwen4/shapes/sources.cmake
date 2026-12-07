@@ -53,4 +53,5 @@ target_sources(infernix_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/q8/n4608_k4608.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/q8/n6144_k2560.cu"
   "${CMAKE_CURRENT_LIST_DIR}/q8/q8_shapes.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/linear_group.cu"
 )
