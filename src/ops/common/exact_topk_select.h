@@ -32,18 +32,20 @@ inline constexpr int kTopkBinShift          = 20;
 inline constexpr int kTopkCandidateCapacity = 4096;
 inline constexpr int kTopkMaxSlices         = 8;    // selection CTAs per column
 inline constexpr int kTopkSliceBlocks       = 4096; // blocks per CTA at the largest context
-inline constexpr std::size_t kTopkMaxSmemBytes = 48 * 1024; // cap dynamic smem for >=2 CTAs/SM
+inline constexpr std::size_t kTopkMaxSmemBytes =
+    48 * 1024; // cap total CTA smem (static + dynamic) for >=2 CTAs/SM
 
 /// Bytes of the selection state (one 2048-bin histogram plus one arrival counter per column, plus
-/// a per-column bitmap buffer whenever the bitmap would push dynamic shared memory past 48 KiB).
+/// a per-column bitmap buffer whenever the bitmap would push total CTA shared memory past 48 KiB).
 [[nodiscard]] std::size_t topk_select_state_bytes(std::int32_t columns,
                                                   std::int32_t max_bounds = 0);
 
 /// Selects the top `top` ids of every column of the group [group_begin, group_begin + columns).
-/// scores: FP32 [columns, stride] (column-relative rows); state: `topk_select_state_bytes(columns)`
-/// of scratch, zeroed by the call; selected: I32 with slot (t, i) at t * top + i for absolute
-/// column t = group_begin + c (a [top, total_columns] plane in dimension-major order); counts:
-/// I32 [total columns] indexed absolutely. max_bounds bounds every column's n (for shared memory).
+/// scores: FP32 [columns, stride] (column-relative rows); state: `topk_select_state_bytes(columns,
+/// max_bounds)` of scratch, zeroed by the call; selected: I32 with slot (t, i) at t * top + i for
+/// absolute column t = group_begin + c (a [top, total_columns] plane in dimension-major order);
+/// counts: I32 [total columns] indexed absolutely. max_bounds bounds every column's n (for shared
+/// memory).
 void exact_topk_select(const std::int32_t* positions, int ratio, int top, int group_begin,
                        int columns, const float* scores, int stride, std::uint32_t* state,
                        std::int32_t* selected, std::int32_t* counts, int max_bounds,

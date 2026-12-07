@@ -736,7 +736,14 @@ std::vector<Case> cases() {
     add("concentrated, bin beyond the buffer", 1, 1, {120000}, Keys::Concentrated);
     add("concentrated, 6K blocks", 2, 2, {24000, 25000}, Keys::Concentrated);
     add("near ties, 5K blocks", 1, 4, {20000}, Keys::NearTies);
-    // Beyond 262K tokens.
+    // Beyond 262K tokens: straddle the 48 KiB total CTA smem spill boundary (418,815 vs 418,816)
+    // and the pre-512K window (524,287) before 512K and 1M.
+    auto* pre_spill = add("beyond: 104K blocks (last unspilled)", 1, 2, {418813});
+    pre_spill->max_context = 418815;
+    auto* at_spill = add("beyond: 104K+1 blocks (first spill)", 1, 2, {418814});
+    at_spill->max_context = 418816;
+    auto* pre_512k = add("beyond: 131K-1 blocks (pre-512K spill)", 1, 2, {524285});
+    pre_512k->max_context = 524287;
     auto* far = add("beyond: 131K blocks", 1, 2, {524286});
     far->max_context = 524288 + 1024;
     // Toward YaRN x4's 1M tokens: a ~970K-token prompt (242K blocks) and the last position.

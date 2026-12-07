@@ -730,10 +730,10 @@ void test_invariance() {
 void test_long_context() {
     cudaStream_t stream = nullptr;
     CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-    // Verify exact top-512 selection past 256K (524,288 and 1,048,576 positions, where
-    // exact_topk_select spills its column bitmap out of 48 KiB dynamic shared memory) for both
-    // narrow decode (width = 1) and wide prefill (width = 16).
-    for (const int context : {524288, 1048576}) {
+    // Verify exact top-512 selection across the shared-memory bitmap spill cliff (418,815 last
+    // unspilled vs 418,816 first spilled, plus 524,287, 524,288, and 1,048,576) for both narrow
+    // decode (width = 1) and wide prefill (width = 16).
+    for (const int context : {418815, 418816, 524287, 524288, 1048576}) {
         for (const int width : {1, 16}) {
             Fixture f(1, width, {context}, 137);
             const int total_pools = context / kPool;

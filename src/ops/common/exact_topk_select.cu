@@ -404,8 +404,11 @@ int multiprocessors() {
     return count;
 }
 
-constexpr std::size_t kCandidateSmemBytes = sizeof(std::uint64_t) * kTopkCandidateCapacity;
-static_assert(kCandidateSmemBytes <= kTopkMaxSmemBytes);
+constexpr std::size_t kCandidateSmemBytes    = sizeof(std::uint64_t) * kTopkCandidateCapacity;
+constexpr std::size_t kSelectStaticSmemBytes = sizeof(SelectShared);
+constexpr std::size_t kMaxDynamicSmemBytes   = kTopkMaxSmemBytes - kSelectStaticSmemBytes;
+static_assert(kSelectStaticSmemBytes < kTopkMaxSmemBytes);
+static_assert(kCandidateSmemBytes <= kMaxDynamicSmemBytes);
 
 int bitmap_words_per_column(std::int32_t max_bounds) {
     return 4 * ceil_div(static_cast<std::int64_t>(max_bounds) + 1, 128);
@@ -415,7 +418,34 @@ bool bitmap_spills_to_global(std::int32_t max_bounds) {
     if (max_bounds <= 0) { return false; }
     const std::size_t bitmap_bytes =
         sizeof(unsigned) * static_cast<std::size_t>(bitmap_words_per_column(max_bounds));
-    return kCandidateSmemBytes + bitmap_bytes > kTopkMaxSmemBytes;
+    return kCandidateSmemBytes + bitmap_bytes > kMaxDynamicSmemBytes;
+}
+
+// Guards against a future compiler/CCCL version allocating extra static shared memory beyond
+// sizeof(SelectShared): no-op when smem fits the kernel's default non-opt-in dynamic smem budget.
+template <int BinShift>
+std::atomic<std::size_t> g_max_dynamic_smem{0};
+
+template <class Kernel>
+void ensure_dynamic_smem(Kernel kernel, std::size_t smem,
+                         std::atomic<std::size_t>& max_allowed) {
+    std::size_t allowed = max_allowed.load(std::memory_order_acquire);
+    if (allowed == 0) {
+        cudaFuncAttributes attr{};
+        CUDA_CHECK(cudaFuncGetAttributes(&attr, kernel));
+        const std::size_t init =
+            static_cast<std::size_t>(std::max(attr.maxDynamicSharedSizeBytes, 0));
+        if (max_allowed.compare_exchange_strong(allowed, init, std::memory_order_acq_rel,
+                                                std::memory_order_acquire)) {
+            allowed = init;
+        }
+    }
+    if (smem <= allowed) { return; }
+    CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                    static_cast<int>(smem)));
+    while (allowed < smem &&
+           !max_allowed.compare_exchange_weak(allowed, smem, std::memory_order_acq_rel,
+                                              std::memory_order_acquire)) {}
 }
 
 std::size_t base_state_bytes(std::int32_t columns) {
@@ -456,8 +486,9 @@ void exact_topk_select(const std::int32_t* positions, int ratio, int top, int gr
 
     const int bitmap_words = bitmap_words_per_column(max_bounds);
     const bool spill       = bitmap_spills_to_global(max_bounds);
-    // Keep dynamic shared memory <= 48 KiB at every context length (no opt-in needed and >= 2
-    // CTAs/SM occupancy). When the bitmap exceeds 16 KiB (> 512K tokens at pool = 4), filter_scores
+    // Keep total CTA shared memory (static SelectShared + dynamic candidates/bitmap) <= 48 KiB at
+    // every context length (no opt-in needed and >= 2 CTAs/SM occupancy). Once the bitmap no longer
+    // fits beside SelectShared and the candidate buffer (> ~418K tokens at pool = 4), filter_scores
     // writes it into the caller's state buffer (overwritten unconditionally, so never memset).
     const std::size_t smem =
         spill ? kCandidateSmemBytes
@@ -471,6 +502,7 @@ void exact_topk_select(const std::int32_t* positions, int ratio, int top, int gr
                                             ceil_div(std::int64_t{4} * multiprocessors(), columns)),
                                    1, kTopkMaxSlices);
     const auto launch = [&]<int BinShift>() {
+        ensure_dynamic_smem(topk_select_kernel<BinShift>, smem, g_max_dynamic_smem<BinShift>);
         CUDA_CHECK(pdl::launch_consumer(
             {dim3(static_cast<unsigned>(slices), static_cast<unsigned>(columns)),
              dim3(kTopkSelectThreads), smem, stream},

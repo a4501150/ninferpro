@@ -311,8 +311,8 @@ visible tokens, QSA equals dense causal attention.
 Each 4-token block's pooled key is the RMS-normed, RoPE'd BF16 mean of its 4 raw index keys (at the
 block's first token), stored in a dedicated BF16 plane (`64 B/tok/layer`, `832 B/tok` total, `208
 MiB/lane` at 256K). `--kv-dtype` never alters selection. `src/ops/qsa/qsa_select.cu` runs fixed-order
-FP32 scoring + exact radix top-512 select (workspace-spilled bitmap past 512K keeps smem ≤ 48 KiB
-through 1M+).
+FP32 scoring + exact radix top-512 select (workspace-spilled bitmap once total CTA smem would
+exceed 48 KiB, past ~418K tokens, through 1M+).
 
 ### 14.2 Attention routes and kernels
 

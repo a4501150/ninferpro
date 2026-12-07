@@ -667,9 +667,10 @@ columns over 4 KV pages (64 pools) double-buffered with `cp.async.cg`, floor-wav
 every tile shares L2 pooled keys without a tail wave (32K: 2.70 → 1.87 ms, 131K: 7.59 → 5.92 ms,
 262K: 12.61 → 10.59 ms, 524K: 19.23 ms, 1M: 36.50 ms per layer at `width = 4,096`), and eager
 prefill passes the chunk's actual `max_position` so short prompts never pay for a 512K–1M
-`max_context`. Above 512K tokens, `exact_topk_select` spills its per-column bitmap into the
-caller's workspace state so dynamic shared memory stays `<= 48 KiB` (2 CTAs/SM) at every context
-length up to 1M and beyond. Pooled keys and selection never depend on `--kv-dtype`, so changing
+`max_context`. Once the per-column bitmap no longer fits beside static CTA state inside 48 KiB
+(above ~418K tokens at pool = 4), `exact_topk_select` spills it into the caller's workspace state
+so total CTA shared memory stays `<= 48 KiB` (2 CTAs/SM) at every context length up to 1M and
+beyond. Pooled keys and selection never depend on `--kv-dtype`, so changing
 the latent format never changes which tokens a query attends to.
 
 ### 7.4 KV formats
