@@ -40,13 +40,13 @@ bool accepts(Compiler& compiler, const Constraint& constraint, std::string_view 
 void choice_masks() {
     std::vector<std::string> vocabulary;
     for (int i = 0; i < 256; ++i) vocabulary.emplace_back(1, static_cast<char>(i));
-    for (const auto token : {"ab", "b!", "a|b", "你", "好"}) vocabulary.emplace_back(token);
+    for (const auto token : {"ab", "a!", "b!", "a|b", "你", "好"}) vocabulary.emplace_back(token);
     const int eos = static_cast<int>(vocabulary.size());
     vocabulary.emplace_back();
     vocabulary.emplace_back();
     Compiler compiler(vocabulary, {eos}, 1024 * 1024);
     const std::set<std::string> language{
-        "", "a", "ab", "a|b", "你好", "\"\\\n", std::string("a\0b", 3)};
+        "", "a", "ab", "a!", "a|b", "你好", "\"\\\n", std::string("a\0b", 3)};
     std::vector<std::string> choices(language.rbegin(), language.rend());
     choices.push_back("ab");
     std::set<std::string> prefixes;
@@ -124,6 +124,26 @@ void contracts(Compiler& compiler) {
                     "\"apple\"") &&
                 !accepts(compiler, Constraint::regex("p"), "apple"),
             "regex changed JSON Schema pattern search semantics");
+    // XGrammar #963: large regex repetitions create FSM-edge-referenced child rules.
+    require(accepts(compiler, Constraint::regex("^x[a-z]{129}$"), "x" + std::string(129, 'a')) &&
+                !accepts(compiler, Constraint::regex("^x[a-z]{129}$"),
+                         "x" + std::string(128, 'a')) &&
+                !accepts(compiler, Constraint::regex("^x[a-z]{129}$"),
+                         "x" + std::string(130, 'a')),
+            "large regex repetition failed under caching");
+    // XGrammar #1006: a valid token containing a rejected token (not starting with it) stays allowed.
+    {
+        std::vector<std::string> vocab;
+        for (int i = 0; i < 256; ++i) vocab.emplace_back(1, static_cast<char>(i));
+        vocab.emplace_back("a!");
+        const int eos = static_cast<int>(vocab.size());
+        vocab.emplace_back();
+        Compiler sub(std::move(vocab), {eos}, 1024 * 1024);
+        auto session = sub.compile(Constraint::choice({"a!"}), {}, {});
+        std::vector<std::uint32_t> words(session->mask_words());
+        require(session->masks({}, words) == 0 && (words[256 / 32] & (1u << (256 % 32))),
+                "valid token containing a rejected token was masked out");
+    }
 
     for (const auto& constraint :
          {Constraint::choice({}), Constraint::choice({"\xff"}), Constraint::regex("\\q"),

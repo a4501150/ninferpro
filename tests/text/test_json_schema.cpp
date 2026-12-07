@@ -134,6 +134,15 @@ void contracts(infernix::text::GrammarCompiler& compiler) {
     for (const std::string separator : {"\n", "\r", "\u2028", "\u2029"})
         check(!accepts(compiler, dot, Json("a" + separator + "b").dump()),
               "ECMAScript dot admitted a line terminator");
+    // XGrammar #949: large JSON string repetitions must preserve forbidden unescaped quotes/controls.
+    const auto long_line =
+        Constraint::json_schema(R"({"type":"string","pattern":"^- [^\\r\\n]{1,900}$"})");
+    check(accepts(compiler, long_line, Json("- " + std::string(200, 'a')).dump()),
+          "large JSON string repetition rejected valid input");
+    check(!accepts(compiler, long_line, "\"- bad\"quote\""),
+          "large JSON string repetition admitted an unescaped quote");
+    check(!accepts(compiler, long_line, "\"- bad\tcontrol\""),
+          "large JSON string repetition admitted an unescaped control byte");
 }
 } // namespace
 

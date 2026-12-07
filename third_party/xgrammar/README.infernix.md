@@ -24,7 +24,7 @@ over a body rule shared across bounds; this includes the bounded insignificant-w
 the engine's JSON adapter. Its token masks are count-independent, including partial UTF-8 and escape
 states, stored as cumulative dense buckets or sparse (count, token) pairs; tokens crossing into a
 parent's continuation retain exact parser matching. Derived repeat masks are rebuilt on
-deserialization (serialization version `v18`) and charged to the compiled grammar's cache budget.
+deserialization (serialization version `v19`) and charged to the compiled grammar's cache budget.
 General schema conjunction reduction and source diagnostics belong to the engine's text adapter.
 Positional arrays preserve optional prefix positions and impossible-position length caps.
 Bounded numbers use decimal interval compilation and the product JSON serializer's binary64
@@ -50,3 +50,13 @@ Bundled header dependencies:
 
 `infernix_xgrammar` is a C++20 static library linked explicitly by consumers. It uses standard
 threads and has no Python, TVM or CUDA runtime dependency. Cpptrace is disabled.
+
+## Cherry-picked upstream commits (past `3641b5c2`)
+
+- `ca79b8c2` (#963): build `GrammarFSMHasherImpl` rule dependencies from FSM edges (fixes caching of large regex repetitions).
+- `e085851a` (#1003): reset erased values in `List::Erase` so evicted LRU cache entries release memory immediately.
+- `8f9a1279` (#949): preserve `json_string` forbidden-byte filtering across counted repeat lowering.
+- `1ec3f990` (#1076): remap `rule_start_pos` to `merged_pos` when merging atomic token transitions into byte histories.
+- `507629ec` (#1085): clamp `DynamicBitset::FindFirstOne`/`FindFirstZero` to `size_`.
+- `1adf8ea6` (#1006): use prefix comparison (`compare`) instead of substring search (`find`) when building `TokenizerInfo` trie subtree ranges (bumps serialization version to `v19`).
+- `9f14f5cf` (#1097, `cpp/grammar_compiler.cc` hunk only): cache identical trigger-less `TagDispatch` exclude bitsets in `TagDispatchOptimization`.
