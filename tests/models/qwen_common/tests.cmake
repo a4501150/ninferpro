@@ -22,3 +22,7 @@ add_test(NAME infernix_qwen_tool_schema_oracle_test
   COMMAND ${CMAKE_COMMAND} -E env
     "INFERNIX_TOOL_PROBE=$<TARGET_FILE:infernix_qwen_tool_constraints_test>"
     ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/test_tool_schema.py")
+
+add_test(NAME infernix_qwen_chat_templates_test
+  COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/test_chat_templates.py"
+          $<TARGET_FILE:infernix_jinja_test>)

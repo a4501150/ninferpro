@@ -113,7 +113,3 @@ if(TARGET infernix-serve)
             ${_infernix_cuda_stack_binaries}
             --cuobjdump "${CUDAToolkit_BIN_DIR}/cuobjdump${CMAKE_EXECUTABLE_SUFFIX}")
 endif()
-
-add_test(NAME infernix_chat_templates_test
-  COMMAND ${Python3_EXECUTABLE} -B ${PROJECT_SOURCE_DIR}/tests/text/test_chat_templates.py
-          $<TARGET_FILE:infernix_jinja_test>)
