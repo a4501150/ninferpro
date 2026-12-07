@@ -151,7 +151,7 @@ private:
 };
 
 // utils for visiting AST nodes
-static std::vector<statement*> stmts_to_ptr(const statements& stmts) {
+inline std::vector<statement*> stmts_to_ptr(const statements& stmts) {
     std::vector<statement*> children;
     for (const auto& stmt : stmts) { children.push_back(stmt.get()); }
     return children;
@@ -186,13 +186,13 @@ private:
 // Type Checking Utilities
 
 template <typename T>
-static void chk_type(const statement_ptr& ptr) {
+inline void chk_type(const statement_ptr& ptr) {
     if (!ptr) return; // Allow null for optional fields
     assert(dynamic_cast<T*>(ptr.get()) != nullptr);
 }
 
 template <typename T, typename U>
-static void chk_type(const statement_ptr& ptr) {
+inline void chk_type(const statement_ptr& ptr) {
     if (!ptr) return;
     assert(dynamic_cast<T*>(ptr.get()) != nullptr || dynamic_cast<U*>(ptr.get()) != nullptr);
 }
@@ -811,7 +811,7 @@ struct rethrown_exception : public std::exception {
 
 //////////////////////
 
-static void gather_string_parts_recursive(const value& val, value_string& parts) {
+inline void gather_string_parts_recursive(const value& val, value_string& parts) {
     if (is_val<value_string>(val)) {
         const auto& str_val = cast_val<value_string>(val)->val_str;
         parts->val_str.append(str_val);
@@ -823,7 +823,7 @@ static void gather_string_parts_recursive(const value& val, value_string& parts)
     }
 }
 
-static std::string render_string_parts(const value_string& parts) {
+inline std::string render_string_parts(const value_string& parts) {
     std::ostringstream oss;
     for (const auto& part : parts->val_str.parts) { oss << part.val; }
     return oss.str();

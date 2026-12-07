@@ -118,5 +118,12 @@ Modifications made in this product (summary; see README.md for details):
   of model-locked legacy Ops gdn_gating_proj, linear_pair, and sparse_moe), and removal of the
   obsolete qwen3_5 model family and v2-to-v3 upgrade script.
 
+- First-party Jinja template engine under src/text/jinja/ (promoted from
+  third_party/llama-jinja, originally adapted from llama.cpp commit 76098465 under MIT with
+  Unicode 17.0.0 case data; notices kept in src/text/jinja/LICENSE.llama and
+  src/text/jinja/LICENSE.unicode), with a rewritten linear-time runtime (lazy range(), parent-chained
+  lexical scope frames, O(1) string indexing and object lookups, direct output accumulation,
+  static trailing add_generation_prompt proof, and PreparedTemplateContext probe reuse).
+
 Third-party components keep their own licenses; see third_party/ and
 third_party/THIRD_PARTY_NOTICES.md.

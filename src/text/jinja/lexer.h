@@ -47,7 +47,7 @@ struct token {
     size_t pos;
 };
 
-static std::string type_to_string(token::type t) {
+inline std::string type_to_string(token::type t) {
     switch (t) {
     case token::eof:
         return "eof";

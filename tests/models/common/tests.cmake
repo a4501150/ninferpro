@@ -30,3 +30,8 @@ infernix_add_test(infernix_models_prefix_disk_store_test
 infernix_add_test(infernix_models_loop_schedule_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_loop_schedule.cpp"
   LIBRARIES infernix_model_loading)
+
+# Shared ChatTemplate linear-scaling and boundary regression checks across model dialects (CPU only).
+infernix_add_test(infernix_models_chat_template_scaling_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_chat_template_scaling.cpp"
+  LIBRARIES infernix_model_runtime infernix::json)

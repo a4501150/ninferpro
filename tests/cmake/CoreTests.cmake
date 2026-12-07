@@ -91,7 +91,11 @@ infernix_add_test(infernix_host_timing_test
   LIBRARIES infernix_core)
 
 infernix_add_test(infernix_jinja_test
-  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../text/test_jinja.cpp"
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../text/jinja/test_jinja.cpp"
+  LIBRARIES infernix_jinja infernix::json)
+
+infernix_add_test(infernix_jinja_scaling_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../text/jinja/test_jinja_scaling.cpp"
   LIBRARIES infernix_jinja infernix::json)
 
 add_test(NAME infernix_cuda_stack_tool_test

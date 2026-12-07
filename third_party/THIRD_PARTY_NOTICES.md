@@ -12,7 +12,7 @@ package, under the file name given here.
 | XGrammar (adapted) | [mlc-ai/xgrammar](https://github.com/mlc-ai/xgrammar) | Apache-2.0 | `xgrammar-LICENSE.txt`, `xgrammar-NOTICE.txt` |
 | DLPack headers (via XGrammar) | [dmlc/dlpack](https://github.com/dmlc/dlpack) | Apache-2.0 | `dlpack-LICENSE.txt` |
 | PicoJSON (via XGrammar) | [kazuho/picojson](https://github.com/kazuho/picojson) | BSD-2-Clause | `picojson-LICENSE.txt` |
-| Jinja template engine (adapted) | [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) | MIT; Unicode data under the Unicode licence | `llama-jinja-LICENSE.txt`, `llama-jinja-UNICODE-LICENSE.txt` |
+| Jinja template engine (adapted in `src/text/jinja/`) | [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) | MIT; Unicode data under the Unicode licence | `src/text/jinja/LICENSE.llama`, `src/text/jinja/LICENSE.unicode` |
 | cpp-httplib | [yhirose/cpp-httplib](https://github.com/yhirose/cpp-httplib) | MIT | `cpp-httplib-LICENSE.txt` |
 | JSON for Modern C++ | [nlohmann/json](https://github.com/nlohmann/json) | MIT | `nlohmann-json-LICENSE.txt` |
 | spdlog, with its bundled {fmt} | [gabime/spdlog](https://github.com/gabime/spdlog), [fmtlib/fmt](https://github.com/fmtlib/fmt) | MIT | `spdlog-LICENSE.txt`, `fmt-LICENSE.txt` |

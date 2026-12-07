@@ -6,8 +6,18 @@ infernix_internal_includes(infernix_text)
 target_include_directories(infernix_text PRIVATE ${PROJECT_SOURCE_DIR}/third_party)
 target_compile_definitions(infernix_text PUBLIC UTF8PROC_STATIC)
 
-# Language evaluation reuses the engine's Unicode and JSON dependencies.
-target_sources(infernix_jinja PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/jinja.cpp)
+# First-party Jinja template engine (originally adapted from llama.cpp; MIT + Unicode 17.0.0 data
+# notices kept in src/text/jinja/LICENSE.llama and src/text/jinja/LICENSE.unicode).
+add_library(infernix_jinja ${INFERNIX_LIB_TYPE}
+  jinja.cpp
+  jinja/json.cpp
+  jinja/lexer.cpp
+  jinja/parser.cpp
+  jinja/runtime.cpp
+  jinja/string.cpp
+  jinja/unicode.cpp
+  jinja/value.cpp
+)
 infernix_internal_includes(infernix_jinja)
 target_include_directories(infernix_jinja PRIVATE ${PROJECT_SOURCE_DIR}/third_party)
 target_link_libraries(infernix_jinja PRIVATE infernix_text infernix::json)

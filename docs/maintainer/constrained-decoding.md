@@ -76,9 +76,9 @@ same per-token target distribution as ordinary constrained sampling.
 
 ### 2.1 Vendored XGrammar
 
-The source lives in `third_party/xgrammar/` and is maintained like `third_party/llama-jinja/`: a fixed
-source version, its provenance and licence kept, the needed changes maintained by the engine and upstream
-changes taken as needed.
+The source lives in `third_party/xgrammar/` as a pinned vendored source version: its provenance and
+licence are kept, the needed changes are maintained by the engine, and upstream changes are taken as
+needed.
 
 It starts from the CPU core and its dependencies: grammar parsing and compilation, JSON Schema/regex
 conversion, vocabulary indexing, the matcher, bitmasks and rollback, keeping the recursion, Unicode and

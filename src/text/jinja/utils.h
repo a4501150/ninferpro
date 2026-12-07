@@ -8,7 +8,7 @@
 
 namespace jinja {
 
-static void string_replace_all(std::string& s, const std::string& search,
+inline void string_replace_all(std::string& s, const std::string& search,
                                const std::string& replace) {
     if (search.empty()) { return; }
     std::string builder;
@@ -25,7 +25,7 @@ static void string_replace_all(std::string& s, const std::string& search,
 }
 
 // for displaying source code around error position
-static std::string peak_source(const std::string& source, size_t pos, size_t max_peak_chars = 40) {
+inline std::string peak_source(const std::string& source, size_t pos, size_t max_peak_chars = 40) {
     if (source.empty()) { return "(no source available)"; }
     std::string output;
     size_t start       = (pos >= max_peak_chars) ? (pos - max_peak_chars) : 0;
@@ -38,7 +38,7 @@ static std::string peak_source(const std::string& source, size_t pos, size_t max
     return output;
 }
 
-static std::string fmt_error_with_source(const std::string& tag, const std::string& msg,
+inline std::string fmt_error_with_source(const std::string& tag, const std::string& msg,
                                          const std::string& source, size_t pos) {
     std::ostringstream oss;
     oss << tag << ": " << msg << "\n";

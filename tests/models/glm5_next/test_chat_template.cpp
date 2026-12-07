@@ -8,7 +8,6 @@
 
 #include <nlohmann/json.hpp>
 
-#include <chrono>
 #include <cstddef>
 #include <fstream>
 #include <iostream>
@@ -129,81 +128,6 @@ int main() {
                       item.at("continuation_content").get<std::string>(),
                   item.value("name", "") + ": continuation content differs");
         }
-    }
-
-    // Regression check for large agentic tool-call sessions (matching ~1,467-message contexts):
-    // must scale linearly and produce exact generation/message boundaries without O(M^2) blowup.
-    {
-        std::vector<fi::ChatMessage> large;
-        large.reserve(1468);
-        fi::ChatMessage sys;
-        sys.role = ChatRole::System;
-        sys.parts.push_back(fi::ChatPart::text_part(std::string(1200, 's')));
-        large.push_back(std::move(sys));
-        fi::ChatMessage usr;
-        usr.role = ChatRole::User;
-        usr.parts.push_back(fi::ChatPart::text_part("investigate the repo"));
-        large.push_back(std::move(usr));
-        const std::string reasoning(300, 'r');
-        const std::string tool_body(1600, 't');
-        for (int i = 0; i < 732; ++i) {
-            fi::ChatMessage asst;
-            asst.role              = ChatRole::Assistant;
-            asst.reasoning_content = reasoning;
-            asst.parts.push_back(fi::ChatPart::text_part(""));
-            asst.tool_calls.push_back(fi::ToolCall{
-                .id             = "call_" + std::to_string(i),
-                .name           = "read_file",
-                .arguments_json = R"({"path":"/src/file.cpp","offset":)" + std::to_string(i) + "}",
-            });
-            large.push_back(std::move(asst));
-            fi::ChatMessage tool;
-            tool.role         = ChatRole::Tool;
-            tool.tool_call_id = "call_" + std::to_string(i);
-            tool.parts.push_back(fi::ChatPart::text_part(tool_body));
-            large.push_back(std::move(tool));
-        }
-        fi::ChatRenderOptions opts;
-        opts.add_generation_prompt = true;
-        opts.reasoning_effort      = ReasoningEffort::High;
-        for (int k = 0; k < 17; ++k) {
-            opts.tool_jsons.push_back(
-                R"({"type":"function","function":{"name":"tool_)" + std::to_string(k) +
-                R"(","description":"desc","parameters":{"type":"object","properties":{"x":{"type":"string"}}}}})");
-        }
-        const auto t0              = std::chrono::steady_clock::now();
-        const auto tool_loop_out   = compiled.render(large, opts);
-        const auto t1              = std::chrono::steady_clock::now();
-        const double tool_loop_ms  = std::chrono::duration<double, std::milli>(t1 - t0).count();
-        check(tool_loop_out.starts_in_reasoning && tool_loop_out.text.ends_with("<|assistant|><think>"),
-              "large tool-loop render lost trailing generation opener");
-        check(tool_loop_out.rewrite_checkpoint.has_value() &&
-                  tool_loop_out.rewrite_checkpoint->offset ==
-                      tool_loop_out.text.size() - std::string_view("<|assistant|><think>").size(),
-              "large tool-loop render lost rewrite checkpoint at generation opener");
-        check(tool_loop_out.message_boundaries.size() == large.size() + 1 &&
-                  tool_loop_out.message_boundaries.back() ==
-                      tool_loop_out.text.size() - std::string_view("<|assistant|><think>").size(),
-              "large tool-loop render lost final message boundary");
-        check(tool_loop_ms < 2000.0,
-              "large 1,466-message tool-loop render regressed to quadratic latency (" +
-                  std::to_string(tool_loop_ms) + " ms)");
-
-        fi::ChatMessage next_user;
-        next_user.role = ChatRole::User;
-        next_user.parts.push_back(fi::ChatPart::text_part("continue"));
-        large.push_back(std::move(next_user));
-        const auto t2             = std::chrono::steady_clock::now();
-        const auto user_turn_out  = compiled.render(large, opts);
-        const auto t3             = std::chrono::steady_clock::now();
-        const double user_turn_ms = std::chrono::duration<double, std::milli>(t3 - t2).count();
-        check(user_turn_out.starts_in_reasoning && user_turn_out.text.ends_with("<|assistant|><think>"),
-              "large user-turn render lost trailing generation opener");
-        check(user_turn_ms < 2000.0,
-              "large 1,467-message user-turn render regressed to quadratic latency (" +
-                  std::to_string(user_turn_ms) + " ms)");
-        std::cout << "large GLM-5.3-Flash render: tool_loop=" << tool_loop_ms
-                  << " ms, user_turn=" << user_turn_ms << " ms\n";
     }
 
     if (failures == 0) {

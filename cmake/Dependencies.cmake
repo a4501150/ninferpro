@@ -20,9 +20,6 @@ add_library(infernix::toml INTERFACE IMPORTED GLOBAL)
 target_include_directories(infernix::toml SYSTEM INTERFACE
   ${PROJECT_SOURCE_DIR}/third_party/tomlplusplus)
 
-# Source base for the custom-template frontend; consumers will link it explicitly.
-add_subdirectory(third_party/llama-jinja EXCLUDE_FROM_ALL)
-
 # CPU grammar source base; consumers will link it explicitly.
 add_subdirectory(third_party/xgrammar EXCLUDE_FROM_ALL)
 

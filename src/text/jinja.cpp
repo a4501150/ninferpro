@@ -1,8 +1,7 @@
 #include "text/jinja.h"
 
+#include "text/jinja/parser.h"
 #include "text/unicode.h"
-
-#include <jinja/parser.h>
 
 #include <algorithm>
 #include <exception>
