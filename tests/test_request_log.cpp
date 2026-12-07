@@ -658,9 +658,9 @@ int main() {
     failures += check(
         pretty_done.message ==
             "req#7 done | openai-chat | output limit | prompt 401 | output 1,024 | cache 101 "
-            "(25.2%, hybrid_snapshot) | TTFT 358 ms | total 5.7s | prefill 1.28k tok/s | "
-            "decode 191.4 tok/s | mtp accepted 720/900 (80.0%) | archive bound 400/441 accepted, "
-            "gen 3, 12 sources | thinking 256/256, control 19",
+            "(25.2%, hybrid_snapshot) | TTFT 358 ms | total 5.7s | prepare 123 ms | "
+            "prefill 1.28k tok/s | decode 191.4 tok/s | mtp accepted 720/900 (80.0%) | "
+            "archive bound 400/441 accepted, gen 3, 12 sources | thinking 256/256, control 19",
         "pretty request-done record mismatch");
 
     GenerationOutcome normalized_tool_outcome = outcome;

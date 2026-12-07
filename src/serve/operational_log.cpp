@@ -282,6 +282,9 @@ OperationalRecord render_request_done(const RequestLogContext& context,
     }
     out << ") | TTFT " << product::format_pretty_duration(metrics.ttft_seconds) << " | total "
         << product::format_pretty_duration(metrics.total_seconds);
+    if (metrics.prepare_seconds >= 0.01) {
+        out << " | prepare " << product::format_pretty_duration(metrics.prepare_seconds);
+    }
     if (metrics.engine_timing.queue_wait_seconds >= 0.01) {
         out << " | queue "
             << product::format_pretty_duration(metrics.engine_timing.queue_wait_seconds);

@@ -17,7 +17,8 @@ struct FinishedRequest {
     std::string finish; // the finish reason, or "error"
     std::uint64_t prompt_tokens = 0, completion_tokens = 0;
     std::uint64_t computed_prefill_tokens = 0, prefix_hit_tokens = 0;
-    double ttft_s = 0.0, prefill_s = 0.0, decode_s = 0.0, total_s = 0.0;
+    std::uint64_t tool_calls = 0;
+    double prepare_s = 0.0, ttft_s = 0.0, prefill_s = 0.0, decode_s = 0.0, total_s = 0.0;
     std::uint64_t drafted_tokens = 0, accepted_tokens = 0;
 };
 

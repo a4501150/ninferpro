@@ -496,6 +496,8 @@ Json Monitor::build_state() const {
                             {"read_tokens", r.computed_prefill_tokens},
                             {"reused", r.prefix_hit_tokens},
                             {"output_tokens", r.completion_tokens},
+                            {"tool_calls", r.tool_calls},
+                            {"prepare_s", r.prepare_s},
                             {"ttft_s", r.ttft_s},
                             {"prefill_s", r.prefill_s},
                             {"decode_s", r.decode_s},

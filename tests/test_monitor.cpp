@@ -96,8 +96,8 @@ void test_request_log() {
         R"({"event":"request_done","timestamp_unix_ms":1700000000500,"server_instance_id":"abc",)"
         R"("request":{"request_id":42,"protocol":"openai_chat"},)"
         R"("result":{"finish_reason":"length","prompt_tokens":1000,"completion_tokens":256,)"
-        R"("computed_prefill_tokens":200,"prefix_cache_hit_tokens":800},)"
-        R"("timings_seconds":{"ttft":0.25,"prefill":0.2,"decode":2.0,"total":2.3},)"
+        R"("computed_prefill_tokens":200,"prefix_cache_hit_tokens":800,"tool_call_count":2},)"
+        R"("timings_seconds":{"prepare":0.04,"ttft":0.25,"prefill":0.2,"decode":2.0,"total":2.3},)"
         R"("speculative":{"drafted_tokens":400,"accepted_tokens":300}})");
     check(done && done->event == RequestLogEvent::Finished, "request_done is a finished request");
     if (done) {
@@ -106,9 +106,10 @@ void test_request_log() {
         check(std::abs(r.time - 1700000000.5) < 1e-6, "record time in seconds");
         check(r.id == 42 && r.protocol == "openai_chat" && r.finish == "length", "request identity");
         check(r.prompt_tokens == 1000 && r.completion_tokens == 256 && r.computed_prefill_tokens == 200 &&
-                  r.prefix_hit_tokens == 800,
-              "token counts");
-        check(r.decode_s == 2.0 && r.prefill_s == 0.2 && r.ttft_s == 0.25 && r.total_s == 2.3, "timings");
+                  r.prefix_hit_tokens == 800 && r.tool_calls == 2,
+              "token and tool counts");
+        check(r.prepare_s == 0.04 && r.decode_s == 2.0 && r.prefill_s == 0.2 && r.ttft_s == 0.25 && r.total_s == 2.3,
+              "timings");
         check(r.drafted_tokens == 400 && r.accepted_tokens == 300, "speculative counts");
     }
     const auto error = parse_request_log_line(

@@ -82,7 +82,9 @@ std::optional<RequestLogRecord> parse_request_log_line(std::string_view line) {
     r.completion_tokens         = field<std::uint64_t>(result, "completion_tokens");
     r.computed_prefill_tokens   = field<std::uint64_t>(result, "computed_prefill_tokens");
     r.prefix_hit_tokens         = field<std::uint64_t>(result, "prefix_cache_hit_tokens");
+    r.tool_calls                = field<std::uint64_t>(result, "tool_call_count");
     const Json& timings         = member(record, "timings_seconds");
+    r.prepare_s                 = field<double>(timings, "prepare");
     r.ttft_s                    = field<double>(timings, "ttft");
     r.prefill_s                 = field<double>(timings, "prefill");
     r.decode_s                  = field<double>(timings, "decode");

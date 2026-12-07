@@ -280,14 +280,27 @@ function requestsPane(reqs, sources) {
   if (!sources.request_log) return `<div class="empty">Request logging is disabled.</div>`;
   if (!reqs.length) return `<div class="empty">No finished requests yet.</div>`;
   return `<table><thead><tr><th>Time</th><th>ID</th><th>API</th><th class="r">Prompt</th><th class="r">Hit</th><th class="r">Output</th>`
-    + `<th class="r">TTFT</th><th class="r">Decode</th><th class="r">Accept</th><th class="r">Duration</th></tr></thead><tbody>`
+    + `<th class="r">Prep</th><th class="r">TTFT</th><th class="r">Prefill</th><th class="r">Decode</th><th class="r">Accept</th><th class="r">Duration</th></tr></thead><tbody>`
     + reqs.map(r => {
-      const odd = r.finish && r.finish !== "stop" ? (r.finish === "error" ? "err" : "warn") : "";
+      const normalFinish = !r.finish || r.finish === "stop" || r.finish === "stop_token" || r.finish === "stop_string";
+      const odd = normalFinish ? "" : (r.finish === "error" ? "err" : "warn");
+      const badge = odd ? ` · ${esc(String(r.finish).replace(/_/g, " "))}`
+        : (r.tool_calls > 0 ? ` <span class="dim">· ${fmt(r.tool_calls)} tool${r.tool_calls === 1 ? "" : "s"}</span>` : "");
+      const prepStr = num(r.prepare_s) && r.prepare_s > 0
+        ? (r.prepare_s >= 1 ? `${r.prepare_s.toFixed(2)} s` : `${Math.round(r.prepare_s * 1000)} ms`) : "-";
+      const prepCls = num(r.prepare_s) && r.prepare_s >= 1 ? "r warn" : "r dim";
+      const preRate = r.prefill_s > 0 && r.read_tokens > 0 ? kt(r.read_tokens / r.prefill_s) : "-";
+      const preTip = r.prefill_s > 0 && r.read_tokens > 0
+        ? `${fmt(r.read_tokens)} uncached tok in ${r.prefill_s.toFixed(2)} s` : "";
+      const ttftTip = num(r.prepare_s) && num(r.prefill_s)
+        ? `prepare ${prepStr} + prefill ${r.prefill_s.toFixed(2)} s` : "";
       const rate = r.decode_s > 0 && r.output_tokens > 0 ? (r.output_tokens / r.decode_s).toFixed(1) : "-";
-      return `<tr><td>${clock(r.time * 1000)}</td><td class="${odd}">req#${esc(r.id)}${odd ? ` · ${esc(String(r.finish).replace(/_/g, " "))}` : ""}</td>`
+      return `<tr><td>${clock(r.time * 1000)}</td><td class="${odd}">req#${esc(r.id)}${badge}</td>`
         + `<td class="dim">${esc(r.protocol || "-")}</td><td class="r">${fmt(r.prompt_tokens)}</td>`
         + `<td class="r dim">${r.prompt_tokens > 0 ? pct(r.reused / r.prompt_tokens) : "-"}</td>`
-        + `<td class="r">${fmt(r.output_tokens)}</td><td class="r">${r.ttft_s > 0 ? `${r.ttft_s.toFixed(2)} s` : "-"}</td>`
+        + `<td class="r">${fmt(r.output_tokens)}</td><td class="${prepCls}">${prepStr}</td>`
+        + `<td class="r"${ttftTip ? ` title="${esc(ttftTip)}"` : ""}>${r.ttft_s > 0 ? `${r.ttft_s.toFixed(2)} s` : "-"}</td>`
+        + `<td class="r"${preTip ? ` title="${esc(preTip)}"` : ""}>${preRate}</td>`
         + `<td class="r">${rate}</td><td class="r dim">${r.drafted > 20 ? pct(r.accepted / r.drafted) : "-"}</td>`
         + `<td class="r">${num(r.duration_s) ? `${r.duration_s.toFixed(1)} s` : "-"}</td></tr>`;
     }).join("") + `</tbody></table>`;
