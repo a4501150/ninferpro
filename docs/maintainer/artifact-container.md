@@ -246,7 +246,7 @@ resources and proposal are placed separately as in this section's field table.
 
 ```json
 {
-  "config": {"architectures": ["Qwen3_5MTP"]},
+  "config": {"architectures": ["Qwen4MTP"]},
   "target": "text"
 }
 ```
@@ -687,7 +687,7 @@ binding and use records, to generate a new files table and file set identifier.
 
 ### 12.1 Complete Text-only directory
 
-The [single-file example](examples/artifact-v3-text.json) contains a complete small Qwen3.5 Dense Text
+The [single-file example](examples/artifact-v3-text.json) contains a complete small Qwen4 Text
 config, all logical parameters of one attention layer and FFN, the four Text Frontend resources and all
 projection use records.
 The config and model parameter geometry are for specification validation; it is a synthetic instance,

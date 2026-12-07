@@ -25,18 +25,16 @@ Keep the artifact, context capacity, KV format and other residency options appro
 your GPU. Wider target verification needs additional graph, replay and workspace memory.
 This example is not a memory-sizing recommendation.
 
-| Selected backend | Neural draft tokens | Ngram draft tokens (Qwen3.5 family) | Ngram draft tokens (Qwen3.8-Flash-Next) |
-|---|---:|---:|---:|
-| MTP | 1..7 (Qwen3.5/3.6 1..5) | 1..63 | 1..15 |
-| DFlash | 1..15 | 1..63 | — |
-| DFlash2 | 1..15 (Qwen3.8-Flash-Next 1..7) | 1..63 | 1..15 |
-| none (Qwen3.8-Flash-Next only) | — | — | 1..15 |
+| Selected backend | Neural draft tokens | Ngram draft tokens (Qwen3.8-Flash-Next) |
+|---|---:|---:|
+| MTP | 1..7 | 1..15 |
+| DFlash2 | 1..7 (or `auto`) | 1..15 |
+| none | — | 1..15 |
 
-Qwen3.8-Flash-Next verifies copy proposals without a neural drafter. Each verified column routes its
+Qwen3.8-Flash-Next verifies copy proposals with or without a neural drafter. Each verified column routes its
 own experts, so wide rounds pay off only at high acceptance (repeated code or text).
 
-The artifact must contain the selected drafter. Qwen3.6-35B-A3B uses original DFlash;
-that is distinct from the DFlash2 companion in supported Qwen3.8-27B artifacts.
+The artifact (or companion `--draft-model` for DFlash2) must contain the selected drafter.
 Ngram does not convert one drafter into another. `--ngram-draft-tokens 0` disables the
 feature; the minimum match defaults to 12 and its supported enabled range is 4..64.
 

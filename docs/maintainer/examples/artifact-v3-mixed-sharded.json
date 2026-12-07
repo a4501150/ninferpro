@@ -3,9 +3,9 @@
     "text": {
       "config": {
         "architectures": [
-          "Qwen3_5ForCausalLM"
+          "Qwen4ForCausalLM"
         ],
-        "model_type": "qwen3_5_text",
+        "model_type": "qwen4_text",
         "hidden_size": 128,
         "intermediate_size": 256,
         "num_hidden_layers": 1,
@@ -367,7 +367,7 @@
     "description": "Synthetic one-layer parameter directory for the v3 specification; payloads are not included."
   },
   "provenance": {
-    "resources": "Qwen3.8-27B/base-hf-bf16 local frontend files",
+    "resources": "Qwen3.8 local frontend files",
     "parameters": "Synthetic instance; this directory does not assert qualified Op support."
   }
 }

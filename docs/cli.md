@@ -3,7 +3,7 @@
 `build/apps/infernix` runs one request against one v3 `.infernix` (or `.ninfer`) artifact. Build ninferpro and
 download an artifact using the [project README](../README.md) before following this guide.
 
-The examples use Qwen3.8-27B NVFP4 with INT8 KV storage.
+The examples use the checked-in GLM-5.3-Flash and Qwen3.8-Flash-Next profiles with INT8 KV storage.
 
 ## Text input
 
@@ -66,11 +66,10 @@ records prefixed `media |`: FFmpeg errors are warnings and everything milder is 
 local prompt/message input failures remain direct command diagnostics:
 
 ```bash
-./build/apps/infernix models/qwen3_8_27b_nvfp4.ninfer \
+./build/apps/infernix --config configs/Qwen3.8-Flash-Next.toml \
   --prompt "Return one sentence." \
   --max-context 4096 \
   --max-new 64 \
-  --kv-dtype int8 \
   > answer.txt 2> run.log
 ```
 
@@ -78,7 +77,7 @@ local prompt/message input failures remain direct command diagnostics:
 Changes to the file take effect after restarting the engine:
 
 ```bash
-./build/apps/infernix models/qwen3_8_27b.ninfer \
+./build/apps/infernix --config configs/Qwen3.8-Flash-Next.toml \
   --chat-template tools/chat_templates/qwen3_8.jinja --prompt "Hello"
 ```
 
@@ -86,7 +85,7 @@ Changes to the file take effect after restarting the engine:
 
 ```bash
 printf 'root ::= "yes" | "no"\n' > answer.gbnf
-./build/apps/infernix models/qwen3_8_27b_nvfp4.ninfer \
+./build/apps/infernix --config configs/Qwen3.8-Flash-Next.toml \
   --prompt "Is 17 prime?" --no-thinking --grammar-file answer.gbnf --max-new 64
 ```
 
@@ -94,11 +93,11 @@ printf 'root ::= "yes" | "no"\n' > answer.gbnf
 `--regex PATTERN` constrains the complete answer to a regular expression:
 
 ```bash
-./build/apps/infernix models/qwen3_8_27b_nvfp4.ninfer \
+./build/apps/infernix --config configs/Qwen3.8-Flash-Next.toml \
   --prompt "Classify this review: the service was excellent." --no-thinking \
   --choice positive --choice neutral --choice negative
 
-./build/apps/infernix models/qwen3_8_27b_nvfp4.ninfer \
+./build/apps/infernix --config configs/Qwen3.8-Flash-Next.toml \
   --prompt "Return ticket TASK-0042." --no-thinking --regex '(BUG|TASK)-[0-9]{4}'
 ```
 
@@ -111,7 +110,7 @@ Schema. All output constraint options are mutually exclusive:
 
 ```bash
 printf '%s\n' '{"type":"object","properties":{"answer":{"type":"integer"}},"required":["answer"],"additionalProperties":false}' > answer.schema.json
-./build/apps/infernix models/qwen3_8_27b_nvfp4.ninfer \
+./build/apps/infernix --config configs/Qwen3.8-Flash-Next.toml \
   --prompt "Return the answer to 6 times 7 as JSON." --no-thinking \
   --json-schema-file answer.schema.json --max-new 64
 ```
@@ -156,23 +155,20 @@ For example, this allows at most 512 model-origin thinking tokens while retainin
 output capacity for the inserted suffix and the answer:
 
 ```bash
-./build/apps/infernix models/qwen3_8_27b_nvfp4.ninfer \
+./build/apps/infernix --config configs/Qwen3.8-Flash-Next.toml \
   --prompt "Explain speculative decoding, then give a concise conclusion." \
   --max-context 4096 \
   --max-new 1024 \
-  --thinking-budget 512 \
-  --kv-dtype int8 \
-  --spec mtp --draft-tokens 3 \
-  --lm-head-draft
+  --thinking-budget 512
 ```
 
 ## Startup memory profile
 
 GPU residency is frozen when the Engine starts:
 
-- no `--spec` omits MTP/DFlash/DFlash2 weights and state and the optimized proposal head;
-- `--spec mtp`, `--spec dflash` (35B-A3B), and `--spec dflash2` (Qwen3.8-27B; Qwen3.8-Flash-Next
-  with its companion artifact, `--draft-model`) load only the selected speculative backend;
+- `--spec none` omits speculative weights and state and the optimized proposal head;
+- `--spec mtp` (Qwen4) and `--spec dflash2` (Qwen4 and GLM-5.3-Flash, with a companion
+  `--draft-model` artifact) load only the selected speculative backend;
 - a speculative backend with the full proposal head omits the optimized proposal head;
 - Vision is disabled by default, omitting its weights and Vision-specific unified-workspace extent;
 - `--vision` loads the weights, expands the one Program workspace for Vision encode/handoff, and
@@ -216,14 +212,11 @@ and an optional `tools` array.
 Run message files from the repository root when they contain repository-relative media paths:
 
 ```bash
-./build/apps/infernix models/qwen3_8_27b_nvfp4.ninfer \
+./build/apps/infernix --config configs/Qwen3.8-Flash-Next.toml \
   --messages examples/cli/messages/image_chart.json \
   --max-context 8192 \
   --max-new 128 \
-  --kv-dtype int8 \
-  --vision \
-  --spec mtp --draft-tokens 3 \
-  --lm-head-draft
+  --vision
 ```
 
 Supported roles are `system`, `developer`, `user`, `assistant`, and `tool`.
@@ -247,48 +240,34 @@ long-decode, and long-context inputs.
 
 ## Speculative decoding
 
-Speculative decoding is disabled by default. Select MTP with one to seven draft positions (the
-Qwen3.5/3.6 planner accepts one to five), or the 35B-A3B DFlash or Qwen3.8-27B DFlash2 backend
-with one to fifteen. Both masked-draft backends
-may be combined with `--vision`.
-`--lm-head-draft` selects the optimized proposal head and requires a selected backend:
+Speculative decoding is configured explicitly with `--spec none|mtp|dflash2`. Select MTP on Qwen4
+artifacts with one to seven draft positions, or DFlash2 on Qwen4 and GLM-5.3-Flash artifacts using
+a companion `--draft-model` with one to seven draft positions (or `--draft-tokens auto`, which
+adapts each round's draft count online from measured cost and acceptance). Both speculative
+backends may be combined with `--vision`. `--lm-head-draft` selects the optimized proposal head
+and requires a selected backend:
 
 ```bash
-./build/apps/infernix models/qwen3_6_35b_a3b.ninfer \
-  --prompt "Write a short explanation of speculative decoding." \
-  --max-context 16384 \
-  --max-new 512 \
-  --kv-dtype int8 \
-  --spec mtp --draft-tokens 3 \
-  --lm-head-draft
-```
-
-For DFlash:
-
-```bash
-./build/apps/infernix models/qwen3_6_35b_a3b.ninfer \
+./build/apps/infernix --config configs/Qwen3.8-Flash-Next.toml \
   --prompt "Write a short explanation of speculative decoding." \
   --max-context 16384 --max-new 512 \
-  --kv-dtype int8 \
-  --spec dflash --draft-tokens 7 --lm-head-draft
+  --spec mtp --draft-tokens 3 --lm-head-draft
 ```
 
-For Qwen3.8-27B artifacts containing the DFlash2 companion weights, select
-`--spec dflash2 --draft-tokens 7`, optionally with `--lm-head-draft` and `--vision`.
-DFlash2 accepts every draft count from 1 through 15; seven is the checkpoint recommendation.
-Qwen3.8-Flash-Next artifacts take their DFlash2 drafter from a separate companion artifact
-(`--spec dflash2 --draft-model Qwen3.8-Flash-Next-DFlash2-Infernix.infernix --draft-tokens 7`,
-optionally `--lm-head-draft`), with 1 to 7 drafts (`auto`: each round's length from its acceptance,
-up to 7); see the [Flash-Next guide](qwen3_8-flash-next.md).
-Both `groupwise-int` and `nvfp4` artifacts use the same Engine route, including CUDA Graph,
-concurrent requests, sampling penalties, and prefix reuse. An artifact without the companion
-weights reports a missing DFlash2 component when selected. Vision, MTP and DFlash follow the same
-rule: their weights are required only when that component is enabled at startup.
+For DFlash2 with a companion drafter artifact (see the [GLM-5.3-Flash guide](glm5_3-flash.md) and
+[Flash-Next guide](qwen3_8-flash-next.md)):
 
-Only one speculative backend can be enabled per Engine. The published [performance results](performance.md)
-use MTP with three draft tokens and DFlash with seven draft tokens (block length eight), both with
-the optimized proposal head. DFlash accepts one to fifteen draft tokens; seven forms the measured
-block length eight, while fifteen uses the maximum supported block length sixteen.
+```bash
+./build/apps/infernix --config configs/GLM-5.3-Flash.toml \
+  --prompt "Write a short explanation of speculative decoding." \
+  --max-context 16384 --max-new 512 \
+  --spec dflash2 --draft-tokens auto --lm-head-draft
+```
+
+Every weight format uses the same Engine route, including CUDA Graph, concurrent requests,
+sampling penalties, and prefix reuse. An artifact without the selected optional component (Vision,
+MTP, or companion DFlash2) reports a missing component when enabled at startup. Only one
+speculative backend can be enabled per Engine.
 
 ## Common options
 
@@ -354,14 +333,9 @@ and rendered prompt mode. The current official models use:
 
 | Model | Prompt mode | Temperature | Top-p | Top-k | Min-p | Presence penalty |
 |---|---|---:|---:|---:|---:|---:|
-| Qwen3.6-27B | thinking | `1.0` | `0.95` | `20` | `0` | `0` |
-| Qwen3.6-27B | non-thinking | `0.7` | `0.80` | `20` | `0` | `1.5` |
-| Qwen3.8-27B | thinking | `1.0` | `0.95` | `20` | `0` | `0` |
-| Qwen3.8-27B | non-thinking | `0.7` | `0.80` | `20` | `0` | `1.5` |
-| Qwen3.6-35B-A3B | thinking | `1.0` | `0.95` | `20` | `0` | `1.5` |
-| Qwen3.6-35B-A3B | non-thinking | `0.7` | `0.80` | `20` | `0` | `1.5` |
-| Qwen3.8-Flash-Next | thinking | `1.0` | `0.95` | `20` | `0` | `0` |
-| Qwen3.8-Flash-Next | non-thinking | `0.7` | `0.80` | `20` | `0` | `1.5` |
+| Qwen3.8-Flash-Next / Qwen4-35B-A3B | thinking | `1.0` | `0.95` | `20` | `0` | `0` |
+| Qwen3.8-Flash-Next / Qwen4-35B-A3B | non-thinking | `0.7` | `0.80` | `20` | `0` | `1.5` |
+| GLM-5.3-Flash | thinking / non-thinking | `1.0` | `0.95` | `0` | `0` | `0` |
 
 Frequency penalty is `0` in every registered preset. Task-specific profiles such as Qwen's
 precise-coding profile use explicit sampling overrides.
@@ -421,7 +395,7 @@ with `blocking`. Against `spin`, output tok/s was 1.8 % lower with `yield` and 1
 `blocking`, and mean time to first token moved by at most 0.5 %.
 
 ```bash
-INFERNIX_CUDA_SYNC=blocking ./build/apps/infernix models/qwen3_8_27b_nvfp4.ninfer --prompt "Hello"
+INFERNIX_CUDA_SYNC=blocking ./build/apps/infernix --config configs/GLM-5.3-Flash.toml --prompt "Hello"
 ```
 
 The Engine-ready log reports the selected mode. Empty or unrecognized values, or failure to apply

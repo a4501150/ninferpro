@@ -9,23 +9,6 @@ logical bindings and frontend resources.
 
 Run the commands below from the repository root.
 
-## Upgrade an existing v2 artifact
-
-The offline upgrade tool supports the official Qwen3.6/3.8-27B groupwise-int and NVFP4 artifacts,
-and Qwen3.6-35B-A3B groupwise-int. Update your checkout to the current `main` and
-[rebuild ninferpro](../README.md#build), then run with Python 3.11:
-
-```bash
-python3 tools/upgrade_ninfer_v2_to_v3.py \
-  models/qwen3_8_27b_nvfp4.ninfer \
-  models/qwen3_8_27b_nvfp4.v3.ninfer
-```
-
-The output must use a new path. After upgrading, use it directly or rename it to replace the
-original file. Stored weight values and formats are preserved. The upgrade also installs the
-matching template from `tools/chat_templates/`. Published SHA-256 checksums apply only to
-downloaded files.
-
 ## Start with an official recipe
 
 Source-weight conversion requires a Python 3.11 environment with PyTorch and NumPy. It uses CUDA
@@ -33,17 +16,17 @@ by default; `--device cpu` selects CPU conversion, and `--workers N` converts up
 at once on the CPU (written in order; each in-flight object, at most 2N, is held whole in RAM). The
 input paths below are placeholders for your local checkpoint directories.
 
-For Qwen3.6-27B floating-point source weights:
+For Qwen3.8-Flash-Next (recipe C, weight-only NVFP4/FP8):
 
 ```bash
 python3 -m tools.convert \
-  --model /path/to/Qwen3.6-27B \
-  --recipe qwen3_6_27b \
+  --model /path/to/Qwen3.8-Flash-Next-Uncensored-NVFP4 \
+  --recipe qwen3_8_flash_next_nvfp4_orcarouter \
   --components text,vision,mtp \
-  --resource chat_template.jinja=tools/chat_templates/qwen3_6.jinja \
+  --resource chat_template.jinja=tools/chat_templates/qwen3_8.jinja \
   --proposal \
-  --name qwen3.6-27b \
-  --out models/qwen3_6_27b.ninfer
+  --name qwen3.8-flash-next \
+  --out models/Qwen3.8-Flash-Next-Uncensored-NVFP4-Infernix.infernix
 ```
 
 `--components` defaults to `text`; a Glm5Next checkpoint that carries a vision tower defaults to
@@ -59,20 +42,14 @@ The built-in recipes are ordinary Python functions in
 
 | Recipe | Main representation choices | Additional source |
 |---|---|---|
-| `qwen3_6_27b` | Q4/Q5 projections, Q6 vocabulary weights | None |
-| `qwen3_8_27b` | Q4/Q5 projections, Q8 vocabulary weights | None |
-| `qwen3_8_27b_q6` | Q4/Q5 projections, Q6 MLP gate/up, Q8 vocabulary weights | None |
-| `qwen3_6_35b_a3b` | Q4 experts, Q5/Q6 expert down, Q8 shared/projection weights | None |
-| `qwen3_6_27b_nvfp4` | Imported NVFP4, selected BF16 projections, Q8 vocabulary weights | `quantized` |
-| `qwen3_8_27b_nvfp4` | Imported NVFP4/FP8, FP8 embedding generated from BF16 | `quantized` |
-| `qwen3_8_27b_nvfp4_nvidia` | NVIDIA ModelOpt layout: imported NVFP4 MLP and FP8 attention/GDN projections, FP8 embedding from BF16, FP8 vocabulary weights re-quantized from the NVFP4 head; a selected DFlash2 drafter stores its MLP gate/up as NVFP4 (`nvfp4_mse`, A16) and the rest as Q8 | `quantized` |
-| `qwen3_8_27b_nvfp4_orcarouter` | orcarouter GPTQ layout: imported NVFP4 MLP for layers 0–55, imported FP8 for the last eight layers' MLP and every attention/GDN projection, FP8 embedding and vocabulary weights from BF16 | `quantized` |
 | `qwen3_8_flash_next_nvfp4` | Qwen3.8-Flash-Next recipe A: every tensor as NVIDIA stores it (routed experts as exact `nvfp4_mul` banks, the FP8 n-gram table in its own volume); only the MTP drafter re-quantized (Q8 projections, Q4 experts) ([guide](qwen3_8-flash-next.md)) | None |
 | `qwen3_8_flash_next_nvfp4_dense8` | Recipe B (Dense8): recipe A plus Q8 for the dense projection classes that dominate per-token weight reads (GDN, QSA output, shared experts, hyper-connection mixers, PLE projections, `lm_head`) | None |
 | `qwen3_8_flash_next_nvfp4_orcarouter` | Recipe C (the production artifact): the orcarouter weight-only export bit-exact — `nvfp4_mul` routed experts (W4A16), row-scaled FP8 GDN/QSA and shared-expert projections (W8A16), Q8 mixers, PLE and `lm_head` ([guide](qwen3_8-flash-next.md)) | None |
 | `qwen3_8_flash_next_fp8` | Qwen's official FP8 checkpoint bit-exact: `fp8_e4m3fn_b128` routed experts (E4M3FN codes, BF16 128×128 tile scales, W8A16), BF16/FP32 tensors unchanged, the MTP drafter re-quantized (`q2_g64_fp16` experts) | None |
 | `qwen3_8_flash_next_gsq_rco_iq3s` | ISTA-DASLab's GSQ-RCO IQ3_S GGUF bit-exact: every GGML block format stored verbatim, dense tiled formats in 16-row tiles, routed experts as ggml banks, A16 everywhere | `--gguf` |
-| `qwen3_8_flash_next_dflash2` | The DFlash2 drafter as a companion artifact (`--components dflash2`): `q8_g32_fp16` projections, BF16 dynamic-convolution kernel projections, selector and norms | `dflash2` |
+| `qwen3_8_flash_next_dflash2` | Qwen4 DFlash2 drafter as a companion artifact (`--components dflash2`): `q8_g32_fp16` projections, BF16 dynamic-convolution kernel projections, selector and norms (supports both non-causal Flash-Next and causal Qwen4-35B-A3B drafters) | `dflash2` |
+| `qwen4_35b_a3b_q8` | Qwen4-35B-A3B weight-only symmetric Q8 (W8A16): `ggml_q8_0` routed expert banks, `q8_g32_fp16` dense projection classes and `lm_head`, BF16 routers/QSA inputs/embedding/vision tower, and BF16 PLE n-gram volume | None |
+| `qwen4_dflash2` | Alias for `qwen3_8_flash_next_dflash2` | `dflash2` |
 | `glm5_3_flash_nvfp4_orcarouter` | GLM-5.3-Flash NVFP4 (default): compressed-tensors `nvfp4_mul` routed experts (W4A16, 4096×2048), BF16 dense projections, embedding, head and vision tower, FP32 routers, norms and mHC scalars ([design](maintainer/glm5_3-flash-design.md)) | None |
 | `glm5_3_flash_nvfp4_orcarouter_q8dense` | Opt-in Q8-dense variant of `glm5_3_flash_nvfp4_orcarouter`: KDA q/k/v/o, MLA query down/latent/up/output, dense MLP and shared experts quantized to `q8_g32_fp16`; embedding, `lm_head`, control projections, `k_b`/`v_b` and indexer stay BF16 | None |
 | `glm5_3_flash_gcsa_gguf` | GCSA-AiLab RCO-GSQ GGUF bit-exact: `ggml_expert_*_v1` banks (Q4_K/Q3_K/Q2_K, A16), `q8_g32_fp16` dense projections, BF16 embedding (decoded from GGUF Q8_0), BF16 `lm_head`/`query_down` and FP32 `A_log` (verified against the GGUF from `--model`), BF16 MLA/KDA control tensors, FP32 norms/routers/mHC; no MTP; vision tower imported from `--model` when `vision` is selected | `--gguf` |
@@ -82,45 +59,16 @@ These names select conversion choices. Runtime execution is selected from the ar
 configuration and actual bindings stored in the artifact. `--name` sets the public model name;
 it does not select kernels.
 
-`qwen3_8_27b_q6` differs from `qwen3_8_27b` in one place: the MLP gate and up projections carry Q6
-instead of Q4. Those two parameters are 43% of the text weights, and at 4.25 bits per weight Q4
-leaves precision unused there (11.5% relative weight error against 2.6% for Q6 at 6.25 bits per
-weight). The vocabulary endpoints deliberately stay Q8, which at 8.5 bits per weight already
-outranks Q6.
+For GLM-5.3-Flash NVFP4 (with its vision tower included by default when present):
 
 ```bash
 python3 -m tools.convert \
-  --model /path/to/Qwen3.8-27B \
-  --recipe qwen3_8_27b_q6 \
+  --model /path/to/GLM-5.3-Flash-Uncensored-NVFP4 \
+  --recipe glm5_3_flash_nvfp4_orcarouter \
   --components text,vision,mtp \
-  --resource chat_template.jinja=tools/chat_templates/qwen3_8.jinja \
   --proposal \
-  --name qwen3.8-27b-q6 \
-  --out models/qwen3_8_27b_q6.ninfer
-```
-
-Measured with `infernix-perplexity` over a 47,917-token corpus at `--context 4096 --stride 2048`
-with `--kv-dtype int8`, this artifact scores 1.520765 against 1.524538 for `qwen3_8_27b` and
-1.530857 for `qwen3_8_27b_nvfp4`.
-
-The FFN evaluates a Q6 gate/up pair through its existing materialized decomposition (the generic
-`linear` op followed by `silu_mul`) rather than the fused `linear_swiglu` op, which has no Q6
-variant. That decomposition costs nothing measurable: forcing the fused Q4 route through the same
-decomposition moves the corpus perplexity from 1.524538 to 1.524618.
-
-For a Qwen3.8-27B NVFP4/FP8 artifact with DFlash2:
-
-```bash
-python3 -m tools.convert \
-  --model /path/to/Qwen3.8-27B \
-  --recipe qwen3_8_27b_nvfp4 \
-  --source quantized=/path/to/Qwen3.8-27B-NVFP4 \
-  --source dflash2=/path/to/Qwen3.8-27B-DFlash2 \
-  --components text,vision,mtp,dflash2 \
-  --resource chat_template.jinja=tools/chat_templates/qwen3_8.jinja \
-  --proposal \
-  --name qwen3.8-27b \
-  --out models/qwen3_8_27b_nvfp4.ninfer
+  --name glm-5.3-flash \
+  --out models/GLM-5.3-Flash-Uncensored-NVFP4-Infernix.infernix
 ```
 
 MTP and Vision use the main source. DFlash and DFlash2 use the corresponding named source, supplied
@@ -155,7 +103,7 @@ python3 -m tools.convert \
   --out models/Qwen3.8-Flash-Next-DFlash2-Infernix.infernix
 ```
 
-The recipe stores the drafter as NInfer's official Qwen3.8-27B artifact stores its DFlash2:
+The recipe stores the drafter with
 `q8_g32_fp16` projections (absmax scales; the context K/V projections share the block's K/V words),
 BF16 dynamic-convolution kernel projections, selector projection and codebooks, norms and base
 kernels. The drafter reuses the main artifact's token embedding and its text or proposal head, so
@@ -166,13 +114,13 @@ the companion holds none of them (776 MB). See [container §4.3](maintainer/arti
 Save the following as `my_recipe.py`:
 
 ```python
-from tools.convert.official_recipes import qwen3_6_27b
+from tools.convert.official_recipes import qwen3_8_flash_next_nvfp4_dense8
 
 
 def configure(model, recipe, sources):
-    qwen3_6_27b(model, recipe, sources)
+    qwen3_8_flash_next_nvfp4_dense8(model, recipe, sources)
     recipe.assign(
-        "text/layers/0/mlp/down",
+        "text/layers/0/moe/shared/down",
         format="q6_g64_fp16",
         method="grouped_absmax",
     )
@@ -182,11 +130,11 @@ Run it with the same source and component selection:
 
 ```bash
 python3 -m tools.convert \
-  --model /path/to/Qwen3.6-27B \
+  --model /path/to/Qwen3.8-Flash-Next-NVFP4 \
   --recipe my_recipe.py \
   --components text,vision,mtp \
   --proposal \
-  --out models/my_qwen.ninfer
+  --out models/my_qwen.infernix
 ```
 
 The default entry function is `configure`; `--recipe my_recipe.py:customize` selects another
@@ -275,9 +223,8 @@ The Qwen adapter exposes Q, K, gate and V separately, even when they came from f
 It also supplies finite packing groups for attention, GDN, MLP and MoE. Compatible selections are
 packed into a shared parent automatically by the built-in methods.
 
-For the Dense groupwise recipe, attention Q/K form one Q4 parent and gate/V form one Q5 parent.
-The native fused Op receives two weights. To use the supported single-parent FP8 form, an override
-can assign all four projections together:
+For example, an override can assign all four full-attention input projections together so they pack
+into one single-parent FP8 weight:
 
 ```python
 def configure(model, recipe, sources):
@@ -294,9 +241,10 @@ def configure(model, recipe, sources):
         )
 ```
 
-Use this file as `--override` after `qwen3_6_27b` or `qwen3_8_27b`. It leaves the other parameters
-under that recipe. The adapter handles source Q/gate row order; the override works with logical
-projections. Changing their representation can change numerical results and the physical kernels.
+Use this file as `--override` after an official Qwen4 recipe such as
+`qwen3_8_flash_next_nvfp4_dense8`. It leaves the other parameters under that recipe. The adapter
+handles source Q/gate row order; the override works with logical projections. Changing their
+representation can change numerical results and the physical kernels.
 
 For explicit organization, `recipe.group([names...])` concatenates compatible selections in the
 given order, `recipe.separate(names)` disables automatic grouping for those parameters, and
@@ -377,10 +325,10 @@ pass the GGUF file as a named `--source`:
 ```bash
 python3 -m tools.convert \
   --model /path/to/checkpoint-config-only \
-  --recipe qwen3_6_27b \
+  --recipe qwen3_8_flash_next_nvfp4_dense8 \
   --source quantized=/path/to/model-Q4_K_M.gguf \
   --override use_gguf_source.py \
-  --out models/my_qwen.ninfer
+  --out models/my_qwen.infernix
 ```
 
 `tools/convert/sources/gguf.py` reads the GGUF file (via the `gguf` package --
@@ -440,23 +388,17 @@ normal multi-component conversion, though each component needs its own wiring:
 - **DFlash2** needs no GGUF-specific code at all in the cases seen so far: it's
   a small enough draft head that a plain Safetensors checkpoint for it is the
   normal way to get one, and `tools.convert` already reads that natively via
-  `--source dflash2=PATH` plus `--components ...,dflash2` -- the same mechanism
-  `qwen3_8_27b_nvfp4`'s example in this doc already uses. An override recipe
+  `--source dflash2=PATH` plus `--components dflash2` -- the same mechanism
+  `qwen3_8_flash_next_dflash2`'s example above already uses. An override recipe
   only needs to touch `dflash2/*` parameters if you actually have a GGUF export
   of the draft head to source them from instead.
 
-All three name maps above were checked against a real checkpoint/GGUF pair on
-this machine the same way `qwen35_linear_attention_name_map` was (see its
-docstring): every tensor's dequantized GGUF value was compared back to the
-original Safetensors value. MTP's own norm tensors turned out to need **no**
-+1 shift (unlike the base model's layers -- verified, not assumed), vision
-needs no shift at all (it's LayerNorm, not RMSNorm), and the patch-embed
-temporal split reassembles to the exact original kernel. None of the three
-cover mixture-of-experts tensors, and the vision map doesn't cover deepstack
-layers (no checkpoint with those to verify against was available).
+`qwen35_vision_name_map` was checked against a real checkpoint/GGUF pair: vision
+uses LayerNorm (no +1 norm shift), and the patch-embed temporal split reassembles
+to the exact original kernel (the vision map does not cover deepstack layers).
 
-This keeps every format/method choice the base recipe already made (`qwen3_6_27b`
-here); only the byte source for each parameter's values changes. Formats needing
+This keeps every format/method choice the base recipe already made; only the byte
+source for each parameter's values changes. Formats needing
 higher source fidelity than the GGUF file provides will simply re-quantize its
 already-lossy values -- e.g. re-deriving `q4_g64_fp16` from a `Q4_K_M` source
 compounds two rounds of quantization error. Prefer the highest-fidelity GGUF you
@@ -541,8 +483,8 @@ The official conversion examples select these maintained templates:
 
 | Model | Template | Defaults |
 |---|---|---|
-| Qwen3.6 Dense/MoE | [qwen3_6.jinja](../tools/chat_templates/qwen3_6.jinja) | thinking on; closed-turn reasoning omitted |
-| Qwen3.8 27B and Flash-Next | [qwen3_8.jinja](../tools/chat_templates/qwen3_8.jinja) | thinking on; effort `xhigh`; closed-turn reasoning retained |
+| Qwen3.8-Flash-Next / Qwen4 | [qwen3_8.jinja](../tools/chat_templates/qwen3_8.jinja) | thinking on; effort `xhigh`; closed-turn reasoning retained |
+| Qwen (closed-turn omission variant) | [qwen3_6.jinja](../tools/chat_templates/qwen3_6.jinja) | thinking on; closed-turn reasoning omitted |
 
 Use your own Jinja file to change the artifact's default template. A startup
 [`--chat-template FILE`](cli.md#text-input) overrides the stored template.

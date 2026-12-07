@@ -12,7 +12,7 @@ English reference text, English long-form text, Chinese reference text, and Infe
 `full` selects all streams; `--quick` selects one stream from each domain.
 
 ```bash
-./build/apps/infernix-perplexity models/qwen3_8_27b_nvfp4.ninfer \
+./build/apps/infernix-perplexity models/Qwen3.8-Flash-Next-Uncensored-NVFP4-Infernix.infernix \
   --corpus eval/corpora/perplexity-1m/manifest.json \
   --quick \
   --kv-dtype int8
@@ -39,13 +39,13 @@ has the method and the recorded results. Qwen3.8-Flash-Next reads its n-gram vol
 prefill through the generation path, the SSD expert tier included, keeping each position's final
 residual; the LM head then runs over them in tiles of 64 positions with FP32 logits. The available Main
 KV representations are `bf16`, `int8`, `fp8`, `nvfp4`, `k8v4`, `vq2`, and `k4v2`; unlike `infernix` and
-`infernix-serve`, which default to `bf16`, `infernix-perplexity` defaults to `int8`.
+`infernix-serve`, which require an explicit `--kv-dtype`, `infernix-perplexity` defaults to `int8`.
 `--logits-dtype fp32|bf16` selects the head's logits scoring reads (`fp32` by default,
 Qwen3.8-Flash-Next and GLM-5.3-Flash head sums without a final rounding; `bf16` rounds each once, as Transformers
-returns them, for comparisons; the Qwen3.5 family's head writes BF16 only and refuses `fp32`).
+returns them, for comparisons).
 
 ```bash
-./build/apps/infernix-perplexity models/qwen3_8_27b.ninfer \
+./build/apps/infernix-perplexity models/Qwen3.8-Flash-Next-Uncensored-NVFP4-Infernix.infernix \
   --text notes.txt \
   --context 16384 --stride 8192 \
   --kv-dtype int8
@@ -69,7 +69,7 @@ direction, and a few streams can dominate the result. A KL divergence comparison
 each next-token distribution moved. First record a reference, normally with `--kv-dtype bf16`:
 
 ```bash
-./build/apps/infernix-perplexity models/qwen3_8_27b.ninfer \
+./build/apps/infernix-perplexity models/Qwen3.8-Flash-Next-Uncensored-NVFP4-Infernix.infernix \
   --corpus eval/corpora/perplexity-1m/manifest.json --context 65536 --stride 32768 \
   --kv-dtype bf16 --save-top-tokens ref-bf16-64k.bin
 ```
@@ -79,7 +79,7 @@ returns) and their log-probabilities (about 540 MB for the full corpus). Then sc
 under test with the same corpus, mode, context and stride:
 
 ```bash
-./build/apps/infernix-perplexity models/qwen3_8_27b.ninfer \
+./build/apps/infernix-perplexity models/Qwen3.8-Flash-Next-Uncensored-NVFP4-Infernix.infernix \
   --corpus eval/corpora/perplexity-1m/manifest.json --context 65536 --stride 32768 \
   --kv-dtype nvfp4 --kl-reference ref-bf16-64k.bin
 ```

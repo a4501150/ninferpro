@@ -44,39 +44,36 @@ nvcc -O3 -std=c++17 -arch=sm_120a tools/hbm_bandwidth_probe.cu \
 
 ## Artifact workflow
 
-The common converter reads selected local sources and writes a `.ninfer` artifact plus its
-`.conversion.json` report. These examples include the optional weights used by the official
-artifacts. The input paths are placeholders for local checkpoint checkouts:
+The common converter reads selected local sources and writes a `.infernix` (or `.ninfer`) artifact
+plus its `.conversion.json` report. These examples include the optional weights used by the
+official artifacts. The input paths are placeholders for local checkpoint checkouts:
 
 ```bash
 python3 -m tools.convert \
-  --model /path/to/Qwen3.6-27B \
-  --recipe qwen3_6_27b --components text,vision,mtp --proposal \
-  --resource chat_template.jinja=tools/chat_templates/qwen3_6.jinja \
-  --name qwen3.6-27b \
-  --out out/qwen3_6_27b.ninfer
+  --model /path/to/GLM-5.3-Flash-Uncensored-NVFP4 \
+  --recipe glm5_3_flash_nvfp4_orcarouter --components text,vision,mtp --proposal \
+  --name glm-5.3-flash \
+  --out out/GLM-5.3-Flash-Uncensored-NVFP4-Infernix.infernix
 
 python3 -m tools.convert \
-  --model /path/to/Qwen3.8-27B \
-  --recipe qwen3_8_27b --components text,vision,mtp,dflash2 --proposal \
-  --source dflash2=/path/to/Qwen3.8-27B-DFlash2 \
+  --model /path/to/Qwen3.8-Flash-Next-Uncensored-NVFP4 \
+  --recipe qwen3_8_flash_next_nvfp4_orcarouter --components text,vision,mtp --proposal \
   --resource chat_template.jinja=tools/chat_templates/qwen3_8.jinja \
-  --name qwen3.8-27b \
-  --out out/qwen3_8_27b.ninfer
+  --name qwen3.8-flash-next \
+  --out out/Qwen3.8-Flash-Next-Uncensored-NVFP4-Infernix.infernix
 
 python3 -m tools.convert \
-  --model /path/to/Qwen3.6-35B-A3B-base \
-  --recipe qwen3_6_35b_a3b --components text,vision,mtp,dflash --proposal \
-  --source dflash=/path/to/Qwen3.6-35B-A3B-DFlash \
-  --resource chat_template.jinja=tools/chat_templates/qwen3_6.jinja \
-  --name qwen3.6-35b-a3b \
-  --out out/qwen3_6_35b_a3b.ninfer
+  --model /path/to/Qwen4-35B-A3B \
+  --recipe qwen4_35b_a3b_q8 --components text,vision,mtp --proposal \
+  --resource chat_template.jinja=tools/chat_templates/qwen3_8.jinja \
+  --name qwen4-35b-a3b \
+  --out out/Qwen4-35B-A3B-Q8-Infernix.infernix
 ```
 
 Inspect a result:
 
 ```bash
-python3 -m tools.artifact.inspect out/qwen3_6_27b.ninfer --objects
+python3 -m tools.artifact.inspect out/Qwen3.8-Flash-Next-Uncensored-NVFP4-Infernix.infernix --objects
 ```
 
 Recipes, mixed sources, custom methods, resources and sharding are described in the
@@ -96,7 +93,7 @@ python3 tools/bench/run_infernix_bench_matrix.py --preset core
 See [`tools/bench/README.md`](bench/README.md) and [`bench/README.md`](../bench/README.md) for the
 orchestrator and executable contracts.
 
-For request-arrival latency, use the managed Qwen3.8-27B NVFP4/FP8 TTFT campaign. Its measurement
+For request-arrival latency, use the external TTFT benchmark harness. Its measurement
 runner remains an external-only HTTP client; the separate controller owns Serve lifecycle and
 artifacts. See [`tools/bench/ttft/README.md`](bench/ttft/README.md).
 
@@ -107,7 +104,7 @@ After starting `infernix-serve` in another terminal:
 ```bash
 python3 -m tools.smoke.serve_contract \
   --base-url http://127.0.0.1:18080 \
-  --model qwen3.6-27b
+  --model qwen3.8-flash-next
 ```
 
 The client exercises OpenAI, Anthropic, streaming, usage, multimodal, and tool-call response
@@ -118,5 +115,5 @@ real server and consumes the repository fixture:
 
 ```bash
 python3 tools/smoke/serve_thinking_preservation.py \
-  --artifact out/qwen3_6_27b.ninfer --backend mtp
+  --artifact out/Qwen3.8-Flash-Next-Uncensored-NVFP4-Infernix.infernix --backend mtp
 ```

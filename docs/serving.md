@@ -62,7 +62,8 @@ are not allocated, and media requests and token-count requests fail with HTTP 40
 `vision_disabled`. Speculative residency is likewise required and frozen by
 `--spec none|mtp|dflash|dflash2` (with `--draft-tokens` required when `--spec` is not `none`);
 passing `--spec none` loads no speculative backend.
-`--lm-head-draft` additionally loads the optimized proposal head. DFlash on 35B-A3B and DFlash2 on Qwen3.8-27B can be combined
+`--lm-head-draft` additionally loads the optimized proposal head. MTP (Qwen4) and companion DFlash2
+(Qwen4 and GLM-5.3-Flash) can be combined
 with `--vision`; each accelerates generated-text decode after multimodal prefill, while Vision encode
 and prefill remain outside speculative acceleration. A later request cannot enable a capability
 omitted at startup. The artifact need only contain the Text backbone and the optional components
@@ -1559,10 +1560,10 @@ file aborts startup; the operational context-cost record and JSONL `server_start
 selected source.
 
 Engine selects sampling defaults from the loaded architecture and the request's resolved thinking mode.
-Qwen3.6-27B and Qwen3.8-27B use `1.0/0.95/20/0/0` for
+Qwen4 models (`Qwen3.8-Flash-Next`, `Qwen4-35B-A3B`) use `1.0/0.95/20/0/0` for
 temperature/top-p/top-k/min-p/presence penalty in thinking mode and `0.7/0.80/20/0/1.5` in
-non-thinking mode; Qwen3.8-Flash-Next uses the same values. Qwen3.6-35B-A3B differs only in its
-thinking presence penalty, which is `1.5`. Frequency penalty is `0` for all registered presets.
+non-thinking mode. `GLM-5.3-Flash` uses `1.0/0.95/0/0/0` in both modes.
+Frequency penalty is `0` for all registered presets.
 Process flags override registered values, request fields override process flags, and `--greedy`
 finally forces temperature `0`. A request with an output constraint (JSON mode, JSON Schema, GBNF,
 regex or choice) does not take the registered presence and frequency penalties: the constrained

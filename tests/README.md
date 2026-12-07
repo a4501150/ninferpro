@@ -290,13 +290,13 @@ PYTHONPATH=eval eval/.venv/bin/python -m unittest discover \
 Run the serving contract manually after starting a resident server in another terminal:
 
 ```bash
-./build/apps/infernix-serve out/qwen3_6_27b.ninfer \
+./build/apps/infernix-serve --config configs/Qwen3.8-Flash-Next.toml \
   --host 127.0.0.1 --port 18080 --vision
 ```
 
 ```bash
 python3 -m tools.smoke.serve_contract \
-  --base-url http://127.0.0.1:18080 --model qwen3.6-27b
+  --base-url http://127.0.0.1:18080 --model qwen3.8-flash-next
 ```
 
 This smoke check is intentionally not a CTest: it needs the real artifact, a supported GPU, and a
@@ -309,10 +309,7 @@ prefix reuse, speculative execution, frontier bounds and Responses inheritance:
 
 ```bash
 python3 tools/smoke/serve_thinking_preservation.py \
-  --artifact out/qwen3_6_27b.ninfer --backend mtp
-
-python3 tools/smoke/serve_thinking_preservation.py \
-  --artifact out/qwen3_6_35b_a3b.ninfer --backend dflash
+  --artifact out/Qwen3.8-Flash-Next-Uncensored-NVFP4-Infernix.infernix --backend mtp
 ```
 
 The shared messages are in
