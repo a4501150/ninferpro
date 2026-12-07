@@ -335,16 +335,6 @@ int main() {
     failures += check(!parse_error({"--draft-tree-nodes", "12"}).empty() &&
                           !parse_error({"--draft-tree-paths", "4"}).empty(),
                       "removed --draft-tree-* options were still accepted");
-    const ServeOptions looped = parse({"--loop-adapter", "ckpt.safetensors", "--loop-passes", "2",
-                                       "--loop-cd-omega", "0.15"});
-    failures += check(looped.loop_adapter_path == std::filesystem::path("ckpt.safetensors") &&
-                          looped.loop_passes == 2U && looped.loop_cd_omega.has_value() &&
-                          (*looped.loop_cd_omega > 0.14F && *looped.loop_cd_omega < 0.16F),
-                      "serve --loop-adapter options did not parse");
-    failures += check(!parse_error({"--loop-passes", "2"}).empty(),
-                      "serve accepted --loop-passes without --loop-adapter");
-    failures += check(!parse_error({"--loop-adapter", "a.safetensors", "--loop-passes", "1"}).empty(),
-                      "serve accepted --loop-passes=1");
 
     const ServeOptions defaults = parse();
     failures += check(defaults.speculative.ngram_draft_tokens == 0,

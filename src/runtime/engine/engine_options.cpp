@@ -3,7 +3,6 @@
 #include "runtime/engine/cpu_offload_spec.h"
 #include "runtime/engine/experts_spec.h"
 
-#include <cmath>
 #include <stdexcept>
 #include <system_error>
 
@@ -73,16 +72,6 @@ void validate_engine_options(const EngineOptions& options, const FamilyOptionRul
         throw std::invalid_argument("Engine cpu_expert_jobs must be in [0,512]");
     }
     static_cast<void>(parse_cpu_pcie_share_spec(options.cpu_pcie_share));
-    if (options.loop_adapter_path.empty() &&
-        (options.loop_passes != 0U || options.loop_cd_omega.has_value())) {
-        throw std::invalid_argument("--loop-passes and --loop-cd-omega require --loop-adapter");
-    }
-    if (options.loop_passes != 0U && (options.loop_passes < 2U || options.loop_passes > 8U)) {
-        throw std::invalid_argument("--loop-passes must be in [2,8]");
-    }
-    if (options.loop_cd_omega.has_value() && !std::isfinite(*options.loop_cd_omega)) {
-        throw std::invalid_argument("--loop-cd-omega must be finite");
-    }
     (void)family;
 }
 
@@ -149,7 +138,6 @@ EngineOptions normalize_engine_options(EngineOptions options, const FamilyOption
                                     "archive capacity");
     }
     if (family.validate_expert_tail_skip != nullptr) { family.validate_expert_tail_skip(options); }
-    if (family.validate_loop_adapter != nullptr) { family.validate_loop_adapter(options); }
     if (options.speculative.draft_tokens_auto) {
         if (family.validate_draft_backend != nullptr) { family.validate_draft_backend(options); }
         if (options.speculative.draft_tokens == 0) {

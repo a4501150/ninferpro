@@ -135,16 +135,6 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& options, DeviceContext& de
     }
     inspect.complete();
     auto plan = models::qwen4::plan_load(reader, models::load_options(options));
-    if (const auto& lc = plan.config().loop_adapter) {
-        char loop_msg[320];
-        std::snprintf(loop_msg, sizeof(loop_msg),
-                      "loop adapter: %s (%s), core [%u, %u), passes=%u, coda_lora_layers=%u, "
-                      "cd_omega=%.3g, hooks=%u, adapter VRAM=%llu MiB",
-                      lc->path.filename().string().c_str(), lc->format.c_str(), lc->core_start,
-                      lc->core_end, lc->num_passes, lc->coda_lora_layers,
-                      static_cast<double>(lc->cd_omega), lc->total_lora_hooks, mib(lc->device_bytes));
-        report(options, DiagnosticLevel::Info, loop_msg);
-    }
     // The RAM ledger (design §9.8): the experts take what the reserve and every other planned
     // allocation leave, before anything is pinned or read.
     models::qwen4::HostMemoryDemand demand;
@@ -481,12 +471,6 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& options, DeviceContext& de
                 signature += kHex[std::to_integer<unsigned>(byte) & 15U];
             }
         }
-        if (const auto& lc = instance->model->config().loop_adapter) {
-            char cd_buf[32];
-            std::snprintf(cd_buf, sizeof(cd_buf), "%.9g", static_cast<double>(lc->cd_omega));
-            signature += ";loop=" + lc->fingerprint_id + ":T=" + std::to_string(lc->num_passes) +
-                         ":cd=" + cd_buf;
-        }
         const models::qwen4::PrefixCacheDiskOpen opened =
             instance->program->attach_prefix_cache_disk(directory, hybrid_cache_fingerprint(options, signature));
         disk = LoadSummary::PrefixCacheDisk{
@@ -531,9 +515,7 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& options, DeviceContext& de
     metadata.embedding_size = text.hidden_size;
     metadata.native_context = text.max_position_embeddings;
     metadata.weights_id     = expert_format;
-    metadata.weight_bytes =
-        stats.device_capacity_bytes + stats.pinned_bytes +
-        (instance->model->loop_adapter() ? instance->model->loop_adapter()->device_bytes() : 0ULL);
+    metadata.weight_bytes   = stats.device_capacity_bytes + stats.pinned_bytes;
 
     return {std::move(instance), std::move(summary), std::move(metadata), options};
 }

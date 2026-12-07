@@ -12,7 +12,6 @@ constexpr std::uint32_t kDraftTokensAuto = 7U;
 
 void validate_draft_backend(const EngineOptions& options);
 void validate_draft_min_p(const EngineOptions& options);
-void validate_loop_adapter(const EngineOptions& options);
 
 [[nodiscard]] const runtime::FamilyOptionRules& option_rules();
 

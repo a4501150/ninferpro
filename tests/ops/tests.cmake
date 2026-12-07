@@ -30,8 +30,7 @@ set(infernix_op_tests
   top_logprobs
   token_constraint
   position
-  ple
-  recurrent_loop)
+  ple)
 foreach(op IN LISTS infernix_op_tests)
   infernix_add_op_test(infernix_${op}_test
     SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_${op}.cpp"

@@ -475,8 +475,7 @@ void ProgramImpl::mtp_catch_up(std::span<const SequenceHandle> rows, std::int32_
                        .kv_only     = true,
                        .key_records = Tensor(mtp_records_.p, DType::BF16, {di_, W, batch})});
     Tensor tails(static_cast<std::byte*>(tails_backing_.p) +
-                     static_cast<std::size_t>(parameters_.model.config().state_attention_layers()) *
-                         di_ * (r_ - 1) * options_.max_concurrency * 2,
+                     static_cast<std::size_t>(c_.attention_layers) * di_ * (r_ - 1) * options_.max_concurrency * 2,
                  DType::BF16, {di_, r_ - 1, dim(options_.max_concurrency), 1});
     ops::qsa_commit_tails(Tensor(mtp_records_.p, DType::BF16, {di_, W, batch, 1}), positions.view({W, batch}),
                           Tensor(spec_device(spec_layout_.commit), DType::I32, {batch}), tails, slots,

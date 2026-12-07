@@ -103,27 +103,6 @@ int main() {
             }
         }
     }
-    // --loop-adapter: accepted by Qwen4 option rules, rejected by GLM-5.3-Flash option rules.
-    {
-        infernix::EngineOptions loop_opts;
-        loop_opts.artifact_path     = "model.infernix";
-        loop_opts.loop_adapter_path = "ckpt_final.safetensors";
-        loop_opts.loop_passes       = 2;
-        try {
-            (void)infernix::runtime::normalize_engine_options(
-                loop_opts, infernix::models::family_option_rules(infernix::models::Architecture::Qwen4));
-        } catch (const std::exception& error) {
-            failures += check(false, (std::string("Qwen4 rejected valid --loop-adapter: ") +
-                                      error.what())
-                                         .c_str());
-        }
-        bool glm_rejected = false;
-        try {
-            (void)infernix::runtime::normalize_engine_options(
-                loop_opts, infernix::models::family_option_rules(infernix::models::Architecture::Glm5Next));
-        } catch (const std::invalid_argument&) { glm_rejected = true; }
-        failures += check(glm_rejected, "Glm5Next accepted --loop-adapter");
-    }
     std::cout << (failures == 0 ? "PASS" : "FAIL") << " Engine option validation\n";
     return failures == 0 ? 0 : 1;
 }

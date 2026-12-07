@@ -25,9 +25,7 @@ execution::ForwardVerify ProgramImpl::verify_view(std::int32_t batch, std::int32
     execution::ForwardVerify v;
     v.gdn        = records_.narrowed(width);
     v.ple_inputs = Tensor(ple_records_.p, DType::BF16, {width_, width, batch});
-    v.qsa_keys =
-        Tensor(qsa_records_.p, DType::BF16,
-               {di_, width, batch, dim(parameters_.model.config().state_attention_layers())});
+    v.qsa_keys   = Tensor(qsa_records_.p, DType::BF16, {di_, width, batch, dim(c_.attention_layers)});
     return v;
 }
 
@@ -343,7 +341,7 @@ CommitResult ProgramImpl::commit_verified(PendingBatch&& pending, std::span<cons
     const Tensor commit_columns(spec_device(spec_layout_.commit), DType::I32, {batch});
     const Tensor slots(io + io_layout_.slots, DType::I32, {batch});
     const Tensor positions(io + io_layout_.positions, DType::I32, {W, batch});
-    const auto layers = dim(parameters_.model.config().state_attention_layers());
+    const auto layers = dim(c_.attention_layers);
     Tensor tails(tails_backing_.p, DType::BF16, {di_, r_ - 1, dim(options_.max_concurrency), layers});
     ops::qsa_commit_tails(Tensor(qsa_records_.p, DType::BF16, {di_, W, batch, layers}), positions, commit_columns,
                           tails, slots, execution::qsa_geometry(c_), s);

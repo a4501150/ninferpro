@@ -1,12 +1,12 @@
 #pragma once
 
-// Model-agnostic virtual execution schedule for recurrent-depth (looped-core) transformers.
+// Model-agnostic virtual execution schedule for native looped-core transformers.
 //
 // A looped model executes prelude layers [0, core_start) once, core layers [core_start, core_end)
-// `num_passes` times (sharing physical layer weights while isolating per-pass recurrent/KV state),
-// and coda layers [core_end, num_layers) once. Every virtual step receives a sequential per-kind
-// state slot in execution order so state pools, KV pools, replay records, and prefix-cache state
-// images align 1:1 with the execution sequence without remapping.
+// `num_passes` times (sharing physical layer weights while isolating per-pass recurrent/KV/conv
+// state), and coda layers [core_end, num_layers) once. Every virtual step receives a sequential
+// per-kind state slot in execution order so state pools, KV pools, replay records, and
+// prefix-cache state images align 1:1 with the execution sequence without remapping.
 
 #include <cstdint>
 #include <span>
@@ -24,14 +24,16 @@ struct LoopStep {
     std::uint32_t virtual_layer  = 0;  // 0 .. V-1 (execution order, prefix-cache group & waits)
     std::uint32_t physical_layer = 0;  // 0 .. L-1 (physical weights & routed experts)
     std::uint32_t pass           = 0;  // 0 for prelude / core pass 0 / coda; 1..T-1 for extra passes
-    std::int32_t core_step       = -1; // 0 .. (core_end - core_start - 1) on pass >= 1, else -1
-    std::uint8_t kind            = 0;  // family-defined per-layer kind tag (e.g. GDN vs Attention)
+    std::int32_t core_step       = -1; // 0 .. (core_end - core_start - 1) inside core when looped, else -1
+    std::uint8_t kind            = 0;  // family-defined per-layer kind tag (e.g. sliding vs full attention)
     std::uint32_t state_slot     = 0;  // sequential index among virtual steps with this `kind`
-    bool save_anchor_after       = false; // true after physical layer core_start - 1 on pass 0
-    bool run_workspace_entry     = false; // true before core_step == 0 on pass >= 1
-    bool save_mprev_after        = false; // true after physical layer core_end - 1 on every pass
+    bool saves_pre_loop_state    = false; // true after physical layer core_start - 1 on pass 0
+    bool starts_extra_pass       = false; // true before core_step == 0 on pass >= 1
+    bool ends_core_pass          = false; // true after physical layer core_end - 1 on every core pass
     bool is_final_core_pass      = false; // true on pass == num_passes - 1 inside core (when T >= 2)
     bool is_final_pass_for_layer = true;  // true on pass 0 outside core, pass == T - 1 inside core
+
+    [[nodiscard]] bool in_core() const noexcept { return core_step >= 0; }
 };
 
 struct LoopSchedule {

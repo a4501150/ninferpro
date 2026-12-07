@@ -19,8 +19,6 @@ struct FamilyOptionRules {
     void (*validate_draft_backend)(const EngineOptions&) = nullptr;
     // --spec-min-p backend support.
     void (*validate_draft_min_p)(const EngineOptions&) = nullptr;
-    // --loop-adapter family support and option bounds.
-    void (*validate_loop_adapter)(const EngineOptions&) = nullptr;
 };
 
 // Validates options and resolves runtime-only normalization (CausalScoring overrides and

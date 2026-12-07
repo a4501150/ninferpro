@@ -891,7 +891,7 @@ int main(int argc, char** argv) {
     failures += run_case({48, 48, 10240}, 8, 2, {8, 3}, 1871U, false, 16);
     failures += run_case({48, 48, 10240}, 8, 8, {0, 1, 2, 3, 4, 5, 7, 8}, 1873U, true, 16);
     failures += run_case({30, 32, 8192}, 8, 2, {5, 8}, 1875U, false, 16);
-    // Generalized layer counts for looped recurrent-depth schedules (36 = unlooped, 60 = T=3).
+    // Generalized layer counts on the 48-head profile (36 and 60 layers).
     failures += run_case({36, 48, 10240}, 4, 2, {0, 4}, 1881U, true);
     failures += run_case({60, 48, 10240}, 4, 2, {1, 4}, 1883U, true);
     failures += run_record_fold_rounds<16>();

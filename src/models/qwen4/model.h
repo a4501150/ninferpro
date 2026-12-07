@@ -3,7 +3,6 @@
 #include "artifact/framing.h"
 #include "artifact/materializer.h"
 #include "models/qwen_common/frontend/resources.h"
-#include "models/common/loop/gated_workspace_adapter.h"
 #include "models/common/vision/overlay_layout.h"
 #include "models/qwen4/config.h"
 #include "models/offload/expert_store.h"
@@ -81,10 +80,6 @@ public:
     overlay_vision() const noexcept {
         return overlay_vision_;
     }
-    [[nodiscard]] const std::optional<common::loop::LoopAdapterWeights>&
-    loop_adapter() const noexcept {
-        return loop_adapter_;
-    }
 
 private:
     friend std::unique_ptr<Model> materialize_model(LoadPlan&&, DeviceContext&,
@@ -93,13 +88,11 @@ private:
           std::vector<ExpertBank> banks, FrontendResources resources, InstanceInfo info,
           std::optional<common::VisionOverlayAssets> overlay_vision,
           artifact::MaterializedArtifact backing, std::optional<offload::ExpertStore> expert_store,
-          std::optional<artifact::MaterializedArtifact> draft_backing,
-          std::optional<common::loop::LoopAdapterWeights> loop_adapter);
+          std::optional<artifact::MaterializedArtifact> draft_backing);
 
     // Borrowers are declared after the backing they view, so they are destroyed first.
     artifact::MaterializedArtifact backing_;
     std::optional<artifact::MaterializedArtifact> draft_backing_; // the DFlash2 companion's weights
-    std::optional<common::loop::LoopAdapterWeights> loop_adapter_;
     std::optional<offload::ExpertStore> expert_store_; // the streamed banks' multipliers back banks_
     Config config_;
     LoadOptions options_;

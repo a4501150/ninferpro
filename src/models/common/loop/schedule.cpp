@@ -47,10 +47,10 @@ LoopSchedule build_loop_schedule(std::uint32_t num_layers,
         step.state_slot     = out.state_counts_by_kind[kind]++;
         if (bounds.num_passes >= 2) {
             const bool in_core = phys >= bounds.core_start && phys < bounds.core_end;
-            step.save_anchor_after   = (pass == 0 && bounds.core_start > 0 && phys == bounds.core_start - 1U);
-            step.run_workspace_entry = (pass >= 1 && core_step == 0);
-            step.save_mprev_after    = (phys == bounds.core_end - 1U);
-            step.is_final_core_pass  = (in_core && pass == bounds.num_passes - 1U);
+            step.saves_pre_loop_state    = (pass == 0 && bounds.core_start > 0 && phys == bounds.core_start - 1U);
+            step.starts_extra_pass       = (pass >= 1 && core_step == 0);
+            step.ends_core_pass          = (in_core && phys == bounds.core_end - 1U);
+            step.is_final_core_pass      = (in_core && pass == bounds.num_passes - 1U);
             step.is_final_pass_for_layer = in_core ? (pass == bounds.num_passes - 1U) : (pass == 0);
         } else {
             step.is_final_pass_for_layer = true;
@@ -64,10 +64,10 @@ LoopSchedule build_loop_schedule(std::uint32_t num_layers,
         return out;
     }
 
-    // Prelude [0, core_start) + Core pass 0 [core_start, core_end).
-    for (std::uint32_t l = 0; l < bounds.core_end; ++l) { push(l, 0U, -1); }
-    // Extra core passes p = 1 .. num_passes - 1 over [core_start, core_end).
-    for (std::uint32_t p = 1; p < bounds.num_passes; ++p) {
+    // Prelude [0, core_start).
+    for (std::uint32_t l = 0; l < bounds.core_start; ++l) { push(l, 0U, -1); }
+    // Core passes p = 0 .. num_passes - 1 over [core_start, core_end).
+    for (std::uint32_t p = 0; p < bounds.num_passes; ++p) {
         for (std::uint32_t i = 0; i < core_len; ++i) {
             push(bounds.core_start + i, p, static_cast<std::int32_t>(i));
         }

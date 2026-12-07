@@ -55,8 +55,6 @@ struct KvWindowGeometry {
 
 [[nodiscard]] KvWindowGeometry kv_window_geometry(const TextConfig& config, KvCacheStorage storage, bool mtp,
                                                   std::uint32_t lanes);
-[[nodiscard]] KvWindowGeometry kv_window_geometry(const Config& config, KvCacheStorage storage, bool mtp,
-                                                  std::uint32_t lanes);
 // KV layer k's window planes at `base` (slots unset: the forward pass sets each call's).
 [[nodiscard]] PagedKVWindowView kv_window_view(const KvWindowGeometry& geometry, void* base, std::uint32_t kv_layer);
 
@@ -89,8 +87,6 @@ struct StateImageSpec {
 };
 
 [[nodiscard]] StateImageSpec state_image_spec(const TextConfig& config, bool mtp, KvCacheStorage storage,
-                                              DraftRingGeometry draft_ring = {});
-[[nodiscard]] StateImageSpec state_image_spec(const Config& config, bool mtp, KvCacheStorage storage,
                                               DraftRingGeometry draft_ring = {});
 
 struct StateImagePart {
@@ -222,7 +218,6 @@ struct KvPageGeometry {
 };
 
 [[nodiscard]] KvPageGeometry kv_page_geometry(const TextConfig& config, KvCacheStorage storage, bool mtp);
-[[nodiscard]] KvPageGeometry kv_page_geometry(const Config& config, KvCacheStorage storage, bool mtp);
 
 struct PlaneRange {
     std::size_t begin = 0;

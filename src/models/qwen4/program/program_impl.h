@@ -91,7 +91,7 @@ public:
     // widest call (a prefill chunk or every lane's widest round), sampling, acceptance and the
     // drafter. The plan sizes the arena with the Program's lane count; the per-lane report compares
     // lane counts.
-    static std::size_t workspace_bytes(const Config& config, const ProgramOptions& o, const DeviceLayout& d,
+    static std::size_t workspace_bytes(const TextConfig& c, const ProgramOptions& o, const DeviceLayout& d,
                                        std::int32_t lanes, std::int32_t columns);
 
     // Whether the sparse acceptance Op (sampled drafts' verifier) serves this token domain and these
@@ -497,7 +497,7 @@ private:
     // The workspace arena of a Program with `lanes` lanes: the forward at its widest call (a prefill
     // chunk or every lane's widest round), sampling, acceptance and the drafter.
     std::size_t workspace_capacity(std::int32_t lanes) const {
-        return workspace_bytes(parameters_.model.config(), options_, plan_, lanes, plan_.static_columns);
+        return workspace_bytes(c_, options_, plan_, lanes, plan_.static_columns);
     }
 
     // Reports at startup what each lane of --max-concurrency takes from the expert cache, in frames

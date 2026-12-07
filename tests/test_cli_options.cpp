@@ -193,22 +193,6 @@ int run_tests() {
         "--spec-min-p accepted a value above 1");
     failures += check(infernix::cli::usage_text("infernix").find("--spec-min-p") != std::string::npos,
                       "CLI help omits --spec-min-p");
-    const auto looped = parse({"--loop-adapter", "ckpt.safetensors", "--loop-passes", "3",
-                               "--loop-cd-omega", "-0.2"});
-    failures += check(looped.loop_adapter_path == std::filesystem::path("ckpt.safetensors") &&
-                          looped.loop_passes == 3U && looped.loop_cd_omega.has_value() &&
-                          (*looped.loop_cd_omega > -0.21F && *looped.loop_cd_omega < -0.19F),
-                      "--loop-adapter / --loop-passes / --loop-cd-omega did not parse");
-    failures += check(rejects([] { (void)parse({"--loop-passes", "2"}); }),
-                      "--loop-passes accepted without --loop-adapter");
-    failures += check(rejects([] { (void)parse({"--loop-cd-omega", "0.2"}); }),
-                      "--loop-cd-omega accepted without --loop-adapter");
-    failures += check(rejects([] { (void)parse({"--loop-adapter", "a.safetensors", "--loop-passes", "1"}); }),
-                      "--loop-passes accepted value below 2");
-    failures += check(rejects([] { (void)parse({"--loop-adapter", "a.safetensors", "--loop-passes", "9"}); }),
-                      "--loop-passes accepted value above 8");
-    failures += check(infernix::cli::usage_text("infernix").find("--loop-adapter") != std::string::npos,
-                      "CLI help omits --loop-adapter");
     failures += check(parse({"--grammar-file", "answer.gbnf"}).grammar_path == "answer.gbnf",
                       "grammar file argument was lost");
     failures += check(parse({"--json-object"}).json_object, "JSON object CLI option lost");
