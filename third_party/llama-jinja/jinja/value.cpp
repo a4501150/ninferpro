@@ -120,14 +120,14 @@ template <typename T>
 static value test_type_fn(const func_args& args) {
     args.ensure_count(1);
     bool is_type = is_val<T>(args.get_pos(0));
-    return mk_val<value_bool>(is_type);
+    return bool_singleton(is_type);
 }
 
 template <typename T, typename U>
 static value test_type_fn(const func_args& args) {
     args.ensure_count(1);
     bool is_type = is_val<T>(args.get_pos(0)) || is_val<U>(args.get_pos(0));
-    return mk_val<value_bool>(is_type);
+    return bool_singleton(is_type);
 }
 
 template <typename T, typename U, typename V>
@@ -135,13 +135,13 @@ static value test_type_fn(const func_args& args) {
     args.ensure_count(1);
     bool is_type =
         is_val<T>(args.get_pos(0)) || is_val<U>(args.get_pos(0)) || is_val<V>(args.get_pos(0));
-    return mk_val<value_bool>(is_type);
+    return bool_singleton(is_type);
 }
 
 template <value_compare_op op>
 static value test_compare_fn(const func_args& args) {
     args.ensure_count(2, 2);
-    return mk_val<value_bool>(value_compare(args.get_pos(0), args.get_pos(1), op));
+    return bool_singleton(value_compare(args.get_pos(0), args.get_pos(1), op));
 }
 
 static value tojson(const func_args& args) {
@@ -331,17 +331,9 @@ const func_builtins& global_builtins() {
                  step  = arg2->as_int();
              }
 
-             auto out = mk_val<value_array>();
-             if (step == 0) { throw raised_exception("range() step argument must not be zero"); }
-             for (int64_t i = start; step > 0 ? i < stop : i > stop;) {
-                 if (args.ctx.checkpoint) args.ctx.checkpoint();
-                 out->push_back(mk_val<value_int>(i));
-                 if ((step > 0 && i > INT64_MAX - step) || (step < 0 && i < INT64_MIN - step))
-                     break;
-                 i += step;
-             }
-             return out;
-         }},
+            if (step == 0) { throw raised_exception("range() step argument must not be zero"); }
+            return mk_val<value_range>(start, stop, step);
+        }},
         {"tojson", tojson},
 
         // tests
@@ -415,25 +407,41 @@ const func_builtins& global_builtins() {
              args.ensure_count(2);
              auto needle   = args.get_pos(0);
              auto haystack = args.get_pos(1);
-             if (is_val<value_undefined>(haystack)) { return mk_val<value_bool>(false); }
-             if (is_val<value_array>(haystack)) {
-                 for (const auto& item : haystack->as_array()) {
-                     if (*needle == *item) { return mk_val<value_bool>(true); }
-                 }
-                 return mk_val<value_bool>(false);
-             }
-             if (is_val<value_string>(haystack)) {
-                 if (!is_val<value_string>(needle)) {
-                     throw raised_exception("'in' test expects args[1] as string when args[0] is "
-                                            "string, got args[1] as " +
-                                            needle->type());
-                 }
-                 return mk_val<value_bool>(haystack->as_string().str().find(
-                                               needle->as_string().str()) != std::string::npos);
-             }
-             if (is_val<value_object>(haystack)) {
-                 return mk_val<value_bool>(haystack->has_key(needle));
-             }
+            if (is_val<value_undefined>(haystack)) { return bool_singleton(false); }
+            if (const auto* rng = cast_val<value_range>(haystack)) {
+                if (is_val<value_int>(needle) || is_val<value_bool>(needle)) {
+                    return bool_singleton(rng->contains_int(needle->as_int()));
+                }
+                if (is_val<value_float>(needle)) {
+                    const double f = needle->as_float();
+                    const int64_t i = needle->as_int();
+                    return bool_singleton(static_cast<double>(i) == f && rng->contains_int(i));
+                }
+                return bool_singleton(false);
+            }
+            if (is_val<value_array>(haystack)) {
+                for (const auto& item : haystack->as_array()) {
+                    if (*needle == *item) { return bool_singleton(true); }
+                }
+                return bool_singleton(false);
+            }
+            if (is_val<value_string>(haystack)) {
+                if (!is_val<value_string>(needle)) {
+                    throw raised_exception("'in' test expects args[1] as string when args[0] is "
+                                           "string, got args[1] as " +
+                                           needle->type());
+                }
+                const auto h_view = haystack->val_str.single_view();
+                const auto n_view = needle->val_str.single_view();
+                if (h_view && n_view) {
+                    return bool_singleton(h_view->find(*n_view) != std::string_view::npos);
+                }
+                return bool_singleton(haystack->as_string().str().find(
+                                          needle->as_string().str()) != std::string::npos);
+            }
+            if (is_val<value_object>(haystack) || is_val<value_loop>(haystack)) {
+                return bool_singleton(haystack->has_key(needle));
+            }
              throw raised_exception("'in' test expects iterable as first argument, got " +
                                     haystack->type());
          }},
@@ -823,6 +831,9 @@ const func_builtins& value_array_t::get_builtins() const {
         {"length",
          [](const func_args& args) -> value {
              args.ensure_vals<value_array>();
+             if (const auto* rng = cast_val<value_range>(args.get_pos(0))) {
+                 return mk_val<value_int>(static_cast<int64_t>(rng->size()));
+             }
              const auto& arr = args.get_pos(0)->as_array();
              return mk_val<value_int>(static_cast<int64_t>(arr.size()));
          }},
@@ -1085,12 +1096,6 @@ const func_builtins& value_object_t::get_builtins() const {
              const auto& obj = args.get_pos(0)->as_ordered_object();
              return mk_val<value_int>(static_cast<int64_t>(obj.size()));
          }},
-        {"tojson",
-         [](const func_args& args) -> value {
-             args.ensure_vals<value_object>();
-             // use global to_json
-             return global_builtins().at("tojson")(args);
-         }},
         {"dictsort",
          [](const func_args& args) -> value {
              value val_input   = args.get_pos(0);
@@ -1116,6 +1121,7 @@ const func_builtins& value_object_t::get_builtins() const {
                                                             : value_compare_op::lt);
                            }
                        });
+             result->rebuild_index();
              return result;
          }},
         {"join", object_join_not_implemented},

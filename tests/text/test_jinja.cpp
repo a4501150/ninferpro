@@ -59,6 +59,24 @@ int language_semantics() {
          Json::object(), "[value]"},
         {"{{ number }}", {{"number", 1.23456789}}, "1.23456789"},
         {"{% filter upper %}{{ text }}{% endfilter %}", {{"text", "straße"}}, "STRASSE"},
+        {"{% for x in [1, 2] %}{% if x == 1 %}{% set y = 42 %}{% endif %}[{{ y is defined }}]{% "
+         "endfor %}",
+         Json::object(), "[True][False]"},
+        {"{% set ns = namespace(last=-1) %}{% for i in range(0, 100000000) %}{% set ns.last = i "
+         "%}{% if i == 3 %}{% break %}{% endif %}{% endfor %}{{ ns.last }}",
+         Json::object(), "3"},
+        {"{{ range(1, 10, 2)|length }}|{{ 5 in range(1, 10, 2) }}|{{ 6 in range(1, 10, 2) }}|{{ "
+         "range(10, 20)[3] }}|{{ range(10, 2, -2)|list|tojson }}|{{ range(5, 5)|length }}",
+         Json::object(), "5|True|False|13|[10, 8, 6, 4]|0"},
+        {"{% for i in range(3) %}{{ loop.index }}:{{ loop.index0 }}:{{ loop.revindex }}:{{ "
+         "loop.revindex0 }}:{{ loop.first }}:{{ loop.last }}:{{ loop.length }}:{{ "
+         "loop.previtem|default('-') }}:{{ loop.nextitem|default('-') }};{% endfor %}",
+         Json::object(),
+         "1:0:3:2:True:False:3:-:1;2:1:2:1:False:False:3:0:2;3:2:1:0:False:True:3:1:-;"},
+        {"{% set n = namespace(fns=[]) %}{% for x in ['a', 'b'] %}{% macro show() %}{{ x }}:{{ "
+         "loop.index0 }}:{{ loop.nextitem|default('-') }}{% endmacro %}{% set _ = "
+         "n.fns.append(show) %}{% endfor %}{{ n.fns[0]() }}|{{ n.fns[1]() }}",
+         Json::object(), "a:0:b|b:1:-"},
     };
     int failures = 0;
     for (const auto& item : cases) {
@@ -71,7 +89,7 @@ int language_semantics() {
         }
     }
     for (const char* source : {"{{ none + 'x' }}", "{{ 'abc'[::0] }}", "{{ missing|tojson }}",
-                               "{{ value|unknown_filter }}"}) {
+                               "{{ value|unknown_filter }}", "{{ range(0, 5, 0) }}"}) {
         try {
             (void)JinjaTemplate(source, "error-test").render(Json::object());
             ++failures;
@@ -132,6 +150,44 @@ int origins_and_requests() {
     failures += check(clock.render(Json::object(), options).text ==
                           clock.render(Json::object(), options).text,
                       "time snapshot was not reused");
+
+    const JinjaTemplate guarded(
+        "{% for m in messages %}[{{ m.role }}:{{ m.content }}]{% endfor %}"
+        "{% if add_generation_prompt %}[assistant:]{% endif %}",
+        "guard-test");
+    const Json history{
+        {"messages", Json::array({{{"role", "user"}, {"content", "hi"}},
+                                  {{"role", "assistant"}, {"content", "ok"}}})},
+        {"add_generation_prompt", true}};
+    const auto prepared   = guarded.prepare_context(history);
+    const auto with_gen   = guarded.render(prepared);
+    const auto without_gen = guarded.render(prepared.with_override("add_generation_prompt", false, false));
+    failures += check(with_gen.generation_prompt_begin &&
+                          *with_gen.generation_prompt_begin == without_gen.text.size() &&
+                          !without_gen.generation_prompt_begin,
+                      "trailing add_generation_prompt guard offset mismatch");
+    const auto prefix_one =
+        guarded.render(prepared.with_array_prefix("messages", 1)
+                           .with_override("add_generation_prompt", false, false));
+    failures += check(prefix_one.text == "[user:hi]", "PreparedTemplateContext array prefix mismatch");
+    const auto appended =
+        guarded.render(prepared.with_array_appended("messages", {{"role", "user"}, {"content", "next"}})
+                           .with_override("add_generation_prompt", false, false));
+    failures += check(appended.text == "[user:hi][assistant:ok][user:next]",
+                      "PreparedTemplateContext array append mismatch");
+
+    const JinjaTemplate with_else(
+        "{% for m in messages %}{{ m.content }}{% endfor %}"
+        "{% if add_generation_prompt %}A{% else %}B{% endif %}",
+        "else-guard-test");
+    failures += check(!with_else.render(history).generation_prompt_begin,
+                      "add_generation_prompt with else branch must not claim prefix equivalence");
+    const JinjaTemplate earlier_use(
+        "{% if add_generation_prompt %}X{% endif %}{% for m in messages %}{{ m.content }}{% endfor %}"
+        "{% if add_generation_prompt %}Y{% endif %}",
+        "earlier-guard-test");
+    failures += check(!earlier_use.render(history).generation_prompt_begin,
+                      "earlier add_generation_prompt read must not claim prefix equivalence");
     return failures;
 }
 

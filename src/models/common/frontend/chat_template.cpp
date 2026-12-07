@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <limits>
 #include <map>
 #include <stdexcept>
 
@@ -152,10 +153,14 @@ Json template_parameters(const ChatRenderOptions& options, const Json& special_t
 }
 
 std::optional<std::size_t> containing_message(const PromptLayout& layout, text::ByteSpan region) {
-    for (std::size_t i = 0; i < layout.messages.size(); ++i) {
-        const auto& message = layout.messages[i];
-        if (region.begin >= message.content_begin && region.end <= message.content_end) return i;
-    }
+    if (layout.messages.empty()) return std::nullopt;
+    const auto it = std::upper_bound(
+        layout.messages.begin(), layout.messages.end(), region.begin,
+        [](std::size_t pos, const MessageLayout& msg) { return pos < msg.content_begin; });
+    if (it == layout.messages.begin()) return std::nullopt;
+    const std::size_t idx = static_cast<std::size_t>(std::prev(it) - layout.messages.begin());
+    const auto& message   = layout.messages[idx];
+    if (region.begin >= message.content_begin && region.end <= message.content_end) return idx;
     return std::nullopt;
 }
 
@@ -193,9 +198,12 @@ bool template_bytes(const text::TemplateOutput& output, std::size_t begin,
 }
 
 std::size_t find_template_marker(const text::TemplateOutput& output, std::string_view marker,
-                                 std::size_t begin) noexcept {
-    for (auto pos = output.text.find(marker, begin); pos != std::string::npos;
-         pos      = output.text.find(marker, pos + marker.size())) {
+                                 std::size_t begin, std::size_t end) noexcept {
+    const std::size_t limit = std::min(end, output.text.size());
+    if (begin >= limit || marker.size() > limit - begin) return std::string::npos;
+    const std::string_view window(output.text.data(), limit);
+    for (auto pos = window.find(marker, begin); pos != std::string_view::npos;
+         pos      = window.find(marker, pos + marker.size())) {
         if (template_bytes(output, pos, pos + marker.size())) return pos;
     }
     return std::string::npos;
@@ -348,8 +356,9 @@ RenderedChat ChatTemplate::render(const std::vector<ChatMessage>& messages,
         .checkpoint        = [&] { check_preparation_control(control, "chat template"); },
         .regions           = regions,
         .control_variables = control_variables};
-    auto output = compiled_.render(context, execution);
-    auto layout = dialect_.inspect_layout(output, media);
+    const auto prepared_context = compiled_.prepare_context(context, execution);
+    auto output                 = compiled_.render(prepared_context, execution);
+    auto layout                 = dialect_.inspect_layout(output, media);
     std::string continuation_content;
     if (continuation) {
         auto content = unique_output_region(output, sources.back().tag);
@@ -397,10 +406,8 @@ RenderedChat ChatTemplate::render(const std::vector<ChatMessage>& messages,
         if (count > messages.size()) return std::nullopt;
         if (const auto it = prefix_cache.find(count); it != prefix_cache.end()) return it->second;
         std::optional<std::size_t> boundary;
-        Json probe = context;
-        probe["messages"].erase(probe["messages"].begin() + static_cast<std::ptrdiff_t>(count),
-                                probe["messages"].end());
-        probe["add_generation_prompt"] = false;
+        const auto probe = prepared_context.with_array_prefix("messages", count)
+                               .with_override("add_generation_prompt", false, false);
         try {
             const auto rendered = compiled_.render(probe, execution);
             if (same_prefix(output, rendered, rendered.text.size()))
@@ -416,29 +423,38 @@ RenderedChat ChatTemplate::render(const std::vector<ChatMessage>& messages,
     std::vector<std::optional<std::size_t>> message_blocks(messages.size());
     std::vector<std::optional<text::ByteSpan>> content_regions(messages.size());
     std::vector<std::size_t> block_users(layout.messages.size());
+    constexpr std::uint32_t kNoSource = std::numeric_limits<std::uint32_t>::max();
+    std::vector<std::uint32_t> tag_to_source(next_tag, kNoSource);
     for (std::size_t i = 0; i < sources.size(); ++i) {
         const auto& origin = sources[i];
-        std::optional<text::ByteSpan> extent;
-        const auto include = [&](text::ByteSpan bytes) {
-            if (!extent)
-                extent = bytes;
-            else {
-                extent->begin = std::min(extent->begin, bytes.begin);
-                extent->end   = std::max(extent->end, bytes.end);
-            }
-        };
-        for (const auto& region : output.regions) {
-            if (region.tag == origin.tag || region.tag == origin.reasoning_tag ||
-                std::find(origin.part_tags.begin(), origin.part_tags.end(), region.tag) !=
-                    origin.part_tags.end()) {
-                include({region.begin, region.end});
+        const auto idx     = static_cast<std::uint32_t>(i);
+        if (origin.tag) tag_to_source[origin.tag] = idx;
+        if (origin.reasoning_tag) tag_to_source[origin.reasoning_tag] = idx;
+        for (const auto part_tag : origin.part_tags) {
+            if (part_tag) tag_to_source[part_tag] = idx;
+        }
+    }
+    const auto include_extent = [](std::optional<text::ByteSpan>& extent, text::ByteSpan bytes) {
+        if (!extent) {
+            extent = bytes;
+        } else {
+            extent->begin = std::min(extent->begin, bytes.begin);
+            extent->end   = std::max(extent->end, bytes.end);
+        }
+    };
+    for (const auto& region : output.regions) {
+        if (region.tag < tag_to_source.size()) {
+            const auto src_idx = tag_to_source[region.tag];
+            if (src_idx != kNoSource) {
+                include_extent(content_regions[src_idx], {region.begin, region.end});
             }
         }
-        for (const auto index : origin.part_media) {
-            if (index) include(layout.media_placeholders[*index].bytes);
+    }
+    for (std::size_t i = 0; i < sources.size(); ++i) {
+        for (const auto index : sources[i].part_media) {
+            if (index) include_extent(content_regions[i], layout.media_placeholders[*index].bytes);
         }
-        content_regions[i] = extent;
-        if (extent) message_blocks[i] = containing_message(layout, *extent);
+        if (content_regions[i]) message_blocks[i] = containing_message(layout, *content_regions[i]);
         if (message_blocks[i]) ++block_users[*message_blocks[i]];
     }
     for (std::size_t i = 0; i < messages.size(); ++i) {
@@ -461,10 +477,18 @@ RenderedChat ChatTemplate::render(const std::vector<ChatMessage>& messages,
     }
     if (instruction(messages.front().role) && !result.message_boundaries[1]) (void)prefix(1);
 
-    const auto generation_begin = continuation
-                                      ? std::optional<std::size_t>(layout.messages.back().begin)
-                                  : options.add_generation_prompt ? prefix(messages.size())
-                                                                  : std::nullopt;
+    std::optional<std::size_t> generation_begin;
+    if (continuation) {
+        generation_begin = layout.messages.back().begin;
+    } else if (options.add_generation_prompt) {
+        if (output.generation_prompt_begin) {
+            generation_begin                           = *output.generation_prompt_begin;
+            result.message_boundaries[messages.size()] = generation_begin;
+            prefix_cache.emplace(messages.size(), generation_begin);
+        } else {
+            generation_begin = prefix(messages.size());
+        }
+    }
     if (!options.add_generation_prompt && !continuation)
         result.message_boundaries.back() = output.text.size();
     std::optional<std::size_t> first_tail_assistant;
@@ -489,11 +513,12 @@ RenderedChat ChatTemplate::render(const std::vector<ChatMessage>& messages,
     }
     bool retain_open_turn = context.value("preserve_thinking", false);
     if (first_tail_assistant && layout.messages[*first_tail_assistant].closed) {
-        Json probe = context;
-        probe["messages"].push_back({{"role", "user"}, {"content", ""}});
-        probe["add_generation_prompt"] = false;
-        auto probe_options             = execution;
-        probe_options.regions          = {};
+        const auto probe =
+            prepared_context
+                .with_array_appended("messages", Json{{"role", "user"}, {"content", ""}}, true)
+                .with_override("add_generation_prompt", false, false);
+        auto probe_options    = execution;
+        probe_options.regions = {};
         try {
             const auto next_turn     = compiled_.render(probe, probe_options);
             const auto history_bytes = generation_begin.value_or(output.text.size());

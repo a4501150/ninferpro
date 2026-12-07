@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace jinja {
@@ -31,19 +32,29 @@ struct string {
     string(const std::string& value, std::uint32_t origin = 0, bool literal = false)
         : parts{{origin, value, 0, literal}} {}
 
+    string(std::string&& value, std::uint32_t origin = 0, bool literal = false)
+        : parts{{origin, std::move(value), 0, literal}} {}
+
     string(int value) : string(std::to_string(value)) {}
 
     string(double value) : string(std::to_string(value)) {}
 
     void tag(std::uint32_t origin, bool exact = true);
     std::string str() const;
+    bool empty() const noexcept;
+    bool equals(const string& other) const noexcept;
+    bool equals_view(std::string_view other) const noexcept;
+    std::optional<std::string_view> single_view() const noexcept;
     std::size_t length() const;
     std::size_t byte_size() const;
     void hash_update(hasher& hash) const noexcept;
     bool is_uppercase() const;
     bool is_lowercase() const;
     string& append(const string& other);
+    string& append(string&& other);
+    string& append_plain(std::string_view text);
     string cut_bytes(std::size_t begin, std::size_t end) const;
+    std::optional<string> char_at(std::int64_t index) const;
     string slice(std::optional<std::int64_t> start, std::optional<std::int64_t> stop,
                  std::int64_t step = 1) const;
     std::vector<string> split(const std::optional<std::string>& separator, int64_t maxsplit,

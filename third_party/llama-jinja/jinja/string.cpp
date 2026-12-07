@@ -17,10 +17,53 @@ void string::tag(std::uint32_t origin, bool exact) {
 }
 
 std::string string::str() const {
+    if (parts.size() == 1 && !parts[0].collapsed_source_end) return parts[0].val;
     std::string result;
     result.reserve(byte_size());
     for (const auto& part : parts) result += part.val;
     return result;
+}
+
+bool string::empty() const noexcept {
+    for (const auto& part : parts) {
+        if (!part.val.empty()) return false;
+    }
+    return true;
+}
+
+std::optional<std::string_view> string::single_view() const noexcept {
+    if (parts.empty()) return std::string_view{};
+    if (parts.size() == 1 && !parts[0].collapsed_source_end) return std::string_view(parts[0].val);
+    return std::nullopt;
+}
+
+bool string::equals_view(std::string_view other) const noexcept {
+    if (const auto view = single_view()) return *view == other;
+    std::size_t pos = 0;
+    for (const auto& part : parts) {
+        if (part.val.empty()) continue;
+        if (other.size() - pos < part.val.size()) return false;
+        if (other.compare(pos, part.val.size(), part.val) != 0) return false;
+        pos += part.val.size();
+    }
+    return pos == other.size();
+}
+
+bool string::equals(const string& other) const noexcept {
+    if (const auto rhs = other.single_view()) return equals_view(*rhs);
+    if (const auto lhs = single_view()) return other.equals_view(*lhs);
+    if (byte_size() != other.byte_size()) return false;
+    std::size_t i = 0, off_i = 0, j = 0, off_j = 0;
+    while (true) {
+        while (i < parts.size() && off_i == parts[i].val.size()) { ++i; off_i = 0; }
+        while (j < other.parts.size() && off_j == other.parts[j].val.size()) { ++j; off_j = 0; }
+        if (i == parts.size() && j == other.parts.size()) return true;
+        if (i == parts.size() || j == other.parts.size()) return false;
+        const std::size_t n = std::min(parts[i].val.size() - off_i, other.parts[j].val.size() - off_j);
+        if (parts[i].val.compare(off_i, n, other.parts[j].val, off_j, n) != 0) return false;
+        off_i += n;
+        off_j += n;
+    }
 }
 
 std::size_t string::byte_size() const {
@@ -59,6 +102,7 @@ string& string::append(const string& other) {
             append_boundary(part.origin, *part.source_offset, *part.collapsed_source_end);
             continue;
         }
+        if (part.val.empty() && !part.origin) continue;
         if (!parts.empty()) {
             auto& last = parts.back();
             if (!last.collapsed_source_end && last.literal == part.literal &&
@@ -71,6 +115,46 @@ string& string::append(const string& other) {
         }
         parts.push_back(part);
     }
+    return *this;
+}
+
+string& string::append(string&& other) {
+    if (this == &other) return append(string(other));
+    if (parts.empty()) {
+        parts = std::move(other.parts);
+        return *this;
+    }
+    for (auto& part : other.parts) {
+        if (part.collapsed_source_end) {
+            append_boundary(part.origin, *part.source_offset, *part.collapsed_source_end);
+            continue;
+        }
+        if (part.val.empty() && !part.origin) continue;
+        if (!parts.empty()) {
+            auto& last = parts.back();
+            if (!last.collapsed_source_end && last.literal == part.literal &&
+                ((!last.origin && !part.origin) ||
+                 (last.origin == part.origin && last.source_offset && part.source_offset &&
+                  *last.source_offset + last.val.size() == *part.source_offset))) {
+                last.val += part.val;
+                continue;
+            }
+        }
+        parts.push_back(std::move(part));
+    }
+    return *this;
+}
+
+string& string::append_plain(std::string_view text) {
+    if (text.empty()) return *this;
+    if (!parts.empty()) {
+        auto& last = parts.back();
+        if (!last.collapsed_source_end && !last.literal && !last.origin) {
+            last.val.append(text.data(), text.size());
+            return *this;
+        }
+    }
+    parts.push_back({0, std::string(text), 0, false});
     return *this;
 }
 
@@ -118,6 +202,46 @@ string string::cut_bytes(std::size_t begin, std::size_t end, bool collapse_remov
         offset = next;
     }
     return result;
+}
+
+std::optional<string> string::char_at(std::int64_t index) const {
+    const auto view         = single_view();
+    const std::string owned = view ? std::string() : str();
+    const std::string_view text = view ? *view : std::string_view(owned);
+    const std::size_t n         = text.size();
+    if (n == 0) return std::nullopt;
+    if (index >= 0) {
+        std::size_t pos   = 0;
+        std::int64_t seen = 0;
+        while (pos < n) {
+            const unsigned char c = static_cast<unsigned char>(text[pos]);
+            std::size_t len       = 1;
+            if ((c & 0x80U) == 0)
+                len = 1;
+            else if ((c & 0xE0U) == 0xC0U)
+                len = 2;
+            else if ((c & 0xF0U) == 0xE0U)
+                len = 3;
+            else if ((c & 0xF8U) == 0xF0U)
+                len = 4;
+            if (pos + len > n) len = n - pos;
+            if (seen == index) return cut_bytes(pos, pos + len);
+            pos += len;
+            ++seen;
+        }
+        return std::nullopt;
+    }
+    // Negative index: walk backward from the end of the UTF-8 string.
+    std::size_t end   = n;
+    std::int64_t back = 0;
+    while (end > 0) {
+        std::size_t begin = end - 1;
+        while (begin > 0 && (static_cast<unsigned char>(text[begin]) & 0xC0U) == 0x80U) { --begin; }
+        --back;
+        if (back == index) return cut_bytes(begin, end);
+        end = begin;
+    }
+    return std::nullopt;
 }
 
 string string::slice(std::optional<std::int64_t> start, std::optional<std::int64_t> stop,
@@ -230,7 +354,9 @@ string string::capitalize() const { return map_case(unicode::Case::Capitalize); 
 string string::titlecase() const { return map_case(unicode::Case::Title); }
 
 string string::strip(bool left, bool right, std::optional<const std::string_view> selected) const {
-    const auto text = str();
+    const auto view = single_view();
+    const std::string owned = view ? std::string() : str();
+    const std::string_view text = view ? *view : std::string_view(owned);
     const auto matching =
         selected ? unicode::characters(*selected) : std::vector<unicode::Character>{};
     const auto match = [&](auto cp) {

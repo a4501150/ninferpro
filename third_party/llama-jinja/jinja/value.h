@@ -12,6 +12,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <unordered_map>
 
@@ -70,11 +71,28 @@ struct context; // forward declaration
 // base value type
 //
 
+struct string_view_hash {
+    using is_transparent = void;
+
+    std::size_t operator()(std::string_view sv) const noexcept {
+        return std::hash<std::string_view>{}(sv);
+    }
+
+    std::size_t operator()(const std::string& s) const noexcept {
+        return std::hash<std::string_view>{}(s);
+    }
+
+    std::size_t operator()(const char* s) const noexcept {
+        return std::hash<std::string_view>{}(s);
+    }
+};
+
 struct func_args; // function argument values
 
 using func_hptr     = value(const func_args&);
 using func_handler  = std::function<func_hptr>;
-using func_builtins = std::map<std::string, func_handler>;
+using func_builtins =
+    std::unordered_map<std::string, func_handler, string_view_hash, std::equal_to<>>;
 
 enum value_compare_op { eq, ge, gt, lt, ne };
 
@@ -255,12 +273,9 @@ protected:
 using value_int = std::shared_ptr<value_int_t>;
 
 struct value_float_t : public value_t {
-    value val;
-
     value_float_t(double v) {
         val_flt = v;
         val_int = std::isfinite(v) ? static_cast<int64_t>(v) : 0;
-        val     = mk_val<value_int>(val_int);
     }
 
     virtual std::string type() const override { return "Float"; }
@@ -281,7 +296,9 @@ struct value_float_t : public value_t {
 
     virtual hasher unique_hash() const noexcept override {
         if (static_cast<double>(val_int) == val_flt) {
-            return val->unique_hash();
+            return hasher(typeid(value_int_t))
+                .update(&val_int, sizeof(val_int))
+                .update(&val_flt, sizeof(val_flt));
         } else {
             return hasher(typeid(*this))
                 .update(&val_int, sizeof(val_int))
@@ -305,13 +322,17 @@ struct value_string_t : public value_t {
 
     value_string_t(const std::string& v) { val_str = string(v); }
 
+    value_string_t(std::string&& v) { val_str = string(std::move(v)); }
+
     value_string_t(const string& v) { val_str = v; }
+
+    value_string_t(string&& v) { val_str = std::move(v); }
 
     virtual std::string type() const override { return "String"; }
 
     virtual string as_string() const override { return val_str; }
 
-    virtual bool as_bool() const override { return val_str.length() > 0; }
+    virtual bool as_bool() const override { return !val_str.empty(); }
 
     virtual const func_builtins& get_builtins() const override;
 
@@ -327,19 +348,16 @@ struct value_string_t : public value_t {
 
 protected:
     virtual bool equivalent(const value_t& other) const override {
-        return typeid(*this) == typeid(other) && val_str.str() == other.val_str.str();
+        return typeid(*this) == typeid(other) && val_str.equals(other.val_str);
     }
 };
 
 using value_string = std::shared_ptr<value_string_t>;
 
 struct value_bool_t : public value_t {
-    value val;
-
     value_bool_t(bool v) {
         val_int = static_cast<int64_t>(v);
         val_flt = static_cast<double>(v);
-        val     = mk_val<value_int>(val_int);
     }
 
     virtual std::string type() const override { return "Boolean"; }
@@ -358,7 +376,11 @@ struct value_bool_t : public value_t {
 
     virtual bool is_hashable() const override { return true; }
 
-    virtual hasher unique_hash() const noexcept override { return val->unique_hash(); }
+    virtual hasher unique_hash() const noexcept override {
+        return hasher(typeid(value_int_t))
+            .update(&val_int, sizeof(val_int))
+            .update(&val_flt, sizeof(val_flt));
+    }
 protected:
     virtual bool equivalent(const value_t& other) const override {
         return other.is_numeric() && val_int == other.val_int && val_flt == other.val_flt;
@@ -374,9 +396,9 @@ using value_bool = std::shared_ptr<value_bool_t>;
 struct value_array_t : public value_t {
     value_array_t() = default;
 
-    value_array_t(value& v) { val_arr = v->val_arr; }
+    value_array_t(value& v) { val_arr = v->as_array(); }
 
-    value_array_t(std::vector<value>&& arr) { val_arr = arr; }
+    value_array_t(std::vector<value>&& arr) { val_arr = std::move(arr); }
 
     value_array_t(const std::vector<value>& arr) { val_arr = arr; }
 
@@ -478,9 +500,9 @@ protected:
 using value_array = std::shared_ptr<value_array_t>;
 
 struct value_tuple_t : public value_array_t {
-    value_tuple_t(value& v) { val_arr = v->val_arr; }
+    value_tuple_t(value& v) { val_arr = v->as_array(); }
 
-    value_tuple_t(std::vector<value>&& arr) { val_arr = arr; }
+    value_tuple_t(std::vector<value>&& arr) { val_arr = std::move(arr); }
 
     value_tuple_t(const std::vector<value>& arr) { val_arr = arr; }
 
@@ -496,14 +518,111 @@ struct value_tuple_t : public value_array_t {
 
 using value_tuple = std::shared_ptr<value_tuple_t>;
 
+struct value_range_t : public value_array_t {
+    int64_t start             = 0;
+    int64_t stop              = 0;
+    int64_t step              = 1;
+    size_t count              = 0;
+    mutable bool materialized = false;
+
+    value_range_t(int64_t start, int64_t stop, int64_t step)
+        : start(start), stop(stop), step(step) {
+        if (step > 0) {
+            if (start < stop) {
+                const uint64_t diff = static_cast<uint64_t>(stop) - static_cast<uint64_t>(start);
+                count = static_cast<size_t>((diff - 1ULL) / static_cast<uint64_t>(step) + 1ULL);
+            }
+        } else if (step < 0) {
+            if (start > stop) {
+                const uint64_t diff = static_cast<uint64_t>(start) - static_cast<uint64_t>(stop);
+                const uint64_t neg_step = 0ULL - static_cast<uint64_t>(step);
+                count = static_cast<size_t>((diff - 1ULL) / neg_step + 1ULL);
+            }
+        }
+    }
+
+    size_t size() const noexcept { return count; }
+
+    int64_t elem(size_t i) const noexcept {
+        return static_cast<int64_t>(static_cast<uint64_t>(start) +
+                                    static_cast<uint64_t>(i) * static_cast<uint64_t>(step));
+    }
+
+    bool contains_int(int64_t x) const noexcept {
+        if (count == 0) return false;
+        if (step > 0) {
+            if (x < start || x >= stop) return false;
+            return (static_cast<uint64_t>(x) - static_cast<uint64_t>(start)) %
+                       static_cast<uint64_t>(step) ==
+                   0;
+        }
+        if (x > start || x <= stop) return false;
+        const uint64_t neg_step = 0ULL - static_cast<uint64_t>(step);
+        return (static_cast<uint64_t>(start) - static_cast<uint64_t>(x)) % neg_step == 0;
+    }
+
+    void materialize() const {
+        if (materialized) return;
+        auto& arr = const_cast<std::vector<value>&>(val_arr);
+        arr.reserve(count);
+        for (size_t i = 0; i < count; ++i) { arr.push_back(mk_val<value_int>(elem(i))); }
+        materialized = true;
+    }
+
+    virtual bool is_immutable() const override { return true; }
+
+    virtual bool as_bool() const override { return count > 0; }
+
+    virtual const std::vector<value>& as_array() const override {
+        materialize();
+        return val_arr;
+    }
+
+    virtual string as_string() const override {
+        materialize();
+        return value_array_t::as_string();
+    }
+
+    virtual value& at(int64_t index, value& default_val) override {
+        materialize();
+        return value_array_t::at(index, default_val);
+    }
+
+    virtual value& at(int64_t index) override {
+        materialize();
+        return value_array_t::at(index);
+    }
+
+    virtual bool is_hashable() const override { return true; }
+
+    virtual hasher unique_hash() const noexcept override {
+        materialize();
+        return value_array_t::unique_hash();
+    }
+
+protected:
+    virtual bool equivalent(const value_t& other) const override {
+        materialize();
+        const auto* other_arr = dynamic_cast<const value_array_t*>(&other);
+        if (!other_arr) return false;
+        const auto& rhs = other_arr->as_array();
+        return is_hashable() && other.is_hashable() &&
+               std::equal(val_arr.begin(), val_arr.end(), rhs.begin(), rhs.end(),
+                          value_equivalence());
+    }
+};
+
+using value_range = std::shared_ptr<value_range_t>;
+
 struct value_object_t : public value_t {
-    std::unordered_map<value, value, value_hasher, value_equivalence> unordered;
+    std::unordered_map<std::string, std::size_t, string_view_hash, std::equal_to<>> str_index;
+    std::unordered_map<value, std::size_t, value_hasher, value_equivalence> non_str_index;
     bool has_builtins = true; // context and loop objects do not have builtins
     value_object_t()  = default;
 
     value_object_t(value& v) {
         val_obj = v->val_obj;
-        for (const auto& pair : val_obj) { unordered[pair.first] = pair.second; }
+        rebuild_index();
     }
 
     value_object_t(const std::map<value, value>& obj) {
@@ -514,8 +633,38 @@ struct value_object_t : public value_t {
         for (const auto& pair : obj) { insert(pair.first, pair.second); }
     }
 
+    void rebuild_index() {
+        str_index.clear();
+        non_str_index.clear();
+        for (std::size_t i = 0; i < val_obj.size(); ++i) {
+            const auto& k = val_obj[i].first;
+            if (is_val<value_string>(k)) {
+                str_index[k->val_str.str()] = i;
+            } else {
+                non_str_index[k] = i;
+            }
+        }
+    }
+
+    value* find_str(std::string_view key) noexcept {
+        const auto it = str_index.find(key);
+        return it == str_index.end() ? nullptr : &val_obj[it->second].second;
+    }
+
+    bool has_str(std::string_view key) const noexcept {
+        return str_index.find(key) != str_index.end();
+    }
+
     void insert(const std::string& key, const value& val) {
-        insert(mk_val<value_string>(key), val);
+        if (is_immutable()) { throw std::runtime_error("Attempting to modify immutable type"); }
+        const auto it = str_index.find(key);
+        if (it != str_index.end()) {
+            val_obj[it->second].second = val;
+            return;
+        }
+        const std::size_t idx = val_obj.size();
+        val_obj.push_back({mk_val<value_string>(key), val});
+        str_index.emplace(key, idx);
     }
 
     virtual std::string type() const override { return "Object"; }
@@ -538,53 +687,102 @@ struct value_object_t : public value_t {
         return string(ss.str(), 0, true);
     }
 
-    virtual bool as_bool() const override { return !unordered.empty(); }
+    virtual bool as_bool() const override { return !val_obj.empty(); }
 
     virtual bool has_key(const value& key) override {
         if (!key->is_immutable() || !key->is_hashable()) {
             throw std::runtime_error("Object key of unhashable type: " + key->type());
         }
-        return unordered.find(key) != unordered.end();
+        if (is_val<value_string>(key)) {
+            if (const auto view = key->val_str.single_view()) return has_str(*view);
+            return has_str(key->val_str.str());
+        }
+        return non_str_index.find(key) != non_str_index.end();
     }
 
     virtual void insert(const value& key, const value& val) override {
-        bool replaced = false;
         if (is_immutable()) { throw std::runtime_error("Attempting to modify immutable type"); }
-        if (has_key(key)) {
-            // if key exists, replace value in ordered list instead of appending
-            for (auto& pair : val_obj) {
-                if (*(pair.first) == *key) {
-                    pair.second = val;
-                    replaced    = true;
-                    break;
-                }
-            }
+        if (!key->is_immutable() || !key->is_hashable()) {
+            throw std::runtime_error("Object key of unhashable type: " + key->type());
         }
-        unordered[key] = val;
-        if (!replaced) { val_obj.push_back({key, val}); }
+        if (is_val<value_string>(key)) {
+            if (const auto view = key->val_str.single_view()) {
+                const auto it = str_index.find(*view);
+                if (it != str_index.end()) {
+                    val_obj[it->second].second = val;
+                    return;
+                }
+                const std::size_t idx = val_obj.size();
+                val_obj.push_back({key, val});
+                str_index.emplace(std::string(*view), idx);
+                return;
+            }
+            std::string k = key->val_str.str();
+            const auto it = str_index.find(k);
+            if (it != str_index.end()) {
+                val_obj[it->second].second = val;
+                return;
+            }
+            const std::size_t idx = val_obj.size();
+            val_obj.push_back({key, val});
+            str_index.emplace(std::move(k), idx);
+            return;
+        }
+        const auto it = non_str_index.find(key);
+        if (it != non_str_index.end()) {
+            val_obj[it->second].second = val;
+            return;
+        }
+        const std::size_t idx = val_obj.size();
+        val_obj.push_back({key, val});
+        non_str_index.emplace(key, idx);
     }
 
     virtual value& at(const value& key, value& default_val) override {
-        if (!has_key(key)) { return default_val; }
-        return unordered.at(key);
+        if (!key->is_immutable() || !key->is_hashable()) {
+            throw std::runtime_error("Object key of unhashable type: " + key->type());
+        }
+        if (is_val<value_string>(key)) {
+            if (const auto view = key->val_str.single_view()) {
+                if (value* found = find_str(*view)) return *found;
+                return default_val;
+            }
+            if (value* found = find_str(key->val_str.str())) return *found;
+            return default_val;
+        }
+        const auto it = non_str_index.find(key);
+        return it == non_str_index.end() ? default_val : val_obj[it->second].second;
     }
 
     virtual value& at(const value& key) override {
-        if (!has_key(key)) {
+        if (!key->is_immutable() || !key->is_hashable()) {
+            throw std::runtime_error("Object key of unhashable type: " + key->type());
+        }
+        if (is_val<value_string>(key)) {
+            if (const auto view = key->val_str.single_view()) {
+                if (value* found = find_str(*view)) return *found;
+            } else if (value* found = find_str(key->val_str.str())) {
+                return *found;
+            }
             throw std::runtime_error("Key '" + key->as_string().str() +
                                      "' not found in value of type " + type());
         }
-        return unordered.at(key);
+        const auto it = non_str_index.find(key);
+        if (it == non_str_index.end()) {
+            throw std::runtime_error("Key '" + key->as_string().str() +
+                                     "' not found in value of type " + type());
+        }
+        return val_obj[it->second].second;
     }
 
     virtual value& at(const std::string& key, value& default_val) override {
-        value key_val = mk_val<value_string>(key);
-        return at(key_val, default_val);
+        if (value* found = find_str(key)) return *found;
+        return default_val;
     }
 
     virtual value& at(const std::string& key) override {
-        value key_val = mk_val<value_string>(key);
-        return at(key_val);
+        if (value* found = find_str(key)) return *found;
+        throw std::runtime_error("Key '" + key + "' not found in value of type " + type());
     }
 
     virtual const func_builtins& get_builtins() const override;
@@ -676,6 +874,114 @@ protected:
 };
 
 using value_undefined = std::shared_ptr<value_undefined_t>;
+
+inline const value& bool_singleton(bool v) {
+    static const value t = mk_val<value_bool>(true);
+    static const value f = mk_val<value_bool>(false);
+    return v ? t : f;
+}
+
+inline const value& none_singleton() {
+    static const value n = mk_val<value_none>();
+    return n;
+}
+
+inline const value& undefined_singleton() {
+    static const value u = mk_val<value_undefined>();
+    return u;
+}
+
+struct value_loop_t : public value_t {
+    size_t index0                   = 0;
+    size_t length                   = 0;
+    const std::vector<value>* items = nullptr;
+    bool is_range                   = false;
+    int64_t range_start             = 0;
+    int64_t range_step              = 1;
+    value prev_item;
+    value next_item;
+
+    void snapshot_neighbors() {
+        if (is_range) {
+            if (index0 > 0) {
+                prev_item = mk_val<value_int>(static_cast<int64_t>(
+                    static_cast<uint64_t>(range_start) +
+                    static_cast<uint64_t>(index0 - 1) * static_cast<uint64_t>(range_step)));
+            }
+            if (index0 + 1 < length) {
+                next_item = mk_val<value_int>(static_cast<int64_t>(
+                    static_cast<uint64_t>(range_start) +
+                    static_cast<uint64_t>(index0 + 1) * static_cast<uint64_t>(range_step)));
+            }
+            is_range = false;
+        } else if (items != nullptr) {
+            if (index0 > 0) prev_item = (*items)[index0 - 1];
+            if (index0 + 1 < length) next_item = (*items)[index0 + 1];
+            items = nullptr;
+        }
+    }
+
+    bool has_prop(std::string_view key) const noexcept {
+        return key == "index" || key == "index0" || key == "revindex" || key == "revindex0" ||
+               key == "first" || key == "last" || key == "length" || key == "previtem" ||
+               key == "nextitem";
+    }
+
+    value get_prop(std::string_view key) const {
+        if (key == "index0") return mk_val<value_int>(static_cast<int64_t>(index0));
+        if (key == "index") return mk_val<value_int>(static_cast<int64_t>(index0 + 1));
+        if (key == "first") return bool_singleton(index0 == 0);
+        if (key == "last") return bool_singleton(index0 + 1 == length);
+        if (key == "length") return mk_val<value_int>(static_cast<int64_t>(length));
+        if (key == "revindex") return mk_val<value_int>(static_cast<int64_t>(length - index0));
+        if (key == "revindex0") return mk_val<value_int>(static_cast<int64_t>(length - index0 - 1));
+        if (key == "previtem") {
+            if (index0 == 0) return mk_val<value_undefined>("previtem");
+            if (prev_item) return prev_item;
+            if (is_range) {
+                return mk_val<value_int>(static_cast<int64_t>(
+                    static_cast<uint64_t>(range_start) +
+                    static_cast<uint64_t>(index0 - 1) * static_cast<uint64_t>(range_step)));
+            }
+            if (items != nullptr) return (*items)[index0 - 1];
+            return mk_val<value_undefined>("previtem");
+        }
+        if (key == "nextitem") {
+            if (index0 + 1 >= length) return mk_val<value_undefined>("nextitem");
+            if (next_item) return next_item;
+            if (is_range) {
+                return mk_val<value_int>(static_cast<int64_t>(
+                    static_cast<uint64_t>(range_start) +
+                    static_cast<uint64_t>(index0 + 1) * static_cast<uint64_t>(range_step)));
+            }
+            if (items != nullptr) return (*items)[index0 + 1];
+            return mk_val<value_undefined>("nextitem");
+        }
+        return nullptr;
+    }
+
+    virtual std::string type() const override { return "Object"; }
+
+    virtual bool as_bool() const override { return true; }
+
+    virtual const func_builtins& get_builtins() const override {
+        static const func_builtins empty = {};
+        return empty;
+    }
+
+    virtual bool has_key(const value& key) override {
+        if (!is_val<value_string>(key)) return false;
+        if (const auto view = key->val_str.single_view()) return has_prop(*view);
+        return has_prop(key->val_str.str());
+    }
+
+    virtual hasher unique_hash() const noexcept override { return hasher(typeid(*this)); }
+
+protected:
+    virtual bool equivalent(const value_t& other) const override { return this == &other; }
+};
+
+using value_loop = std::shared_ptr<value_loop_t>;
 
 //
 // function type

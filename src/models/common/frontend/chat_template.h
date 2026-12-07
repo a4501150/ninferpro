@@ -136,8 +136,9 @@ struct PromptLayout {
 
 [[nodiscard]] bool template_bytes(const text::TemplateOutput& output, std::size_t begin,
                                   std::size_t end) noexcept;
-[[nodiscard]] std::size_t find_template_marker(const text::TemplateOutput& output,
-                                               std::string_view marker, std::size_t begin) noexcept;
+[[nodiscard]] std::size_t
+find_template_marker(const text::TemplateOutput& output, std::string_view marker,
+                     std::size_t begin, std::size_t end = std::string::npos) noexcept;
 [[nodiscard]] std::optional<text::ByteSpan>
 unique_output_region(const text::TemplateOutput& rendered, std::uint32_t tag);
 [[nodiscard]] std::optional<std::size_t> source_boundary(const text::TemplateOutput& rendered,

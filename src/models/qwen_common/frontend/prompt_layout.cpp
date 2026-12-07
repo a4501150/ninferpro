@@ -57,7 +57,7 @@ PromptLayout inspect_prompt_layout(const text::TemplateOutput& output,
                 result.execution_boundaries.push_back(header_end + 1 + open_nl.size());
                 const auto reasoning_close = find_template_marker(
                     output, kCanonicalReasoningCloseSerialization,
-                    header_end + 1 + open_nl.size());
+                    header_end + 1 + open_nl.size(), content_end);
                 if (reasoning_close != std::string::npos && reasoning_close < content_end) {
                     result.execution_boundaries.push_back(
                         reasoning_close + kCanonicalReasoningCloseSerialization.size());
@@ -65,8 +65,8 @@ PromptLayout inspect_prompt_layout(const text::TemplateOutput& output,
             } else if (body.starts_with(open) &&
                        template_bytes(output, header_end + 1, header_end + 1 + open.size())) {
                 result.execution_boundaries.push_back(header_end + 1 + open.size());
-                const auto reasoning_close =
-                    find_template_marker(output, "</think>", header_end + 1 + open.size());
+                const auto reasoning_close = find_template_marker(
+                    output, "</think>", header_end + 1 + open.size(), content_end);
                 if (reasoning_close != std::string::npos && reasoning_close < content_end) {
                     result.execution_boundaries.push_back(reasoning_close + 8);
                 }

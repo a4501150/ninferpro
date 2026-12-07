@@ -31,16 +31,32 @@ constexpr MediaWrapper kVideoWrapper{"<|begin_of_video|>", "<|video|>", "<|end_o
 using common::frontend::find_template_marker;
 using common::frontend::template_bytes;
 
-// The earliest template-emitted role marker at or after begin.
-std::optional<std::pair<std::size_t, const RoleMarker*>>
-next_role(const text::TemplateOutput& output, std::size_t begin) {
-    std::optional<std::pair<std::size_t, const RoleMarker*>> result;
-    for (const auto& marker : kRoleMarkers) {
-        const auto pos = find_template_marker(output, marker.text, begin);
-        if (pos != std::string::npos && (!result || pos < result->first)) result = {pos, &marker};
+// Advances each role marker only once its cached position is passed so the scan stays linear.
+class RoleScanner {
+public:
+    explicit RoleScanner(const text::TemplateOutput& output) : output_(output) {
+        for (std::size_t i = 0; i < kRoleMarkers.size(); ++i) {
+            next_[i] = find_template_marker(output_, kRoleMarkers[i].text, 0);
+        }
     }
-    return result;
-}
+
+    std::optional<std::pair<std::size_t, const RoleMarker*>> next_at_or_after(std::size_t begin) {
+        std::optional<std::pair<std::size_t, const RoleMarker*>> result;
+        for (std::size_t i = 0; i < kRoleMarkers.size(); ++i) {
+            if (next_[i] != std::string::npos && next_[i] < begin) {
+                next_[i] = find_template_marker(output_, kRoleMarkers[i].text, begin);
+            }
+            if (next_[i] != std::string::npos && (!result || next_[i] < result->first)) {
+                result = {next_[i], &kRoleMarkers[i]};
+            }
+        }
+        return result;
+    }
+
+private:
+    const text::TemplateOutput& output_;
+    std::array<std::size_t, kRoleMarkers.size()> next_{};
+};
 
 } // namespace
 
@@ -48,10 +64,11 @@ PromptLayout inspect_prompt_layout(const text::TemplateOutput& output,
                                    std::span<const Modality> media) {
     PromptLayout result;
     const std::string_view source = output.text;
-    for (auto role = next_role(output, 0); role;) {
+    RoleScanner scanner(output);
+    for (auto role = scanner.next_at_or_after(0); role;) {
         const auto [pos, marker] = *role;
         const auto content_begin = pos + marker->text.size();
-        const auto next          = next_role(output, content_begin);
+        const auto next          = scanner.next_at_or_after(content_begin);
         const bool closed        = next.has_value();
         const auto end           = closed ? next->first : source.size();
         result.messages.push_back({marker->role, pos, content_begin, end, end, closed});
@@ -65,7 +82,7 @@ PromptLayout inspect_prompt_layout(const text::TemplateOutput& output,
             if (opens) {
                 result.execution_boundaries.push_back(content_begin + kThinkOpen.size());
                 close = find_template_marker(output, kCanonicalReasoningCloseSerialization,
-                                             content_begin + kThinkOpen.size());
+                                             content_begin + kThinkOpen.size(), end);
                 if (close != std::string::npos && close < end) {
                     result.execution_boundaries.push_back(
                         close + kCanonicalReasoningCloseSerialization.size());

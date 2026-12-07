@@ -51,6 +51,20 @@ const T* cast_stmt(const statement_ptr& ptr) {
 using visitor_pair = std::pair<std::string, std::vector<statement*>>;
 using visitor_fn   = std::function<void(bool, statement*, std::vector<visitor_pair>)>;
 
+struct scope_frame {
+    std::shared_ptr<scope_frame> parent;
+    std::unordered_map<std::string, value, string_view_hash, std::equal_to<>> vars;
+    bool captured = false;
+
+    value find(std::string_view name) const {
+        for (const scope_frame* cur = this; cur != nullptr; cur = cur->parent.get()) {
+            const auto it = cur->vars.find(name);
+            if (it != cur->vars.end()) return it->second;
+        }
+        return nullptr;
+    }
+};
+
 struct context {
     std::shared_ptr<std::string>
         src;                  // for debugging; use shared_ptr to avoid copying on scope creation
@@ -61,15 +75,15 @@ struct context {
     visitor_fn visitor;
 
     // src is optional, used for error reporting
-    context(std::string src = "") : src(std::make_shared<std::string>(std::move(src))) {
-        env               = mk_val<value_object>();
-        env->has_builtins = false; // context object has no builtins
-        env->insert("true", mk_val<value_bool>(true));
-        env->insert("True", mk_val<value_bool>(true));
-        env->insert("false", mk_val<value_bool>(false));
-        env->insert("False", mk_val<value_bool>(false));
-        env->insert("none", mk_val<value_none>());
-        env->insert("None", mk_val<value_none>());
+    context(std::string src = "")
+        : src(std::make_shared<std::string>(std::move(src))),
+          frame(std::make_shared<scope_frame>()) {
+        frame->vars.emplace("true", bool_singleton(true));
+        frame->vars.emplace("True", bool_singleton(true));
+        frame->vars.emplace("false", bool_singleton(false));
+        frame->vars.emplace("False", bool_singleton(false));
+        frame->vars.emplace("none", none_singleton());
+        frame->vars.emplace("None", none_singleton());
         current_time = std::time(nullptr);
     }
 
@@ -77,48 +91,63 @@ struct context {
 
     // Keep macro definition scopes alive for this render. Callables refer back weakly,
     // so an environment containing its own macro does not form an ownership cycle.
-    std::weak_ptr<value_object_t> capture_scope() {
-        captured_scopes->push_back(env);
-        return env;
+    std::weak_ptr<scope_frame> capture_scope() {
+        frame->captured = true;
+        captured_scopes->push_back(frame);
+        return frame;
     }
 
-    std::weak_ptr<value_object_t> current_scope() const { return env; }
+    std::weak_ptr<scope_frame> current_scope() const { return frame; }
 
-    context(const context& caller, const std::weak_ptr<value_object_t>& lexical_scope) : context() {
-        const auto scope = lexical_scope.lock();
-        if (!scope) throw std::runtime_error("macro definition scope has expired");
-        for (const auto& pair : scope->as_ordered_object()) set_val(pair.first, pair.second);
-        current_time    = caller.current_time;
-        checkpoint      = caller.checkpoint;
-        src             = caller.src;
-        captured_scopes = caller.captured_scopes;
+    context(const context& caller, const std::weak_ptr<scope_frame>& lexical_scope)
+        : src(caller.src), current_time(caller.current_time), checkpoint(caller.checkpoint),
+          frame(std::make_shared<scope_frame>()), captured_scopes(caller.captured_scopes) {
+        const auto parent = lexical_scope.lock();
+        if (!parent) throw std::runtime_error("macro definition scope has expired");
+        frame->parent = parent;
     }
 
-    context(const context& parent) : context() {
-        // inherit variables (for example, when entering a new scope)
-        auto& pvar = parent.env->as_ordered_object();
-        for (const auto& pair : pvar) { set_val(pair.first, pair.second); }
-        current_time    = parent.current_time;
-        checkpoint      = parent.checkpoint;
-        src             = parent.src;
-        captured_scopes = parent.captured_scopes;
+    context(const context& parent)
+        : src(parent.src), current_time(parent.current_time), checkpoint(parent.checkpoint),
+          frame(std::make_shared<scope_frame>()), captured_scopes(parent.captured_scopes) {
+        frame->parent = parent.frame;
     }
 
-    value get_val(const std::string& name) {
-        value default_val = mk_val<value_undefined>(name);
-        return env->at(name, default_val);
+    value find_val(std::string_view name) const { return frame->find(name); }
+
+    value get_val(const std::string& name) const {
+        if (value found = frame->find(name)) return found;
+        return mk_val<value_undefined>(name);
     }
 
-    void set_val(const std::string& name, const value& val) { env->insert(name, val); }
+    void set_val(const std::string& name, const value& val) { frame->vars[name] = val; }
 
-    void set_val(const value& name, const value& val) { env->insert(name, val); }
+    void set_val(const value& name, const value& val) {
+        frame->vars[name->as_string().str()] = val;
+    }
 
-    void print_vars() const { printf("Context Variables:\n%s\n", value_to_json(env, 2).c_str()); }
+    bool frame_captured() const noexcept { return frame->captured; }
+
+    void reset_frame_vars() {
+        if (frame->captured) {
+            auto next    = std::make_shared<scope_frame>();
+            next->parent = frame->parent;
+            frame        = std::move(next);
+        } else {
+            frame->vars.clear();
+        }
+    }
+
+    void print_vars() const {
+        auto obj = mk_val<value_object>();
+        for (const auto& [k, v] : frame->vars) obj->insert(k, v);
+        printf("Context Variables:\n%s\n", value_to_json(obj, 2).c_str());
+    }
 
 private:
-    value_object env;
-    std::shared_ptr<std::vector<value_object>> captured_scopes =
-        std::make_shared<std::vector<value_object>>();
+    std::shared_ptr<scope_frame> frame;
+    std::shared_ptr<std::vector<std::shared_ptr<scope_frame>>> captured_scopes =
+        std::make_shared<std::vector<std::shared_ptr<scope_frame>>>();
 };
 
 // utils for visiting AST nodes
@@ -144,6 +173,9 @@ struct statement {
 
     // execute is the public method to execute a statement with error handling
     value execute(context&);
+
+    // execute_into appends string output directly into out without allocating intermediate arrays.
+    virtual void execute_into(context& ctx, string& out);
 
 private:
     [[noreturn]] void throw_exec_error() const {
@@ -185,6 +217,8 @@ struct output_statement : public statement {
         const auto result = operand->execute(ctx);
         return mk_val<value_string>(result->as_string());
     }
+
+    void execute_into(context& ctx, string& out) override;
 };
 
 // Statements
@@ -216,6 +250,7 @@ struct if_statement : public statement {
     std::string type() const override { return "If"; }
 
     value execute_impl(context& ctx) override;
+    void execute_into(context& ctx, string& out) override;
 
     void visit(context& ctx) override {
         ctx.visitor(false, this,
@@ -249,6 +284,7 @@ struct for_statement : public statement {
     std::string type() const override { return "For"; }
 
     value execute_impl(context& ctx) override;
+    void execute_into(context& ctx, string& out) override;
 
     void visit(context& ctx) override {
         ctx.visitor(false, this,
@@ -405,32 +441,40 @@ struct identifier : public expression {
 
 struct integer_literal : public expression {
     int64_t val;
+    value cached;
 
-    explicit integer_literal(int64_t val) : val(val) {}
+    explicit integer_literal(int64_t val) : val(val), cached(mk_val<value_int>(val)) {}
 
     std::string type() const override { return "IntegerLiteral"; }
 
-    value execute_impl(context&) override { return mk_val<value_int>(val); }
+    value execute_impl(context&) override { return cached; }
 };
 
 struct float_literal : public expression {
     double val;
+    value cached;
 
-    explicit float_literal(double val) : val(val) {}
+    explicit float_literal(double val) : val(val), cached(mk_val<value_float>(val)) {}
 
     std::string type() const override { return "FloatLiteral"; }
 
-    value execute_impl(context&) override { return mk_val<value_float>(val); }
+    value execute_impl(context&) override { return cached; }
 };
 
 struct string_literal : public expression {
     std::string val;
+    value cached;
 
-    explicit string_literal(const std::string& val) : val(val) {}
+    explicit string_literal(const std::string& val) : val(val), cached(mk_val<value_string>(val)) {}
 
     std::string type() const override { return "StringLiteral"; }
 
-    value execute_impl(context&) override { return mk_val<value_string>(val); }
+    value execute_impl(context&) override { return cached; }
+
+    void execute_into(context& ctx, string& out) override {
+        if (ctx.checkpoint) ctx.checkpoint();
+        out.append_plain(val);
+    }
 };
 
 struct array_literal : public expression {
@@ -772,10 +816,9 @@ static void gather_string_parts_recursive(const value& val, value_string& parts)
         const auto& str_val = cast_val<value_string>(val)->val_str;
         parts->val_str.append(str_val);
     } else if (is_val<value_int>(val) || is_val<value_float>(val) || is_val<value_bool>(val)) {
-        std::string str_val = val->as_string().str();
-        parts->val_str.append(str_val);
+        parts->val_str.append_plain(val->as_string().str());
     } else if (is_val<value_array>(val)) {
-        auto items = cast_val<value_array>(val)->as_array();
+        const auto& items = cast_val<value_array>(val)->as_array();
         for (const auto& item : items) { gather_string_parts_recursive(item, parts); }
     }
 }
@@ -798,6 +841,19 @@ struct runtime {
             results->push_back(std::move(res));
         }
         return results;
+    }
+
+    value_string execute_to_string(const program& prog,
+                                   std::optional<size_t> record_before_index = std::nullopt,
+                                   std::optional<size_t>* recorded_offset    = nullptr) {
+        auto out = mk_val<value_string>();
+        for (size_t i = 0; i < prog.body.size(); ++i) {
+            if (record_before_index && *record_before_index == i && recorded_offset != nullptr) {
+                *recorded_offset = out->val_str.byte_size();
+            }
+            prog.body[i]->execute_into(ctx, out->val_str);
+        }
+        return out;
     }
 
     static value_string gather_string_parts(const value& val) {

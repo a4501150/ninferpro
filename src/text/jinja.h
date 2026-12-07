@@ -51,13 +51,41 @@ struct TemplateOutput {
     std::vector<ByteSpan> literal_spans;
     std::vector<TemplateOutputRegion> regions;
     std::vector<TemplateBoundaryMapping> boundary_mappings;
+    // Present when the compiled template proves that add_generation_prompt only guards a trailing
+    // block with no alternate branch, recording the exact byte offset where that block starts.
+    std::optional<std::size_t> generation_prompt_begin;
+};
+
+// Pre-converted render inputs so follow-up probes can reuse already converted nested values
+// without deep-copying large JSON trees.
+class PreparedTemplateContext {
+public:
+    PreparedTemplateContext() = default;
+    [[nodiscard]] PreparedTemplateContext
+    with_override(std::string key, const nlohmann::ordered_json& value, bool literal = true) const;
+    [[nodiscard]] PreparedTemplateContext
+    with_array_prefix(std::string_view key, std::size_t count) const;
+    [[nodiscard]] PreparedTemplateContext
+    with_array_appended(std::string_view key, const nlohmann::ordered_json& element,
+                        bool literal = true) const;
+
+private:
+    friend class JinjaTemplate;
+    struct Impl;
+    std::shared_ptr<const Impl> impl_;
+    explicit PreparedTemplateContext(std::shared_ptr<const Impl> impl) : impl_(std::move(impl)) {}
 };
 
 // The parsed source is immutable. Every render owns its evaluation context.
 class JinjaTemplate {
 public:
     explicit JinjaTemplate(std::string source, std::string source_name);
+    [[nodiscard]] PreparedTemplateContext
+    prepare_context(const nlohmann::ordered_json& context,
+                    const TemplateRenderOptions& options = {}) const;
     TemplateOutput render(const nlohmann::ordered_json& context,
+                          const TemplateRenderOptions& options = {}) const;
+    TemplateOutput render(const PreparedTemplateContext& context,
                           const TemplateRenderOptions& options = {}) const;
 
 private:
