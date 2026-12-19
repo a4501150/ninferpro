@@ -385,7 +385,11 @@ the orcarouter checkpoint's, while the residual-writing matrices and embedding d
 | `lm_head`, MLA `q_a`, KDA `A_log` | Q8_0, Q8_0, A = -exp(A_log) | from the checkpoint (the head and `q_a` BF16, because the head's rows and `q_a`'s packing with the BF16 latent need BF16), each checked against the GGUF: every Q8_0 value within half a step plus its binary16 scale's rounding of the checkpoint's, and -exp(A_log) within one binary32 ulp of A |
 | MTP layer, vision tower | absent | no MTP; the tower from the checkpoint |
 
-The routed experts take 118.1 GiB against the NVFP4 artifact's 159.5 GiB. The experts run the exact
+The routed experts take 118.1 GiB against the NVFP4 artifact's 159.5 GiB. Per decode token the
+top-8 routes read 336 expert records: 3,521,642,496 B (3.522 GB, 3.280 GiB), 2.65× Flash-Next's
+1.33 GB; with the ≈9.3 GB Q8 dense read an all-hit GSQ token reads ≈12.8 GB. If all 336 records
+miss over PCIe, the measured 57.9 GB/s Gen5 x16 cap (MoE §5.6) bounds the transfer alone at
+≈61 ms (≈16 tok/s). The experts run the exact
 A16 ggml arithmetic (`src/ops/ggml/ggml_exact.h`; Q2_K's per-16 minimum term reads each column's
 16-element X sums) on the GPU and on the CPU miss lane, so a miss's route never changes the bits.
 Up to 8 columns (`moe::kMaxColumns`) run the exact narrow dp4a kernels (`ggml_dp4a.cuh`, block-level
