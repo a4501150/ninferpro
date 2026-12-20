@@ -50,10 +50,6 @@ infernix_add_op_bench(infernix_q5_linear_add_bench SOURCES "${CMAKE_CURRENT_LIST
 infernix_add_op_bench(infernix_bf16_linear_add_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/bf16_linear_add_bench.cu")
 infernix_add_op_bench(infernix_nvfp4_linear_add_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/nvfp4_linear_add_bench.cu")
 infernix_add_op_bench(infernix_fp8_linear_add_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/fp8_linear_add_bench.cu")
-infernix_add_op_bench(infernix_causal_softmax_attention_bench
-  SOURCES "${CMAKE_CURRENT_LIST_DIR}/causal_softmax_attention_bench.cu")
-infernix_add_op_bench(infernix_context_softmax_attention_bench
-  SOURCES "${CMAKE_CURRENT_LIST_DIR}/context_softmax_attention_bench.cu")
 infernix_add_op_bench(infernix_sliding_window_attention_bench
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/sliding_window_attention_bench.cu")
 infernix_add_op_bench(infernix_qsa_attention_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/qsa_attention_bench.cu")

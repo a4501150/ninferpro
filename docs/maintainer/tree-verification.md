@@ -259,7 +259,7 @@ and records beyond the committed prefix are unreachable, as for rejected chain d
 
 ## Verification
 
-Op tests (`tests/ops/test_speculative_tree.cpp`, `tests/ops/softmax_attention/causal_cache.cpp`):
+Op tests (`tests/ops/test_speculative_tree.cpp`):
 
 1. Builder: main chain bit-identical to `candidate_selector_path`; published topology equal to
    the host derivation of its parent array; masks and live counts; and a host replay with FP64

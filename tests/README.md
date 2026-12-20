@@ -86,38 +86,18 @@ Every participating comparison emits one `OP_ERROR_STATS` record containing the 
 actual error, active limit, and error-to-limit ratio. The switch changes reporting only; the same
 statistics still drive the normal verdict. Passing tests remain quiet without it.
 
-`infernix_softmax_attention_test --causal-only` runs both D256 geometries and all five KV types;
-`--kv-dtype bf16|int8|fp8|nvfp4|k8v4` selects the same complete causal suite for one type, and
-`--non-causal-only` runs only the packed and context sections. CTest registers the latter as
-`infernix_softmax_attention_test` and the causal suite as one entry per KV type
-(`infernix_softmax_attention_<type>_test`, and `infernix_softmax_attention_wide_<type>_test` for
-`--wide-only`), so `ctest -j` runs the KV types concurrently; together the entries run exactly the
-cases of one unsharded invocation.
+`infernix_softmax_attention_test` qualifies dense single-segment `softmax_attention` and
+`packed_softmax_attention` (both D=72 and D=64 vision profiles) against the FP64 reference oracle.
 
-`infernix_gdn_replay_fold_test --wide-only` likewise splits into one CTest entry per width and layer
+`infernix_gdn_replay_fold_test --wide-only` splits into one CTest entry per width and layer
 profile (`infernix_gdn_replay_fold_wide_w<width>_l<layers>_test`, from `--width 33|48|64 --layers
 48|30`) plus `infernix_gdn_replay_fold_wide_batched_test` (`--batched`). All seven together peak at
 about 17 GB of device memory on an RTX 5090.
 
-The vector-quantized `vq2` and `k4v2` caches have their own suites. `infernix_kv_cache_vq_test`
-compares every stored code, row scale, exact-window slot and tag with independent host encoders
-(`kv_cache_vq_reference.h`), checks untouched bytes, and moves tree-compacted slots between state
-slots. `infernix_vq_attention_test` checks both geometries and both formats against an FP64 oracle
-of the per-query read rule (sinks and keys at most 768 positions before the query as exact INT8-G64
-rows, every other key from its stored codes): grouped decode and verification widths, batched rows with partial valid columns, tree
-masks, prompt chunks with key splits, cached-only calls, stale window slots, and the window a wide
-call commits from staging. Each batch row's window lives in a different state slot from its KV table
-row.
-The suite covers prefill, decode/spec widths, batched prefixes, cache effects, and Graph replay and
-updates with changing live lengths. Numerical cases include small, unit-RMS and RMS1.8 Q/K inputs.
-The FP64 oracle retains internal Q quantization error; the INT8/FP8 compute budgets account for
-that accepted approximation. The default invocation also runs packed and context attention.
-Large causal reference calculations spread their query rows over the host threads while
-preserving each output's FP64 accumulation order, and a batch case evaluates its requests'
-references concurrently when they use distinct cache rows; small cases remain serial. Fixture
-values are the serial mt19937 stream mapped in parallel, so they equal a serial fill exactly. Cache fixtures populate the reachable KV
-prefix while reserving the full execution-envelope page table. The runner reports elapsed time
-per KV type.
+The vector-quantized `vq2` and `k4v2` caches are qualified by `infernix_kv_cache_vq_test`
+(comparing every stored code, row scale, exact-window slot and tag against independent host encoders
+in `kv_cache_vq_reference.h`, checking untouched bytes, and moving tree-compacted slots between
+state slots) and by `infernix_qsa_vq2_test` / `infernix_qsa_k4v2_test` below.
 
 `infernix_qsa_test` checks Qwen3.8-Flash-Next's QSA at the real geometry against FP64 oracles:
 index queries, pooled keys read back from the paged plane, the raw-key tails exactly (including
