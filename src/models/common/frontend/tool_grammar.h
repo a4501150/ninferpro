@@ -18,6 +18,8 @@ struct ToolGrammarDialect {
     std::string_view tool_name_suffix;
     std::string_view tool_close;
     std::string_view next_call_prefix;
+    // Optional closer emitted after the last call of a block (empty: each call closes itself).
+    std::string_view calls_close;
     // Underlying xgrammar::JSONFormat enum value for the family's XML argument schema codec.
     int xml_json_format = 0;
 };

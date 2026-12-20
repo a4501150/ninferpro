@@ -146,6 +146,7 @@ private:
     std::uint32_t half_       = 0;       // slots per half for the widest layer
     std::vector<std::uint8_t> streams_;  // per layer: whether it has copies
     std::vector<std::uint8_t> complete_; // per layer: every non-resident expert copied
+    std::vector<std::uint8_t> enqueued_; // per layer: whether enqueue() has run for this chunk
     bool active_    = false;
     bool uploading_ = false;
     bool gated_     = false;

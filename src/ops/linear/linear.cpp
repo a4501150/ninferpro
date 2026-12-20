@@ -10,6 +10,7 @@
 #include "ops/linear/q5/q5_dispatch.h"
 #include "ops/linear/q6/q6_dispatch.h"
 #include "ops/linear/q8/q8_dispatch.h"
+#include "ops/linear/exl3/exl3_dispatch.h"
 
 #include <cstdint>
 #include <limits>
@@ -102,6 +103,12 @@ void dispatch_linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy
     case QType::FP8_E4M3FN_ROW_BF16:
         detail::fp8_dispatch(x, w, out, policy, routes, workspace, stream);
         return;
+    case QType::EXL3_MUL1_2_5:
+    case QType::EXL3_MUL1_3:
+    case QType::EXL3_MUL1_5:
+    case QType::EXL3_MUL1_6:
+        detail::exl3_dispatch(x, w, out, policy, workspace, stream);
+        return;
     default:
         break;
     }
@@ -145,6 +152,12 @@ std::size_t linear_workspace_capacity_bytes(QType qtype, std::int32_t output_row
     case QType::FP8_E4M3FN_ROW_BF16:
         return detail::fp8_linear_workspace_capacity_bytes(output_rows, input_rows, policy,
                                                            min_tokens, max_tokens);
+    case QType::EXL3_MUL1_2_5:
+    case QType::EXL3_MUL1_3:
+    case QType::EXL3_MUL1_5:
+    case QType::EXL3_MUL1_6:
+        return detail::exl3_linear_workspace_capacity_bytes(output_rows, input_rows,
+                                                            min_tokens, max_tokens);
     default:
         break;
     }
@@ -243,6 +256,74 @@ void linear_group(const Tensor& x, const Weight& first, std::span<Tensor* const>
 void linear(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) {
     validate_linear_semantics(x, w, out, LinearPolicy::A16Only);
     dispatch_linear(x, w, out, LinearPolicy::A16Only, LinearRoutes::Exact, nullptr, stream);
+}
+
+std::size_t linear_grouped_workspace_capacity_bytes(QType qtype, std::int32_t groups,
+                                                    std::int32_t output_rows_per_group,
+                                                    std::int32_t input_rows_per_group,
+                                                    LinearPolicy policy, std::int32_t min_tokens,
+                                                    std::int32_t max_tokens) {
+    validate_linear_policy(policy);
+    if (groups <= 0) {
+        throw std::invalid_argument("linear_grouped workspace: groups must be positive");
+    }
+    switch (qtype) {
+    case QType::EXL3_MUL1_2_5:
+    case QType::EXL3_MUL1_3:
+    case QType::EXL3_MUL1_5:
+    case QType::EXL3_MUL1_6:
+        return detail::exl3_linear_grouped_workspace_capacity_bytes(
+            groups, output_rows_per_group, input_rows_per_group, min_tokens, max_tokens);
+    default:
+        return linear_workspace_capacity_bytes(qtype, output_rows_per_group, input_rows_per_group,
+                                               policy, min_tokens, max_tokens);
+    }
+}
+
+void linear_grouped(const Tensor& x, std::span<const Weight> weights, Tensor& out,
+                    LinearPolicy policy, WorkspaceArena& workspace, cudaStream_t stream,
+                    LinearRoutes routes) {
+    if (weights.empty()) { throw std::invalid_argument("linear_grouped: empty weight span"); }
+    if (!valid_linear_routes(routes)) {
+        throw std::invalid_argument("linear_grouped: unsupported route set");
+    }
+    validate_linear_policy(policy);
+    const QType qtype = weights[0].qtype;
+    if (qtype == QType::EXL3_MUL1_2_5 || qtype == QType::EXL3_MUL1_3 ||
+        qtype == QType::EXL3_MUL1_5 || qtype == QType::EXL3_MUL1_6) {
+        detail::exl3_dispatch_grouped(x, weights, out, policy, &workspace, stream);
+        return;
+    }
+    const std::int32_t groups = static_cast<std::int32_t>(weights.size());
+    const std::int32_t n_g    = weights[0].n;
+    const std::int32_t k_g    = weights[0].k;
+    const std::int32_t tokens = x.ne[1];
+    if (x.dtype != DType::BF16 || out.dtype != DType::BF16 || !x.is_contiguous() ||
+        !out.is_contiguous() || x.ne[2] != 1 || x.ne[3] != 1 || out.ne[2] != 1 || out.ne[3] != 1 ||
+        x.ne[0] != groups * k_g || out.ne[0] != groups * n_g || out.ne[1] != tokens) {
+        throw std::invalid_argument("linear_grouped: tensor shape/dtype mismatch");
+    }
+    auto scope    = workspace.scope();
+    Tensor x_sub  = workspace.alloc(DType::BF16, {k_g, tokens});
+    Tensor o_sub  = workspace.alloc(DType::BF16, {n_g, tokens});
+    auto* x_bytes = static_cast<const std::byte*>(x.data);
+    auto* o_bytes = static_cast<std::byte*>(out.data);
+    for (std::int32_t g = 0; g < groups; ++g) {
+        const Weight& w = weights[g];
+        if (w.qtype != qtype || w.n != n_g || w.k != k_g) {
+            throw std::invalid_argument("linear_grouped: inconsistent group weights");
+        }
+        cudaMemcpy2DAsync(x_sub.data, static_cast<std::size_t>(k_g) * 2,
+                          x_bytes + static_cast<std::size_t>(g * k_g) * 2,
+                          static_cast<std::size_t>(groups * k_g) * 2,
+                          static_cast<std::size_t>(k_g) * 2, tokens, cudaMemcpyDeviceToDevice,
+                          stream);
+        linear(x_sub, w, o_sub, policy, workspace, stream, routes);
+        cudaMemcpy2DAsync(o_bytes + static_cast<std::size_t>(g * n_g) * 2,
+                          static_cast<std::size_t>(groups * n_g) * 2, o_sub.data,
+                          static_cast<std::size_t>(n_g) * 2, static_cast<std::size_t>(n_g) * 2,
+                          tokens, cudaMemcpyDeviceToDevice, stream);
+    }
 }
 
 } // namespace infernix::ops

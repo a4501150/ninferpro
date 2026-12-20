@@ -1,0 +1,32 @@
+# DeepSeek-V4.1-Flash (Mia-AiLab EXL3 2.5 bpw experts/linears, 3.0 bpw DSpark drafter, official
+# Engram FP8 volume). Sized for one RTX PRO 6000 Blackwell (96 GB): 7.2 GiB dense weights +
+# 5.1 GiB VRAM-resident DSpark drafter, native-FP4 unified paged KV pool (1,048,576 tokens =
+# 0.87 GiB) shared across 6 concurrent lanes up to 524,288 tokens each via incremental KV
+# reservation and pause/Replay, 48% of the 158.8 GiB EXL3 experts in VRAM frames and 52% pinned
+# in Host RAM (pure GPU + PCIe Gen5 staging beats CPU EXL3 across all batch sizes), CUDA-Graphed
+# batched decode with online DSpark --draft-tokens auto, and an 8,192 MiB Host prefix cache.
+
+model = "~/models/infernix/DeepSeek-V4.1-Flash-2.5bpw.infernix"
+ngram-volume = "~/models/infernix/DeepSeek-V4.1-Flash-2.5bpw.infernix.engram"
+ngram-residency = "volume"
+kv-dtype = "int8"
+max-context = 524288
+kv-capacity = 1048576
+vram-headroom-mib = 1024
+experts = "vram=48%,ram=52%"
+prefill-chunk = 2048
+cpu-expert-workers = 0
+cpu-expert-jobs = 0
+cpu-pcie-share = "0"
+spec = "dspark"
+draft-model = "~/models/infernix/DeepSeek-V4.1-Flash-2.5bpw.dspark.infernix"
+draft-tokens = "auto"
+vision = false
+
+[serve]
+served-model-name = ["deepseek-v4.1-flash-2.5bpw"]
+max-concurrency = 6
+prefill-chunk-beside-decode = 256
+host-context-mib = 8192
+host = "0.0.0.0"
+port = 8000

@@ -17,12 +17,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 CPP_SUFFIXES = {".h", ".hpp", ".cpp", ".cu", ".cuh", ".inl"}
-ACTIVE_FAMILIES = ("qwen4", "glm5_next")
+ACTIVE_FAMILIES = ("qwen4", "glm5_next", "deepseek_v41")
 FAMILIES = ACTIVE_FAMILIES
 MODEL_INFRA_DIRS = frozenset({"common", "offload", "qwen_common"})
 SHARED_DIRS = ("src/runtime", "src/serve", "src/product", "src/core", "src/artifact", "src/text",
                "src/media", "src/ops", "include", "apps")
-FAMILY_NAMES = re.compile(r"qwen|flash_?next|27b|35b|glm", re.IGNORECASE)
+FAMILY_NAMES = re.compile(r"qwen|flash_?next|27b|35b|glm|deepseek|v41", re.IGNORECASE)
 INCLUDE = re.compile(r'^\s*#\s*include\s*"([^"]+)"', re.MULTILINE)
 
 # The registry is the one models header the Engine reaches a family through.
@@ -156,7 +156,7 @@ def test_ops_name_no_speculative_backend():
     for p in sources("src/ops", "include/infernix/ops"):
         code = strip_cpp(p.read_text(encoding="utf-8", errors="replace"))
         for lineno, line in enumerate(code.splitlines(), 1):
-            if re.search(r"dflash", line, re.IGNORECASE):
+            if re.search(r"dflash|dspark", line, re.IGNORECASE):
                 bad.append(f"{rel(p)}:{lineno}: {line.strip()}")
     assert not bad, "Ops code names a speculative backend:\n" + "\n".join(bad)
 
@@ -281,8 +281,6 @@ def test_model_families_use_shared_cores_and_contracts():
     required_shared_headers = (
         "models/common/prefix/tiered_cache.h",
         "models/common/constraint_table.h",
-        "models/common/draft_length.h",
-        "models/common/vision/weight_stream.h",
         "models/offload/expert_placement_runtime.h",
     )
     bad = []
@@ -294,6 +292,10 @@ def test_model_families_use_shared_cores_and_contracts():
             if hdr not in family_incs:
                 bad.append(f"src/models/{family}: must compose shared core header {hdr}")
         inst_code = strip_cpp((ROOT / "src" / "models" / family / "instance.cpp").read_text(encoding="utf-8"))
+        if ("SpeculativeBackend::DFlash2" in inst_code or "SpeculativeBackend::DSpark" in inst_code) and "models/common/draft_length.h" not in family_incs:
+            bad.append(f"src/models/{family}: speculative draft family must compose models/common/draft_length.h")
+        if (ROOT / "src" / "models" / family / "vision").is_dir() and "models/common/vision/weight_stream.h" not in family_incs:
+            bad.append(f"src/models/{family}: vision family must compose models/common/vision/weight_stream.h")
         if "ModelInstanceContract<" not in inst_code:
             bad.append(f"src/models/{family}/instance.cpp: missing static_assert(ModelInstanceContract<...>)")
         if f"infernix_add_model_family({family})" not in cmake_text:

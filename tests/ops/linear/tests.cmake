@@ -77,3 +77,8 @@ set_tests_properties(infernix_fp8_moe_overlap_test PROPERTIES COST 20)
 infernix_add_op_test(infernix_tma_moe_overlap_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_tma_moe_overlap.cu"
   LIBRARIES infernix_linear_test_support)
+
+# EXL3 mul1 dense linear against an independent FP64 oracle.
+infernix_add_op_test(infernix_linear_exl3_a16_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_exl3_a16.cpp"
+  LIBRARIES infernix_ops infernix_core)

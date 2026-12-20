@@ -129,6 +129,12 @@ std::string resolve_spec_choice(const ProbeRequest& request, bool has_mtp, bool 
         }
         return "dflash2";
     }
+    if (requested == "dspark") {
+        if (request.draft_model_path.empty()) {
+            throw std::invalid_argument("--spec dspark requires --draft-model FILE");
+        }
+        return "dspark";
+    }
     if (requested == "mtp") {
         if (!allow_mtp || !has_mtp) {
             throw std::invalid_argument("--spec mtp is not supported by this artifact");
@@ -140,7 +146,7 @@ std::string resolve_spec_choice(const ProbeRequest& request, bool has_mtp, bool 
     }
     if (requested != "auto") {
         throw std::invalid_argument("invalid --spec '" + requested +
-                                    "' (expected auto, none, mtp, or dflash2)");
+                                    "' (expected auto, none, mtp, dflash2, or dspark)");
     }
     if (!request.draft_model_path.empty()) { return "dflash2"; }
     if (allow_mtp && has_mtp) { return "mtp"; }
@@ -150,6 +156,7 @@ std::string resolve_spec_choice(const ProbeRequest& request, bool has_mtp, bool 
 SpeculativeBackend parse_spec_backend(std::string_view spec) {
     if (spec == "mtp") { return SpeculativeBackend::Mtp; }
     if (spec == "dflash2") { return SpeculativeBackend::DFlash2; }
+    if (spec == "dspark") { return SpeculativeBackend::DSpark; }
     return SpeculativeBackend::None;
 }
 

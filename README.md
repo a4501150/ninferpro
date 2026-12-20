@@ -1,8 +1,8 @@
 # ninferpro
 
-A standalone C++/CUDA inference engine for **GLM-5.3-Flash** (default) and **Qwen3.8-Flash-Next**
-on one Blackwell GPU (`sm_120a`), with three-tier routed expert placement across VRAM, RAM, and
-SSD. Derived from [Infernix](https://github.com/Wallawalla47/Infernix) (itself derived from
+A standalone C++/CUDA inference engine for **GLM-5.3-Flash** (default), **DeepSeek-V4.1-Flash**,
+and **Qwen3.8-Flash-Next** on one Blackwell GPU (`sm_120a`), with three-tier routed expert
+placement across VRAM, RAM, and SSD. Derived from [Infernix](https://github.com/Wallawalla47/Infernix) (itself derived from
 [NInfer](https://github.com/Neroued/ninfer)); see [Credits](#credits).
 
 Tuned on one RTX PRO 6000 Blackwell (96 GB, PCIe Gen5 x16, Linux) while keeping smaller-card paths
@@ -19,6 +19,13 @@ working. Binaries keep their Infernix names (`infernix-serve`, `infernix-monitor
   pool (`6 × 524K` sharing a 1M-token INT8 pool), centralized 3-tier prefix cache (idle-lane GPU +
   pinned Host RAM + optional cuFile Disk), stepped beside-decode prefill/vision, and `--vision`
   image/video input.
+- **DeepSeek-V4.1-Flash (`deepseek_v41`)** ([guide](docs/deepseek-v4_1-flash.md)): EXL3 (`mul1`
+  trellis, 2.5 bpw) SM120a FP16 Tensor Core dense linears and 15,360 routed experts on the shared
+  three-tier offload runtime, 4-stream mHC, sliding-window + unified native-FP4 paged sparse latent
+  attention and MXFP4 DSA indexer with bit-packed candidate mask (`6 × 524K` sharing a 1M-token
+  pool), external `O_DIRECT` AIO Engram FP8 volume, DSML tool calls, centralized 3-tier prefix
+  cache with zero-token prompt-end resume, layer-major prefill walks, and online per-batch DSpark
+  speculative decoding (`--spec dspark --draft-tokens auto`, 3.0 bpw EXL3 companion drafter).
 - **Qwen4 family (`qwen4`) — Qwen3.8-Flash-Next and Qwen4-35B-A3B** ([guide](docs/qwen3_8-flash-next.md),
   [design](docs/maintainer/qwen3_8-flash-next-design.md)): Qwen3.8-Flash-Next (`Qwen4ExpForCausalLM`:
   NVFP4 recipes A–C, IQ3_S GGUF, FP8) and Qwen4-35B-A3B (`Qwen4MoeForConditionalGeneration` /
@@ -32,7 +39,7 @@ working. Binaries keep their Infernix names (`infernix-serve`, `infernix-monitor
   running, adaptive LFRU-Blend swapping inside the requested counts, and client-side reserve
   policies in `infernix-monitor`.
 - **Centralized 3-tier prefix cache & zero-token resume** ([spec](docs/maintainer/hybrid-prefix-cache-spec.md)):
-  shared across `glm5_next` and `qwen4` (`src/models/common/prefix/`), combining Tier 1 VRAM
+  shared across `glm5_next`, `deepseek_v41`, and `qwen4` (`src/models/common/prefix/`), combining Tier 1 VRAM
   KV pages plus zero-extra-VRAM idle-lane GPU snapshot residency (preserving shared `Boundary`
   system prompts) with Tier 2 independently toggleable pinned Host RAM and persistent Linux cuFile
   SSD backing under GDSF eviction, chunk/ladder taps, tail snapshots, and value-gated prompt-end
@@ -52,6 +59,8 @@ RTX PRO 6000 Blackwell, Linux, `make t3` (`bench/t3/bench_infernix.py`) and `mak
   [GLM-5.3-Flash design §1](docs/maintainer/glm5_3-flash-design.md#1-status-and-measured-performance)):
   - NVFP4 `vram=39%,ram=61%` (89.4 GiB VRAM): 50 tok/s short C1, 48 tok/s at 30K, 6,010 tok/s 30K prefill, 66 tok/s C6 agg; agentic frontier (C1–C6, 150 s/level, 0 errors): 80.0–82.3% cache hit, SLA pick C1 (40.9 med / 36.2 p10 tok/s/user, 37.2 total; peak 38.6 total at C2).
   - GSQ-Q4 `vram=59%,ram=41%` (90.3 GiB VRAM): 102–103 tok/s short C1, 96 tok/s at 30K, 4,560–4,570 tok/s 30K prefill, 152–155 tok/s C6 agg; agentic frontier (C1–C6, 150 s/level, 0 errors): 80.4–83.6% cache hit, SLA pick C1 (77.9 med / 59.2 p10 tok/s/user, 91.9 total; C6 45.1 med / 38.5 p10 tok/s/user, 79.0 total, 1.82 s p50 TTFT).
+- **DeepSeek-V4.1-Flash** (EXL3 2.5 bpw + DSpark 3.0 bpw `auto`, `vram=48%,ram=52%`, 6 lanes × 524K over 1M native-FP4 KV pool, pure GPU + PCIe Gen5 staging, 2.69 GiB VRAM free; [guide](docs/deepseek-v4_1-flash.md#performance)):
+  114 tok/s short C1, 119 tok/s at 30K, 4,020 tok/s 30K prefill, 159 tok/s C6 agg.
 - **Qwen3.8-Flash-Next** (commit `0b11c7275`, 2026-12-03; orcarouter recipe C NVFP4, BF16 n-gram volume, DFlash2 `auto`, INT8 KV,
   6 lanes × 262K, `--vision`, zero disturbed rows):
 
@@ -88,7 +97,8 @@ Cap memory on parallel nvcc builds (see [AGENTS.md](AGENTS.md#local-operations))
 ## Models
 
 Convert Hugging Face checkpoints with Python 3.11 (see [Weight conversion](docs/weight-conversion.md),
-[GLM-5.3-Flash](docs/glm5_3-flash.md#convert), and [Qwen3.8-Flash-Next](docs/qwen3_8-flash-next.md#convert)):
+[GLM-5.3-Flash](docs/glm5_3-flash.md#convert), [DeepSeek-V4.1-Flash](docs/deepseek-v4_1-flash.md#convert),
+and [Qwen3.8-Flash-Next](docs/qwen3_8-flash-next.md#convert)):
 
 ```bash
 # GLM-5.3-Flash NVFP4 (default profile) + DFlash2 drafter
@@ -100,6 +110,15 @@ python -m tools.convert --model <orcarouter GLM-5.3-Flash NVFP4 checkpoint> \
   --source dflash2=<GLM-5.3-Flash DFlash2 checkpoint> \
   --components dflash2 --recipe glm5_3_flash_dflash2 --device cpu \
   --name GLM-5.3-Flash-DFlash2-Infernix --out GLM-5.3-Flash-DFlash2-Infernix.infernix
+
+# DeepSeek-V4.1-Flash EXL3 2.5 bpw + Engram volume + DSpark 3.0 bpw drafter
+python -m tools.convert --model <Mia-AiLab DeepSeek-V4.1-Flash 2.5bpw EXL3 checkpoint> \
+  --engram-dir <official DeepSeek-V4.1-Flash Engram shards dir> \
+  --recipe deepseek_v41_exl3 --components text --device cpu \
+  --name DeepSeek-V4.1-Flash-2.5bpw --out DeepSeek-V4.1-Flash-2.5bpw.infernix
+python -m tools.convert --model <Mia-AiLab DeepSeek-V4.1-Flash 2.5bpw EXL3 checkpoint> \
+  --recipe deepseek_v41_dspark --components dspark --device cpu \
+  --name DeepSeek-V4.1-Flash-2.5bpw-DSpark --out DeepSeek-V4.1-Flash-2.5bpw.dspark.infernix
 
 # Qwen3.8-Flash-Next NVFP4 (recipe C) + BF16 n-gram volume + DFlash2 drafter
 python -m tools.convert --model <orcarouter Qwen3.8-Flash-Next NVFP4 checkpoint> \
@@ -119,7 +138,7 @@ python -m tools.convert --model <orcarouter Qwen3.8-Flash-Next NVFP4 checkpoint>
 ## Serve
 
 Run `infernix-serve` with a checked-in profile under `configs/` (`GLM-5.3-Flash.toml`,
-`GLM-5.3-Flash-GSQ.toml`, `Qwen3.8-Flash-Next.toml`), or manage it through `infernix-monitor`
+`GLM-5.3-Flash-GSQ.toml`, `DeepSeek-V4.1-Flash-2.5bpw.toml`, `Qwen3.8-Flash-Next.toml`), or manage it through `infernix-monitor`
 (web UI on `http://127.0.0.1:8090`, model switching, full unload to 0 VRAM, reserve presets):
 
 ```bash

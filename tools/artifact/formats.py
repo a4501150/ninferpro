@@ -74,8 +74,25 @@ class Fp8BlockFormat:
     block: int
 
 
+@dataclass(frozen=True, slots=True)
+class Exl3Mul1Format:
+    """EXL3 trellis-coded weights with the ``mul1`` codebook, both Hadamard transforms and
+    per-axis FP16 scales (``bits_x2`` is twice the bitrate: 2.5 bpw is 5).
+    tools/artifact/codecs/exl3.py holds the exact decoder."""
+
+    name: str
+    bits_x2: int
+
+
 NumericFormat: TypeAlias = (
-    DirectFormat | QuantFormat | Nvfp4Format | Fp8RowFormat | Nvfp4MulFormat | GgmlFormat | Fp8BlockFormat
+    DirectFormat
+    | QuantFormat
+    | Nvfp4Format
+    | Fp8RowFormat
+    | Nvfp4MulFormat
+    | GgmlFormat
+    | Fp8BlockFormat
+    | Exl3Mul1Format
 )
 
 
@@ -108,6 +125,13 @@ GGML_Q3_K = GgmlFormat("ggml_q3_k", 256, 110)
 GGML_Q8_0 = GgmlFormat("ggml_q8_0", 32, 34)
 FP8_E4M3FN_B128 = Fp8BlockFormat("fp8_e4m3fn_b128", 128)
 
+# EXL3 (ExLlamaV3) trellis formats of the DeepSeek-V4.1 2.5 bpw export: every matrix stores
+# its trellis, input scales (suh) and output scales (svh) verbatim.
+EXL3_MUL1_2_5 = Exl3Mul1Format("exl3_mul1_2_5", 5)
+EXL3_MUL1_3 = Exl3Mul1Format("exl3_mul1_3", 6)
+EXL3_MUL1_5 = Exl3Mul1Format("exl3_mul1_5", 10)
+EXL3_MUL1_6 = Exl3Mul1Format("exl3_mul1_6", 12)
+
 
 DIRECT_FORMATS = MappingProxyType({item.name: item for item in (BF16, FP32, INT32)})
 QUANT_FORMATS = MappingProxyType(
@@ -126,6 +150,12 @@ GGML_FORMATS = MappingProxyType(
     }
 )
 FP8_BLOCK_FORMATS = MappingProxyType({FP8_E4M3FN_B128.name: FP8_E4M3FN_B128})
+EXL3_FORMATS = MappingProxyType(
+    {
+        item.name: item
+        for item in (EXL3_MUL1_2_5, EXL3_MUL1_3, EXL3_MUL1_5, EXL3_MUL1_6)
+    }
+)
 NUMERIC_FORMATS = MappingProxyType(
     {
         **DIRECT_FORMATS,
@@ -135,6 +165,7 @@ NUMERIC_FORMATS = MappingProxyType(
         **NVFP4_MUL_FORMATS,
         **GGML_FORMATS,
         **FP8_BLOCK_FORMATS,
+        **EXL3_FORMATS,
     }
 )
 
@@ -228,6 +259,10 @@ __all__ = [
     "FP8_E4M3FN_ROW_BF16",
     "NVFP4_MUL",
     "FP8_E4M3FN_B128",
+    "EXL3_MUL1_2_5",
+    "EXL3_MUL1_3",
+    "EXL3_MUL1_5",
+    "EXL3_MUL1_6",
     "DIRECT_FORMATS",
     "QUANT_FORMATS",
     "NVFP4_FORMATS",
@@ -235,9 +270,11 @@ __all__ = [
     "NVFP4_MUL_FORMATS",
     "GGML_FORMATS",
     "FP8_BLOCK_FORMATS",
+    "EXL3_FORMATS",
     "NUMERIC_FORMATS",
     "GgmlFormat",
     "Fp8BlockFormat",
+    "Exl3Mul1Format",
     "DirectFormat",
     "QuantFormat",
     "Nvfp4Format",

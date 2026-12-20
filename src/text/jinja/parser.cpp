@@ -462,7 +462,13 @@ private:
         while (!is(token::close_paren)) {
             statement_ptr arg;
             // unpacking: *expr
-            if (peek().t == token::multiplicative_binary_operator && peek().value == "*") {
+            if (peek().t == token::multiplicative_binary_operator && peek().value == "*" &&
+                peek(1).t == token::multiplicative_binary_operator && peek(1).value == "*") {
+                size_t start_pos = current;
+                current += 2; // consume **
+                arg = mk_stmt<mapping_spread_expression>(start_pos, parse_expression());
+            } else if (peek().t == token::multiplicative_binary_operator &&
+                       peek().value == "*") {
                 size_t start_pos = current;
                 ++current; // consume *
                 arg = mk_stmt<spread_expression>(start_pos, parse_expression());

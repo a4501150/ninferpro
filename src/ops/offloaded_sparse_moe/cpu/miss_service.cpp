@@ -45,15 +45,32 @@ CpuMissService::CpuMissService(std::vector<Layer> layers, Options options)
     }
     for (const auto& layer : layers_) {
         // Without a bank (the SSD tier) every request is tiered: it carries its records' addresses.
-        // A GGUF bank's records are its own size (ggml_expert.h) and carry no per-expert scalars.
-        const std::uint64_t record =
-            layer.ggml.valid() ? 2ULL * static_cast<std::uint64_t>(options_.geometry.intermediate) * layer.ggml.gate_row_bytes +
-                                     static_cast<std::uint64_t>(options_.geometry.hidden) * layer.ggml.down_row_bytes
-                               : options_.geometry.record_bytes();
-        if ((layer.records == nullptr && options_.records == nullptr) ||
-            (layer.ggml.valid() ? !ggml_cpu_supported(layer.ggml, options_.geometry) ||
-                                      options_.activation != ExpertActivation::kA16
-                                : layer.scales == nullptr) ||
+        std::uint64_t record = 0;
+        bool bank_ok         = false;
+        switch (layer.format.kind()) {
+        case ExpertBankKind::kNvfp4:
+            record  = options_.geometry.record_bytes();
+            bank_ok = layer.scales != nullptr;
+            break;
+        case ExpertBankKind::kGgml:
+        case ExpertBankKind::kFp8Block:
+            record = 2ULL * static_cast<std::uint64_t>(options_.geometry.intermediate) *
+                         layer.format.gate_row_bytes +
+                     static_cast<std::uint64_t>(options_.geometry.hidden) *
+                         layer.format.down_row_bytes;
+            bank_ok = ggml_cpu_supported(layer.format, options_.geometry) &&
+                      options_.activation == ExpertActivation::kA16;
+            break;
+        case ExpertBankKind::kExl3:
+            record = exl3::expert_geometry(layer.format.gate_up, 1,
+                                           static_cast<std::uint64_t>(options_.geometry.hidden),
+                                           static_cast<std::uint64_t>(options_.geometry.intermediate))
+                         .record_bytes;
+            bank_ok = exl3_cpu_supported(layer.format, options_.geometry) &&
+                      options_.activation == ExpertActivation::kA16;
+            break;
+        }
+        if ((layer.records == nullptr && options_.records == nullptr) || !bank_ok ||
             layer.record_stride < record) {
             throw std::invalid_argument("CPU miss service layer is incomplete");
         }
@@ -125,11 +142,13 @@ MoeCpuChannel CpuMissService::channel(int layer) const {
 void CpuMissService::serve() {
     try {
         pin(options_.cpus.empty() ? -1 : options_.cpus[0]);
-        const bool ggml = std::any_of(layers_.begin(), layers_.end(), [](const Layer& l) { return l.ggml.valid(); });
+        std::uint8_t bank_mask = 0;
+        for (const Layer& l : layers_) { bank_mask |= bank_mask_bit(l.format.kind()); }
+        if (bank_mask == 0) { bank_mask = bank_mask_bit(ExpertBankKind::kNvfp4); }
         CpuExpertTeam team({.workers    = options_.workers,
                             .max_jobs   = jobs_,
                             .activation = options_.activation,
-                            .ggml       = ggml,
+                            .bank_mask  = bank_mask,
                             .cpus       = options_.cpus,
                             .geometry   = options_.geometry});
         std::vector<CpuExpertJob> jobs(static_cast<std::size_t>(jobs_));
@@ -181,8 +200,8 @@ void CpuMissService::serve() {
                 const auto expert = static_cast<std::uint64_t>(r.expert[j]);
                 job.record        = r.tiered != 0 ? reinterpret_cast<const std::uint8_t*>(r.record[j])
                                                       : layer.records + expert * layer.record_stride;
-                job.ggml          = layer.ggml;
-                job.scales        = layer.ggml.valid() ? ExpertScales{} : layer.scales[expert];
+                job.format        = layer.format;
+                job.scales        = layer.format.kind() == ExpertBankKind::kNvfp4 ? layer.scales[expert] : ExpertScales{};
                 job.ncols         = r.ncols[j];
                 // The device publishes 1..kMaxCpuColumns columns (cpu_plan_body); any other count
                 // would index past the job's x/y and the kernels' accumulators.

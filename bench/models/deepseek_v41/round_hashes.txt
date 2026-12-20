@@ -1,0 +1,5 @@
+# T1 golden token hashes (infernix_deepseek_v41_round_bench --record): FNV-1a of every row's greedy tokens.
+DeepSeek-V4.1-Flash-2.5bpw.infernix shape=1x1 context=1024 chunk=1024 kv=fp4 experts=vram=50%,ram=50% rounds=16+64 = 62fe71387fcdb02f
+DeepSeek-V4.1-Flash-2.5bpw.infernix shape=2x1 context=1024 chunk=1024 kv=fp4 experts=vram=50%,ram=50% rounds=16+64 = 248f479e1ab7e7f5
+DeepSeek-V4.1-Flash-2.5bpw.infernix shape=4x1 context=1024 chunk=1024 kv=fp4 experts=vram=50%,ram=50% rounds=16+64 = f70dfb03a9ae40ba
+DeepSeek-V4.1-Flash-2.5bpw.infernix shape=6x1 context=1024 chunk=1024 kv=fp4 experts=vram=50%,ram=50% rounds=16+64 = 9e6c0c1d131dcad5

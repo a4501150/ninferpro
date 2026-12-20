@@ -1142,8 +1142,8 @@ explicit value is rejected.
 Every model family composes the single shared `runtime::prefix_cache::PrefixCacheIndex`
 (`src/runtime/prefix_cache/prefix_index.{h,cpp}`), `call_plan`
 (`src/runtime/prefix_cache/call_plan.{h,cpp}`), and prompt block-key / media-prefix helpers
-(`src/models/common/prefix/block_keys.{h,cpp}`). Both offloaded MoE families (`glm5_next` and
-`qwen4`) share one centralized model-neutral 3-tier implementation
+(`src/models/common/prefix/block_keys.{h,cpp}`). All three offloaded MoE families (`glm5_next`,
+`deepseek_v41`, and `qwen4`) share one centralized model-neutral 3-tier implementation
 (`src/models/common/prefix/tiered_cache.{h,cpp}`, `tiered_disk.cpp`, `disk_store.{h,cpp}`,
 `state_image_adapter.h`, `program_helpers.h`): each family implements only its `StateImageAdapter`
 and admission/tap hooks over the shared tree, matching, GDSF, and queue-hold rules of §5–§9.
@@ -1189,7 +1189,7 @@ At the prefill→decode transition of a fresh span, offloaded MoE families captu
 prompt frontier `n` carrying the pre-LM-head residual (`head_residual`). An exact repeat matches it
 (`computed_prefill_tokens = 0`) and regenerates its first token directly from the stored residual.
 On free-resume models (`qwen4`), this snapshot is a `Boundary` usable by continuations as well.
-On chunk-grid models (`glm5_next`), an off-grid prompt end (`n % chunk != 0`) cannot resume a
+On chunk-grid models (`glm5_next`, `deepseek_v41`), an off-grid prompt end (`n % chunk != 0`) cannot resume a
 follow-up turn and is marked `exact_only` `Endpoint`: `match()` exposes it only on exact repeats
 (or paused-request Replay), GDSF skips it as a continuation ancestor, it never supersedes the
 chunk-grid tap the turn resumed from, and `supersede_passed` supersedes stale unhit `exact_only`
@@ -1208,3 +1208,4 @@ rules and measurements live in the family's design doc:
 |---|---|---|---|---|
 | **Qwen4 (`qwen4`)** | Centralized 3-tier (`common/prefix/tiered_cache`): VRAM KV + idle-lane GPU slots → explicit pinned Host (`--host-context-mib N`; `0` allowed with Disk) and/or cuFile Disk (`--prefix-cache-disk`) | Shared `runtime/prefix_cache` index + `call_plan` (§17.1); branch taps (`>= 1024`), fresh one-call tail tap, prompt-end zero-token resume (§17.2), finish endpoints; captures do not supersede earlier taps of the same prompt | Pause snapshots (§17.1 rule 7); MTP cell rules MR1–MR9 | [Qwen4 §15](qwen3_8-flash-next-design.md#15-prefix-cache-preemption-and-scheduling) |
 | **GLM-5.3-Flash (`glm5_next`)** | Centralized 3-tier (`common/prefix/tiered_cache`): VRAM KV + idle-lane GPU slots → explicit pinned Host (`--host-context-mib N`; `0` allowed with Disk) and/or cuFile Disk (`--prefix-cache-disk`) | Shared `runtime/prefix_cache` index + `call_plan`; chunk-grid taps only (projection routes are width-keyed); no finish endpoints; off-grid prompt-end captures are `exact_only` (§17.2); mixed rounds refused when publishing | Incremental KV reservation with pause/Replay recovery (reuses snapshots up to paused frontier) | [GLM-5.3-Flash §12](glm5_3-flash-design.md#12-prefix-cache) |
+| **DeepSeek-V4.1-Flash (`deepseek_v41`)** | Centralized 3-tier (`common/prefix/tiered_cache`): VRAM native-FP4 KV + idle-lane GPU slots → explicit pinned Host (`--host-context-mib N`; `0` allowed with Disk) and/or cuFile Disk (`--prefix-cache-disk`) | Shared `runtime/prefix_cache` index + `call_plan`; chunk-grid taps; off-grid prompt-end captures are `exact_only` (§17.2) with saved collapsed final hidden (`head_saved_`); state image persists decoder window rings, ratio > 1 compressor pooling state, and optional DSpark 3-layer context ring (`DSparkWindowRing`) | Incremental KV reservation with pause/Replay recovery over the 1M unified native-FP4 KV pool | [DeepSeek-V4.1-Flash guide](../deepseek-v4_1-flash.md#run) |

@@ -116,4 +116,30 @@ void mhc_update_mix(const Tensor& y, const Tensor& post, const Tensor& comb,
                     Tensor* post_out, Tensor* comb_out, WorkspaceArena& workspace,
                     cudaStream_t stream);
 
+/// Variant whose mixer projection `projected` (FP32 [rows, T], rows = (2+S)*S) was computed by
+/// the caller as hc_fn . R_flat over the BF16 residual values. The mixer scales it by
+/// rsqrt(mean(R_flat^2) + eps_norm) and derives pre/post/comb exactly as mhc_mix. pre is FP32
+/// [S, T], post FP32 [S, T], and comb is stored in mhc_update's layout. It does not collapse the
+/// streams (the reference Model derives the collapse weights for the next mixer from this call
+/// and calls mhc_collapse separately). No workspace.
+void mhc_mix_projected(const Tensor& residual, const Tensor& projected, const Tensor& base,
+                       const Tensor& scale, std::int32_t streams, std::int32_t sinkhorn_iters,
+                       float eps_norm, float eps, Tensor& pre, Tensor& post, Tensor& comb,
+                       cudaStream_t stream);
+
+/// x[d,t] = bf16(sum_s pre[s,t] * residual[s*H + d, t]) in ascending stream order.
+/// residual: contiguous BF16 [S*H, T]; pre: FP32 [S, T]; x: contiguous BF16 [H, T]. No workspace.
+void mhc_collapse(const Tensor& residual, const Tensor& pre, std::int32_t streams, Tensor& x,
+                  cudaStream_t stream);
+
+/// Fused mhc_collapse + RMSNorm: collapses `residual` (BF16 [S*H, T]) with `pre` (FP32 [S, T]),
+/// rounds to BF16 matching mhc_collapse, and applies RMSNorm with `norm_weight` (BF16 [H]) into
+/// `x_norm` (BF16 [H, T]) in one GPU pass without writing the intermediate un-normalized tensor.
+void mhc_collapse_rmsnorm(const Tensor& residual, const Tensor& pre, const Tensor& norm_weight,
+                          std::int32_t streams, float eps, Tensor& x_norm, cudaStream_t stream);
+
+/// Initializes a pre-mix tensor `pre` (FP32 [S, T]) to one-hot stream 0 ([1, 0, ..., 0]) on GPU
+/// with zero host transfers (safe for CUDA graph capture).
+void mhc_init_pre_one_hot(Tensor& pre, std::int32_t streams, cudaStream_t stream);
+
 } // namespace infernix::ops

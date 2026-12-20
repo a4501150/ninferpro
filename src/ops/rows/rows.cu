@@ -95,6 +95,46 @@ void split_rows(const Tensor& in, std::span<Tensor* const> outs, cudaStream_t st
     if (error != cudaSuccess) { throw std::runtime_error(std::string("split_rows: ") + cudaGetErrorString(error)); }
 }
 
+namespace {
+
+__global__ void concat_kernel(const SplitTargets targets, int rows, __nv_bfloat16* __restrict__ out) {
+    const int r = blockIdx.x * blockDim.x + threadIdx.x;
+    const int t = blockIdx.y;
+    if (r >= rows) { return; }
+    int i = 0;
+    while (r >= targets.begin[i + 1]) { ++i; }
+    const int offset = targets.begin[i];
+    const int width  = targets.begin[i + 1] - offset;
+    out[static_cast<std::size_t>(t) * rows + r] =
+        targets.data[i][static_cast<std::size_t>(t) * width + (r - offset)];
+}
+
+} // namespace
+
+void concat_rows(std::span<const Tensor* const> ins, Tensor& out, cudaStream_t stream) {
+    require(contiguous_bf16(out) && !ins.empty() && ins.size() <= kMaxOutputs,
+            "concat needs BF16 [R, T] output and 1..8 inputs");
+    SplitTargets targets{};
+    targets.begin[0] = 0;
+    for (std::size_t i = 0; i < ins.size(); ++i) {
+        require(contiguous_bf16(*ins[i]) && ins[i]->ne[1] == out.ne[1],
+                "concat inputs must be BF16 [r_i, T]");
+        targets.data[i]      = static_cast<__nv_bfloat16*>(ins[i]->data);
+        targets.begin[i + 1] = targets.begin[i] + ins[i]->ne[0];
+    }
+    for (std::size_t i = ins.size(); i < kMaxOutputs; ++i) {
+        targets.begin[i + 1] = targets.begin[ins.size()];
+    }
+    require(targets.begin[ins.size()] == out.ne[0], "concat inputs must cover the output rows");
+    const int rows = out.ne[0];
+    concat_kernel<<<dim3((rows + kThreads - 1) / kThreads, out.ne[1]), kThreads, 0, stream>>>(
+        targets, rows, static_cast<__nv_bfloat16*>(out.data));
+    const cudaError_t error = cudaGetLastError();
+    if (error != cudaSuccess) {
+        throw std::runtime_error(std::string("concat_rows: ") + cudaGetErrorString(error));
+    }
+}
+
 void gather_columns(const Tensor& in, const Tensor& columns, Tensor& out, cudaStream_t stream) {
     require(contiguous_bf16(in) && contiguous_bf16(out) && columns.dtype == DType::I32 && columns.is_contiguous() &&
                 out.ne[0] == in.ne[0] && columns.numel() == out.ne[1],

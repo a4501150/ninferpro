@@ -1,6 +1,7 @@
 # Expert placement and offload tiers
 
-Offloaded MoE models — [GLM-5.3-Flash](glm5_3-flash.md) (12,096 routed experts) and
+Offloaded MoE models — [GLM-5.3-Flash](glm5_3-flash.md) (12,096 routed experts),
+[DeepSeek-V4.1-Flash](deepseek-v4_1-flash.md) (15,360 routed experts), and
 [Qwen3.8-Flash-Next](qwen3_8-flash-next.md) (24,576 routed experts) — share one three-tier offload
 runtime (`src/models/offload/`). Every routed expert lives in exactly one of **VRAM**, **RAM**, or
 **SSD** (the artifact file). Outputs are bit-identical in every placement; only speed and memory

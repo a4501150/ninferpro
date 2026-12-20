@@ -154,8 +154,8 @@ void speculative_accept_greedy_drafts(const Tensor& target_tokens, const Tensor&
  *   logits is FP32 or BF16 [R,K+1,B]; drafts is I32 [K,B]; candidate_ids is I32 [16,K,B];
  *   proposal_q is FP32 [16,K,B]. current_extents, round_lengths, round_anchors,
  *   licensed_counts, and accepted_drafts are I32 [B].
- *   The registered domains are token_domain=248077 with R=248320 and token_domain=154856 with
- *   R=154880, at K=1..63 and B=1..8. Each live draft
+ *   The registered domains are token_domain=248077 with R=248320, token_domain=154856 with
+ *   R=154880, and token_domain=129280 with R=129280, at K=1..63 and B=1..8. Each live draft
  *   position has distinct global candidate ids in [0,token_domain). proposal_q is the
  *   normalized FP32 distribution used to draw that draft; the draft occurs with positive q.
  *   For greedy rows without penalties, live target_tokens are the unpenalized target argmax

@@ -16,6 +16,7 @@ namespace infernix::product {
     if (value == "mtp") { return SpeculativeBackend::Mtp; }
     if (value == "dflash") { return SpeculativeBackend::DFlash; }
     if (value == "dflash2") { return SpeculativeBackend::DFlash2; }
+    if (value == "dspark") { return SpeculativeBackend::DSpark; }
     throw std::invalid_argument("invalid speculative backend: " + std::string(value));
 }
 
@@ -29,6 +30,8 @@ namespace infernix::product {
         return "dflash";
     case SpeculativeBackend::DFlash2:
         return "dflash2";
+    case SpeculativeBackend::DSpark:
+        return "dspark";
     }
     return "unknown";
 }
@@ -82,21 +85,25 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
         throw std::invalid_argument("ngram drafts must be 1..63 with a minimum match of 4..64");
     }
     if (options.draft_min_p > 0.0F && options.backend != SpeculativeBackend::Mtp &&
-        options.backend != SpeculativeBackend::DFlash2) {
-        throw std::invalid_argument("--spec-min-p requires --spec mtp or dflash2");
+        options.backend != SpeculativeBackend::DFlash2 &&
+        options.backend != SpeculativeBackend::DSpark) {
+        throw std::invalid_argument("--spec-min-p requires --spec mtp, dflash2, or dspark");
     }
     if (options.draft_tokens_auto && options.backend != SpeculativeBackend::Mtp &&
-        options.backend != SpeculativeBackend::DFlash2) {
-        throw std::invalid_argument("--draft-tokens auto requires --spec mtp or dflash2");
+        options.backend != SpeculativeBackend::DFlash2 &&
+        options.backend != SpeculativeBackend::DSpark) {
+        throw std::invalid_argument("--draft-tokens auto requires --spec mtp, dflash2, or dspark");
     }
-    if (!options.draft_model.empty() && options.backend != SpeculativeBackend::DFlash2) {
-        throw std::invalid_argument("--draft-model is a DFlash2 drafter: it requires --spec dflash2");
+    if (!options.draft_model.empty() && options.backend != SpeculativeBackend::DFlash2 &&
+        options.backend != SpeculativeBackend::DSpark) {
+        throw std::invalid_argument(
+            "--draft-model requires a companion drafter backend (--spec dflash2 or dspark)");
     }
     switch (options.backend) {
     case SpeculativeBackend::None:
         if (options.draft_tokens != 0 || options.proposal_head != ProposalHead::Full) {
             throw std::invalid_argument(
-                "--draft-tokens and --lm-head-draft require --spec mtp|dflash|dflash2");
+                "--draft-tokens and --lm-head-draft require --spec mtp|dflash|dflash2|dspark");
         }
         return;
     case SpeculativeBackend::Mtp:
@@ -114,6 +121,12 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
         if (options.draft_tokens_auto) { return; }
         if (options.draft_tokens == 0 || options.draft_tokens > 15) {
             throw std::invalid_argument("--spec dflash2 requires --draft-tokens in [1,15] or auto");
+        }
+        return;
+    case SpeculativeBackend::DSpark:
+        if (options.draft_tokens_auto) { return; }
+        if (options.draft_tokens == 0 || options.draft_tokens > 5) {
+            throw std::invalid_argument("--spec dspark requires --draft-tokens in [1,5] or auto");
         }
         return;
     }

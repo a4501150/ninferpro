@@ -1121,7 +1121,7 @@ ExpertResidency::FrameLease ExpertResidency::lend(std::uint64_t bytes, cudaStrea
     const auto first = pool.controller->choose_run(count, busy);
     if (!first) { throw std::logic_error("expert residency: no run of frames to lend"); }
     pool.commands.clear();
-    stats_.lend_evictions += pool.controller->lend(*first, count, pool.commands);
+    stats_.lend_evictions += pool.controller->lend(*first, count, pool.commands, experts_);
     report_evictions(pool.commands);
     sync_queue_pins();
     auto* base                = pool.base();

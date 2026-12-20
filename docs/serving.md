@@ -43,11 +43,14 @@ concurrent growth exhausts the pool, cached blocks are evicted first, then the s
 a request and restore it later. `--host-context-mib 14144` sizes the pinned Host pool that blocks
 and sparse state snapshots share.
 
-Other artifacts use the same command shape with their own path and profile values. Qwen3.8-Flash-Next
+Other artifacts use the same command shape with their own path and profile values. DeepSeek-V4.1-Flash
+uses its embedded DSpark companion (`--spec dspark --draft-model DeepSeek-V4.1-Flash-2.5bpw.dspark.infernix
+--draft-tokens auto`, 1..5 drafts or `auto`) and sibling `.engram` volume; Qwen3.8-Flash-Next
 takes its DFlash2 drafter from a companion artifact (`--spec dflash2 --draft-model
 Qwen3.8-Flash-Next-DFlash2-Infernix.infernix --draft-tokens auto`, with 1..7 drafts or `auto` and
 `--lm-head-draft` optional) or its bundled MTP layer (`--spec mtp --draft-tokens auto`); see the
-[Flash-Next guide](qwen3_8-flash-next.md) and [GLM-5.3-Flash guide](glm5_3-flash.md).
+[Flash-Next guide](qwen3_8-flash-next.md), [GLM-5.3-Flash guide](glm5_3-flash.md), and
+[DeepSeek-V4.1-Flash guide](deepseek-v4_1-flash.md).
 
 When `--model-id` is omitted, the server advertises and accepts the artifact's `metadata.name`,
 falling back to its architecture name when no name is stored. An explicit `--model-id` is a public
@@ -60,7 +63,7 @@ Vision residency must be chosen explicitly at startup with `--vision` (plus `--v
 or `--no-vision`. With `--no-vision`, Vision weights and Vision-specific unified-workspace extents
 are not allocated, and media requests and token-count requests fail with HTTP 400
 `vision_disabled`. Speculative residency is likewise required and frozen by
-`--spec none|mtp|dflash|dflash2` (with `--draft-tokens` required when `--spec` is not `none`);
+`--spec none|mtp|dflash|dflash2|dspark` (with `--draft-tokens` required when `--spec` is not `none`);
 passing `--spec none` loads no speculative backend.
 `--lm-head-draft` additionally loads the optimized proposal head. MTP (Qwen4) and companion DFlash2
 (Qwen4 and GLM-5.3-Flash) can be combined
@@ -1482,7 +1485,7 @@ model-specific notes live in [GLM-5.3-Flash](glm5_3-flash.md) and
 | `--keep-alive-timeout-sec N` | how long an HTTP connection stays open after its response finishes, for the client's next request on the same connection (valid range `1..3600`). The server advertises it as `Keep-Alive: timeout=N` and closes an idle connection 10 s later. Client pools reuse connections between turns; when the server closes a connection first, a client can write its next request onto it (even one that checks a pooled socket before reusing it, if the close is in flight between the check and the write) and loses that request: Bun's `fetch` and the AI SDK do not retry a POST. The timeout close is graceful (a FIN first, then a short drain of anything the client sent), and a request that does arrive re-arms the window on both sides. Two kinds of client pool meet it: one that reads `Keep-Alive: timeout` retires the connection by the advertised deadline, before the server's close; one that ignores the header keeps its own idle timeout, which the window must exceed. Bun's `fetch` (opencode's client) is of the second kind, with a 5-minute idle timeout that fires 4-5 minutes after the last response, so the default outlasts it. Set the window above the longest idle timeout of the header-blind client pools you serve. Each open connection holds a request worker (an idle one wakes every 10 ms) for its whole idle window; the pool ceiling (`--max-http-clients`) bounds how many | `360` |
 | `--max-http-clients N` | ceiling on simultaneous open HTTP connections. cpp-httplib runs each connection's keep-alive loop as a request-worker task, so an open connection — idle or not — holds a worker; the pool spawns on demand from the admission-sized base up to this ceiling, and connections beyond it queue (`--max-pending-requests` deep) before the accept loop refuses them. Values below the admission requirement are raised to it at startup | `64` |
 | `--prefill-chunk N` | text-prefill chunk in multiples of 128 | **required** |
-| `--prefill-chunk-beside-decode N` | `qwen4` and `glm5_next` prefill call size, a multiple of 128, while another request decodes | **required** |
+| `--prefill-chunk-beside-decode N` | `qwen4`, `glm5_next`, and `deepseek_v41` prefill call size, a multiple of 128, while another request decodes | **required** |
 | `--prefill-split-workspace-mib N` | workspace in MiB, `0..16384`, that FP32 prompt-attention partials may take when splitting keys across SMs (`0` turns splitting off; BF16 KV ignores it) | `256` |
 | `--log-stats-interval-ms N` | aggregate throughput report interval; `0` disables it | `5000` |
 | `--log-stats-panel on\|off` | pin the session statistics panel beneath the console log on an interactive terminal | `on` |
@@ -1494,7 +1497,7 @@ model-specific notes live in [GLM-5.3-Flash](glm5_3-flash.md) and
 | `--ram-headroom-mib N` | physical Host RAM in MiB left free by pinned weights and caches ([Expert placement](expert-placement.md#vram-and-host-ram-budgets)) | `2048` |
 | `--experts SPEC` | offloaded MoE three-tier placement (`vram=all`, or shares/counts; [Expert placement](expert-placement.md#startup-placement-forms)) | **required** (unless `--expert-placement` or `--expert-ram-mib`) |
 | `--expert-ram-mib N` | offloaded MoE Host RAM budget in MiB for routed experts (positive integer); cannot combine with `--experts` / `--expert-placement` ([Expert placement](expert-placement.md#startup-placement-forms)) | unset |
-| `--ngram-residency ram\|volume` | Qwen3.8-Flash-Next PLE n-gram table residency ([guide](qwen3_8-flash-next.md#ple-n-gram-table)) | **required** when `--ngram-volume` is set |
+| `--ngram-residency ram\|volume` | Qwen3.8-Flash-Next PLE n-gram or DeepSeek-V4.1-Flash Engram volume residency (`volume` for DeepSeek-V4.1-Flash; [Qwen guide](qwen3_8-flash-next.md#ple-n-gram-table), [DeepSeek guide](deepseek-v4_1-flash.md#run)) | **required** when `--ngram-volume` is set |
 | `--cpu-expert-workers N` | offloaded MoE CPU expert worker threads (`0..256`; `0` disables CPU-served misses; clamped to host hardware threads; [Expert placement](expert-placement.md#cpu-expert-offload-tuning)) | **required** |
 | `--cpu-expert-jobs N` | offloaded MoE maximum CPU-served misses per layer call (`0..512`; `0` disables CPU-served misses) | **required** |
 | `--cpu-pcie-share SPEC` | offloaded MoE host-memory misses kept on PCIe staging (the rest go to CPU up to `--cpu-expert-jobs`): `N` (`0..256` 256ths), `P%` (`0%..100%`), or `narrow,wide[@cols]` (e.g. `128,104@4` or `50%,40.6%@4`) | **required** |
@@ -1508,14 +1511,14 @@ model-specific notes live in [GLM-5.3-Flash](glm5_3-flash.md) and
 | `--request-log-keep N` | rotated request-log files kept (`0..1000`); requires `--request-log-max-mib` | `4` |
 | `--response-store-max-records N` | maximum locally retained Responses objects | `1024` |
 | `--response-store-max-mib N` | total local Response envelope/Item/context budget | `256` |
-| `--route-trace PATH` | Qwen3.8-Flash-Next and GLM-5.3-Flash: write the expert-routing trace `tools/expert_cache_replay/host_tier.py` replays — a header, one record per prefill, forced, decode and verify round, and one per CUDA-graph instantiation; no decode-path work when unset | disabled |
+| `--route-trace PATH` | offloaded MoE families (`qwen4`, `glm5_next`, `deepseek_v41`): write the expert-routing trace `tools/expert_cache_replay/host_tier.py` replays — a header, one record per prefill, forced, decode and verify round, and one per CUDA-graph instantiation; no decode-path work when unset | disabled |
 | `--kv-dtype bf16\|int8\|fp8\|nvfp4\|k8v4\|vq2\|k4v2` | KV-cache storage; `vq2` and `k4v2` are the 2-bit and 4-bit-K vector-quantized formats ([sizes](maintainer/paged-kv-cache.md#43-closed-device-plane-orders)) | **required** |
-| `--logits-dtype fp32\|bf16` | the vocabulary head's logits, which the sampler, greedy selection, draft acceptance, constraints and scoring read, on every route (Qwen3.8-Flash-Next and GLM-5.3-Flash): `fp32`, the head's sums without a final rounding, or `bf16`, each logit rounded once to BF16 as Hugging Face Transformers returns them (near-equal logits then become exact ties, which selection breaks by token id); for comparisons with engines and references that round them. The Qwen3.5 family's head writes BF16 only and refuses `fp32` | `fp32` |
-| `--spec none\|mtp\|dflash\|dflash2` | speculative backend (`none` disables speculative decoding explicitly) | **required** |
-| `--draft-tokens N\|auto` | MTP `1..7` (Qwen3.5/3.6 `1..5`); DFlash/DFlash2 `1..15` (Qwen3.8-Flash-Next and GLM-5.3-Flash DFlash2 `1..7`). `N` drafts and verifies N tokens every round (fewer only near the output limit). `auto` on Qwen3.8-Flash-Next DFlash2: each round drafts 7 and verifies the number its drafts' calibrated probabilities make fastest ([guide](qwen3_8-flash-next.md#run)); on GLM-5.3-Flash rounds draft 5 and verify the calibrated number via online per-batch `RoundCostModel` ([design §10.2](maintainer/glm5_3-flash-design.md#102-draft-policy)). `auto` (MTP): each round drafts the length the request's learned acceptance makes fastest (`0..7` on Qwen3.8-Flash-Next, `1..5` on Qwen3.5/3.6) | **required** when `--spec != none` |
+| `--logits-dtype fp32\|bf16` | the vocabulary head's logits, which the sampler, greedy selection, draft acceptance, constraints and scoring read, on every route: `fp32`, the head's sums without a final rounding, or `bf16`, each logit rounded once to BF16 as Hugging Face Transformers returns them (near-equal logits then become exact ties, which selection breaks by token id); for comparisons with engines and references that round them | `fp32` |
+| `--spec none\|mtp\|dflash\|dflash2\|dspark` | speculative backend (`none` disables speculative decoding explicitly) | **required** |
+| `--draft-tokens N\|auto` | MTP `1..7`; DFlash/DFlash2 `1..15` (`qwen4`/`glm5_next` DFlash2 `1..7`); DSpark `1..5`. `N` drafts and verifies N tokens every round (fewer only near the output limit). `auto` drafts up to the family ceiling (7 on `qwen4`, 5 on `glm5_next` DFlash2 and `deepseek_v41` DSpark) and verifies the depth chosen online from calibrated draft probabilities and `RoundCostModel` | **required** when `--spec != none` |
 | `--lm-head-draft` | optimized proposal head | off |
-| `--draft-model FILE` | Qwen3.8-Flash-Next and GLM-5.3-Flash with `--spec dflash2`: the DFlash2 drafter's companion artifact (`tools.convert --components dflash2`); Qwen3.5/3.6 artifacts bundle their drafters and refuse it | unset |
-| `--spec-min-p P` | Qwen3.8-Flash-Next with `--spec mtp` or `--spec dflash2`, and GLM-5.3-Flash with `--spec dflash2`, only: a one-request round verifies its drafts up to the first whose drafter probability (MTP's draft head, DFlash2's candidate selector) is below `P`, `0..1`; `0` verifies every draft | `0` |
+| `--draft-model FILE` | Companion drafter artifact: DFlash2 (`qwen4`, `glm5_next`; `tools.convert --components dflash2`) or DSpark (`deepseek_v41`; `tools.convert --components dspark`) | unset |
+| `--spec-min-p P` | MTP, DFlash2, or DSpark: a one-request round verifies its drafts up to the first whose drafter probability is below `P`, `0..1`; `0` verifies every draft | `0` |
 | `--ngram-draft-tokens N` | verified n-gram copy proposals per round beside the `--spec` drafter (Qwen3.8-Flash-Next: also alone, `1..15`), `1..63`; `0` disables; see [ngram copy proposals](ngram.md) | `0` |
 | `--ngram-min-match N` | minimum matched tokens for an n-gram proposal, `4..64` | `12` |
 | `--ngram-archive-mib N` | RAM archive that keeps n-gram sources across the requests of a conversation; requires `--ngram-draft-tokens`; `0` keeps drafting request-local | `0` |
@@ -1705,11 +1708,11 @@ profile by hand for another GPU, host RAM size, or artifact:
 | `vram-headroom-mib` | `1024` with a display and fixed/resident KV pool, `512` with a display and elastic KV pool, or `256` on a headless GPU. |
 | `experts` | Available expert VRAM is `vram_free - dense_weights - kv_pool - workspace - staging - graph_reserve - vram_headroom`, where `graph_reserve = max(256 MiB, 128 MiB + 4 MiB * min(graphs, 32))`. Use `vram=100%` when every routed expert fits; otherwise size `vram=P%` to stay under ~95% VRAM, place the remainder in `ram=Q%` inside spare host RAM (`ram_free - ram_headroom - host_context - pinned_embeddings - vision_tower - 1.3 GiB`), and spill any excess to `ssd=R%` ([Expert placement](expert-placement.md#vram-and-host-ram-budgets)). |
 | `host-context-mib` | `lines * KV_bytes(max-context) + 4 * max-concurrency * snapshot_bytes`, rounded to 64 MiB and kept at or below half of spare host RAM after RAM-tier experts. Use `lines = 1` when `kv-capacity >= max-concurrency * max-context` and `lines = 2..3` when KV is oversubscribed (snapshots are ~110 MiB on Qwen3.8-Flash-Next and ~141 MiB plain / ~181 MiB with DFlash2 on GLM-5.3-Flash). Set `0` only alongside `prefix-cache-disk`. |
-| `prefill-chunk` | Positive multiple of 128: `16384` for Qwen3.8-Flash-Next (~4.5 GiB peak workspace; use `4096` or `8192` on 32 GB GPUs) and `4096` for GLM-5.3-Flash. |
-| `prefill-chunk-beside-decode` | `1024` (positive multiple of 128) to bound decode jitter while another lane prefills. |
-| `cpu-expert-workers`, `cpu-expert-jobs` | `min(14, hw_threads)` workers (`16` for Qwen3.8 GGUF) and `16` jobs per layer call (`0` disables CPU-served misses). |
-| `cpu-pcie-share` | Fraction in 256ths kept on PCIe (rest to CPU). On x16 links (`>= 40 GB/s`): `"128,120@4"` (GLM NVFP4), `"128,104@4"` (GLM GSQ-Q4), `"104"` (Qwen3.8 NVFP4), `"104,85@8"` (Qwen3.8 GGUF). On narrower links (`< 40 GB/s`, e.g. x8): `"128,64@4"` (GLM), `"85,51@8"` (Qwen3.8 NVFP4), `"85,64@8"` (Qwen3.8 GGUF). Keep narrow share `>= 128` on partially resident GLM splits so two-miss layers keep warming VRAM landing frames. |
-| `ngram-residency` | Qwen3.8-Flash-Next: `volume` (170 MB row cache, recommended for the 109 GB BF16 table); `ram` only when the full table fits pinned beside RAM experts and prefix cache. |
+| `prefill-chunk` | Positive multiple of 128: `16384` for Qwen3.8-Flash-Next (~4.5 GiB peak workspace; use `4096` or `8192` on 32 GB GPUs), `4096` for GLM-5.3-Flash, and `2048` for DeepSeek-V4.1-Flash. |
+| `prefill-chunk-beside-decode` | `1024` (`256` on DeepSeek-V4.1-Flash; positive multiple of 128) to bound decode jitter while another lane prefills. |
+| `cpu-expert-workers`, `cpu-expert-jobs` | `min(14, hw_threads)` workers (`16` for Qwen3.8 GGUF) and `16` jobs per layer call; set both to `0` on DeepSeek-V4.1-Flash EXL3 (pure GPU + PCIe Gen5 staging beats CPU EXL3). |
+| `cpu-pcie-share` | Fraction in 256ths kept on PCIe (rest to CPU). On x16 links (`>= 40 GB/s`): `"128,120@4"` (GLM NVFP4), `"128,104@4"` (GLM GSQ-Q4), `"104"` (Qwen3.8 NVFP4), `"104,85@8"` (Qwen3.8 GGUF), `"0"` with `0` workers (DeepSeek-V4.1 EXL3). On narrower links (`< 40 GB/s`, e.g. x8): `"128,64@4"` (GLM), `"85,51@8"` (Qwen3.8 NVFP4), `"85,64@8"` (Qwen3.8 GGUF). Keep narrow share `>= 128` on partially resident GLM splits so two-miss layers keep warming VRAM landing frames. |
+| `ngram-residency` | Qwen3.8-Flash-Next: `volume` (170 MB row cache, recommended for the 109 GB BF16 table) or `ram`; DeepSeek-V4.1-Flash: `volume` (parallel `O_DIRECT` AIO Engram volume). |
 | `vision-offload` | `on` streams the vision tower from pinned RAM (~856 MiB Qwen3.8, ~1.13 GB GLM) through lent frames with zero idle VRAM (~2.5 ms upload overhead); `off` keeps it resident in VRAM. |
 
 ## Live metrics
@@ -1732,7 +1735,7 @@ curl http://127.0.0.1:8080/metrics
 | `infernix_generation_tokens_total`, `infernix_decode_tokens_total` | All committed outputs, or decode/control outputs excluding the first token; include thinking and injected control tokens |
 | `infernix_mixed_rounds_total` | Decode rounds whose Forward also ran a prompt call (prefill beside decode) |
 | `infernix_decode_{graph_replays,eager_executions,graph_captures}_total` | Decode-path CUDA graph bodies by how they ran: replayed from a captured executable, run eagerly (a shape's first round), or captured into a new graph. A verified round replays several graphs, so these count bodies, not rounds |
-| `infernix_spec_decode_{rounds,draft_tokens,accepted_tokens,fallback_steps}_total{backend}` | Live native speculative work, labeled by the engine's own drafter backend names (`mtp`, `dflash`, `dflash2`; the neural counters are live, `ngram` copy proposals aggregate at request settlement) |
+| `infernix_spec_decode_{rounds,draft_tokens,accepted_tokens,fallback_steps}_total{backend}` | Live native speculative work, labeled by the engine's own drafter backend names (`mtp`, `dflash`, `dflash2`, `dspark`; the neural counters are live, `ngram` copy proposals aggregate at request settlement) |
 | `infernix_spec_decode_accepted_positions_total{position}` | The acceptance-length distribution across settled requests: rounds whose accepted sequence reached each draft position (position 1 is the first draft token), up to the widest verification the options allow |
 | `infernix_{preemptions,snapshot_restores,replay_restores}_total` | Pressure pauses and recovery routes; a snapshot restore resumed from a cache snapshot at the paused frontier |
 | `infernix_{root,prefix}_selections_total` | Initial bindings from the root and from a prefix-cache snapshot |
@@ -1741,7 +1744,7 @@ curl http://127.0.0.1:8080/metrics
 | `infernix_prefix_cache_host_{image_writes,block_writes,image_restores,block_restores,snapshot_evictions,backed_evictions,dead_reclaims}_total`, `infernix_prefix_cache_device_evictions_total`, `infernix_prefix_cache_held_host_refusals_total` | Host tier traffic and evictions; `backed_evictions` counts Host copies dropped because the Disk tier also holds them |
 | `infernix_prefix_cache_disk_{capacity,used}_bytes`, `infernix_prefix_cache_disk_{image_writes,block_writes,write_bytes,fetches,read_bytes,failures}_total` | The prefix cache's Disk tier (`--prefix-cache-disk`; zero without one): its size and use, what was written to it and read back, and failed transfers or images that no longer match their record |
 | `infernix_device_kv_{used,capacity}_pages`, `infernix_device_state_{used,capacity}_slots` | Physical Main KV and StateImage occupancy; cached blocks and snapshots also occupy these pools |
-| `infernix_expert_cache_{routed,hits}_total`, `infernix_expert_cache_{promotion,demotion}_bytes_total` | The routed-expert cache (offloaded MoE families: Qwen3.8-Flash-Next and GLM-5.3-Flash): aggregate routed uses and VRAM-frame hits, and the bytes promotions copied into VRAM and demotions copied out to the RAM tier; the series are present only when the model has an expert cache |
+| `infernix_expert_cache_{routed,hits}_total`, `infernix_expert_cache_{promotion,demotion}_bytes_total` | The routed-expert cache (offloaded MoE families: Qwen3.8-Flash-Next, GLM-5.3-Flash, and DeepSeek-V4.1-Flash): aggregate routed uses and VRAM-frame hits, and the bytes promotions copied into VRAM and demotions copied out to the RAM tier; the series are present only when the model has an expert cache |
 | `infernix_host_work_seconds_total{phase}`, `infernix_device_wait_seconds_total` | Instrumented worker wall time; device wait is not CUDA kernel time |
 | `infernix_phase_work_seconds_total{phase,work}` | The same worker time split by decode, prefill and control class (`work="host"` or `"device_wait"`); each class's host time is a subset of the exclusive phases |
 | `infernix_constraint_requests_total{outcome}`, `infernix_constraint_cache_total{result}` | Settled constrained requests by completion state and compilation-cache access |

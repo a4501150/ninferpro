@@ -127,10 +127,12 @@ std::size_t Forward::workspace_bytes(const TextConfig& c, std::int32_t columns, 
     const std::size_t e = c.moe.experts, k = c.moe.top_k;
     const auto entries  = static_cast<std::int32_t>(k * t);
     const std::int32_t max_jobs = std::min(static_cast<std::int32_t>(e), entries);
+    const auto bank_kind = c.ggml_experts ? ops::offloaded_moe::ExpertBankKind::kGgml
+                                          : ops::offloaded_moe::ExpertBankKind::kNvfp4;
     const std::size_t moe_experts_ws = ops::moe_experts_workspace_bytes(
         max_jobs, entries, static_cast<std::int32_t>(t), ops::offloaded_moe::ExpertActivation::kA16,
         c.ggml_experts ? ops::offloaded_moe::WideA16::kGgmlBf16 : ops::offloaded_moe::WideA16::kA4Residual,
-        expert_geometry(c));
+        expert_geometry(c), bank_kind);
     const std::size_t moe =
         aligned(e * t * f32) + aligned(k * t * 4) + aligned(k * t * f32) + aligned(t * f32) +
         aligned(ops::moe_dispatch_bytes(static_cast<std::int32_t>(e), entries)) + aligned(h * k * t * bf) +
@@ -545,11 +547,13 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t moe_l
     const std::int32_t max_jobs     = std::min(E, K * T);
     const auto geometry             = expert_geometry(config_);
     const auto& planes              = p.bank->planes;
-    const bool ggml_bank            = planes.gate_up_format != QType::NVFP4_MUL;
+    const auto bank_kind            = ops::offloaded_moe::expert_bank_kind(planes.gate_up_format);
+    const bool ggml_bank            = bank_kind == ops::offloaded_moe::ExpertBankKind::kGgml;
     const auto wide_a16             = ggml_bank ? ops::offloaded_moe::WideA16::kGgmlBf16
                                                 : ops::offloaded_moe::WideA16::kA4Residual;
     const DeviceSpan expert_ws = work_.alloc_bytes(ops::moe_experts_workspace_bytes(
-        max_jobs, K * T, T, ops::offloaded_moe::ExpertActivation::kA16, wide_a16, geometry));
+        max_jobs, K * T, T, ops::offloaded_moe::ExpertActivation::kA16, wide_a16, geometry,
+        bank_kind));
 
     std::int32_t* route_log = nullptr;
     if (experts_.route_log != nullptr) {
@@ -584,11 +588,11 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t moe_l
         // A GGUF import's bank: its own record size in frames of its pool's pitch, the exact A16
         // kernels (or, under ggml-bf16-prefill, the BF16 tiles for wide jobs) and the exact CPU
         // route for misses. Stages copy the record rounded up to 16 bytes (the stride's zero padding).
-        source.ggml = ops::MoeGgmlBank{.gate_up_format = planes.gate_up_format,
-                                       .down_format    = planes.down_format,
-                                       .gate_row_bytes = static_cast<std::uint32_t>(planes.gate_row_bytes),
-                                       .down_row_bytes = static_cast<std::uint32_t>(planes.down_row_bytes),
-                                       .record_bytes   = (planes.record_bytes + 15) / 16 * 16};
+        source.bank = ops::MoeWeightBank{.gate_up_format = planes.gate_up_format,
+                                         .down_format    = planes.down_format,
+                                         .gate_row_bytes = static_cast<std::uint32_t>(planes.gate_row_bytes),
+                                         .down_row_bytes = static_cast<std::uint32_t>(planes.down_row_bytes),
+                                         .record_bytes   = (planes.record_bytes + 15) / 16 * 16};
     }
     // Every expert holds a frame: no call can miss, so it runs as one pass over every job with no
     // staging, fork, landing, CPU or fetch channel (the same arithmetic per expert, the same bits).

@@ -30,6 +30,14 @@ record deterministic golden tokens on the production route without the drafter a
 invariance across live expert-placement switches. On `glm5_next`, `make t1 SWEEP=1` and `PROFILE=1`
 do not apply (no speed-of-light fields, no `--sections`).
 
+`deepseek_v41` follows the same offloaded-Program T1 pattern as `glm5_next`: its 158.8 GiB EXL3
+routed experts span VRAM frames and pinned Host RAM, so `infernix_deepseek_v41_round_bench`
+builds the family's instance with `--experts` (default `vram=50%,ram=50%`, pure GPU + PCIe
+staging, golden shapes `1x1,2x1,4x1,6x1`, `--determinism 2`) and hashes every row's greedy tokens.
+Its T2 smoke test (`infernix_deepseek_v41_smoke_real_test`, `make t2 FAMILY=deepseek_v41`) checks
+concurrent greedy bit-exactness, zero-token and chunk-grid prefix-cache resume, live placement
+switches, golden tokens, and (when `INFERNIX_DEEPSEEK_DRAFT` is set) DSpark bit-exact parity.
+
 ## The round bench
 
 One generation round of each requested shape through the production Forward and its CUDA Graph,

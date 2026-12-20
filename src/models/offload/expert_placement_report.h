@@ -80,7 +80,8 @@ namespace infernix::models::offload {
     const runtime::ExpertsSpec spec  = runtime::parse_experts_spec(experts_spec);
     const auto [vram, ram]           = runtime::experts_spec_counts(spec, now.total_experts);
     const std::uint64_t frames_bytes = vram * now.frame_bytes;
-    const std::uint64_t available    = now.vram_free + now.pool_bytes;
+    const std::uint64_t available     = now.vram_free + now.pool_bytes;
+    const std::uint64_t ram_available = now.host_available + now.tier_slots * now.expert_record_bytes;
     return {.total_experts     = now.total_experts,
             .vram_experts      = vram,
             .ram_experts       = ram,
@@ -90,7 +91,7 @@ namespace infernix::models::offload {
             .ram_expert_bytes  = ram * now.expert_record_bytes,
             .ram_tier_slots    = now.tier_slots,
             .fits              = frames_bytes <= available,
-            .ram_fits          = ram * now.expert_record_bytes <= now.host_available};
+            .ram_fits          = ram * now.expert_record_bytes <= ram_available};
 }
 
 } // namespace infernix::models::offload

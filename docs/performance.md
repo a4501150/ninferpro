@@ -21,6 +21,18 @@ make t3 FAMILY=glm5_next T3_CONFIG=configs/GLM-5.3-Flash-GSQ.toml \
   PLACEMENTS='vram=59%,ram=41%;vram=45%,ram=55%;vram=40%,ram=40%,ssd=20%;vram=59%,ram=41%'
 ```
 
+## DeepSeek-V4.1-Flash
+
+The EXL3 2.5 bpw serving profile (`configs/DeepSeek-V4.1-Flash-2.5bpw.toml`, `vram=48%,ram=52%`,
+6 lanes × 524K over a 1M unified native-FP4 KV pool, DSpark 3.0 bpw `auto`, pure GPU + PCIe Gen5
+staging) is summarized in [DeepSeek-V4.1-Flash guide](deepseek-v4_1-flash.md#performance)
+(`short_C1` 114, `ctx30k_C1` 119, `prefill30k` 4,020, `C6_agg` 159 tok/s). Reproduce with
+production stopped:
+
+```bash
+make t3 FAMILY=deepseek_v41
+```
+
 ## Qwen3.8-Flash-Next
 
 The four-placement live-switch table (`vram=100%`, `65/15/20`, `50/50`, `50/0/50`, return to

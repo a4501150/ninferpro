@@ -24,6 +24,7 @@ command-line spelling and defaults.
 | Document | Purpose |
 |---|---|
 | [GLM-5.3-Flash](glm5_3-flash.md) | **default model**: NVFP4 and GSQ-Q4 GGUF conversion, 6 × 524K over 1M unified INT8 KV, centralized 3-tier prefix cache (GPU idle-lane + Host RAM + optional Disk), online multi-row DFlash2, vision, and T3/frontier performance |
+| [DeepSeek-V4.1-Flash](deepseek-v4_1-flash.md) | EXL3 2.5 bpw trellis conversion + Engram FP8 volume + DSpark 3.0 bpw companion drafter, 6 × 524K over 1M unified native-FP4 KV, bit-packed DSA indexer mask, centralized 3-tier prefix cache, pure GPU + PCIe Gen5 staging, and T3 performance |
 | [Qwen3.8-Flash-Next](qwen3_8-flash-next.md) | NVFP4 (recipes A–C), IQ3_S GGUF, and FP8 conversion; PLE n-gram volumes; YaRN; centralized 3-tier prefix cache with optional Disk tier; DFlash2/MTP |
 
 ## Repository-local guides

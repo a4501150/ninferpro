@@ -731,6 +731,25 @@ struct spread_expression : public expression {
 
     std::string type() const override { return "SpreadExpression"; }
 
+    value execute_impl(context& ctx) override { return argument->execute(ctx); }
+
+    void visit(context& ctx) override {
+        ctx.visitor(false, this, {{"argument", {argument.get()}}});
+    }
+};
+
+struct mapping_spread_expression : public expression {
+    statement_ptr argument;
+
+    explicit mapping_spread_expression(statement_ptr&& argument)
+        : argument(std::move(argument)) {
+        chk_type<expression>(this->argument);
+    }
+
+    std::string type() const override { return "MappingSpreadExpression"; }
+
+    value execute_impl(context& ctx) override { return argument->execute(ctx); }
+
     void visit(context& ctx) override {
         ctx.visitor(false, this, {{"argument", {argument.get()}}});
     }

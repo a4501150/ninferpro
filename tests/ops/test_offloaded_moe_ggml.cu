@@ -251,7 +251,8 @@ void run(QType gu, QType down, int columns, std::mt19937& rng, Spread spread = S
     void* d_workspace = nullptr;
     cuda_check(cudaMalloc(&d_workspace, infernix::ops::moe_experts_workspace_bytes(max_jobs, top_k * columns, columns,
                                                                                   moe::ExpertActivation::kA16,
-                                                                                  moe::WideA16::kExact, geometry)),
+                                                                                  moe::WideA16::kExact, geometry,
+                                                                                  moe::ExpertBankKind::kGgml)),
                "cudaMalloc");
     std::vector<moe::ExpertScales> scales(experts);
     auto* d_scales = device_copy(scales);
@@ -265,9 +266,9 @@ void run(QType gu, QType down, int columns, std::mt19937& rng, Spread spread = S
     // The CPU route (ops/offloaded_sparse_moe/cpu/ggml_expert.h) serving misses through the mapped
     // channel, as the Program's service does for decode and short calls.
     std::vector<moe::ExpertScales> no_scales(experts);
-    const moe::GgmlExpertFormat format{.gate_up = gu, .down = down, .gate_row_bytes = row_bytes(gu, H),
-                                       .down_row_bytes = row_bytes(down, I)};
-    moe::CpuMissService service({{.records = host, .record_stride = stride, .scales = no_scales.data(), .ggml = format}},
+    const moe::ExpertFormat format{.gate_up = gu, .down = down, .gate_row_bytes = row_bytes(gu, H),
+                                   .down_row_bytes = row_bytes(down, I)};
+    moe::CpuMissService service({{.records = host, .record_stride = stride, .scales = no_scales.data(), .format = format}},
                                 {.workers = 4, .max_jobs = 8, .max_columns = 64, .pcie_divisor = 2, .cpus = {},
                                  .activation = moe::ExpertActivation::kA16, .geometry = geometry});
 
@@ -295,7 +296,7 @@ void run(QType gu, QType down, int columns, std::mt19937& rng, Spread spread = S
         source.activation   = moe::ExpertActivation::kA16;
         source.frame_stride = pitch;
         source.geometry     = geometry;
-        source.ggml         = {.gate_up_format = gu,
+        source.bank         = {.gate_up_format = gu,
                                .down_format    = down,
                                .gate_row_bytes = row_bytes(gu, H),
                                .down_row_bytes = row_bytes(down, I),
@@ -471,7 +472,8 @@ void run_bf16(QType gu, QType down, int columns, std::mt19937& rng, const moe::G
     void* d_workspace = nullptr;
     cuda_check(cudaMalloc(&d_workspace, infernix::ops::moe_experts_workspace_bytes(max_jobs, top_k * columns, columns,
                                                                                   moe::ExpertActivation::kA16,
-                                                                                  moe::WideA16::kGgmlBf16, geometry)),
+                                                                                  moe::WideA16::kGgmlBf16, geometry,
+                                                                                  moe::ExpertBankKind::kGgml)),
                "cudaMalloc");
     std::vector<moe::ExpertScales> scales(experts);
     auto* d_scales = device_copy(scales);
@@ -487,7 +489,7 @@ void run_bf16(QType gu, QType down, int columns, std::mt19937& rng, const moe::G
         source.wide_a16     = route;
         source.frame_stride = stride;
         source.geometry     = geometry;
-        source.ggml         = {.gate_up_format = gu, .down_format = down, .gate_row_bytes = gr, .down_row_bytes = dr,
+        source.bank         = {.gate_up_format = gu, .down_format = down, .gate_row_bytes = gr, .down_row_bytes = dr,
                                .record_bytes = record};
         Tensor tx(d_x, DType::BF16, {H, columns});
         Tensor out(d_out, DType::BF16, {H, top_k * columns});
@@ -634,7 +636,8 @@ void bench(QType gu, QType down, int columns, std::mt19937& rng, moe::WideA16 ro
     void* d_workspace = nullptr;
     cuda_check(cudaMalloc(&d_workspace, infernix::ops::moe_experts_workspace_bytes(experts, top_k * columns, columns,
                                                                                   moe::ExpertActivation::kA16, route,
-                                                                                  geometry)),
+                                                                                  geometry,
+                                                                                  moe::ExpertBankKind::kGgml)),
                "cudaMalloc");
     std::vector<moe::ExpertScales> scales(experts);
     auto* d_scales = device_copy(scales);
@@ -648,7 +651,7 @@ void bench(QType gu, QType down, int columns, std::mt19937& rng, moe::WideA16 ro
     source.frame_stride = stride;
     source.wide_a16     = route;
     source.geometry     = geometry;
-    source.ggml         = {.gate_up_format = gu, .down_format = down, .gate_row_bytes = row_bytes(gu, H),
+    source.bank         = {.gate_up_format = gu, .down_format = down, .gate_row_bytes = row_bytes(gu, H),
                            .down_row_bytes = row_bytes(down, I), .record_bytes = record};
     Tensor tx(d_x, DType::BF16, {H, columns});
     Tensor out(d_out, DType::BF16, {H, top_k * columns});

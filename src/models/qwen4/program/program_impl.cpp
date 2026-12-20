@@ -678,7 +678,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
             service_layers.push_back({.records       = reinterpret_cast<const std::uint8_t*>(layer.moe.bank->planes.records),
                                       .record_stride = layer.moe.bank->planes.record_stride,
                                       .scales        = layer.moe.bank->scales.data(),
-                                      .ggml          = ggml_format(*layer.moe.bank)});
+                                      .format        = expert_format(*layer.moe.bank)});
         }
         cpu_service_ = std::make_unique<ops::offloaded_moe::CpuMissService>(
             std::move(service_layers),

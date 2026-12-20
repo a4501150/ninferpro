@@ -50,15 +50,21 @@ struct MoeRouting {
 /// logits: FP32 [E + 1, T], the router rows followed by the shared-expert gate row.
 void moe_route(const Tensor& logits, std::int32_t top_k, MoeRouting& routing, cudaStream_t stream);
 
+/// Score nonlinearity for noaux_tc routing:
+///   - Sigmoid:      s_i = 1 / (1 + exp(-logit_i))
+///   - SqrtSoftplus: s_i = sqrt(max(softplus(logit_i), 0)), softplus(v) = v > 20 ? v : log1p(exp(v))
+enum class NoauxScore : std::uint8_t { Sigmoid, SqrtSoftplus };
+
 /// The noaux_tc routing variant: logits FP32 [E, T] (no shared-gate row) and bias FP32 [E]; column
-/// t selects the top-k of sigmoid(logit_i) + bias_i (larger score first, the lower expert id on
-/// exact ties) and weights w_i = routed_scale * s_i / (sum of the k selected s + 1e-20), the sum
-/// added in selection order. routing.shared_gate is 1 for every column, so moe_combine computes
+/// t selects the top-k of s_i + bias_i (larger score first, the lower expert id on exact ties) and
+/// weights w_i = routed_scale * s_i / (sum of the k selected s + 1e-20), the sum added in
+/// selection order. routing.shared_gate is 1 for every column, so moe_combine computes
 /// y = bf16(sum_i w_i y_i + shared) unchanged (an ungated shared expert's addition). Router logits
 /// stay FP32 and the selection's order is fixed, so a column's routing never depends on the batch
 /// shape. Oracle: the formula in FP64, exact ids.
 void moe_route_noaux_tc(const Tensor& logits, const Tensor& bias, float routed_scale,
-                        std::int32_t top_k, MoeRouting& routing, cudaStream_t stream);
+                        std::int32_t top_k, MoeRouting& routing, cudaStream_t stream,
+                        NoauxScore score = NoauxScore::Sigmoid);
 
 /// Device-side dispatch of the routed (column, slot) entries by expert. Every array is
 /// caller-owned device memory sized for `max_entries = k * T` entries and E experts.
@@ -87,7 +93,8 @@ void moe_route_dispatch(const Tensor& logits, std::int32_t top_k, MoeRouting& ro
 /// moe_route_noaux_tc then moe_dispatch in one kernel for decode and verification widths.
 void moe_route_dispatch_noaux_tc(const Tensor& logits, const Tensor& bias, float routed_scale,
                                  std::int32_t top_k, MoeRouting& routing, MoeDispatch& dispatch,
-                                 std::int32_t* route_log, cudaStream_t stream);
+                                 std::int32_t* route_log, cudaStream_t stream,
+                                 NoauxScore score = NoauxScore::Sigmoid);
 
 /// The layer's routed expert records: expert e's record is at frame_base + frames[e] *
 /// record_stride when frames[e] >= 0, else at host_records + e * record_stride (pinned host
@@ -175,19 +182,22 @@ struct MoeFetchChannel {
     std::int32_t layer                          = 0;
 };
 
-/// The record geometry of an exact-arithmetic expert bank: a GGUF (ggml) bank
-/// (docs/maintainer/qwen3_8-flash-next-design.md §6.3, storage layouts §8: gate rows, up rows in gate_up_format, then
-/// down rows in down_format, every row verbatim ggml blocks) or a block-FP8 bank (fp8_expert_b128_v1,
-/// both formats FP8_E4M3FN_B128: the rows, one byte per weight, then their BF16 tile scales;
-/// storage layouts §9). gate_up_format == NVFP4_MUL selects the NVFP4 record and its
-/// routes. Both banks run exact A16 arithmetic on every column count, so their outputs depend on
-/// neither placement nor batch.
-struct MoeGgmlBank {
-    QType gate_up_format       = QType::NVFP4_MUL;
-    QType down_format          = QType::NVFP4_MUL;
-    std::uint32_t gate_row_bytes = 0;
+/// Weight-bank format metadata for an expert layer: selects the backend via `kind()`
+/// (`kNvfp4`, `kGgml`, `kFp8Block`, `kExl3`).
+///   - kNvfp4:    gate_up_format == NVFP4_MUL (default); record_bytes derived from geometry.
+///   - kGgml:     GGUF rows (gate, up in gate_up_format; down in down_format), verbatim blocks.
+///   - kFp8Block: fp8_expert_b128_v1 (both FP8_E4M3FN_B128; rows then BF16 tile scales).
+///   - kExl3:     EXL3 trellis mul1 records (gate, up, down dense payloads; core/exl3_format.h).
+struct MoeWeightBank {
+    QType gate_up_format         = QType::NVFP4_MUL;
+    QType down_format            = QType::NVFP4_MUL;
+    std::uint32_t gate_row_bytes = 0; // GGUF / FP8 row bytes (0 for NVFP4 / EXL3)
     std::uint32_t down_row_bytes = 0;
-    std::uint64_t record_bytes = 0; // bytes a stage copies: the record rounded up to 16 (within its stride)
+    std::uint64_t record_bytes   = 0; // bytes a stage copies (multiple of 16, within record_stride)
+
+    [[nodiscard]] constexpr offloaded_moe::ExpertBankKind kind() const noexcept {
+        return offloaded_moe::expert_bank_kind(gate_up_format);
+    }
 };
 
 struct MoeExpertSource {
@@ -271,7 +281,7 @@ struct MoeExpertSource {
     // The pitch of device frames, staging slots and landings; 0 means record_stride. The caller's
     // frames of a layer's bank have that bank's record stride (a frame pool per record size).
     std::uint64_t frame_stride = 0;
-    MoeGgmlBank ggml;
+    MoeWeightBank bank;
     // Approximate tail skip (0: off; 1..top_k-1): in a CPU-served call (moe_experts' CPU plan runs), an
     // expert neither resident nor prefetched, of at most kMaxColumns columns, that every column of the
     // call routes at top-k slot >= tail_skip_rank (the smallest router weights) is neither staged,
@@ -282,12 +292,13 @@ struct MoeExpertSource {
 };
 
 /// Workspace of one moe_experts call of `columns` (T) columns and `entries` (k*T) routed entries
-/// with the layer's expert arithmetic.
+/// with the layer's expert bank kind, activation arithmetic, wide strategy, and geometry.
 [[nodiscard]] std::size_t moe_experts_workspace_bytes(
     std::int32_t max_jobs, std::int32_t entries, std::int32_t columns,
     offloaded_moe::ExpertActivation activation,
     offloaded_moe::WideA16 wide_a16         = offloaded_moe::WideA16::kExact,
-    const offloaded_moe::Geometry& geometry = offloaded_moe::kDefaultGeometry);
+    const offloaded_moe::Geometry& geometry = offloaded_moe::kDefaultGeometry,
+    offloaded_moe::ExpertBankKind bank      = offloaded_moe::ExpertBankKind::kNvfp4);
 
 /// x: BF16 [H, T]. outputs: BF16 [H, k*T], column t*k + slot receives expert ids[slot, t]'s
 /// output for column t. max_jobs bounds the job count the grid covers (min(E, k*T)).
@@ -334,7 +345,8 @@ moe_route_dispatch_plan_noaux_tc(const Tensor& logits, const Tensor& bias, float
                                  std::int32_t top_k, MoeRouting& routing, MoeDispatch& dispatch,
                                  std::int32_t* route_log, const Tensor& x,
                                  const MoeExpertSource& source, std::int32_t max_jobs,
-                                 void* workspace, const Tensor& outputs, cudaStream_t stream);
+                                 void* workspace, const Tensor& outputs, cudaStream_t stream,
+                                 NoauxScore score = NoauxScore::Sigmoid);
 
 /// Waits for the host's answer to a moe_experts call made with wait_for_cpu == false and places
 /// its outputs; a no-op when that call published no request.

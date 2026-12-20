@@ -1,5 +1,6 @@
 #include "core/weight_view.h"
 
+#include "core/exl3_format.h"
 #include "core/ggml_format.h"
 
 #include <algorithm>
@@ -153,7 +154,40 @@ WeightGeometry weight_geometry(QType format, QuantLayout layout,
         out.bytes              = out.code_bytes;
         return out;
     }
+    if (layout == QuantLayout::Exl3Expert) {
+        if (!exl3::is_exl3(format) || shape.size() != 3 || shape[1] % 128 || shape[2] % 128) {
+            throw std::invalid_argument(
+                "exl3_expert_mul1_v1 requires an EXL3 mul1 [experts, hidden, intermediate] bank "
+                "with hidden and intermediate divisible by 128");
+        }
+        const auto g       = exl3::expert_geometry(format, shape[0], shape[1], shape[2]);
+        out.alignment      = exl3::kRecordAlignment;
+        out.record_bytes   = g.record_bytes;
+        out.record_stride  = g.record_stride;
+        out.code_bytes     = mul(shape[0], g.record_stride);
+        out.scale_offset   = out.code_bytes;
+        out.scale_bytes    = 0;
+        out.bytes          = out.code_bytes;
+        return out;
+    }
     if (shape.size() != 2) { throw std::invalid_argument("quantized weight must be a matrix"); }
+    if (layout == QuantLayout::Exl3Dense) {
+        if (!exl3::is_exl3(format) || shape[0] % 128 || shape[1] % 128) {
+            throw std::invalid_argument(
+                "exl3_mul1_v1 requires an EXL3 mul1 [n, k] matrix with n and k divisible by 128");
+        }
+        const auto g       = exl3::dense_geometry(format, shape[0], shape[1]);
+        out.alignment      = exl3::kPlaneAlignment;
+        out.padded_columns = shape[1];
+        out.group_size     = 0;
+        out.code_bytes     = g.trellis_bytes;
+        out.scale_offset   = g.suh_offset;
+        out.scale_bytes    = g.suh_bytes;
+        out.high_offset    = g.svh_offset;
+        out.high_bytes     = g.svh_bytes;
+        out.bytes          = g.payload_bytes;
+        return out;
+    }
     if (layout == QuantLayout::GgmlRows || layout == QuantLayout::GgmlTiles16) {
         if (!is_ggml(format) || shape[1] % ggml_block_elems(format)) {
             throw std::invalid_argument("ggml_rows_v1 requires a ggml format and whole blocks per row");
@@ -350,6 +384,19 @@ Weight native_weight(const WeightView& view, float input_divisor) {
     if (g.shape.size() != 2 || view.shape[1] != g.shape[1]) {
         throw std::invalid_argument("quantized native Weight requires unchanged parent K");
     }
+    if (g.layout == QuantLayout::Exl3Dense) {
+        if (!is_complete_weight(view)) {
+            throw std::invalid_argument("an EXL3 Weight requires one complete parent matrix");
+        }
+        out.qdata       = region.parent->data;
+        out.scales      = region.parent->data + g.scale_offset; // suh, FP16 [k]
+        out.qhigh       = region.parent->data + g.high_offset;  // svh, FP16 [n]
+        out.scale_dtype = DType::FP16;
+        out.scale_ne[0] = out.k;
+        out.scale_nb[0] = 2;
+        out.scale_nb[1] = out.scale_nb[2] = out.scale_nb[3] = static_cast<std::int64_t>(out.k) * 2;
+        return out;
+    }
     const auto planes = weight_row_planes(region);
     if ((g.layout == QuantLayout::RowScale || g.layout == QuantLayout::BlockScaleK16M128x4) &&
         !is_complete_weight(view)) {
@@ -410,6 +457,20 @@ ExpertBankPlanes expert_bank_planes(const WeightParent& parent) {
 }
 
 ExpertBankPlanes expert_bank_layout(const WeightGeometry& g, const float* multipliers) {
+    if (g.layout == QuantLayout::Exl3Expert) {
+        ExpertBankPlanes out;
+        out.record_bytes   = g.record_bytes;
+        out.record_stride  = g.record_stride;
+        out.experts        = static_cast<std::uint32_t>(dimension(g.shape[0]));
+        out.hidden         = static_cast<std::uint32_t>(dimension(g.shape[1]));
+        out.intermediate   = static_cast<std::uint32_t>(dimension(g.shape[2]));
+        out.gate_up_format = g.format;
+        out.down_format    = g.format;
+        out.gate_up_bytes  = 2ULL * exl3::align_up(
+            exl3::dense_geometry(g.format, dimension(g.shape[2]), dimension(g.shape[1])).payload_bytes,
+            exl3::kPlaneAlignment);
+        return out;
+    }
     if (is_ggml_expert_layout(g.layout) || g.layout == QuantLayout::Fp8ExpertB128) {
         // Row-major gate, up and down rows (a block-FP8 record's tile scales follow the down rows).
         ExpertBankPlanes out;

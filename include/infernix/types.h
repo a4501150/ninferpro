@@ -72,19 +72,20 @@ enum class SpeculativeBackend : std::uint8_t {
     Mtp,
     DFlash,
     DFlash2,
+    DSpark,
 };
 
 struct SpeculativeOptions {
     SpeculativeBackend backend = SpeculativeBackend::None;
-    // Startup-fixed K: MTP 1..7; DFlash2 1..15 (query width K+1).
+    // Startup-fixed K: MTP 1..7; DFlash2 1..15; DSpark 1..5 (query width K+1).
     // With draft_tokens_auto it is the ceiling a round may draft; 0 takes the family ceiling
-    // (qwen4: 7, glm5_next: 5), which Engine::options() reports.
+    // (qwen4: 7, glm5_next: 5, deepseek_v41: 5), which Engine::options() reports.
     std::uint32_t draft_tokens = 0;
     // Online adaptive draft length (--draft-tokens auto): each round chooses 0..draft_tokens from
     // the request's learned acceptance and online RoundCostModel. False drafts a fixed K tokens.
     bool draft_tokens_auto     = false;
     ProposalHead proposal_head = ProposalHead::Full;
-    // Companion artifact holding the DFlash2 drafter (--draft-model, tools.convert --components dflash2).
+    // Companion artifact holding the drafter (--draft-model, tools.convert --components dflash2|dspark).
     std::filesystem::path draft_model;
     // Optional target-verified copy proposals with MTP or DFlash2.
     // Zero disables the proposer; enabled draft width is 1..63 and minimum match 4..64.

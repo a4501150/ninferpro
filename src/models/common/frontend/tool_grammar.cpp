@@ -335,8 +335,13 @@ xgrammar::Grammar build(const Contract& contract, const ToolGrammarDialect& dial
          builder.AddRuleRef(call_body)});
     const auto tail  = contract.parallel ? builder.AddRepeatFromExpr("calls", next_call, 0, -1)
                                          : builder.AddEmptyStr();
-    const auto first = builder.AddRuleWithHint(
+    int32_t first = builder.AddRuleWithHint(
         "calls", builder.AddSequence({builder.AddRuleRef(call_body), tail}));
+    if (!dialect.calls_close.empty()) {
+        first = builder.AddRuleWithHint(
+            "calls_close", builder.AddSequence({builder.AddRuleRef(first),
+                                                builder.AddByteString(std::string(dialect.calls_close))}));
+    }
     const auto root =
         (contract.required || body)
             ? builder.AddSequence({builder.AddByteString(std::string(dialect.call_open)),

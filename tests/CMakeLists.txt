@@ -11,6 +11,7 @@ include(models/common/tests.cmake)
 include(models/qwen_common/tests.cmake)
 include(models/qwen4/tests.cmake)
 include(models/glm5_next/tests.cmake)
+include(models/deepseek_v41/tests.cmake)
 include(ops/tests.cmake)
 
 # Suite-wide scheduling rules, applied after every registration so new entries follow them:

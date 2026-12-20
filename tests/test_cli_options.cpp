@@ -332,6 +332,26 @@ int run_tests() {
                           }),
                           "CLI accepted an unsupported DFlash2 draft count");
     }
+    for (const auto k : {1U, 3U, 5U}) {
+        const auto dspark = parse({"--spec", "dspark", "--draft-tokens", std::to_string(k),
+                                   "--draft-model", "dspark.infernix"});
+        failures += check(dspark.speculative.backend == infernix::SpeculativeBackend::DSpark &&
+                              dspark.speculative.draft_tokens == k &&
+                              dspark.speculative.draft_model == std::filesystem::path("dspark.infernix"),
+                          "CLI did not preserve the DSpark options");
+    }
+    const auto dspark_auto =
+        parse({"--spec", "dspark", "--draft-tokens", "auto", "--draft-model", "dspark.infernix"});
+    failures += check(dspark_auto.speculative.backend == infernix::SpeculativeBackend::DSpark &&
+                          dspark_auto.speculative.draft_tokens_auto &&
+                          dspark_auto.speculative.draft_tokens == 0,
+                      "CLI did not accept --spec dspark --draft-tokens auto");
+    for (const auto k : {0U, 6U}) {
+        failures += check(rejects([&] {
+                              (void)parse({"--spec", "dspark", "--draft-tokens", std::to_string(k)});
+                          }),
+                          "CLI accepted an unsupported DSpark draft count");
+    }
     const infernix::cli::Options nvfp4 = parse({"--kv-dtype", "nvfp4"});
     failures += check(parse().logits_dtype == infernix::LogitsDtype::FP32,
                       "CLI logits are not FP32 by default");

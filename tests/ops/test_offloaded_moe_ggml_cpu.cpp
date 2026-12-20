@@ -103,7 +103,7 @@ std::uint16_t fp8_row(const std::uint8_t* codes, const std::uint16_t* tiles, con
     return infernix::fp8b128::output_bf16(infernix::fp8b128::row_dot(codes, tiles, x, k, e), e, emax);
 }
 
-std::vector<std::uint16_t> oracle(const std::uint8_t* record, const moe::GgmlExpertFormat& f, const std::uint16_t* xv,
+std::vector<std::uint16_t> oracle(const std::uint8_t* record, const moe::ExpertFormat& f, const std::uint16_t* xv,
                                   const moe::Geometry& geometry = moe::kDefaultGeometry) {
     const int H = geometry.hidden, I = geometry.intermediate;
     int ex = 0;
@@ -153,9 +153,9 @@ std::uint16_t bf16(float f) {
 void run(QType gu, QType down, std::mt19937& rng, const moe::Geometry& geometry = moe::kDefaultGeometry) {
     const int H = geometry.hidden, I = geometry.intermediate;
     const bool fp8 = gu == QType::FP8_E4M3FN_B128;
-    const moe::GgmlExpertFormat f{.gate_up = gu, .down = down,
-                                  .gate_row_bytes = fp8 ? static_cast<std::uint32_t>(H) : row_bytes(gu, H),
-                                  .down_row_bytes = fp8 ? static_cast<std::uint32_t>(I) : row_bytes(down, I)};
+    const moe::ExpertFormat f{.gate_up = gu, .down = down,
+                              .gate_row_bytes = fp8 ? static_cast<std::uint32_t>(H) : row_bytes(gu, H),
+                              .down_row_bytes = fp8 ? static_cast<std::uint32_t>(I) : row_bytes(down, I)};
     if (!moe::ggml_cpu_supported(f, geometry)) {
         std::fprintf(stderr, "FAIL: pair (%d, %d) is not supported\n", static_cast<int>(gu), static_cast<int>(down));
         ++g_failures;
@@ -232,7 +232,7 @@ void run(QType gu, QType down, std::mt19937& rng, const moe::Geometry& geometry 
 void check_team_ggml(std::mt19937& rng, QType gu = QType::GGML_IQ2_S, QType down = QType::GGML_IQ4_NL,
                      const moe::Geometry& geometry = moe::kDefaultGeometry) {
     const int H = geometry.hidden, I = geometry.intermediate;
-    const moe::GgmlExpertFormat f{.gate_up = gu, .down = down, .gate_row_bytes = row_bytes(gu, H), .down_row_bytes = row_bytes(down, I)};
+    const moe::ExpertFormat f{.gate_up = gu, .down = down, .gate_row_bytes = row_bytes(gu, H), .down_row_bytes = row_bytes(down, I)};
     const std::size_t record = 2ULL * I * f.gate_row_bytes + static_cast<std::size_t>(H) * f.down_row_bytes;
     constexpr int kJobs = 3, kCols = 3;
     std::vector<std::uint8_t> bank(record * kJobs);
@@ -256,13 +256,14 @@ void check_team_ggml(std::mt19937& rng, QType gu = QType::GGML_IQ2_S, QType down
     }
     for (const int workers : {1, 3, 16}) {
         moe::CpuExpertTeam team(
-            {.workers = workers, .max_jobs = kJobs, .activation = moe::ExpertActivation::kA16, .ggml = true, .geometry = geometry});
+            {.workers = workers, .max_jobs = kJobs, .activation = moe::ExpertActivation::kA16,
+             .bank_mask = moe::bank_mask_bit(f.kind()), .geometry = geometry});
         std::vector<std::uint16_t> got(want.size(), 0);
         std::vector<moe::CpuExpertJob> jobs(kJobs);
         for (int j = 0; j < kJobs; ++j) {
             auto& job  = jobs[static_cast<std::size_t>(j)];
             job.record = bank.data() + j * record;
-            job.ggml   = f;
+            job.format = f;
             job.ncols  = j + 1;
             for (int c = 0; c < job.ncols; ++c) {
                 job.x[c] = x.data() + static_cast<std::size_t>(c) * H;
@@ -284,9 +285,9 @@ void rates(bool fp8) {
     const int H = moe::kHidden, I = moe::kIntermediate;
     const QType gu = fp8 ? QType::FP8_E4M3FN_B128 : QType::GGML_IQ3_S;
     const QType down = fp8 ? QType::FP8_E4M3FN_B128 : QType::GGML_IQ4_NL;
-    const moe::GgmlExpertFormat f{.gate_up = gu, .down = down,
-                                  .gate_row_bytes = fp8 ? static_cast<std::uint32_t>(H) : row_bytes(gu, H),
-                                  .down_row_bytes = fp8 ? static_cast<std::uint32_t>(I) : row_bytes(down, I)};
+    const moe::ExpertFormat f{.gate_up = gu, .down = down,
+                              .gate_row_bytes = fp8 ? static_cast<std::uint32_t>(H) : row_bytes(gu, H),
+                              .down_row_bytes = fp8 ? static_cast<std::uint32_t>(I) : row_bytes(down, I)};
     const std::size_t record = 2ULL * I * f.gate_row_bytes + static_cast<std::size_t>(H) * f.down_row_bytes +
                                (fp8 ? 3ULL * kFp8GateTiles * 2 : 0);
     constexpr int kRecords = 256, kMaxJobs = 16, kRounds = 32;
@@ -304,13 +305,14 @@ void rates(bool fp8) {
     // Calls of 16 one-column jobs (the startup rate), and of one and two (a decode call's misses).
     for (const int kJobs : {16, 2, 1}) {
         for (const int workers : {6, 8, 12, 16, 20, 24}) {
-            moe::CpuExpertTeam team({.workers = workers, .max_jobs = kMaxJobs, .activation = moe::ExpertActivation::kA16, .ggml = true});
+            moe::CpuExpertTeam team({.workers = workers, .max_jobs = kMaxJobs, .activation = moe::ExpertActivation::kA16,
+                                     .bank_mask = moe::bank_mask_bit(f.kind())});
             std::vector<moe::CpuExpertJob> jobs(static_cast<std::size_t>(kJobs));
             const auto fill = [&](int round) {
                 for (int k = 0; k < kJobs; ++k) {
                     auto& job  = jobs[static_cast<std::size_t>(k)];
                     job.record = bank.data() + ((round * kJobs + k) * 37 % kRecords) * record;
-                    job.ggml   = f;
+                    job.format = f;
                     job.ncols  = 1;
                     job.x[0]   = x.data();
                     job.y[0]   = y.data() + static_cast<std::size_t>(k) * H;

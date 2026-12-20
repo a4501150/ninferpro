@@ -124,6 +124,16 @@ Modifications made in this product (summary; see README.md for details):
   src/text/jinja/LICENSE.unicode), with a rewritten linear-time runtime (lazy range(), parent-chained
   lexical scope frames, O(1) string indexing and object lookups, direct output accumulation,
   static trailing add_generation_prompt proof, and PreparedTemplateContext probe reuse).
+- The DeepSeek-V4.1-Flash model family (src/models/deepseek_v41/, configs/DeepSeek-V4.1-Flash-2.5bpw.toml):
+  EXL3 trellis ("mul1") SM120a FP16 Tensor Core dense linear and per-format offloaded_sparse_moe
+  backends (refactored into separate per-format nvfp4/ggml/fp8/exl3 CUDA and CPU TUs, plus the
+  infernix_moe_cpu_vs_pcie_bench format offload advisor), unified native-FP4 paged sparse latent
+  attention and MXFP4 DSA indexer with bit-packed candidate mask (512K context / 1M KV pool),
+  manifold-constrained hyper-connection (mHC) zero-stack kernels, parallel O_DIRECT AIO Engram
+  volume staging, centralized 3-tier prefix cache with zero-token prompt-end resume, CUDA-Graphed
+  batched decode, DSpark speculative decoding with a 3-layer 3.0 bpw EXL3 companion drafter and
+  rollback-safe verify/commit primitives, layer-major prefill walk over ExpertStream, and T0-T2
+  verification harnesses.
 
 Third-party components keep their own licenses; see third_party/ and
 third_party/THIRD_PARTY_NOTICES.md.

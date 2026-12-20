@@ -11,9 +11,9 @@ ownership contracts are defined in [Engine architecture](../docs/maintainer/engi
   materialization and Python-writer/C++-reader interoperability;
 - `convert/` — source interpretation, Qwen logical mapping, recipe overrides/sharing, optional
   components, resources, proposals and numerical conversion methods;
-- `models/qwen_common/`, `models/qwen4/`, `models/glm5_next/` — shared Qwen frontend/n-gram/tool
+- `models/qwen_common/`, `models/qwen4/`, `models/glm5_next/`, `models/deepseek_v41/` — shared Qwen frontend/n-gram/tool
   suites and per-family config/binding, state/context stores, offload tier, prefix cache,
-  workspace, speculative alignment and opt-in real Engine integration;
+  workspace, speculative alignment, tool-call decoding, and opt-in real Engine integration;
 - `ops/` — semantic Op qualification with independent mathematical or state-transition oracles;
   Linear and fused Linear suites are separated by their supported weight/activation paths;
 - `runtime/` — scheduler fairness, cache resource policy, capacity and context-cost calculations;
@@ -25,7 +25,7 @@ ownership contracts are defined in [Engine architecture](../docs/maintainer/engi
 
 Tests are grouped by observable risk, not by mirroring every source file or class.
 `CMakeLists.txt` includes explicit registrations from `cmake/`, `artifact/`, `models/qwen_common/`,
-`models/qwen4/`, `models/glm5_next/`, and `ops/`. Registration helpers live in `cmake/InfernixTests.cmake`; included manifests keep
+`models/qwen4/`, `models/glm5_next/`, `models/deepseek_v41/`, and `ops/`. Registration helpers live in `cmake/InfernixTests.cmake`; included manifests keep
 executables and CTest working directories under `build/tests/`.
 `ops/op_tester.h` and `ops/op_check.h` own only reusable device/guard and comparison mechanics.
 Concrete numerical criteria remain named by the semantic Op suite; there are no cross-Op tolerance
@@ -239,6 +239,13 @@ generation, placement switching, DFlash2 drafting, and causal scoring
 and multimodal vision (`infernix_glm5_next_vision_real_test`,
 `infernix_glm5_next_vision_engine_real_test`).
 
+The DeepSeek-V4.1-Flash (`deepseek_v41`) real-artifact smoke test
+(`infernix_deepseek_v41_smoke_real_test`) reads `INFERNIX_DEEPSEEK_ARTIFACT` (plus optional
+`INFERNIX_DEEPSEEK_ENGRAM` and `INFERNIX_DEEPSEEK_DRAFT`), checking concurrent greedy parity,
+thinking mode, zero-token and chunk-grid prefix-cache resume, live placement-switch invariance,
+golden tokens, and DSpark speculative parity. `infernix_deepseek_v41_tool_calls_test` runs in T0
+without an artifact.
+
 The multimodal wiring oracle (`infernix_qwen4_vision_oracle_real_test`) runs in two steps. The
 CTest entry dumps the prepared media prompt's token ids, M-RoPE positions, Vision patches and patch
 grid, plus the production route's first greedy tokens, into
@@ -317,11 +324,13 @@ The shared messages are in
 
 ## Start-up and correctness smoke test (T2)
 
-`infernix_qwen4_smoke_real_test` and `infernix_glm5_next_smoke_real_test` start the public Engine in
-process with production's options on the real artifacts and check start-up, concurrent DFlash2
-generation, a prefix-cache resume, and an expert-placement switch, then deterministic greedy tokens
-(without the drafter) against each family's `smoke_golden.txt` plus placement-switch bit-exactness.
-`make t2 [FAMILY=qwen4|glm5_next]` runs them with production's artifact paths; `make t2-record`
+`infernix_qwen4_smoke_real_test`, `infernix_glm5_next_smoke_real_test`, and
+`infernix_deepseek_v41_smoke_real_test` start the public Engine in
+process with production's options on the real artifacts and check start-up, concurrent speculative
+generation (DFlash2 or DSpark), a prefix-cache resume, and an expert-placement switch, then
+deterministic greedy tokens (without the drafter) against each family's `smoke_golden.txt` plus
+placement-switch bit-exactness.
+`make t2 [FAMILY=qwen4|glm5_next|deepseek_v41]` runs them with production's artifact paths; `make t2-record`
 rewrites the golden tokens.
 
 ## What belongs here

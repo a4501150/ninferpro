@@ -331,3 +331,45 @@ infernix_add_op_test(infernix_offloaded_moe_geometry_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_offloaded_moe_geometry.cu"
   LIBRARIES infernix_ops)
 set_tests_properties(infernix_offloaded_moe_geometry_test PROPERTIES TIMEOUT 900)
+
+# Direct FP32 weight projection (narrow vec4 GEMV, wide 16x32 & 64x64 exact FP32 GEMM).
+infernix_add_op_test(infernix_projection_fp32_direct_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_projection_fp32_direct.cpp"
+  LIBRARIES infernix_ops)
+
+# Complex tail RoPE (plain theta and YaRN ramp, forward/inverse, pass-by-value CUDA Graph replay).
+infernix_add_op_test(infernix_complex_rope_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_complex_rope.cpp"
+  LIBRARIES infernix_ops)
+
+# Simulated block activation quantization (warp-level fast paths and generic fallback).
+infernix_add_op_test(infernix_activation_quant_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_activation_quant.cpp"
+  LIBRARIES infernix_ops)
+
+# Projected mHC ops (warp-parallel Sinkhorn, fused collapse+RMSNorm, GPU one-hot init).
+infernix_add_op_test(infernix_mhc_projected_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_mhc_projected.cpp"
+  LIBRARIES infernix_ops)
+
+# Hashed embedding GPU MXFP8 dequant + single-pass vectorized gated residual update.
+infernix_add_op_test(infernix_hashed_embedding_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_hashed_embedding.cpp"
+  LIBRARIES infernix_ops)
+
+# Batched paged native-FP4 sparse latent attention, SM120a MXFP4 indexer, and compressor ops.
+infernix_add_op_test(infernix_sparse_latent_attention_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_sparse_latent_attention.cpp"
+  LIBRARIES infernix_ops)
+
+# Sequential first-order low-rank vocabulary transition head + confidence + top-16 sampler.
+infernix_add_op_test(infernix_low_rank_transition_head_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_low_rank_transition_head.cpp"
+  LIBRARIES infernix_ops)
+
+# Offloaded EXL3 MoE: mul1 codebook exactness, SqrtSoftplus routing, CPU ISA & team bit-exactness,
+# GPU narrow == CPU placement invariance, CUDA Graph replay, and SM120a Tensor Core wide prefill.
+infernix_add_op_test(infernix_offloaded_moe_exl3_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_offloaded_moe_exl3.cu"
+  LIBRARIES infernix_ops)
+set_tests_properties(infernix_offloaded_moe_exl3_test PROPERTIES TIMEOUT 900)

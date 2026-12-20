@@ -31,5 +31,6 @@ include(qwen_common/sources.cmake)
 # Active canonical model families.
 infernix_add_model_family(qwen4)
 infernix_add_model_family(glm5_next)
+infernix_add_model_family(deepseek_v41)
 
 target_sources(infernix_ops PRIVATE "${CMAKE_CURRENT_LIST_DIR}/shapes.cpp")

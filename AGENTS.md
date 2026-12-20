@@ -35,6 +35,14 @@ commit from Infernix commit `accbd1e3` ([Wallawalla47/Infernix](https://github.c
     with a single production route and `int8` KV default, batched DFlash2 with online cost fit,
     mixed rounds (`--prefill-chunk-beside-decode`), fresh one-call tail tap, value-gated
     zero-token prompt-end resume, and optional cuFile Disk prefix tier (`--prefix-cache-disk`).
+  - **DeepSeek-V4.1-Flash (`deepseek_v41`)** (`docs/deepseek-v4_1-flash.md`): EXL3 trellis (`mul1`)
+    SM120a FP16 Tensor Core dense linears and per-format `offloaded_sparse_moe` backends (split into
+    per-format `nvfp4`/`ggml`/`fp8`/`exl3` CUDA and CPU TUs plus `infernix_moe_cpu_vs_pcie_bench`),
+    4-stream mHC, sliding-window + unified native-FP4 paged sparse latent attention and MXFP4 DSA
+    indexer with bit-packed candidate mask (`6 × 524K` over 1M KV pool), `O_DIRECT` AIO Engram FP8
+    volume, DSML tool calls, centralized 3-tier prefix cache with zero-token prompt-end resume,
+    layer-major prefill walk over `ExpertStream`, and online per-batch DSpark speculative decoding
+    (`--spec dspark`, 3-layer 3.0 bpw EXL3 companion drafter).
   - **Serving & platform fixes**: `--served-model-name` aliases, tool-call grammar preventing
     unquoted openers in reasoning/Markdown code, compile-time and test-enforced model-family
     structure (`src/runtime/contract/model_family.h`, `tests/test_layering.py`), and standalone
@@ -90,12 +98,12 @@ approval requirements beyond the user's instructions and the actual execution en
 The engine (ninferpro's, built here as `infernix-*` binaries) is a from-scratch C++/CUDA inference
 engine for maximum single-GPU performance. It implements the `qwen4` family (`Qwen4ExpForCausalLM`
 for Qwen3.8-Flash-Next and `Qwen4ForCausalLM` / `Qwen4MoeForConditionalGeneration` for
-Qwen4-35B-A3B), whose routed experts are offloaded to host memory or the SSD, and GLM-5.3-Flash
-(model family `glm5_next`, status in its design document's §1) on the same offload tier. The
-implementation targets Linux and `sm_120a` exclusively. This repository runs and tunes on one RTX
-PRO 6000 Blackwell (96 GB, PCIe Gen5 x16) under Linux, where every expert fits in VRAM and
-placement decides how much to give back to other programs. Smaller-card offload paths (e.g. 32 GB
-Blackwell on Linux) must stay working even though they are not measured here.
+Qwen4-35B-A3B), GLM-5.3-Flash (`glm5_next`, status in its design document's §1), and
+DeepSeek-V4.1-Flash (`deepseek_v41`, `DeepseekV41ForCausalLM`) on the shared three-tier offload
+tier. The implementation targets Linux and `sm_120a` exclusively. This repository runs and tunes on
+one RTX PRO 6000 Blackwell (96 GB, PCIe Gen5 x16) under Linux, where placement decides VRAM vs host
+RAM/SSD residency. Smaller-card offload paths (e.g. 32 GB Blackwell on Linux) must stay working
+even though they are not measured here.
 
 Generation uses one GPU, one resident model, one to eight resident execution lanes fixed at startup,
 bounded FIFO ingress with finite bypass, resource-pressure preemption with Replay recovery,
@@ -148,7 +156,7 @@ Keep these ownership boundaries visible when selecting a design:
   headers, never `extern __device__` or cross-TU device calls). Default target is `120a-real`
   (cubin-only, no redundant `compute_120a` PTX).
 
-GLM-5.3-Flash (default) and Qwen3.8-Flash-Next are the models served today, and the structure must stay easy to extend to other
+GLM-5.3-Flash (default), DeepSeek-V4.1-Flash, and Qwen3.8-Flash-Next are the models served today, and the structure must stay easy to extend to other
 models at zero runtime cost. Prefer `int8` (`INT8-G64`) KV cache quantization for all serving
 profiles, benchmarks, and new model families: it is more accurate than `fp8` (`FP8-row256`) at
 minimal extra VRAM, while `infernix` and `infernix-serve` share one strict fail-fast configuration
@@ -309,7 +317,7 @@ Read the authority relevant to the current decision; this is not a mandatory rea
 
 | Decision | Entry point |
 |---|---|
-| Product capabilities and exact commands | `README.md`, executable `--help`; `docs/cli.md`, `docs/serving.md`, `docs/expert-placement.md`, `docs/glm5_3-flash.md`, `docs/qwen3_8-flash-next.md`, `docs/perplexity.md` |
+| Product capabilities and exact commands | `README.md`, executable `--help`; `docs/cli.md`, `docs/serving.md`, `docs/expert-placement.md`, `docs/glm5_3-flash.md`, `docs/deepseek-v4_1-flash.md`, `docs/qwen3_8-flash-next.md`, `docs/perplexity.md` |
 | Execution, model/runtime ownership, scheduling, transactions, graphs | `docs/maintainer/engine-architecture.md` |
 | Scheduling, permits, preemption; prefix cache; physical KV | `docs/maintainer/resource-scheduling-and-context-cache.md`; `docs/maintainer/hybrid-prefix-cache-spec.md`; `docs/maintainer/paged-kv-cache.md` |
 | Artifact, layout, codec, conversion, or model mathematics | model/artifact references and conversion guide linked from `docs/README.md` |
@@ -352,8 +360,8 @@ The machine: Ubuntu 26.04, kernel 7.0, one RTX PRO 6000 Blackwell (SM120, 96 GB)
 - Production: managed directly by `build/apps/infernix-monitor` (web UI on `127.0.0.1:8090`,
   `infernix-serve` on `0.0.0.0:8000`, detached with `--daemon`; pidfiles in `~/.cache/ninferpro/monitor.pid`
   and `logs/infernix/infernix-serve.pid`, dated server logs under `logs/infernix/` with `latest.log` symlink).
-  Starts idle (0 VRAM); default profile is `configs/GLM-5.3-Flash.toml` (with `GLM-5.3-Flash-GSQ` and
-  `Qwen3.8-Flash-Next` alongside it under `configs/`). Test servers use ports 8400-8499; port 8000 is production.
+  Starts idle (0 VRAM); default profile is `configs/GLM-5.3-Flash.toml` (with `GLM-5.3-Flash-GSQ`,
+  `DeepSeek-V4.1-Flash-2.5bpw`, and `Qwen3.8-Flash-Next` alongside it under `configs/`). Test servers use ports 8400-8499; port 8000 is production.
 - Artifacts: `~/models/infernix/` (`README.local.md` records the conversion commands). Select them
   by explicit path, never glob order, modification time, or unqualified "latest". Source
   checkpoints live in `~/.cache/huggingface`.

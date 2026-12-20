@@ -410,6 +410,32 @@ def glm5_3_flash_dflash2(model, recipe, sources):
     _optional(model, recipe)
 
 
+def deepseek_v41_exl3(model, recipe, sources):
+    """DeepSeek-V4.1-Flash from Mia-AiLab's EXL3 export, imported bit-exactly
+    (tools/convert/deepseek_v41.py): every EXL3 linear keeps its trellis/suh/svh words in
+    ``exl3_mul1_v1`` and every layer's routed experts in one ``exl3_expert_mul1_v1`` bank; direct
+    BF16/FP32 tensors keep their dtype (FP16 checkpoint tensors are stored as their exact FP32
+    values)."""
+
+    from .sources.exl3_sources import Exl3ExpertBank, Exl3Matrix, import_exl3_expert_bank, import_exl3_matrix
+
+    if model.config.get("architectures") != ["DeepseekV41ForCausalLM"]:
+        raise ValueError("this official recipe requires DeepSeek-V4.1 mathematics")
+    banks = 0
+    for name, parameter in model.parameters.items():
+        source = parameter.source
+        if isinstance(source, Exl3Matrix):
+            recipe.assign(name, format=source.format.name, layout="exl3_mul1_v1",
+                          method=import_exl3_matrix, activation_policy="A16Only")
+        elif isinstance(source, Exl3ExpertBank):
+            recipe.assign(name, format=source.format.name, layout="exl3_expert_mul1_v1",
+                          method=import_exl3_expert_bank, activation_policy="A16Only")
+            recipe.group(name, shape=parameter.shape)
+            banks += 1
+    if banks == 0:
+        raise ValueError("this recipe requires an EXL3 DeepSeek-V4.1 checkpoint")
+
+
 RECIPES = {
     "qwen3_8_flash_next_nvfp4": qwen3_8_flash_next_nvfp4,
     "qwen3_8_flash_next_nvfp4_dense8": qwen3_8_flash_next_nvfp4_dense8,
@@ -423,4 +449,6 @@ RECIPES = {
     "glm5_3_flash_nvfp4_orcarouter_q8dense": glm5_3_flash_nvfp4_orcarouter_q8dense,
     "glm5_3_flash_gcsa_gguf": glm5_3_flash_gcsa_gguf,
     "glm5_3_flash_dflash2": glm5_3_flash_dflash2,
+    "deepseek_v41_exl3": deepseek_v41_exl3,
+    "deepseek_v41_dspark": deepseek_v41_exl3,
 }

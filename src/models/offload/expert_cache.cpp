@@ -360,15 +360,52 @@ bool LfruPolicy::admit_free(std::uint32_t key) {
     return true;
 }
 
-void LfruPolicy::set_capacity(std::uint32_t capacity, std::vector<std::uint32_t>& victims) {
+void LfruPolicy::set_capacity(std::uint32_t capacity, std::vector<std::uint32_t>& victims,
+                              std::uint32_t layer_stride) {
     if (residents_.size() > capacity) {
         const std::size_t first = victims.size();
         const std::size_t need  = residents_.size() - capacity;
-        select_victims(need, {}, victims);
-        if (victims.size() - first < need) {
-            const std::size_t pinned = pinned_count();
-            throw std::runtime_error("LFRU: " + std::to_string(pinned) + " pinned keys block shrinking the pool to " +
-                                     std::to_string(capacity) + " (a switch target must hold every pinned key)");
+        if (layer_stride > 1) {
+            struct Cand {
+                double score;
+                std::uint32_t expert;
+                std::uint32_t layer;
+                std::uint32_t key;
+            };
+            std::vector<Cand> cands;
+            cands.reserve(residents_.size());
+            const double now_d = static_cast<double>(now_);
+            for (std::size_t i = 0; i < residents_.size(); ++i) {
+                const std::uint32_t k = residents_[i];
+                if (pinned_any_ && pinned_[k] != 0) { continue; }
+                cands.push_back(
+                    {score_at(resident_count_[i], resident_last_[i], now_d), k % layer_stride,
+                     k / layer_stride, k});
+            }
+            if (cands.size() < need) {
+                const std::size_t pinned = pinned_count();
+                throw std::runtime_error("LFRU: " + std::to_string(pinned) +
+                                         " pinned keys block shrinking the pool to " +
+                                         std::to_string(capacity) +
+                                         " (a switch target must hold every pinned key)");
+            }
+            auto cmp = [](const Cand& a, const Cand& b) {
+                if (a.score != b.score) { return a.score < b.score; }
+                if (a.expert != b.expert) { return a.expert < b.expert; }
+                return a.layer > b.layer;
+            };
+            std::partial_sort(cands.begin(), cands.begin() + static_cast<std::ptrdiff_t>(need),
+                              cands.end(), cmp);
+            for (std::size_t i = 0; i < need; ++i) { victims.push_back(cands[i].key); }
+        } else {
+            select_victims(need, {}, victims);
+            if (victims.size() - first < need) {
+                const std::size_t pinned = pinned_count();
+                throw std::runtime_error("LFRU: " + std::to_string(pinned) +
+                                         " pinned keys block shrinking the pool to " +
+                                         std::to_string(capacity) +
+                                         " (a switch target must hold every pinned key)");
+            }
         }
         for (std::size_t i = first; i < victims.size(); ++i) { erase(victims[i]); }
     }
@@ -776,13 +813,14 @@ std::optional<std::uint32_t> CacheController::choose_run(std::uint32_t count, st
     return std::nullopt;
 }
 
-std::uint32_t CacheController::lend(std::uint32_t first, std::uint32_t count, std::vector<Command>& out) {
+std::uint32_t CacheController::lend(std::uint32_t first, std::uint32_t count, std::vector<Command>& out,
+                                    std::uint32_t layer_stride) {
     if (frames_.pending_count() != 0) { throw std::logic_error("frames lent while some still retire"); }
     // The policy keeps no more residents than the frames it may still use: its lowest-score
     // residents leave, wherever their frames are.
     const std::uint32_t capacity = policy_.capacity() > count ? policy_.capacity() - count : 0;
     std::vector<std::uint32_t> victims;
-    policy_.set_capacity(capacity, victims);
+    policy_.set_capacity(capacity, victims, layer_stride);
     std::uint32_t evicted = 0;
     for (std::uint32_t v : victims) {
         if (table_[v].state == ResidencyState::kAbsent) { continue; } // still queued: drain drops it

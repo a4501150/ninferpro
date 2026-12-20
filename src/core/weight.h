@@ -40,6 +40,12 @@ enum class QType : std::uint16_t {
     GGML_Q3_K = 22,
     // GGUF Q8_0 expert rows (the GLM-5.3-Flash Q8_0 build: the GSQ builds' quality reference).
     GGML_Q8_0 = 23,
+    // EXL3 trellis formats (mul1 codebook) of DeepSeek-V4.1 EXL3 exports; core/exl3_format.h
+    // holds their tile/scale geometry.
+    EXL3_MUL1_2_5 = 24,
+    EXL3_MUL1_3   = 25,
+    EXL3_MUL1_5   = 26,
+    EXL3_MUL1_6   = 27,
 };
 
 enum class QuantLayout : std::uint16_t {
@@ -68,6 +74,10 @@ enum class QuantLayout : std::uint16_t {
     GgmlExpertQ2K = 11,
     // ggml_expert_q8_0_v1: GgmlExpertIq4Nl's records with Q8_0 down rows.
     GgmlExpertQ8_0 = 12,
+    // exl3_mul1_v1: [n, k] EXL3 matrix (trellis, suh, svh planes).
+    Exl3Dense = 13,
+    // exl3_expert_mul1_v1: [experts, hidden, intermediate] EXL3 expert bank records.
+    Exl3Expert = 14,
 };
 
 // Whether `layout` stores a matrix of GGUF blocks (ggml_rows_v1 or ggml_tiles16_v1).
@@ -80,7 +90,7 @@ enum class QuantLayout : std::uint16_t {
     return layout == QuantLayout::ExpertRg16 || layout == QuantLayout::GgmlExpertIq4Nl ||
            layout == QuantLayout::GgmlExpertQ2_0 || layout == QuantLayout::GgmlExpertQ3K ||
            layout == QuantLayout::GgmlExpertQ2K || layout == QuantLayout::GgmlExpertQ8_0 ||
-           layout == QuantLayout::Fp8ExpertB128;
+           layout == QuantLayout::Fp8ExpertB128 || layout == QuantLayout::Exl3Expert;
 }
 
 struct Weight {

@@ -63,6 +63,7 @@ infernix_add_op_bench(infernix_prepare_masked_block_bench
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/prepare_masked_block_bench.cu")
 infernix_add_op_bench(infernix_sampling_select_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/sampling_select_bench.cu")
 infernix_add_op_bench(infernix_offloaded_moe_wide_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/offloaded_moe_wide_bench.cu")
+infernix_add_op_bench(infernix_moe_cpu_vs_pcie_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/moe_cpu_vs_pcie_bench.cu")
 infernix_add_op_bench(infernix_resident_moe_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/resident_moe_bench.cu")
 infernix_add_op_bench(infernix_hyper_connection_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/hyper_connection_bench.cu")
 infernix_add_op_bench(infernix_mhc_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/mhc_bench.cu")

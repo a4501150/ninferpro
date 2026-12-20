@@ -54,6 +54,8 @@ The built-in recipes are ordinary Python functions in
 | `glm5_3_flash_nvfp4_orcarouter_q8dense` | Opt-in Q8-dense variant of `glm5_3_flash_nvfp4_orcarouter`: KDA q/k/v/o, MLA query down/latent/up/output, dense MLP and shared experts quantized to `q8_g32_fp16`; embedding, `lm_head`, control projections, `k_b`/`v_b` and indexer stay BF16 | None |
 | `glm5_3_flash_gcsa_gguf` | GCSA-AiLab RCO-GSQ GGUF bit-exact: `ggml_expert_*_v1` banks (Q4_K/Q3_K/Q2_K, A16), `q8_g32_fp16` dense projections, BF16 embedding (decoded from GGUF Q8_0), BF16 `lm_head`/`query_down` and FP32 `A_log` (verified against the GGUF from `--model`), BF16 MLA/KDA control tensors, FP32 norms/routers/mHC; no MTP; vision tower imported from `--model` when `vision` is selected | `--gguf` |
 | `glm5_3_flash_dflash2` | GLM-5.3-Flash DFlash2 companion drafter (`--components dflash2`): `q8_g32_fp16` projections, BF16 norms/selector/feature fusion | `dflash2` |
+| `deepseek_v41_exl3` | DeepSeek-V4.1-Flash EXL3 bit-exact: `exl3_mul1_v1` dense matrices and `exl3_expert_mul1_v1` routed expert banks (A16), BF16/FP32 tensors unchanged (FP16 stored as exact FP32), plus sibling `.engram` FP8 volume from `--engram-dir` ([guide](deepseek-v4_1-flash.md)) | `--engram-dir` (optional, defaults to `--model`) |
+| `deepseek_v41_dspark` | DeepSeek-V4.1-Flash embedded 3-layer 3.0 bpw EXL3 DSpark companion drafter (`--components dspark`, alias for `deepseek_v41_exl3` on the companion component) | None (embedded in `--model`) |
 
 These names select conversion choices. Runtime execution is selected from the architecture,
 configuration and actual bindings stored in the artifact. `--name` sets the public model name;
@@ -71,7 +73,9 @@ python3 -m tools.convert \
   --out models/GLM-5.3-Flash-Uncensored-NVFP4-Infernix.infernix
 ```
 
-MTP and Vision use the main source. DFlash and DFlash2 use the corresponding named source, supplied
+MTP and Vision use the main source. DeepSeek-V4.1's DSpark companion (`--components dspark`) also
+reads its embedded 3-layer weights from `--model`, while its external Engram shards come from
+`--engram-dir` (defaulting to `--model`). DFlash and DFlash2 use the corresponding named source, supplied
 as `--source dflash=PATH` or `--source dflash2=PATH`. An artifact may contain several optional
 components; the Engine loads only the ones selected at startup, including at most one speculative
 backend. Component availability and startup selection are independent.

@@ -56,6 +56,19 @@ python3 -m tools.convert \
   --out out/GLM-5.3-Flash-Uncensored-NVFP4-Infernix.infernix
 
 python3 -m tools.convert \
+  --model /path/to/DeepSeek-V4.1-Flash-2.5bpw \
+  --engram-dir /path/to/DeepSeek-V4.1-Flash-Engram \
+  --recipe deepseek_v41_exl3 --components text --device cpu \
+  --name deepseek-v4.1-flash-2.5bpw \
+  --out out/DeepSeek-V4.1-Flash-2.5bpw.infernix
+
+python3 -m tools.convert \
+  --model /path/to/DeepSeek-V4.1-Flash-2.5bpw \
+  --recipe deepseek_v41_dspark --components dspark --device cpu \
+  --name deepseek-v4.1-flash-2.5bpw-dspark \
+  --out out/DeepSeek-V4.1-Flash-2.5bpw.dspark.infernix
+
+python3 -m tools.convert \
   --model /path/to/Qwen3.8-Flash-Next-Uncensored-NVFP4 \
   --recipe qwen3_8_flash_next_nvfp4_orcarouter --components text,vision,mtp --proposal \
   --resource chat_template.jinja=tools/chat_templates/qwen3_8.jinja \

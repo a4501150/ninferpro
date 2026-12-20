@@ -29,8 +29,8 @@ public:
     struct Layer {
         const std::uint8_t* records = nullptr; // pinned host bank, record_stride apart
         std::uint64_t record_stride = 0;
-        const ExpertScales* scales  = nullptr; // host [E] (NVFP4 banks)
-        GgmlExpertFormat ggml{};               // a GGUF bank: its records' formats (ggml_expert.h)
+        const ExpertScales* scales  = nullptr; // host [E] (NVFP4 banks only)
+        ExpertFormat format{};                 // weight format (default: NVFP4)
     };
     struct Options {
         int workers     = 8;     // including the service thread

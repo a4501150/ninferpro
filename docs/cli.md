@@ -167,7 +167,8 @@ output capacity for the inserted suffix and the answer:
 GPU residency is frozen when the Engine starts:
 
 - `--spec none` omits speculative weights and state and the optimized proposal head;
-- `--spec mtp` (Qwen4) and `--spec dflash2` (Qwen4 and GLM-5.3-Flash, with a companion
+- `--spec mtp` (Qwen4), `--spec dflash2` (Qwen4 and GLM-5.3-Flash, with a companion
+  `--draft-model` artifact), and `--spec dspark` (DeepSeek-V4.1-Flash, with a companion
   `--draft-model` artifact) load only the selected speculative backend;
 - a speculative backend with the full proposal head omits the optimized proposal head;
 - Vision is disabled by default, omitting its weights and Vision-specific unified-workspace extent;
@@ -240,12 +241,12 @@ long-decode, and long-context inputs.
 
 ## Speculative decoding
 
-Speculative decoding is configured explicitly with `--spec none|mtp|dflash2`. Select MTP on Qwen4
-artifacts with one to seven draft positions, or DFlash2 on Qwen4 and GLM-5.3-Flash artifacts using
-a companion `--draft-model` with one to seven draft positions (or `--draft-tokens auto`, which
-adapts each round's draft count online from measured cost and acceptance). Both speculative
-backends may be combined with `--vision`. `--lm-head-draft` selects the optimized proposal head
-and requires a selected backend:
+Speculative decoding is configured explicitly with `--spec none|mtp|dflash2|dspark`. Select MTP on
+Qwen4 artifacts with one to seven draft positions, DFlash2 on Qwen4 and GLM-5.3-Flash artifacts
+using a companion `--draft-model` with one to seven draft positions (or `--draft-tokens auto`), or
+DSpark on DeepSeek-V4.1-Flash artifacts using a companion `--draft-model` with one to five draft
+positions (or `--draft-tokens auto`, which adapts each round's draft count online from measured
+cost and acceptance). MTP and DFlash2 may be combined with `--vision` and `--lm-head-draft`:
 
 ```bash
 ./build/apps/infernix --config configs/Qwen3.8-Flash-Next.toml \
@@ -266,7 +267,7 @@ For DFlash2 with a companion drafter artifact (see the [GLM-5.3-Flash guide](glm
 
 Every weight format uses the same Engine route, including CUDA Graph, concurrent requests,
 sampling penalties, and prefix reuse. An artifact without the selected optional component (Vision,
-MTP, or companion DFlash2) reports a missing component when enabled at startup. Only one
+MTP, or companion DFlash2/DSpark) reports a missing component when enabled at startup. Only one
 speculative backend can be enabled per Engine.
 
 ## Common options
@@ -284,7 +285,7 @@ runtime-adaptive policy).
 | `--kv-capacity N` | explicit shared Main Text KV capacity in tokens (at least `--max-context`) | **required** |
 | `--vram-headroom-mib N` | VRAM in MiB that startup sizing leaves free for the display and other programs ([details](expert-placement.md#vram-and-host-ram-budgets)) | `1024` |
 | `--expert-tail-skip R` | Qwen3.8-Flash-Next, approximate: trades quality for decode speed by not copying or computing a routed expert missing from VRAM that every token of the round routes at top-10 rank `R` or lower (`1..9`, 0-based; [details](qwen3_8-flash-next.md#run)) | off |
-| `--prefill-chunk N` | positive text-prefill chunk in multiples of 128 (`16384` typical for Qwen3.8-Flash-Next, `4096` for GLM-5.3-Flash) | **required** |
+| `--prefill-chunk N` | positive text-prefill chunk in multiples of 128 (`16384` typical for Qwen3.8-Flash-Next, `4096` for GLM-5.3-Flash, `2048` for DeepSeek-V4.1-Flash) | **required** |
 | `--max-new N` | requested output-token limit | `128` |
 | `--device N` | CUDA device index | `0` |
 | `--ram-headroom-mib N` | physical Host RAM in MiB that pinned weights and caches leave free for the system; startup refuses a lock that would take it ([Expert placement](expert-placement.md#vram-and-host-ram-budgets)) | `2048` |
@@ -293,18 +294,18 @@ runtime-adaptive policy).
 | `--expert-swap on\|off` | adaptive LFRU-Blend expert swapping | `on` |
 | `--prefill-expert-stream on\|off` | stream non-resident prefill experts over CE DMA | `on` |
 | `--expert-ram-mib N` | offloaded MoE Host RAM in MiB for the routed experts; mutually exclusive with `--experts` / `--expert-placement` ([Expert placement](expert-placement.md#startup-placement-forms)) | optional |
-| `--ngram-residency ram\|volume` | Qwen3.8-Flash-Next: where the PLE n-gram table lives ([details](qwen3_8-flash-next.md#ple-n-gram-table)) | **required** when `--ngram-volume` is set |
+| `--ngram-residency ram\|volume` | Qwen3.8-Flash-Next PLE n-gram or DeepSeek-V4.1-Flash Engram volume residency (`volume` for DeepSeek-V4.1-Flash) | **required** when `--ngram-volume` is set |
 | `--cpu-expert-workers N` | offloaded MoE: CPU expert worker threads (`0..256`; `0` disables CPU-served misses; [CPU offload tuning](expert-placement.md#cpu-expert-offload-tuning)) | **required** |
 | `--cpu-expert-jobs N` | offloaded MoE: maximum CPU-served misses per layer call (`0..512`; `0` disables) | **required** |
 | `--cpu-pcie-share SPEC` | offloaded MoE: host-memory misses kept on PCIe staging (`N` in `0..256`, `P%`, or `narrow,wide[@cols]`) | **required** |
 | `--kv-dtype bf16\|int8\|fp8\|nvfp4\|k8v4\|vq2\|k4v2` | KV-cache storage | **required** |
 | `--logits-dtype fp32\|bf16` | the vocabulary head's logits, which the sampler, greedy selection, draft acceptance, constraints and scoring read: `fp32`, the head's sums without a final rounding, or `bf16`, each logit rounded once to BF16 as Hugging Face Transformers returns them | `fp32` |
 | `--prefill-split-workspace-mib N` | workspace in MiB, `0..16384`, for splitting one prompt-attention launch's keys across SMs; less frees KV cache but slows 1-2K-token chunks over long context. The measured costs and kernel coverage are [serving](serving.md#server-options)'s | `256` |
-| `--spec none\|mtp\|dflash\|dflash2` | speculative backend (`none` disables speculative decoding explicitly) | **required** |
-| `--draft-tokens N\|auto` | MTP `1..7`; DFlash/DFlash2 `1..15` (`qwen4` DFlash2 `1..7`, `glm5_next` DFlash2 `1..7`); `N` drafts and verifies N tokens every round (fewer only near the output limit). `auto` adapts round draft length online from measured cost and acceptance | **required** when `--spec != none` |
+| `--spec none\|mtp\|dflash\|dflash2\|dspark` | speculative backend (`none` disables speculative decoding explicitly) | **required** |
+| `--draft-tokens N\|auto` | MTP `1..7`; DFlash/DFlash2 `1..15` (`qwen4`/`glm5_next` DFlash2 `1..7`); DSpark `1..5`; `N` drafts and verifies N tokens every round (fewer only near the output limit). `auto` adapts round draft length online from measured cost and acceptance | **required** when `--spec != none` |
 | `--lm-head-draft` | optimized proposal head | off |
-| `--draft-model FILE` | Qwen3.8-Flash-Next and GLM-5.3-Flash with `--spec dflash2`: the DFlash2 drafter's companion artifact (`tools.convert --components dflash2`) | unset |
-| `--spec-min-p P` | Qwen3.8-Flash-Next with `--spec mtp` or `--spec dflash2`, and GLM-5.3-Flash with `--spec dflash2`: a one-request round verifies its drafts up to the first whose drafter probability is below `P`, `0..1`; `0` verifies every draft | `0` |
+| `--draft-model FILE` | Companion drafter artifact: DFlash2 (`qwen4`, `glm5_next`; `tools.convert --components dflash2`) or DSpark (`deepseek_v41`; `tools.convert --components dspark`) | unset |
+| `--spec-min-p P` | MTP, DFlash2, or DSpark: a one-request round verifies its drafts up to the first whose drafter probability is below `P`, `0..1`; `0` verifies every draft | `0` |
 | `--ngram-draft-tokens N` | verified n-gram copy proposals per round beside the `--spec` drafter (Qwen3.8-Flash-Next: also alone, `1..15`), `1..63`; `0` disables; see [ngram copy proposals](ngram.md) | `0` |
 | `--ngram-min-match N` | minimum matched tokens for an n-gram proposal, `4..64` | `12` |
 | `--vision` / `--no-vision` | explicitly enable or disable image/video input (in TOML: `vision = true \| false`) | **required** |
@@ -336,6 +337,7 @@ and rendered prompt mode. The current official models use:
 | Qwen3.8-Flash-Next / Qwen4-35B-A3B | thinking | `1.0` | `0.95` | `20` | `0` | `0` |
 | Qwen3.8-Flash-Next / Qwen4-35B-A3B | non-thinking | `0.7` | `0.80` | `20` | `0` | `1.5` |
 | GLM-5.3-Flash | thinking / non-thinking | `1.0` | `0.95` | `0` | `0` | `0` |
+| DeepSeek-V4.1-Flash | thinking / non-thinking | `1.0` | `1.00` | `0` | `0` | `0` |
 
 Frequency penalty is `0` in every registered preset. Task-specific profiles such as Qwen's
 precise-coding profile use explicit sampling overrides.

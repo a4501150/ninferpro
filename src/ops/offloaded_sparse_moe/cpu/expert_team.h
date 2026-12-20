@@ -13,6 +13,7 @@
 // The calling thread is worker 0 and starts computing at once. Idle workers spin for a bounded
 // time, then park on a futex (std::atomic::wait).
 
+#include "ops/offloaded_sparse_moe/cpu/exl3_expert.h"
 #include "ops/offloaded_sparse_moe/cpu/ggml_expert.h"
 #include "ops/offloaded_sparse_moe/cpu/w4a16_expert.h"
 #include "ops/offloaded_sparse_moe/cpu/w4a4_expert.h"
@@ -29,7 +30,7 @@ namespace infernix::ops::offloaded_moe {
 struct CpuExpertJob {
     const std::uint8_t* record = nullptr;
     ExpertScales scales{};
-    GgmlExpertFormat ggml{};                // a GGUF bank's record (ggml_expert.h); scales unused
+    ExpertFormat format{};                  // bank format (kNvfp4 default; scales unused otherwise)
     int ncols = 0;                          // 1..kMaxColumns
     const std::uint16_t* x[kMaxColumns]{};  // BF16 [kHidden] per column
     std::uint16_t* y[kMaxColumns]{};        // BF16 [kHidden] per column
@@ -53,7 +54,8 @@ public:
         int spin_iterations = 1 << 16; // pause-loop iterations before parking
         int prefetch_bytes  = kDefaultPrefetchBytes; // calibrated on the target (§18.1)
         ExpertActivation activation = ExpertActivation::kA4; // of every job's expert
-        bool ggml = false; // jobs may be GGUF records (ggml_expert.h; activation kA16)
+        // Bitmask of ExpertBankKind values this team allocates scratch for (defaults to NVFP4).
+        std::uint8_t bank_mask = bank_mask_bit(ExpertBankKind::kNvfp4);
         std::vector<int> cpus;         // optional: CPU of worker i (worker 0 is the caller, not pinned)
         // The record geometry of every job (expert_layout.h); A4 jobs are the default geometry's.
         Geometry geometry = kDefaultGeometry;
@@ -79,6 +81,7 @@ private:
     void work(int w);
     void work_a16(int w);
     void work_ggml(int w);
+    void work_exl3(int w);
     void barrier();
     // Worker 0's beat after an item.
     void beat(int w) const {
@@ -98,9 +101,13 @@ private:
     std::vector<std::uint16_t> hv_;    // A16 jobs: BF16 h [job][col][kIntermediate]
     std::vector<int> h_exp_;           // A16/ggml jobs: h column exponents [job][col]
     std::vector<CpuLimbSlice> xg_, hg_; // ggml jobs: [unique_x][x_slices], [job][col][h_slices]
+    std::vector<float> exl3_xh_gate_;   // EXL3 jobs: [job][col][H]
+    std::vector<float> exl3_xh_up_;     // EXL3 jobs: [job][col][H]
+    std::vector<float> exl3_xh_down_;   // EXL3 jobs: [job][col][I]
+    std::vector<std::uint16_t> exl3_up_; // EXL3 jobs: BF16 up [job][col][I] (gate lives in hv_)
     ExpertActivation activation_;
-    bool ggml_ = false;
-    Geometry geometry_ = kDefaultGeometry; // the non-ggml jobs' record geometry
+    std::uint8_t bank_mask_ = bank_mask_bit(ExpertBankKind::kNvfp4);
+    Geometry geometry_      = kDefaultGeometry;
     std::span<const CpuExpertJob> jobs_;
     CpuExpertHeartbeat heartbeat_;
     // Every round's per-column phases hand out only the round's real columns (set by run()): every

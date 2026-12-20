@@ -15,8 +15,10 @@ from typing import Sequence
 
 
 from .formats import (
+    EXL3_FORMATS,
     GGML_FORMATS,
     DirectFormat,
+    Exl3Mul1Format,
     Fp8BlockFormat,
     Fp8RowFormat,
     GgmlFormat,
@@ -150,6 +152,42 @@ class Fp8ExpertGeometry:
     payload_bytes: int
 
 
+@dataclass(frozen=True, slots=True)
+class Exl3DenseGeometry:
+    """``exl3_mul1_v1``: a [n, k] matrix as EXL3 stores it (trellis tiles [k/16, n/16, 16K] uint16,
+    then the input scales suh FP16 [k] and the output scales svh FP16 [n])."""
+
+    n: int
+    k: int
+    bits_x2: int
+    trellis_bytes: int
+    suh_offset: int
+    suh_bytes: int
+    svh_offset: int
+    svh_bytes: int
+    payload_bytes: int
+
+
+@dataclass(frozen=True, slots=True)
+class Exl3ExpertGeometry:
+    """``exl3_expert_mul1_v1``: one 4 KiB-aligned record per expert of [experts, hidden,
+    intermediate]: gate (w1) payload, up (w3) payload, down (w2) payload, each a dense EXL3
+    matrix with 256-byte alignment."""
+
+    experts: int
+    hidden: int
+    intermediate: int
+    bits_x2: int
+    gate_offset: int
+    up_offset: int
+    down_offset: int
+    matrix_bytes: int
+    down_matrix_bytes: int
+    record_bytes: int
+    record_stride: int
+    payload_bytes: int
+
+
 EXPERT_UNIT_BYTES = 144
 EXPERT_RECORD_ALIGNMENT = 4096
 
@@ -206,6 +244,11 @@ GGML_EXPERT_DOWN_FORMATS = MappingProxyType(
 
 FP8_EXPERT_B128_V1 = Layout("fp8_expert_b128_v1", EXPERT_RECORD_ALIGNMENT, frozenset(("fp8_e4m3fn_b128",)))
 
+# EXL3 trellis-coded matrices (DeepSeek-V4.1 EXL3 exports): dense [n, k] parents and routed-expert
+# banks [experts, hidden, intermediate] holding gate/up/down payloads.
+EXL3_MUL1_V1 = Layout("exl3_mul1_v1", PLANE_ALIGNMENT, frozenset(EXL3_FORMATS))
+EXL3_EXPERT_MUL1_V1 = Layout("exl3_expert_mul1_v1", EXPERT_RECORD_ALIGNMENT, frozenset(EXL3_FORMATS))
+
 LAYOUTS = MappingProxyType(
     {
         layout.name: layout
@@ -223,6 +266,8 @@ LAYOUTS = MappingProxyType(
             GGML_EXPERT_Q2_K_V1,
             GGML_EXPERT_Q8_0_V1,
             FP8_EXPERT_B128_V1,
+            EXL3_MUL1_V1,
+            EXL3_EXPERT_MUL1_V1,
         )
     }
 )
@@ -475,6 +520,52 @@ def fp8_expert_geometry(format: str | Fp8BlockFormat, shape: Sequence[int]) -> F
     )
 
 
+def exl3_dense_geometry(
+    format: str | Exl3Mul1Format, shape: Sequence[int]
+) -> Exl3DenseGeometry:
+    spec = _format(format)
+    if not isinstance(spec, Exl3Mul1Format):
+        raise ValueError("exl3_mul1_v1 requires an EXL3 mul1 format")
+    n, k = _shape(shape, rank=2)
+    if n % 128 or k % 128:
+        raise ValueError("exl3_mul1_v1 requires N and K divisible by 128 (Hadamard blocks)")
+    tk, tn = k // 16, n // 16
+    # 16 * K uint16 per 16 x 16 tile; bits_x2 = 2 * K.
+    trellis_bytes = tk * tn * 16 * spec.bits_x2
+    suh_offset = align_up(trellis_bytes, PLANE_ALIGNMENT)
+    suh_bytes = 2 * k
+    svh_offset = align_up(suh_offset + suh_bytes, PLANE_ALIGNMENT)
+    svh_bytes = 2 * n
+    return Exl3DenseGeometry(
+        n=n, k=k, bits_x2=spec.bits_x2, trellis_bytes=trellis_bytes,
+        suh_offset=suh_offset, suh_bytes=suh_bytes,
+        svh_offset=svh_offset, svh_bytes=svh_bytes,
+        payload_bytes=svh_offset + svh_bytes,
+    )
+
+
+def exl3_expert_geometry(
+    layout: str | Layout, format: str | Exl3Mul1Format, shape: Sequence[int]
+) -> Exl3ExpertGeometry:
+    layout_spec = _layout(layout)
+    spec = _format(format)
+    if layout_spec is not EXL3_EXPERT_MUL1_V1 or not isinstance(spec, Exl3Mul1Format):
+        raise ValueError("exl3_expert_mul1_v1 requires an EXL3 mul1 format")
+    experts, hidden, intermediate = _shape(shape, rank=3)
+    gate = exl3_dense_geometry(spec, (intermediate, hidden))
+    down = exl3_dense_geometry(spec, (hidden, intermediate))
+    up_offset = align_up(gate.payload_bytes, PLANE_ALIGNMENT)
+    down_offset = align_up(up_offset + gate.payload_bytes, PLANE_ALIGNMENT)
+    record = down_offset + down.payload_bytes
+    stride = align_up(record, EXPERT_RECORD_ALIGNMENT)
+    return Exl3ExpertGeometry(
+        experts=experts, hidden=hidden, intermediate=intermediate, bits_x2=spec.bits_x2,
+        gate_offset=0, up_offset=up_offset, down_offset=down_offset,
+        matrix_bytes=gate.payload_bytes, down_matrix_bytes=down.payload_bytes,
+        record_bytes=record, record_stride=stride, payload_bytes=experts * stride,
+    )
+
+
 def encoded_size(
     layout: str | Layout,
     format: str | NumericFormat,
@@ -515,4 +606,8 @@ def encoded_size(
         return ggml_expert_geometry(layout_spec, numeric_spec, shape).payload_bytes
     if layout_spec is FP8_EXPERT_B128_V1:
         return fp8_expert_geometry(numeric_spec, shape).payload_bytes
+    if layout_spec is EXL3_MUL1_V1:
+        return exl3_dense_geometry(numeric_spec, shape).payload_bytes
+    if layout_spec is EXL3_EXPERT_MUL1_V1:
+        return exl3_expert_geometry(layout_spec, numeric_spec, shape).payload_bytes
     raise ValueError(f"unsupported tensor layout: {layout_spec.name!r}")

@@ -83,7 +83,7 @@ struct ProbeRequest {
     std::optional<std::uint64_t> ram_headroom_mib;
     std::optional<bool> vision;
     std::optional<bool> vision_offload;
-    std::optional<std::string> spec;            // "auto" | "none" | "mtp" | "dflash2"
+    std::optional<std::string> spec;            // "auto" | "none" | "mtp" | "dflash2" | "dspark"
     std::optional<std::string> ngram_residency; // "volume" | "ram"
 
     double reserve_vram_gib = 0.0; // extra VRAM GiB left free for other programs

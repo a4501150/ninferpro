@@ -13,7 +13,7 @@ from collections.abc import Mapping
 from .official_recipes import RECIPES
 from .pipeline import convert
 from .proposal import DEFAULT_RANKING, add_official_proposal
-from . import glm5_next, qwen4
+from . import deepseek_v41, glm5_next, qwen4
 from .recipe import Recipe
 from .sources.safetensors import SafetensorsSource
 
@@ -175,6 +175,12 @@ def main(argv=None):
         help="Qwen4 n-gram volume format (auto: bf16 for qwen4_35b_a3b_q8, else fp8_e4m3fn)",
     )
     parser.add_argument(
+        "--engram-dir",
+        type=Path,
+        help="DeepSeek-V4.1: directory holding the official Engram shard files "
+        "(default: the --model directory; the files may be combined there in place)",
+    )
+    parser.add_argument(
         "--gguf",
         type=Path,
         action="append",
@@ -208,29 +214,38 @@ def main(argv=None):
         sources = SourceInputs(base, paths, stack)
         is_qwen4 = qwen4.is_qwen4(base.config)
         glm = glm5_next.is_glm5_next(base.config)
+        deepseek = deepseek_v41.is_deepseek_v41(base.config)
         if args.components is None:
             # A Glm5Next checkpoint keeps its vision tower in the artifact by default; the other
             # families (and a towerless checkpoint) convert the text component alone.
             components = ("text", "vision") if glm and base.has("model.visual.patch_embed.proj.weight") else ("text",)
         else:
             components = tuple(args.components.split(","))
+        if args.engram_dir is not None and not deepseek:
+            raise ValueError("--engram-dir applies only to DeepSeek-V4.1 EXL3 conversion")
+        if deepseek and components not in (("text",), ("dspark",)):
+            raise ValueError("DeepSeek-V4.1 converts text or the companion dspark component")
         if len(components) != len(set(components)):
             raise ValueError("components must not repeat")
         companion = "text" not in components
-        if companion and (
-            components != ("dflash2",)
-            or not (is_qwen4 or glm)
-            or args.gguf
-            or args.mmproj
-            or args.proposal
-            or args.ngram_out
-            or args.ngram_reuse
-            or overrides
+        if companion and not (
+            (components == ("dflash2",) and (is_qwen4 or glm))
+            or (components == ("dspark",) and deepseek)
+        ) or (
+            companion
+            and (
+                args.gguf
+                or args.mmproj
+                or args.proposal
+                or args.ngram_out
+                or args.ngram_reuse
+                or args.engram_dir
+                or overrides
+            )
         ):
             raise ValueError(
-                "without text, --components dflash2 writes a Qwen4 or Glm5Next DFlash2 companion: --model is "
-                "the target checkpoint and --source dflash2=PATH the drafter; no GGUF, proposal, "
-                "n-gram or resource options apply"
+                "companion conversion supports --components dflash2 (Qwen4/Glm5Next with --source dflash2=PATH) "
+                "or --components dspark (DeepSeek-V4.1 embedded MTP); no GGUF, proposal, n-gram, engram, or resource options apply"
             )
         gguf_store = None
         if args.gguf:
@@ -254,9 +269,15 @@ def main(argv=None):
 
             mmproj = stack.enter_context(GGUFSource(args.mmproj))
         ngram_out = None
+        engram_out = None
+        engram_dir = None
+        engram_sources: list[Path] = []
         if companion:
-            family = glm5_next if glm else qwen4
-            model = family.build_dflash2_companion(base, sources["dflash2"])
+            if deepseek:
+                model = deepseek_v41.build_dspark_companion(base)
+            else:
+                family = glm5_next if glm else qwen4
+                model = family.build_dflash2_companion(base, sources["dflash2"])
         elif glm:
             if mmproj is not None or args.ngram_out is not None or args.ngram_reuse is not None:
                 raise ValueError("Glm5Next takes no mmproj or n-gram options")
@@ -267,6 +288,22 @@ def main(argv=None):
                                                    resource_overrides=overrides, experts=experts_store)
             else:
                 model = glm5_next.build_model(base, components=components, resource_overrides=overrides)
+        elif deepseek:
+            if (gguf_store is not None or args.mmproj is not None or args.ngram_reuse is not None
+                    or args.proposal):
+                raise ValueError(
+                    "DeepSeek-V4.1 EXL3 conversion takes no GGUF, mmproj, --ngram-reuse, or proposal options")
+            if args.ngram_format != "auto":
+                raise ValueError("--ngram-format applies only to Qwen4 n-gram volumes")
+            model = deepseek_v41.build_model(base, components=components, resource_overrides=overrides)
+            if model.config["engram_layer_ids"]:
+                engram_dir = args.engram_dir or base.root
+                engram_sources = deepseek_v41.engram_volume_sources(model.config, engram_dir)
+                engram_out = args.ngram_out or Path(str(args.out) + ".engram")
+                if engram_out.exists():
+                    raise FileExistsError(f"Engram volume already exists: {engram_out}")
+            elif args.engram_dir is not None or args.ngram_out is not None:
+                raise ValueError("this DeepSeek-V4.1 checkpoint has no Engram tables")
         elif is_qwen4:
             # A BF16 volume (or --ngram-format bf16, default for qwen4_35b_a3b_q8) binds the table
             # as its unquantized BF16 rows.
@@ -310,7 +347,7 @@ def main(argv=None):
         else:
             raise ValueError(
                 f"unsupported model architecture {base.config.get('architectures')!r}; "
-                "expected a Qwen4 or Glm5Next checkpoint"
+                "expected a Qwen4, Glm5Next, or DeepSeek-V4.1 checkpoint"
             )
         recipe = Recipe(model)
         _function(args.recipe)(model, recipe, sources)
@@ -339,6 +376,8 @@ def main(argv=None):
             provenance["gguf_experts"] = [str(path) for path in experts_store.paths]
         if mmproj is not None:
             provenance["mmproj"] = str(mmproj.path)
+        if engram_out is not None:
+            provenance["engram_sources"] = [str(path) for path in engram_sources]
         if args.override:
             provenance["override"] = args.override
         if args.proposal:
@@ -372,6 +411,16 @@ def main(argv=None):
                 progress=ngram_progress,
             )
             print(f"wrote {ngram_out}: {table['blocks']} blocks", flush=True)
+        if deepseek and engram_out is not None:
+            def engram_progress(index, total):
+                print(f"[engram {index+1}/{total}] layer {model.config['engram_layer_ids'][index]}", flush=True)
+
+            written = deepseek_v41.write_engram_volume(
+                model.config, engram_dir, engram_out, progress=engram_progress)
+            print(
+                f"wrote {engram_out}: {written['rows']} rows, {written['bytes']} bytes",
+                flush=True,
+            )
 
 
 if __name__ == "__main__":

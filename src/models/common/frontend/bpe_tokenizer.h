@@ -18,15 +18,21 @@
 
 namespace infernix::models::common::frontend {
 
+enum class BpeSegmentation : std::uint8_t { Standard, RegexSplits };
+
 struct BpeDialect {
     std::string_view label;
     std::string_view split_regex;
+    BpeSegmentation segmentation       = BpeSegmentation::Standard;
     bool normalize_nfc                 = true;
     bool allow_null_normalizer         = false;
+    bool allow_empty_sequence_normalizer = false;
     bool ignore_merges                 = false;
     bool letter_with_mark              = true;
     std::size_t max_digit_run          = 1;
     bool require_added_tokens_decoder  = true;
+    bool allow_added_tokens_vocab_overlap = false;
+    bool allow_normalized_added_tokens = false;
 };
 
 struct EncodeOptions {

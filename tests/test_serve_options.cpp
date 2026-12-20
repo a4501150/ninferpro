@@ -313,10 +313,22 @@ int main() {
                           companion.speculative.draft_tokens == 5 &&
                           companion.speculative.proposal_head == infernix::ProposalHead::Optimized,
                       "--draft-model did not keep the companion artifact");
+    const auto dspark_companion = parse({"--spec", "dspark", "--draft-tokens", "auto",
+                                         "--draft-model", "dspark.infernix"});
+    failures += check(dspark_companion.speculative.backend == infernix::SpeculativeBackend::DSpark &&
+                          dspark_companion.speculative.draft_tokens_auto &&
+                          dspark_companion.speculative.draft_tokens == 0 &&
+                          dspark_companion.speculative.draft_model ==
+                              std::filesystem::path("dspark.infernix"),
+                      "--spec dspark --draft-tokens auto with --draft-model was refused");
+    failures += check(!parse_error({"--spec", "dspark", "--draft-tokens", "6"}).empty() &&
+                          parse_error({"--spec", "dspark"}).find("--draft-tokens") !=
+                              std::string::npos,
+                      "--spec dspark accepted invalid or missing --draft-tokens");
     failures += check(!parse_error({"--spec", "mtp", "--draft-tokens", "3", "--draft-model",
                                     "drafter.infernix"})
                            .empty(),
-                      "--draft-model admitted without --spec dflash2");
+                      "--draft-model admitted without --spec dflash2/dspark");
 
     // Legacy "auto" rejected on every static option; --draft-tokens auto is the only exception.
     for (const char* flag : {"--kv-capacity", "--prefill-chunk", "--prefill-chunk-beside-decode",

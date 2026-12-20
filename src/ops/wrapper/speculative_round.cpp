@@ -15,10 +15,13 @@ namespace {
 constexpr std::int32_t kSparseMaxDrafts        = 63;
 constexpr std::int32_t kSparseCandidates       = 16;
 
-// The registered sparse vocabularies: the token domain and the logits' physical rows (Qwen3.8's
-// 248077 of 248320, GLM-5.3-Flash's 154856 of 154880). Zero: not registered.
+// The registered sparse vocabularies: the token domain and the logits' physical rows (248077 of
+// 248320, 154856 of 154880, 129280 of 129280). Zero: not registered.
 constexpr std::int32_t sparse_physical_rows(std::int32_t token_domain) {
-    return token_domain == 248077 ? 248320 : token_domain == 154856 ? 154880 : 0;
+    return token_domain == 248077 ? 248320
+         : token_domain == 154856 ? 154880
+         : token_domain == 129280 ? 129280
+                                  : 0;
 }
 constexpr std::int32_t kSparseMaxBatch         = 8;
 
@@ -262,7 +265,7 @@ void speculative_accept_sparse_drafts(
     constexpr const char* op = "speculative_accept_sparse_drafts";
     if (sparse_physical_rows(token_domain) == 0) {
         throw std::invalid_argument(
-            "speculative_accept_sparse_drafts: token_domain must be 248077 or 154856");
+            "speculative_accept_sparse_drafts: token_domain must be 248077, 154856, or 129280");
     }
     const std::int32_t k = drafts.ne[0];
     if (k < 1 || k > kSparseMaxDrafts)

@@ -36,9 +36,43 @@ void validate_pipeline(const Json& root, const Json& model, BpeDialect& dialect)
     const auto type = [](const Json& value, const char* name) {
         return value.is_object() && value.contains("type") && value["type"] == name;
     };
-    if (dialect.normalize_nfc) {
+    if (dialect.segmentation == BpeSegmentation::RegexSplits) {
+        require(dialect.max_digit_run > 0, "max_digit_run");
+        if (root.contains("normalizer") && !root["normalizer"].is_null()) {
+            const auto& norm = root["normalizer"];
+            require(type(norm, "Sequence") && norm.contains("normalizers") &&
+                        norm["normalizers"].is_array() && norm["normalizers"].empty(),
+                    "normalizer");
+        }
+        dialect.normalize_nfc = false;
+        if (root.contains("pre_tokenizer")) {
+            const auto& pre = root["pre_tokenizer"];
+            require(type(pre, "Sequence") && pre.contains("pretokenizers") &&
+                        pre["pretokenizers"].is_array() && pre["pretokenizers"].size() == 4,
+                    "pre_tokenizer");
+            for (int i = 0; i < 3; ++i) {
+                const auto& split = pre["pretokenizers"][static_cast<std::size_t>(i)];
+                require(type(split, "Split") && split.contains("pattern") &&
+                            split["pattern"].is_object() && split["pattern"].contains("Regex") &&
+                            split["pattern"]["Regex"].is_string() &&
+                            split.value("behavior", std::string{}) == "Isolated" &&
+                            split.value("invert", Json(false)) == false,
+                        "pre_tokenizer.Split");
+            }
+            const auto& bytes = pre["pretokenizers"][3];
+            require(type(bytes, "ByteLevel") && bytes.value("add_prefix_space", Json(true)) == false &&
+                        bytes.value("use_regex", Json(true)) == false,
+                    "pre_tokenizer.ByteLevel");
+        }
+    } else if (dialect.normalize_nfc) {
         if (root.contains("normalizer")) {
             if (dialect.allow_null_normalizer && root["normalizer"].is_null()) {
+                dialect.normalize_nfc = false;
+            } else if (dialect.allow_empty_sequence_normalizer &&
+                       type(root["normalizer"], "Sequence") &&
+                       root["normalizer"].contains("normalizers") &&
+                       root["normalizer"]["normalizers"].is_array() &&
+                       root["normalizer"]["normalizers"].empty()) {
                 dialect.normalize_nfc = false;
             } else {
                 require(type(root["normalizer"], "NFC"), "normalizer");
@@ -49,7 +83,7 @@ void validate_pipeline(const Json& root, const Json& model, BpeDialect& dialect)
             require(false, "normalizer");
         }
     }
-    if (root.contains("pre_tokenizer")) {
+    if (dialect.segmentation != BpeSegmentation::RegexSplits && root.contains("pre_tokenizer")) {
         const auto& pre = root["pre_tokenizer"];
         require(type(pre, "Sequence") && pre.contains("pretokenizers") &&
                     pre["pretokenizers"].is_array() && pre["pretokenizers"].size() == 2,
@@ -226,12 +260,14 @@ AddedToken parse_added_token_decoder_entry(int id, const Json& item, std::string
     return token;
 }
 
-void validate_supported_added_token(const AddedToken& token, std::string_view label) {
+void validate_supported_added_token(const AddedToken& token, std::string_view label,
+                                    bool allow_normalized) {
     if (token.content.empty()) {
         throw std::invalid_argument("added token content must not be empty in " +
                                     std::string(label));
     }
-    if (token.single_word || token.lstrip || token.rstrip || token.normalized) {
+    if (token.single_word || token.lstrip || token.rstrip ||
+        (token.normalized && !allow_normalized)) {
         throw std::invalid_argument("Tokenizer only supports added tokens with single_word=false, "
                                     "lstrip=false, rstrip=false, and normalized=false in " +
                                     std::string(label));
@@ -258,7 +294,8 @@ int parse_added_token_decoder_id(std::string_view key, std::string_view label) {
 std::vector<AddedToken>
 load_added_tokens(const Json& root, std::string_view label, std::vector<std::string>& id_to_token,
                   const std::unordered_set<int>& occupied_vocab_ids,
-                  const std::unordered_map<std::string, int>& occupied_vocab_tokens) {
+                  const std::unordered_map<std::string, int>& occupied_vocab_tokens,
+                  bool allow_vocab_overlap, bool allow_normalized) {
     const Json& added = require_array_field(root, "added_tokens", label);
     std::vector<AddedToken> tokens;
     tokens.reserve(added.size());
@@ -266,23 +303,32 @@ load_added_tokens(const Json& root, std::string_view label, std::vector<std::str
     std::unordered_map<std::string, int> seen_added_contents;
     for (const Json& item : added) {
         AddedToken token = parse_added_token(item, label);
-        validate_supported_added_token(token, label);
+        validate_supported_added_token(token, label, allow_normalized);
         const auto index = static_cast<std::size_t>(token.id);
-        if (occupied_vocab_ids.contains(token.id)) {
-            throw std::invalid_argument("field added_tokens overlaps existing id in " +
-                                        std::string(label));
+        const bool overlaps_vocab = occupied_vocab_ids.contains(token.id);
+        if (overlaps_vocab) {
+            if (!allow_vocab_overlap) {
+                throw std::invalid_argument("field added_tokens overlaps existing id in " +
+                                            std::string(label));
+            }
+            if (index >= id_to_token.size() || id_to_token[index] != token.content) {
+                throw std::invalid_argument("field added_tokens overlaps a vocabulary id with a "
+                                            "different token in " + std::string(label));
+            }
         }
         if (!seen_added_ids.insert(token.id).second) {
             throw std::invalid_argument("field added_tokens has duplicate id in " +
                                         std::string(label));
         }
-        if (occupied_vocab_tokens.contains(token.content) ||
+        if ((occupied_vocab_tokens.contains(token.content) && !overlaps_vocab) ||
             !seen_added_contents.emplace(token.content, token.id).second) {
             throw std::invalid_argument("field added_tokens has duplicate content mapping in " +
                                         std::string(label));
         }
         if (index >= id_to_token.size()) { id_to_token.resize(index + 1); }
-        id_to_token.at(static_cast<std::size_t>(token.id)) = token.content;
+        if (!overlaps_vocab) {
+            id_to_token.at(static_cast<std::size_t>(token.id)) = token.content;
+        }
         tokens.push_back(std::move(token));
     }
     return tokens;
@@ -292,7 +338,7 @@ void merge_added_tokens_decoder(const Json& root, std::string_view label,
                                 std::vector<std::string>& id_to_token,
                                 const std::unordered_set<int>& occupied_vocab_ids,
                                 const std::unordered_map<std::string, int>& occupied_vocab_tokens,
-                                std::vector<AddedToken>& tokens) {
+                                std::vector<AddedToken>& tokens, bool allow_normalized) {
     const Json& decoder = require_object_field(root, "added_tokens_decoder", label);
     std::unordered_map<int, std::size_t> token_by_id;
     std::unordered_map<std::string, int> token_by_content;
@@ -311,7 +357,7 @@ void merge_added_tokens_decoder(const Json& root, std::string_view label,
                                         std::string(label));
         }
         AddedToken token = parse_added_token_decoder_entry(id, item.value(), label);
-        validate_supported_added_token(token, label);
+        validate_supported_added_token(token, label, allow_normalized);
 
         const auto existing_id = token_by_id.find(id);
         if (existing_id != token_by_id.end()) {
@@ -487,7 +533,131 @@ uni::CodepointSpan codepoint_at(std::string_view text, std::size_t offset) {
     return uni::utf8_codepoint_at(text, offset, "Tokenizer::encode input");
 }
 
+bool is_cjk_block(std::int32_t cp) noexcept {
+    return (cp >= 0x4e00 && cp <= 0x9fa5) || (cp >= 0x3040 && cp <= 0x309f) ||
+           (cp >= 0x30a0 && cp <= 0x30ff);
+}
+
+bool is_ascii_punct_codepoint(std::int32_t cp) noexcept {
+    if (cp < 0x21 || cp > 0x7e) { return false; }
+    constexpr std::string_view punct = "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~";
+    return punct.find(static_cast<char>(cp)) != std::string_view::npos;
+}
+
+std::size_t split_word_end_regex(std::string_view text, std::size_t begin,
+                                 std::size_t max_digit_run) {
+    const auto first = codepoint_at(text, begin);
+    // Stage 1: digit groups of at most max_digit_run codepoints.
+    if (uni::is_number(first.value)) {
+        std::size_t end = begin, count = 0;
+        while (end < text.size() && count < max_digit_run) {
+            const auto cp = codepoint_at(text, end);
+            if (!uni::is_number(cp.value)) { break; }
+            end += cp.length;
+            ++count;
+        }
+        return end;
+    }
+    // Stage 2: a CJK run.
+    if (is_cjk_block(first.value)) {
+        std::size_t end = begin;
+        while (end < text.size()) {
+            const auto cp = codepoint_at(text, end);
+            if (!is_cjk_block(cp.value)) { break; }
+            end += cp.length;
+        }
+        return end;
+    }
+    const auto is_stage3_boundary = [](std::int32_t c) {
+        return uni::is_number(c) || is_cjk_block(c);
+    };
+    const std::size_t after_first = begin + first.length;
+    const std::int32_t cp         = first.value;
+    const bool has_next           = after_first < text.size() &&
+                                    !is_stage3_boundary(codepoint_at(text, after_first).value);
+    const std::int32_t next       = has_next ? codepoint_at(text, after_first).value : 0;
+    // Alt 1: ascii punctuation + ascii letters.
+    if (is_ascii_punct_codepoint(cp) && has_next &&
+        ((next >= 'A' && next <= 'Z') || (next >= 'a' && next <= 'z'))) {
+        std::size_t end = after_first;
+        while (end < text.size()) {
+            const auto c = codepoint_at(text, end);
+            if (!((c.value >= 'A' && c.value <= 'Z') || (c.value >= 'a' && c.value <= 'z'))) {
+                break;
+            }
+            end += c.length;
+        }
+        return end;
+    }
+    // Alt 2: optional non-newline non-letter non-punct non-symbol character, then L/M+.
+    const auto optional_prefix = [](std::int32_t c) {
+        return c != '\r' && c != '\n' && !uni::is_letter(c) && !is_punctuation_run_char(c, true);
+    };
+    const auto is_lm_run = [](std::int32_t c) {
+        return is_word_letter(c, true) && !is_cjk_block(c);
+    };
+    if (is_lm_run(cp)) {
+        std::size_t end = begin;
+        while (end < text.size()) {
+            const auto c = codepoint_at(text, end);
+            if (!is_lm_run(c.value)) { break; }
+            end += c.length;
+        }
+        return end;
+    }
+    if (optional_prefix(cp) && has_next && is_lm_run(next)) {
+        std::size_t end = after_first;
+        while (end < text.size()) {
+            const auto c = codepoint_at(text, end);
+            if (!is_lm_run(c.value)) { break; }
+            end += c.length;
+        }
+        return end;
+    }
+    // Alt 3: optional space + punctuation/symbol run + newline*.
+    if ((cp == ' ' && has_next && is_punctuation_run_char(next, true)) ||
+        is_punctuation_run_char(cp, true)) {
+        std::size_t end = cp == ' ' ? after_first : begin;
+        while (end < text.size()) {
+            const auto c = codepoint_at(text, end);
+            if (!is_punctuation_run_char(c.value, true)) { break; }
+            end += c.length;
+        }
+        while (end < text.size()) {
+            const auto c = codepoint_at(text, end);
+            if (!is_newline(c.value)) { break; }
+            end += c.length;
+        }
+        return end;
+    }
+    // Alts 4-6: \s*[\r\n]+ | \s+(?!\S) | \s+ (bounded by the Stage 3 segment).
+    if (uni::is_whitespace(cp)) {
+        std::size_t end              = begin;
+        std::size_t prev_end         = begin;
+        std::size_t last_newline_end = std::string_view::npos;
+        while (end < text.size()) {
+            const auto c = codepoint_at(text, end);
+            if (!uni::is_whitespace(c.value)) { break; }
+            prev_end = end;
+            end += c.length;
+            if (is_newline(c.value)) { last_newline_end = end; }
+        }
+        if (last_newline_end != std::string_view::npos) { return last_newline_end; }
+        // \s+(?!\S): if followed by non-whitespace inside this Stage 3 segment, leave the last
+        // whitespace codepoint for the next token when at least two whitespace codepoints matched.
+        if (end < text.size() && !is_stage3_boundary(codepoint_at(text, end).value) &&
+            prev_end > begin) {
+            return prev_end;
+        }
+        return end;
+    }
+    return after_first;
+}
+
 std::size_t split_word_end(std::string_view text, std::size_t begin, const BpeDialect& dialect) {
+    if (dialect.segmentation == BpeSegmentation::RegexSplits) {
+        return split_word_end_regex(text, begin, dialect.max_digit_run);
+    }
     const uni::CodepointSpan first = codepoint_at(text, begin);
     const std::size_t after_first  = begin + first.length;
     const std::int32_t cp          = first.value;
@@ -862,12 +1032,15 @@ BpeTokenizer::BpeTokenizer(TokenizerResources resources, BpeDialect dialect) : d
         valid_token_ids_.at(static_cast<std::size_t>(id)) = true;
     }
     added_tokens_ = load_added_tokens(root, tokenizer_label, decoded_token_bytes_,
-                                      vocab_metadata.occupied_ids, vocab_token_to_id_);
+                                      vocab_metadata.occupied_ids, vocab_token_to_id_,
+                                      dialect_.allow_added_tokens_vocab_overlap,
+                                      dialect_.allow_normalized_added_tokens);
     if (dialect_.require_added_tokens_decoder ||
         (tokenizer_config.contains("added_tokens_decoder") &&
          !tokenizer_config.at("added_tokens_decoder").is_null())) {
         merge_added_tokens_decoder(tokenizer_config, tokenizer_config_label, decoded_token_bytes_,
-                                   vocab_metadata.occupied_ids, vocab_token_to_id_, added_tokens_);
+                                   vocab_metadata.occupied_ids, vocab_token_to_id_, added_tokens_,
+                                   dialect_.allow_normalized_added_tokens);
     }
     for (std::size_t index = 0; index < added_tokens_.size(); ++index) {
         const std::string& content = added_tokens_[index].content;

@@ -1,6 +1,6 @@
 # ninferpro Persistent Tensor Numeric Formats
 
-This reference defines the twenty-one persistent numeric tensor formats accepted by current `.ninfer`
+This reference defines the twenty-five persistent numeric tensor formats accepted by current `.ninfer`
 artifacts: their logical words, quantization semantics, canonical reference encoders where
 applicable, and conformance boundaries. [Container framing](artifact-container.md),
 [physical layouts](storage-layouts.md), weight recipes and runtime-state codecs are defined
@@ -8,7 +8,7 @@ separately.
 
 ## 1. Registered formats
 
-The engine has exactly twenty-one persistent numeric tensor formats in five categories.
+The engine has exactly twenty-five persistent numeric tensor formats in six categories.
 
 Direct scalar formats preserve one logical scalar word per tensor element:
 
@@ -59,6 +59,16 @@ The GGUF (ggml) block formats store llama.cpp's blocks verbatim (Section 3.6):
 | `ggml_iq4_xs` | `IQ4_XS` (23) | 256 | 136 | 4.25 |
 | `ggml_iq4_nl` | `IQ4_NL` (20) | 32 | 18 | 4.50 |
 
+The EXL3 trellis (`mul1`) formats store ExLlamaV3's packed trellis tiles and per-axis FP16 Hadamard
+scales verbatim (Section 3.8):
+
+| Canonical name | `bits_x2` | Nominal bits/weight | 16 × 16 tile words (`uint16`) |
+|---|---:|---:|---:|
+| `exl3_mul1_2_5` | 5 | 2.5 | 40 |
+| `exl3_mul1_3` | 6 | 3.0 | 48 |
+| `exl3_mul1_5` | 10 | 5.0 | 80 |
+| `exl3_mul1_6` | 12 | 6.0 | 96 |
+
 Each name fixes a code and scale contract. The format registry is implemented in
 [`tools/artifact/formats.py`](../../tools/artifact/formats.py) and
 [`src/artifact/formats.cpp`](../../src/artifact/formats.cpp). Additional formats need an explicit
@@ -74,7 +84,8 @@ The registry keeps the following concerns separate.
 A **persistent numeric format** defines the logical words needed to recover a numeric tensor from
 an artifact. The closed registry contains direct scalar formats, grouped signed-integer formats,
 the block-scaled `nvfp4` and `nvfp4_mul` formats, the scaled FP8 weight formats
-`fp8_e4m3fn_row_bf16` and `fp8_e4m3fn_b128`, and the verbatim ggml block formats (Section 1). It
+`fp8_e4m3fn_row_bf16` and `fp8_e4m3fn_b128`, the verbatim ggml block formats, and the EXL3 `mul1`
+trellis formats (Section 1). It
 does not identify a tensor's model role, physical byte layout, or supported consumer.
 
 ### 2.2 Direct scalar format
@@ -395,6 +406,25 @@ per expert; the only layout is the expert-bank record `fp8_expert_b128_v1`
 arithmetic of [`src/ops/fp8_block/fp8_exact.h`](../../src/ops/fp8_block/fp8_exact.h): A16
 activations, per tile an exact int64 sum of `w = decode_e4m3fn(c) * 2^9` times X, the tiles combined
 in int128 relative to the row's smallest scale exponent, one binary32 rounding.
+
+### 3.8 EXL3 `mul1` trellis formats (`exl3_mul1_*`)
+
+EXL3 (ExLlamaV3) trellis-coded weights with the `mul1` codebook, stored verbatim for
+DeepSeek-V4.1-Flash (`exl3_mul1_2_5`, `exl3_mul1_3`, `exl3_mul1_5`, `exl3_mul1_6`, with
+`bits_x2` = 5, 6, 10, 12). A matrix of logical shape `[N, K]` (both multiples of 128) represents:
+
+```text
+W = diag(suh) H_K W_hat H_N diag(svh)
+```
+
+where `H` is the 128 × 128 normalized Sylvester Hadamard matrix, `suh` (FP16 `[K]`) and `svh`
+(FP16 `[N]`) are the per-axis scales, and `W_hat` is decoded from 16 × 16 tail-biting ring tiles
+using the `mul1` codebook FMA formula. [`tools/artifact/codecs/exl3.py`](../../tools/artifact/codecs/exl3.py)
+holds the exact FP64 reference decoder and validation rules.
+
+The producers are `import_exl3_matrix` (`exl3_mul1_v1`) and `import_exl3_expert_bank`
+(`exl3_expert_mul1_v1`; [storage layouts §9a](storage-layouts.md#9a-exl3_mul1_v1-and-exl3_expert_mul1_v1)).
+Consumers run A16-only (`ActivationPolicy::A16Only`).
 
 ## 4. Grouped signed-integer tensor model
 

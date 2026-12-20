@@ -2,6 +2,7 @@
 // dispatch references these registries, so linking it extracts this translation unit and, through
 // it, each family's tables and shape files from the archive.
 #include "models/glm5_next/shapes/shapes.h"
+#include "models/deepseek_v41/shapes/shapes.h"
 #include "models/qwen4/shapes/shapes.h"
 #include "ops/linear/nvfp4/nvfp4_shapes.h"
 #include "ops/linear/q4/q4_shapes.h"

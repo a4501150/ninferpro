@@ -11,6 +11,8 @@
 
 namespace jinja {
 
+static void append_call_argument(func_args& args, const statement_ptr& arg_stmt, context& ctx);
+
 
 static void append_value_to_string(const value& val, string& out) {
     if (!val || val->is_undefined()) return;
@@ -329,7 +331,7 @@ static value apply_filter(value input, const statement_ptr& filter, context& ctx
 
         set_filter_alias(filter_id);
         func_args args(ctx);
-        for (const auto& arg_expr : call->args) { args.push_back(arg_expr->execute(ctx)); }
+        for (const auto& arg_expr : call->args) { append_call_argument(args, arg_expr, ctx); }
 
         return try_builtin_func(ctx, filter_id, input)->invoke(args);
 
@@ -365,7 +367,7 @@ value test_expression::execute_impl(context& ctx) {
         }
         test_id = cast_stmt<identifier>(call->callee)->val;
 
-        for (const auto& arg_expr : call->args) { args.push_back(arg_expr->execute(ctx)); }
+        for (const auto& arg_expr : call->args) { append_call_argument(args, arg_expr, ctx); }
 
     } else {
         throw std::runtime_error("Invalid test expression");
@@ -921,13 +923,36 @@ value member_expression::execute_impl(context& ctx) {
     }
 }
 
+static void append_call_argument(func_args& args, const statement_ptr& arg_stmt, context& ctx) {
+    if (is_stmt<mapping_spread_expression>(arg_stmt)) {
+        const value mapping = cast_stmt<mapping_spread_expression>(arg_stmt)->argument->execute(ctx);
+        if (!is_val<value_object>(mapping)) {
+            throw std::runtime_error("Mapping unpack argument must be an object, got " +
+                                     mapping->type());
+        }
+        for (const auto& item : mapping->as_ordered_object()) {
+            if (!is_val<value_string>(item.first)) {
+                throw std::runtime_error("Mapping unpack keys must be strings");
+            }
+            args.push_back(mk_val<value_kwarg>(item.first->as_string().str(), item.second));
+        }
+        return;
+    }
+    if (is_stmt<spread_expression>(arg_stmt)) {
+        const value sequence = cast_stmt<spread_expression>(arg_stmt)->argument->execute(ctx);
+        if (!is_val<value_array>(sequence)) {
+            throw std::runtime_error("Unpack argument must be an array, got " + sequence->type());
+        }
+        for (const auto& item : sequence->as_array()) { args.push_back(item); }
+        return;
+    }
+    args.push_back(arg_stmt->execute(ctx));
+}
+
 value call_expression::execute_impl(context& ctx) {
     // gather arguments
     func_args args(ctx);
-    for (auto& arg_stmt : this->args) {
-        auto arg_val = arg_stmt->execute(ctx);
-        args.push_back(arg_val);
-    }
+    for (auto& arg_stmt : this->args) { append_call_argument(args, arg_stmt, ctx); }
     // execute callee
     value callee_val = callee->execute(ctx);
     if (!is_val<value_func>(callee_val)) {

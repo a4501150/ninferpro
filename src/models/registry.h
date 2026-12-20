@@ -17,7 +17,7 @@ struct ConstructedBackend;
 // option rules, and its Engine backend. Startup only.
 namespace infernix::models {
 
-enum class Architecture { Qwen4, Glm5Next };
+enum class Architecture { Qwen4, Glm5Next, DeepSeekV41 };
 
 inline constexpr Architecture kDefaultArchitecture = Architecture::Glm5Next;
 

@@ -275,6 +275,27 @@ const func_builtins& global_builtins() {
              std::string msg = args.get_pos(0)->as_string().str();
              throw raised_exception("Jinja Exception: " + msg);
          }},
+        {"dict",
+         [](const func_args& args) -> value {
+             auto out = mk_val<value_object>();
+             for (const auto& arg : args.get_args()) {
+                 if (is_val<value_kwarg>(arg)) {
+                     auto kwarg = cast_val<value_kwarg>(arg);
+                     out->insert(kwarg->key, kwarg->val);
+                     continue;
+                 }
+                 if (!is_val<value_object>(arg)) {
+                     throw std::runtime_error("dict() positional arguments must be mappings");
+                 }
+                 for (const auto& item : arg->as_ordered_object()) {
+                     if (!is_val<value_string>(item.first)) {
+                         throw std::runtime_error("dict() mapping keys must be strings");
+                     }
+                     out->insert(item.first->as_string().str(), item.second);
+                 }
+             }
+             return out;
+         }},
         {"namespace",
          [](const func_args& args) -> value {
              auto out = mk_val<value_object>();

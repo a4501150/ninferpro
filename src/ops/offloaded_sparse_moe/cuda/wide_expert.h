@@ -49,7 +49,8 @@ INFERNIX_WIDE_HD bool wide_route(int columns, const ExpertScales& scales) {
 
 namespace wide {
 
-inline constexpr int kTileColumns = 64; // columns (routed entries of one expert) per work tile
+inline constexpr int kTileColumns         = 64; // columns (routed entries of one expert) per work tile
+inline constexpr int kExl3WideTileColumns = 64; // columns per wide EXL3 Tensor Core work tile
 inline constexpr int kXCodeBytes  = kHidden / 2;  // 1,280 code bytes of one entry's A4(x)
 inline constexpr int kXScaleBytes = kHidden / 16; //   160 scale bytes
 inline constexpr int kXRowBytes   = kXCodeBytes + kXScaleBytes;
@@ -179,23 +180,31 @@ struct ExpertsWorkspace {
     // GGUF banks of the default geometry, kGgmlBf16 in calls of kGgmlBf16MinColumns or more (else
     // null): kGgmlBf16PlaneBytes
     std::uint8_t* ggml_planes;
+    // EXL3 banks (ExpertBankKind::kExl3): per-entry FP16 Hadamard xh buffer ([2][entries][H] when
+    // columns <= kMaxColumns, else [entries][H] reused across gate/up/down), [entries][2*I] BF16
+    // gate/up intermediate buffer, and narrow Split-K FP32 partials ([8][entries][max(2*I, H)]).
+    std::uint16_t* exl3_xh;
+    std::uint16_t* exl3_gu;
+    float* exl3_partials;
 };
 
 // Bytes of a call's CPU bookkeeping (moe_layer.cu's CpuCall: two words and kMaxCpuJobs job indices).
 inline constexpr std::size_t kCpuCallBytes = 2304; // 2 words + 512 indices, rounded to 256
 
 [[nodiscard]] std::int32_t max_tiles(std::int32_t max_jobs, std::int32_t entries);
-// `columns` is the call's T (entries = top_k * T); the activation, the W4A16 wide route and the
-// record geometry select the planes.
+// `columns` is the call's T (entries = top_k * T); the bank kind, activation, wide strategy, and
+// record geometry select the workspace planes.
 [[nodiscard]] std::size_t experts_workspace_bytes(std::int32_t max_jobs, std::int32_t entries,
                                                   std::int32_t columns, ExpertActivation activation,
                                                   WideA16 wide_a16,
-                                                  const Geometry& geometry = kDefaultGeometry);
+                                                  const Geometry& geometry = kDefaultGeometry,
+                                                  ExpertBankKind bank      = ExpertBankKind::kNvfp4);
 [[nodiscard]] ExpertsWorkspace carve_experts_workspace(void* base, std::int32_t max_jobs,
                                                        std::int32_t entries, std::int32_t columns,
                                                        ExpertActivation activation,
                                                        WideA16 wide_a16,
-                                                       const Geometry& geometry = kDefaultGeometry);
+                                                       const Geometry& geometry = kDefaultGeometry,
+                                                       ExpertBankKind bank      = ExpertBankKind::kNvfp4);
 
 // Device and host state of one moe_experts call's wide route; a plain value, valid until the call's
 // workspace is released. `descriptors` points to the call's staged TMA descriptors (W4A4 only).

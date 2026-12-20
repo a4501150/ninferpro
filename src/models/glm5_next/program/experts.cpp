@@ -132,10 +132,10 @@ void ProgramImpl::create_experts(execution::ForwardExperts& experts, std::uint64
     if (cpu.enabled()) {
         std::vector<ops::offloaded_moe::CpuMissService::Layer> layers;
         for (const auto& bank : banks) {
-            layers.push_back({.records = reinterpret_cast<const std::uint8_t*>(bank.planes.records),
+            layers.push_back({.records       = reinterpret_cast<const std::uint8_t*>(bank.planes.records),
                               .record_stride = bank.planes.record_stride,
                               .scales        = bank.scales.data(),
-                              .ggml          = ggml_format(bank)});
+                              .format        = expert_format(bank)});
         }
         const int decode_columns =
             std::max(ops::offloaded_moe::kMaxCpuColumns, static_cast<int>(plan_.round_columns));

@@ -50,6 +50,7 @@ ExpertStream::ExpertStream(std::uint32_t layers, std::uint32_t experts,
     }
     streams_.assign(layers_, 0);
     complete_.assign(layers_, 0);
+    enqueued_.assign(layers_, 0);
 }
 
 ExpertStream::~ExpertStream() {
@@ -99,6 +100,7 @@ void ExpertStream::begin(DeviceSpan ring, const std::int32_t* residency, cudaStr
         ssd_planned_[l].clear();
         ssd_slots_[l].clear();
         ssd_requested_[l] = 0;
+        enqueued_[l]      = 0;
     }
     if (options.gated) {
         uploading_ = false;
@@ -148,8 +150,12 @@ void ExpertStream::begin(DeviceSpan ring, const std::int32_t* residency, cudaStr
     CUDA_CHECK(cudaEventRecord(start_, compute));
     CUDA_CHECK(cudaStreamWaitEvent(stream_, start_, 0));
     active_ = true;
-    enqueue(0);
-    if (layers_ > 1) { enqueue(1); }
+    // Submit initial SSD read-ahead immediately (non-blocking). Only issue blocking SSD waits
+    // inside enqueue() eagerly when a layer has no SSD reads; otherwise defer enqueue(0) to
+    // before_experts(0) and enqueue(1) to after_experts(0) so GPU work launches immediately.
+    for (std::uint32_t l = 0; l <= kReadAhead && l < layers_; ++l) { request_reads(l); }
+    if (ssd_planned_[0].empty()) { enqueue(0); }
+    if (layers_ > 1 && ssd_planned_[0].empty() && ssd_planned_[1].empty()) { enqueue(1); }
 }
 
 std::uint32_t ExpertStream::plan_layer(std::uint32_t layer, std::span<const std::int32_t> columns,
@@ -216,6 +222,8 @@ void ExpertStream::request_reads(std::uint32_t layer) {
 }
 
 void ExpertStream::enqueue(std::uint32_t layer) {
+    if (enqueued_[layer] != 0) { return; }
+    enqueued_[layer] = 1;
     if (layer >= 2) { CUDA_CHECK(cudaStreamWaitEvent(stream_, consumed_[layer - 2], 0)); }
     // The stream reads of this layer and the next kReadAhead (the drive reads while these copy).
     (void)release_landed(false);
@@ -284,13 +292,21 @@ void ExpertStream::end() noexcept {
 }
 
 void ExpertStream::before_experts(std::uint32_t layer, cudaStream_t compute) {
-    if (active_ && streams_[layer] != 0) { CUDA_CHECK(cudaStreamWaitEvent(compute, landed_[layer], 0)); }
+    if (!active_) { return; }
+    if (!gated_ && enqueued_[layer] == 0) { enqueue(layer); }
+    if (streams_[layer] != 0) { CUDA_CHECK(cudaStreamWaitEvent(compute, landed_[layer], 0)); }
 }
 
 void ExpertStream::after_experts(std::uint32_t layer, cudaStream_t compute) {
     if (!active_) { return; }
     CUDA_CHECK(cudaEventRecord(consumed_[layer], compute));
-    if (!gated_ && layer + 2 < layers_) { enqueue(layer + 2); }
+    if (!gated_) {
+        if (layer + 1 < layers_ && enqueued_[layer + 1] == 0) {
+            enqueue(layer + 1);
+        } else if (layer + 2 < layers_ && enqueued_[layer + 2] == 0) {
+            enqueue(layer + 2);
+        }
+    }
 }
 
 } // namespace infernix::models::offload

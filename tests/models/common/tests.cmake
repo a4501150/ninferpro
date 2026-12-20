@@ -35,3 +35,8 @@ infernix_add_test(infernix_models_loop_schedule_test
 infernix_add_test(infernix_models_chat_template_scaling_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_chat_template_scaling.cpp"
   LIBRARIES infernix_model_runtime infernix::json)
+
+# Shared BpeTokenizer RegexSplits pre-tokenization boundary checks (CPU only).
+infernix_add_test(infernix_models_bpe_regex_splits_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_bpe_regex_splits.cpp"
+  LIBRARIES infernix_model_runtime)

@@ -228,4 +228,23 @@ void linear_group(const Tensor& x, const Weight& first, std::span<Tensor* const>
  */
 void linear(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream);
 
+/**
+ * @brief Transient workspace capacity for linear_grouped() over `[min_tokens, max_tokens]` columns.
+ */
+[[nodiscard]] std::size_t linear_grouped_workspace_capacity_bytes(
+    QType qtype, std::int32_t groups, std::int32_t output_rows_per_group,
+    std::int32_t input_rows_per_group, LinearPolicy policy, std::int32_t min_tokens,
+    std::int32_t max_tokens);
+
+/**
+ * @brief Applies `G = weights.size()` independent `[N_g, K_g]` projections to consecutive input
+ * row blocks `[G * K_g, T]` -> `[G * N_g, T]`.
+ *
+ * @details Every group weight must share the same QType and `[N_g, K_g]` geometry. For EXL3
+ * weights, all groups execute in one batched GPU launch schedule.
+ */
+void linear_grouped(const Tensor& x, std::span<const Weight> weights, Tensor& out,
+                    LinearPolicy policy, WorkspaceArena& workspace, cudaStream_t stream,
+                    LinearRoutes routes = LinearRoutes::Exact);
+
 } // namespace infernix::ops

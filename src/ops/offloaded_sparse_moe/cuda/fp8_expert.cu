@@ -1,3 +1,20 @@
+// Block-FP8 (fp8_expert_b128_v1) CUDA backend for offloaded_sparse_moe (ExpertBankKind::kFp8Block).
+
+#include "ops/offloaded_sparse_moe/cuda/backend.h"
+
+#include "core/pdl.cuh"
+#include "ops/fp8_block/fp8_exact.h"
+#include "ops/offloaded_sparse_moe/cuda/ggml_encode_x.cuh"
+
+#include <cstdint>
+#include <limits>
+#include <stdexcept>
+
+namespace infernix::ops::offloaded_moe::backend {
+namespace {
+
+namespace moe = offloaded_moe;
+
 // Block-FP8 expert banks (fp8_expert_b128_v1, Qwen's official FP8 experts) on the GPU
 // (docs/maintainer/qwen3_8-flash-next-design.md §6.3), included by moe_layer.cu after
 // ggml_expert.cuh, whose x encoding, h plane and pass plumbing they share. A record holds the gate,
@@ -517,3 +534,25 @@ void launch_expert_pass_fp8(const MoeDispatch& dispatch, const MoeExpertSource& 
         h_plane, layout.h_emax, outputs);
     check_launch("fp8 down tiles");
 }
+
+
+} // namespace
+
+void fp8_prepare_x(const Tensor& x, const MoeExpertSource& source,
+                   const wide::ExpertsWorkspace& layout, cudaStream_t stream) {
+    ggml_prepare_x(x, source, layout, stream);
+}
+
+void fp8_plan_wide(const MoeDispatch& dispatch, int max_jobs,
+                   const wide::ExpertsWorkspace& layout, cudaStream_t stream) {
+    ggml_plan_wide(dispatch, max_jobs, layout, stream);
+}
+
+void fp8_launch_pass(const PassArgs& a) {
+    const int columns = a.columns_out / a.top_k;
+    const bool wide   = columns > moe::kMaxColumns;
+    launch_expert_pass_fp8(a.dispatch, a.source, a.top_k, a.job_records, a.flags, a.base, a.jobs,
+                           a.layout, a.outputs, a.stream, a.phase, wide ? a.columns_out : 0);
+}
+
+} // namespace infernix::ops::offloaded_moe::backend

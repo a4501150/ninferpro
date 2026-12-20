@@ -23,6 +23,8 @@ The storage registry contains exactly these identities:
 | `ggml_expert_q2_k_v1` | tensor layout | `ggml_q3_k`, `ggml_q2_k` | rank 3 `[E,H,I]`, whole blocks | 4096 bytes |
 | `ggml_expert_q8_0_v1` | tensor layout | `ggml_q8_0` | rank 3 `[E,H,I]`, whole blocks | 4096 bytes |
 | `fp8_expert_b128_v1` | tensor layout | `fp8_e4m3fn_b128` | rank 3 `[E,H,I]`, `H % 128 == 0`, `I % 128 == 0` | 4096 bytes |
+| `exl3_mul1_v1` | tensor layout | `exl3_mul1_2_5`, `exl3_mul1_3`, `exl3_mul1_5`, `exl3_mul1_6` | rank 2 `[N,K]`, `N % 128 == 0`, `K % 128 == 0` | 256 bytes |
+| `exl3_expert_mul1_v1` | tensor layout | `exl3_mul1_2_5`, `exl3_mul1_3`, `exl3_mul1_5`, `exl3_mul1_6` | rank 3 `[E,H,I]`, `H % 128 == 0`, `I % 128 == 0` | 4096 bytes |
 | `raw_bytes_v1` | resource encoding | not applicable | nonempty byte string | 1 byte |
 
 These format/layout pairs define the current codec support. Native consumer requirements are
@@ -451,6 +453,26 @@ Zero bytes pad each record to its stride. For the Flash-Next shape `[512, 2560, 
 4,915,800 bytes in a 4,919,296-byte stride. Every row is addressed as `base + r * K`, as in the GGUF
 banks, so expert routes read rows and their tile row in place.
 
+## 9a. `exl3_mul1_v1` and `exl3_expert_mul1_v1`
+
+`exl3_mul1_v1` stores one dense `[N, K]` EXL3 `mul1` matrix (`N % 128 == 0`, `K % 128 == 0`) with
+256-byte-aligned internal planes (mirrored by `src/core/exl3_format.h` and
+`tools/artifact/layouts.py`):
+
+```text
+trellis_bytes = (K / 16) * (N / 16) * (8 * bits_x2) * 2
+suh_offset    = align_up(trellis_bytes, 256)
+svh_offset    = align_up(suh_offset + 2 * K, 256)
+payload_bytes = svh_offset + 2 * N
+```
+
+The trellis plane holds native `[K/16, N/16, 8 * bits_x2]` little-endian `uint16` tiles, followed
+by FP16 `suh [K]` and FP16 `svh [N]`.
+
+`exl3_expert_mul1_v1` stores one MoE layer's routed experts `[E, H, I]` as `E` 4 KiB-aligned
+records. Each record holds three `exl3_mul1_v1` payloads — gate `[I, H]`, up `[I, H]`, and down
+`[H, I]` — each 256-byte aligned within the record, padded with zero bytes to `align_up(record_bytes, 4096)`.
+
 ## 10. `raw_bytes_v1`
 
 `raw_bytes_v1` is a resource encoding, not a tensor layout. Its enclosing object payload is
@@ -484,6 +506,8 @@ Layout decoding yields only persistent logical words:
   the same rows after untiling;
 - `fp8_expert_b128_v1` yields, per expert, the gate, up and down E4M3FN code bytes in natural
   `[rows, K]` order and their BF16 tile scale words;
+- `exl3_mul1_v1` and `exl3_expert_mul1_v1` yield the native trellis `uint16` tiles and FP16
+  `suh`/`svh` scale vectors (per matrix, or gate/up/down per expert);
 - `raw_bytes_v1` yields the enclosing resource bytes.
 
 Dequantized values follow the reconstruction rule in `tensor-formats.md`. This document does

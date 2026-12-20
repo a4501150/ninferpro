@@ -128,11 +128,12 @@ layers whose records share a stride share one frame pool (§4.2).
 
 **Formats as kernel traits.** The record's stored format decides the kernel: `nvfp4_mul`
 (W4A4 with stored input scales, or W4A16 without them), `fp8_e4m3fn_b128` (A16), the ggml
-block formats, each with its exact decode in `src/ops/common/canonical_math.h` — one header
-the CPU and the GPU compile, so both read the same words and the epilogue multiplier is
-identical on both. A new stored format adds a trait and its kernels beside the existing ones
-(`src/ops/offloaded_sparse_moe/`), not a new engine; a loader check keeps every layer's bank
-one kind and its activation policy consistent with the presence of activation scales.
+block formats, and `exl3_mul1_*` (EXL3 trellis, A16). Each format owns its own CUDA and CPU
+translation units under `src/ops/offloaded_sparse_moe/` (`nvfp4_expert.cu`, `ggml_expert.cu`,
+`fp8_expert.cu`, `exl3_expert.cu`, behind `ExpertBankKind` dispatch), with shared exact decode
+where CPU and GPU match bit-for-bit. A new stored format adds a trait and its per-format TUs
+beside the existing ones, not a new engine; a loader check keeps every layer's bank one kind and
+its activation policy consistent with the presence of activation scales.
 
 **Expert geometry.** The routed-expert Op's NVFP4 activation-16 and GGUF K-quant routes take the
 bank's expert geometry — hidden size, intermediate size, and the SwiGLU clamp the family applies to
@@ -611,6 +612,10 @@ hot-path overhead:
     `"128,120@4"` (NVFP4) or `"128,104@4"` (GGUF) on PCIe Gen5 x16 (narrower links can pass `64`).
   - **Qwen3.8-Flash-Next** (`configs/Qwen3.8-Flash-Next.toml`, design §10): 14 workers, 16 jobs,
     `"104"` (NVFP4 on x16; GGUF can pass `"104,85@8"`).
+  - **DeepSeek-V4.1-Flash** (`configs/DeepSeek-V4.1-Flash-2.5bpw.toml`, [guide](../deepseek-v4_1-flash.md)):
+    0 workers, 0 jobs, `"0"` — EXL3 trellis decoding is faster via PCIe Gen5 staging + SM120a FP16
+    Tensor Cores than on CPU workers across all batch sizes (`infernix_moe_cpu_vs_pcie_bench`
+    measures CPU vs PCIe+GPU crossover across all supported bank formats and geometries).
   - Setting workers or jobs to `0` disables CPU-served misses (all host misses stage over PCIe).
     SSD-only misses bypass `pcie_share` and always go to CPU first up to `cpu_expert_jobs` (§6.1).
 

@@ -276,7 +276,10 @@ void run(int columns, std::mt19937& rng) {
     cuda_check(cudaMalloc(&d_staging, pitch * 64), "cudaMalloc");
     void* d_workspace = nullptr;
     cuda_check(cudaMalloc(&d_workspace, infernix::ops::moe_experts_workspace_bytes(max_jobs, top_k * columns, columns,
-                                                                                  moe::ExpertActivation::kA16)),
+                                                                                  moe::ExpertActivation::kA16,
+                                                                                  moe::WideA16::kExact,
+                                                                                  moe::kDefaultGeometry,
+                                                                                  moe::ExpertBankKind::kFp8Block)),
                "cudaMalloc");
     std::vector<moe::ExpertScales> scales(experts);
     auto* d_scales = device_copy(scales);
@@ -289,10 +292,10 @@ void run(int columns, std::mt19937& rng) {
 
     // The CPU route (ops/offloaded_sparse_moe/cpu/fp8_expert.h through the ggml team) serving misses.
     std::vector<moe::ExpertScales> no_scales(experts);
-    const moe::GgmlExpertFormat format{.gate_up = QType::FP8_E4M3FN_B128, .down = QType::FP8_E4M3FN_B128,
-                                       .gate_row_bytes = static_cast<std::uint32_t>(H),
-                                       .down_row_bytes = static_cast<std::uint32_t>(I)};
-    moe::CpuMissService service({{.records = host, .record_stride = stride, .scales = no_scales.data(), .ggml = format}},
+    const moe::ExpertFormat format{.gate_up = QType::FP8_E4M3FN_B128, .down = QType::FP8_E4M3FN_B128,
+                                   .gate_row_bytes = static_cast<std::uint32_t>(H),
+                                   .down_row_bytes = static_cast<std::uint32_t>(I)};
+    moe::CpuMissService service({{.records = host, .record_stride = stride, .scales = no_scales.data(), .format = format}},
                                 {.workers = 4, .max_jobs = 8, .max_columns = 64, .pcie_divisor = 2, .cpus = {},
                                  .activation = moe::ExpertActivation::kA16});
 
@@ -319,7 +322,7 @@ void run(int columns, std::mt19937& rng) {
                                               .staging_slots = config.slots};
         source.activation   = moe::ExpertActivation::kA16;
         source.frame_stride = pitch;
-        source.ggml         = {.gate_up_format = QType::FP8_E4M3FN_B128,
+        source.bank         = {.gate_up_format = QType::FP8_E4M3FN_B128,
                                .down_format    = QType::FP8_E4M3FN_B128,
                                .gate_row_bytes = static_cast<std::uint32_t>(H),
                                .down_row_bytes = static_cast<std::uint32_t>(I),
@@ -407,7 +410,10 @@ void bench(int columns, std::mt19937& rng) {
     auto* d_x = device_copy(x);
     void* d_workspace = nullptr;
     cuda_check(cudaMalloc(&d_workspace, infernix::ops::moe_experts_workspace_bytes(experts, top_k * columns, columns,
-                                                                                  moe::ExpertActivation::kA16)),
+                                                                                  moe::ExpertActivation::kA16,
+                                                                                  moe::WideA16::kExact,
+                                                                                  moe::kDefaultGeometry,
+                                                                                  moe::ExpertBankKind::kFp8Block)),
                "cudaMalloc");
     std::vector<moe::ExpertScales> scales(experts);
     auto* d_scales = device_copy(scales);
@@ -419,7 +425,7 @@ void bench(int columns, std::mt19937& rng) {
                                           .staging_slots = 0};
     source.activation   = moe::ExpertActivation::kA16;
     source.frame_stride = stride;
-    source.ggml         = {.gate_up_format = QType::FP8_E4M3FN_B128, .down_format = QType::FP8_E4M3FN_B128,
+    source.bank         = {.gate_up_format = QType::FP8_E4M3FN_B128, .down_format = QType::FP8_E4M3FN_B128,
                            .gate_row_bytes = H, .down_row_bytes = I, .record_bytes = (kRecord + 15) / 16 * 16};
     Tensor tx(d_x, DType::BF16, {H, columns});
     Tensor out(d_out, DType::BF16, {H, top_k * columns});

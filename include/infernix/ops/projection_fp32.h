@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/arena.h"
 #include "core/tensor.h"
 #include "core/weight.h"
 
@@ -46,5 +47,13 @@ void projection_fp32(const Tensor& x, std::span<const Tensor* const> weights, Te
  */
 void projection_fp32(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream,
                      ProjectionFp32Route route = ProjectionFp32Route::Exact);
+
+/// Direct FP32 weight projection: out[n, t] = sum_k FP32(w[k, n]) * FP32(x[k, t]), with x
+/// contiguous BF16 [K, T], weight contiguous FP32 [K, N] (the Tensor view of a stored [N, K]
+/// FP32 parameter becomes [K, N] with rows contiguous along K), and out contiguous FP32 [N, T].
+/// When `workspace` is non-null, small-N narrow projections use deterministic Split-K to saturate
+/// all SMs while preserving exact batch-size invariance across T in [1, 8].
+void projection_fp32(const Tensor& x, const Tensor& weight, Tensor& out, cudaStream_t stream,
+                     WorkspaceArena* workspace = nullptr);
 
 } // namespace infernix::ops

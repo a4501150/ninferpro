@@ -10,6 +10,9 @@
 // block FP8, ggml) is built at, and the layout constants below stay bound to it, so those banks
 // and their routes keep their compiled code.
 
+#include "core/exl3_format.h"
+#include "core/weight.h"
+
 #include <cstddef>
 #include <cstdint>
 
@@ -62,11 +65,13 @@ struct Geometry {
 
 // The registered geometries. The first is the one every other bank format and the layout
 // constants below are built at; the second is the served geometry with 16-bit activations and a
-// SwiGLU limit of 10; the third is the compact 2048 x 512 geometry (no SwiGLU clamp).
+// SwiGLU limit of 10; the third is the compact 2048 x 512 geometry (no SwiGLU clamp); the fourth
+// is the 5120 x 2304 geometry with a SwiGLU limit of 10 (EXL3 banks).
 inline constexpr Geometry kGeometries[] = {
     {2560, 640, 0.0F},
     {4096, 2048, 10.0F},
     {2048, 512, 0.0F},
+    {5120, 2304, 10.0F},
 };
 
 // The geometry the layout constants describe (kGeometries[0]).
@@ -127,14 +132,45 @@ struct ExpertScales {
 // w4a16_expert.h), whose ExpertScales hold zero input scales and the multipliers in alpha_*.
 enum class ExpertActivation : std::uint8_t { kA4, kA16 };
 
-// The wide route of 16-bit-activation experts (design §13.4, §13.5): kExact, the exact limb
-// arithmetic of §17.3; kA4Residual (NVFP4 W4A16 banks), a fast path that rounds each x and h row
-// to NVFP4 terms (the row's NVFP4 and the NVFP4 of its remainder, one FP32 row scale) and runs
-// them on the FP4 Tensor Cores, so its outputs depend on that rounding and on the tensor core's
-// FP32 order, not only on the weights; kGgmlBf16 (GGUF banks, the ggml-bf16-prefill fast path),
-// BF16 tiles over each expert's decoded planes (the default geometry) or its rows decoded in the K
-// loop (the others), x and h as stored and FP32 sums (ops/ggml/ggml_bf16_tile.cuh). Every other
-// bank ignores the value it does not name.
+// The weight-format family of an offloaded MoE expert bank. Dispatched once per layer call on the
+// host to the corresponding backend TU (nvfp4, ggml, fp8, exl3) at zero runtime cost.
+enum class ExpertBankKind : std::uint8_t {
+    kNvfp4,    // nvfp4_expert_rg16_v1 (W4A4 or W4A16)
+    kGgml,     // GGUF block formats (IQ2_S, IQ3_*, IQ4_*, Q2_0, Q2_K, Q3_K, Q4_K, Q8_0)
+    kFp8Block, // fp8_expert_b128_v1 (FP8_E4M3FN_B128)
+    kExl3,     // EXL3 trellis mul1 (EXL3_MUL1_{2_5,3,5,6})
+};
+
+inline constexpr ExpertBankKind expert_bank_kind(QType gate_up_format) noexcept {
+    if (gate_up_format == QType::NVFP4_MUL) { return ExpertBankKind::kNvfp4; }
+    if (gate_up_format == QType::FP8_E4M3FN_B128) { return ExpertBankKind::kFp8Block; }
+    if (exl3::is_exl3(gate_up_format)) { return ExpertBankKind::kExl3; }
+    return ExpertBankKind::kGgml;
+}
+
+// Bitmask of ExpertBankKind values a CpuExpertTeam allocates scratch for (a model may mix formats
+// across layers, e.g. GGUF + FP8 or NVFP4 + GGUF).
+inline constexpr std::uint8_t bank_mask_bit(ExpertBankKind kind) noexcept {
+    return static_cast<std::uint8_t>(1U << static_cast<unsigned>(kind));
+}
+
+// Host-side record format description of one expert layer (shared by CpuExpertJob, CpuMissService,
+// and the per-format CPU backends).
+struct ExpertFormat {
+    QType gate_up                = QType::NVFP4_MUL;
+    QType down                   = QType::NVFP4_MUL;
+    std::uint32_t gate_row_bytes = 0; // GGUF / FP8 row bytes (0 for NVFP4 / EXL3)
+    std::uint32_t down_row_bytes = 0;
+
+    [[nodiscard]] constexpr ExpertBankKind kind() const noexcept {
+        return expert_bank_kind(gate_up);
+    }
+};
+
+// The wide route strategy for 16-bit-activation NVFP4 and GGUF banks (design §13.4, §13.5):
+// kExact, exact limb arithmetic (§17.3); kA4Residual (NVFP4 W4A16 banks), three-term residual NVFP4
+// on FP4 Tensor Cores; kGgmlBf16 (GGUF banks), BF16 tiles over decoded planes or K-loop decode.
+// Other bank kinds ignore this field.
 enum class WideA16 : std::uint8_t { kExact, kA4Residual, kGgmlBf16 };
 
 // The SwiGLU limit registered for the record geometry <H, I> (0 when none is).

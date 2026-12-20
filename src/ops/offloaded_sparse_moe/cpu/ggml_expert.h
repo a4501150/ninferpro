@@ -24,16 +24,6 @@
 
 namespace infernix::ops::offloaded_moe {
 
-// A ggml bank's record geometry (MoeGgmlBank's formats and row sizes, host side).
-struct GgmlExpertFormat {
-    QType gate_up                = QType::NVFP4_MUL; // NVFP4_MUL: not a ggml bank
-    QType down                   = QType::NVFP4_MUL;
-    std::uint32_t gate_row_bytes = 0;
-    std::uint32_t down_row_bytes = 0;
-
-    [[nodiscard]] bool valid() const noexcept { return gate_up != QType::NVFP4_MUL; }
-};
-
 // One encoded 32-element slice of a column.
 struct CpuLimbSlice {
     alignas(32) std::int16_t lo[32]; // X & 2047
@@ -44,8 +34,8 @@ struct CpuLimbSlice {
 inline constexpr int kGgmlXSlices = kHidden / 32;       // 80
 inline constexpr int kGgmlHSlices = kIntermediate / 32; // 20
 
-// Whether this CPU route computes a format pair (the GPU's launch_pass_ggml pairs) at `geometry`.
-[[nodiscard]] bool ggml_cpu_supported(const GgmlExpertFormat& format,
+// Whether this CPU route computes a GGUF or FP8 format pair at `geometry`.
+[[nodiscard]] bool ggml_cpu_supported(const ExpertFormat& format,
                                       const Geometry& geometry = kDefaultGeometry) noexcept;
 
 // Encodes BF16 v[0..n) (n a multiple of 32) under its column exponent, which it returns
@@ -63,18 +53,18 @@ void ggml_row_sums(CpuIsa isa, QType format, const std::uint8_t* matrix, int row
 
 // Phase A for intermediates [i_begin, i_end): gate and up rows, SwiGLU; writes h[col][i] in BF16.
 // (SwiGLU clamped at the geometry's limit.)
-void ggml_gate_up(CpuIsa isa, const std::uint8_t* record, const GgmlExpertFormat& format,
+void ggml_gate_up(CpuIsa isa, const std::uint8_t* record, const ExpertFormat& format,
                   const CpuLimbSlice* const* x, const int* x_emax, int ncols, int i_begin, int i_end,
                   std::uint16_t* const* h, const Geometry& geometry = kDefaultGeometry,
                   int prefetch_bytes = kDefaultPrefetchBytes);
 
 // Phase B for down rows [row_begin, row_end): writes y[col][row] in BF16.
-void ggml_down(CpuIsa isa, const std::uint8_t* record, const GgmlExpertFormat& format, const CpuLimbSlice* const* h,
+void ggml_down(CpuIsa isa, const std::uint8_t* record, const ExpertFormat& format, const CpuLimbSlice* const* h,
                const int* h_emax, int ncols, int row_begin, int row_end, std::uint16_t* const* y,
                const Geometry& geometry = kDefaultGeometry, int prefetch_bytes = kDefaultPrefetchBytes);
 
 // Whole expert on one thread: y[col][0..hidden) from BF16 x[col][0..hidden), ncols <= kMaxColumns.
-void ggml_expert_forward(CpuIsa isa, const std::uint8_t* record, const GgmlExpertFormat& format, int ncols,
+void ggml_expert_forward(CpuIsa isa, const std::uint8_t* record, const ExpertFormat& format, int ncols,
                          const std::uint16_t* const* x, std::uint16_t* const* y,
                          const Geometry& geometry = kDefaultGeometry, int prefetch_bytes = kDefaultPrefetchBytes);
 

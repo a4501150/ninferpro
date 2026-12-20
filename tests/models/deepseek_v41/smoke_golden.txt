@@ -1,0 +1,5 @@
+# T2 golden greedy tokens (infernix_deepseek_v41_smoke_real_test --record), production route.
+DeepSeek-V4.1-Flash-2.5bpw.infernix prompt=0 tokens=16 = 23166,1
+DeepSeek-V4.1-Flash-2.5bpw.infernix prompt=1 tokens=16 = 22,1
+DeepSeek-V4.1-Flash-2.5bpw.infernix prompt=2 tokens=16 = 51119,1
+DeepSeek-V4.1-Flash-2.5bpw.infernix prompt=3 tokens=16 = 29689,1

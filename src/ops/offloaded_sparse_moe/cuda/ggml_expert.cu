@@ -1,3 +1,21 @@
+// GGUF (ggml) CUDA backend for offloaded_sparse_moe (ExpertBankKind::kGgml).
+
+#include "ops/offloaded_sparse_moe/cuda/backend.h"
+
+#include "core/pdl.cuh"
+#include "ops/ggml/ggml_bf16_tile.cuh"
+#include "ops/offloaded_sparse_moe/cuda/ggml_encode_x.cuh"
+
+#include <cstdint>
+#include <limits>
+#include <stdexcept>
+#include <type_traits>
+
+namespace infernix::ops::offloaded_moe::backend {
+namespace {
+
+namespace moe = offloaded_moe;
+
 // GGUF (ggml) expert banks on the GPU (docs/maintainer/qwen3_8-flash-next-design.md §6.3), included
 // by moe_layer.cu after its pass helpers. A record holds the gate rows, the up rows (one ggml
 // format) and the down rows (another), each row verbatim GGUF blocks.
@@ -23,116 +41,6 @@
 // - A down CTA owns kGgmlDownRows output rows, four lanes per row (I / 128 slices each); each warp
 //   encodes one column's h (and, with a min term, its 16-element X sums) into shared memory per pass.
 
-constexpr int kGgmlThreads       = 128;
-constexpr int kGgmlWarps         = kGgmlThreads / 32;
-constexpr int kGgmlGateUpUnits   = kGgmlWarps;      // intermediates per gate/up CTA
-constexpr int kGgmlDownLanes     = 4;               // lanes per down row
-constexpr int kGgmlDownRows      = kGgmlThreads / kGgmlDownLanes; // 32 rows per down CTA
-constexpr int kGgmlColumns       = 4;               // columns per pass of either kernel
-constexpr int kGgmlXSlices       = moe::kHidden / 32;
-constexpr int kGgmlHSlices       = moe::kIntermediate / 32;
-static_assert(kGgmlXSlices * ggml::fast::kSliceWords * 4 == moe::wide::kA16XRowBytes,
-              "a ggml call's x limbs fill the A16 x limb row exactly");
-static_assert(kGgmlColumns == kGgmlWarps, "a down CTA encodes one column per warp");
-
-// The sizes of a geometry's ggml route.
-template <class G>
-struct GgmlDims {
-    static constexpr int kHidden       = G::kHidden;
-    static constexpr int kIntermediate = G::kIntermediate;
-    static constexpr int kXSlices      = kHidden / 32;
-    static constexpr int kHSlices      = kIntermediate / 32;
-    static constexpr int kXRowBytes    = moe::wide::A16Rows<kHidden, kIntermediate>::kXRowBytes;
-    static constexpr int kHRowElements = moe::wide::A16Rows<kHidden, kIntermediate>::kHRowElements;
-    static constexpr float kLimit      = moe::geometry_swiglu_limit<kHidden, kIntermediate>();
-    static_assert(kXSlices * ggml::fast::kSliceWords * 4 == kXRowBytes, "x limbs fill the A16 x limb row exactly");
-    static_assert(kIntermediate % (kGgmlGateUpUnits) == 0 && kHidden % kGgmlDownRows == 0);
-};
-
-using GgmlDefault = moe::Nvfp4Geometry<moe::kHidden, moe::kIntermediate>;
-
-// Whether a format's slices add a min term (the 16-element X sums: add_slice_halves).
-template <QType F>
-inline constexpr bool kGgmlSums = ggml::fast::kMin<F> || ggml::fast::kMinHalf<F>;
-
-template <class G, bool kSums, bool kCoalesced = false, bool kFused = false>
-__device__ __forceinline__ void ggml_encode_x_body(int t, const bf16* __restrict__ x,
-                                                   std::uint8_t* __restrict__ x_limbs,
-                                                   std::int32_t* __restrict__ x_emax,
-                                                   std::int32_t* __restrict__ x_sums,
-                                                   unsigned (&warp_key)[kWarps], int& column_emax) {
-    using D = GgmlDims<G>;
-    static_assert(!kSums || (D::kHidden / 4) % kThreads == 0, "every warp encodes whole 16-element runs");
-    static_assert(!kCoalesced || D::kXSlices == 128, "coalesced layout assumes 16 256-element blocks");
-    const auto barrier = [] {
-        if constexpr (kFused) {
-            asm volatile("bar.sync 1, %0;" ::"n"(kThreads) : "memory");
-        } else {
-            __syncthreads();
-        }
-    };
-    const int tid = static_cast<int>(threadIdx.x);
-    const auto* v = reinterpret_cast<const std::uint16_t*>(x) + static_cast<std::size_t>(t) * D::kHidden;
-    unsigned key = 0;
-    for (int j = tid; j < D::kHidden; j += kThreads) { key = max(key, static_cast<unsigned>(v[j] & 0x7FFFU)); }
-    key = __reduce_max_sync(0xFFFFFFFFU, key);
-    if (tid % 32 == 0) { warp_key[tid / 32] = key; }
-    barrier();
-    if (tid == 0) {
-        unsigned m = 0;
-        for (int w = 0; w < kWarps; ++w) { m = max(m, warp_key[w]); }
-        column_emax = m >= 0x7F80U ? canon::kA16NonFinite : max(static_cast<int>(m >> 7), 1);
-        x_emax[t]   = column_emax;
-    }
-    barrier();
-    const int e = column_emax;
-    auto* column = reinterpret_cast<std::int32_t*>(x_limbs + static_cast<std::size_t>(t) * D::kXRowBytes);
-    const auto value = [&](int j) { return e == canon::kA16NonFinite ? 0 : canon::a16_value(v[j], e); };
-    for (int g = tid; g < D::kHidden / 4; g += kThreads) {
-        int sum;
-        if constexpr (kCoalesced) {
-            sum = ggml::fast::store_group_coalesced(column, g, value(4 * g), value(4 * g + 1), value(4 * g + 2),
-                                                    value(4 * g + 3));
-        } else {
-            sum = ggml::fast::store_group(column, g, value(4 * g), value(4 * g + 1), value(4 * g + 2),
-                                          value(4 * g + 3));
-        }
-        if constexpr (kSums) { // lanes 4i .. 4i + 3 hold groups 4i .. 4i + 3 of one 16-element run
-            sum += __shfl_xor_sync(0xFFFFFFFFU, sum, 1);
-            sum += __shfl_xor_sync(0xFFFFFFFFU, sum, 2);
-            if (g % 4 == 0) {
-                if constexpr (kCoalesced) {
-                    const int s   = g >> 3;
-                    const int blk = s >> 3;
-                    const int sb  = s & 7;
-                    const int h   = (g & 7) >> 2;
-                    x_sums[static_cast<std::size_t>(t) * (D::kHidden / 16) + (sb * 16 + blk) * 2 + h] = sum;
-                } else {
-                    x_sums[static_cast<std::size_t>(t) * (D::kHidden / 16) + g / 4] = sum;
-                }
-            }
-        }
-    }
-}
-
-// One CTA per column. With kSums, x_sums[t][H / 16] receives the X sums of every 16 elements.
-// With kCoalesced (narrow 4096-wide K-quant calls), limbs and sums are written in block-coalesced
-// order so 16 block lanes read two contiguous cache lines instead of sixteen.
-template <class G, bool kSums, bool kCoalesced = false>
-__global__ void __launch_bounds__(kThreads)
-    ggml_encode_x_kernel(const bf16* __restrict__ x, std::uint8_t* __restrict__ x_limbs, std::int32_t* __restrict__ x_emax,
-                         std::int32_t* __restrict__ x_sums) {
-    __shared__ unsigned warp_key[kWarps];
-    __shared__ int column_emax;
-    ggml_encode_x_body<G, kSums, kCoalesced, false>(static_cast<int>(blockIdx.x), x, x_limbs, x_emax, x_sums, warp_key,
-                                                    column_emax);
-}
-
-__device__ __forceinline__ void ggml_shfl_add(ggml::I128& r, int offset) {
-    const auto lo = __shfl_xor_sync(0xFFFFFFFFU, static_cast<unsigned long long>(r.lo), offset);
-    const auto hi = __shfl_xor_sync(0xFFFFFFFFU, static_cast<long long>(r.hi), offset);
-    ggml::add(r, ggml::I128{static_cast<std::uint64_t>(lo), static_cast<std::int64_t>(hi)});
-}
 
 template <QType GU, class G, int kCols = kGgmlColumns, bool kCoalesced = false>
 __global__ void __launch_bounds__(
@@ -159,7 +67,7 @@ __global__ void __launch_bounds__(
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     const int part = lane % 16, up = lane / 16;
     const int i    = blockIdx.x * kGgmlGateUpUnits + warp; // intermediate
-    const int row_bytes = static_cast<int>(source.ggml.gate_row_bytes);
+    const int row_bytes = static_cast<int>(source.bank.gate_row_bytes);
     const std::uint8_t* row = record + (static_cast<std::size_t>(up) * Dm::kIntermediate + i) * row_bytes;
     pdl::trigger_dependents();
     if constexpr (kFast) {
@@ -268,10 +176,10 @@ __global__ void __launch_bounds__(
     const int part      = lane % kGgmlDownLanes;
     const int row_local = static_cast<int>(threadIdx.x) / kGgmlDownLanes;
     const int row       = blockIdx.x * kGgmlDownRows + row_local;
-    const int row_bytes = static_cast<int>(source.ggml.down_row_bytes);
+    const int row_bytes = static_cast<int>(source.bank.down_row_bytes);
     const std::uint8_t* w =
         record != nullptr
-            ? (record + 2 * static_cast<std::size_t>(Dm::kIntermediate) * source.ggml.gate_row_bytes +
+            ? (record + 2 * static_cast<std::size_t>(Dm::kIntermediate) * source.bank.gate_row_bytes +
                static_cast<std::size_t>(row) * row_bytes)
             : nullptr;
     const bool aligned16 =
@@ -451,16 +359,6 @@ __global__ void __launch_bounds__(
 // and 32 up rows) and write BF16 h; the pass's wide h rows are then rewritten in place as limbs (I /
 // 32 slices of kSliceWords words: the geometry's A16 h row), and down CTAs own 64 output rows.
 
-constexpr int kGgmlPlanThreads = 512;
-constexpr int kGgmlTileColumns = ggml::tile::kTileColumns; // columns per planned tile (one CTA)
-// Threads of a gate/up or down tile CTA: sixteen warps of 16 x 16 outputs (one CTA per SM within 128
-// registers), against eight warps of 32 x 16 that needed 253 registers for one CTA per SM. Measured
-// on the RTX 5090.
-constexpr int kGgmlTileThreads = 512;
-constexpr int kGgmlTileUnits   = ggml::tile::kTileRows / 2; // intermediates per gate/up tile
-static_assert(kGgmlTileColumns >= moe::wide::kTileColumns, "the workspace's tile list bounds the plan's tiles");
-static_assert(kGgmlHSlices * ggml::fast::kSliceWords * 4 == moe::wide::kA16HRowBytes,
-              "a wide entry's h limbs fill its A16 h row exactly");
 
 __global__ void __launch_bounds__(kGgmlPlanThreads)
     ggml_plan_kernel(MoeDispatch dispatch, int max_jobs, std::int32_t* __restrict__ tiles,
@@ -499,30 +397,6 @@ __global__ void __launch_bounds__(kGgmlPlanThreads)
     }
 }
 
-// The CTA's tile of a pass over jobs [job_base, job_base + jobs): its job, first column and the
-// job's expert entries; false when the CTA has no tile.
-struct GgmlTile {
-    int job, column0, first, count;
-};
-
-// Planned tile `tile`: its job, first column and the job's expert entries.
-__device__ __forceinline__ GgmlTile ggml_tile_at(const MoeDispatch& dispatch, const std::int32_t* tiles, int tile) {
-    GgmlTile out;
-    out.job     = tiles[2 * tile];
-    out.column0 = tiles[2 * tile + 1];
-    const int expert = dispatch.jobs[out.job];
-    out.first = dispatch.offsets[expert];
-    out.count = dispatch.offsets[expert + 1] - out.first;
-    return out;
-}
-
-__device__ __forceinline__ bool ggml_tile_of(const MoeDispatch& dispatch, const std::int32_t* tiles,
-                                             const std::int32_t* first_tile, int job_base, int jobs, GgmlTile& out) {
-    const int tile = first_tile[job_base] + static_cast<int>(blockIdx.y);
-    if (tile >= first_tile[job_base + jobs]) { return false; }
-    out = ggml_tile_at(dispatch, tiles, tile);
-    return out.column0 < out.count;
-}
 
 template <QType GU, class G>
 __global__ void __launch_bounds__(kGgmlTileThreads, 1)
@@ -539,7 +413,7 @@ __global__ void __launch_bounds__(kGgmlTileThreads, 1)
     const std::uint8_t* record = job_records[tl.job];
     if (record == nullptr) { return; }
     const int i0        = static_cast<int>(blockIdx.x) * kGgmlTileUnits;
-    const int row_bytes = static_cast<int>(source.ggml.gate_row_bytes);
+    const int row_bytes = static_cast<int>(source.bank.gate_row_bytes);
     const auto row_of   = [&](int r) {
         return record +
                static_cast<std::size_t>(r < kGgmlTileUnits ? i0 + r : Dm::kIntermediate + i0 + r - kGgmlTileUnits) * row_bytes;
@@ -584,49 +458,6 @@ __global__ void __launch_bounds__(kGgmlTileThreads, 1)
     }
 }
 
-// The pass's wide entries' h rows rewritten in place from BF16 to limbs: one warp per entry, which
-// holds the whole row in registers (I / 128 4-element groups per lane) before it writes.
-template <class G>
-__global__ void __launch_bounds__(kThreads)
-    encode_h_ggml(MoeDispatch dispatch, const std::int32_t* __restrict__ tiles, const std::int32_t* __restrict__ first_tile,
-                  int job_base, int jobs, std::uint16_t* __restrict__ h_plane, std::int32_t* __restrict__ h_emax) {
-    using Dm = GgmlDims<G>;
-    constexpr int kGroups = Dm::kIntermediate / 4 / 32; // per lane
-    const int lane = static_cast<int>(threadIdx.x) % 32;
-    const int warp = static_cast<int>(blockIdx.x) * kWarps + static_cast<int>(threadIdx.x) / 32;
-    const int t0 = first_tile[job_base], tasks = (first_tile[job_base + jobs] - t0) * kGgmlTileColumns;
-    for (int task = warp; task < tasks; task += static_cast<int>(gridDim.x) * kWarps) {
-        const int tile = t0 + task / kGgmlTileColumns;
-        const int job = tiles[2 * tile], column = tiles[2 * tile + 1] + task % kGgmlTileColumns;
-        const int expert = dispatch.jobs[job];
-        const int entry  = dispatch.offsets[expert] + column;
-        if (entry >= dispatch.offsets[expert + 1]) { continue; } // warp-uniform
-        std::uint16_t* h = h_plane + static_cast<std::size_t>(entry) * Dm::kHRowElements;
-        std::uint16_t v[kGroups][4];
-        unsigned key = 0;
-#pragma unroll
-        for (int i = 0; i < kGroups; ++i) {
-            const uint2 w = *reinterpret_cast<const uint2*>(h + 4 * (lane + 32 * i));
-            v[i][0] = static_cast<std::uint16_t>(w.x & 0xFFFFU);
-            v[i][1] = static_cast<std::uint16_t>(w.x >> 16);
-            v[i][2] = static_cast<std::uint16_t>(w.y & 0xFFFFU);
-            v[i][3] = static_cast<std::uint16_t>(w.y >> 16);
-#pragma unroll
-            for (int j = 0; j < 4; ++j) { key = max(key, static_cast<unsigned>(v[i][j] & 0x7FFFU)); }
-        }
-        key = __reduce_max_sync(0xFFFFFFFFU, key);
-        const int e = key >= 0x7F80U ? canon::kA16NonFinite : max(static_cast<int>(key >> 7), 1);
-        __syncwarp();
-        const auto value = [&](std::uint16_t b) { return e == canon::kA16NonFinite ? 0 : canon::a16_value(b, e); };
-        auto* column_words = reinterpret_cast<std::int32_t*>(h);
-#pragma unroll
-        for (int i = 0; i < kGroups; ++i) {
-            (void)ggml::fast::store_group(column_words, lane + 32 * i, value(v[i][0]), value(v[i][1]), value(v[i][2]),
-                                          value(v[i][3]));
-        }
-        if (lane == 0) { h_emax[entry] = e; }
-    }
-}
 
 // Weight-stationary down tiles: CTA (x, y) owns output rows 64x .. 64x + 63 of the pass's job y
 // (jobs without wide tiles exit), decodes that row tile's K = 640 (ten stages) into shared memory
@@ -652,8 +483,8 @@ __global__ void __launch_bounds__(kGgmlTileThreads, 1)
     const std::uint8_t* record = job_records[job];
     if (record == nullptr) { return; }
     const int row0 = static_cast<int>(blockIdx.x) * ggml::tile::kTileRows;
-    const std::uint8_t* down = record + 2 * static_cast<std::size_t>(moe::kIntermediate) * source.ggml.gate_row_bytes;
-    const auto row_of = [&](int r) { return down + static_cast<std::size_t>(row0 + r) * source.ggml.down_row_bytes; };
+    const std::uint8_t* down = record + 2 * static_cast<std::size_t>(moe::kIntermediate) * source.bank.gate_row_bytes;
+    const auto row_of = [&](int r) { return down + static_cast<std::size_t>(row0 + r) * source.bank.down_row_bytes; };
     const ggml::tile::Accum mode = ggml::tile::decode_resident<D, kDownStages, kGgmlTileThreads>(sm, row_of);
     const int lane    = threadIdx.x % 32;
     for (int tile = t0; tile < t1; ++tile) {
@@ -701,8 +532,8 @@ __global__ void __launch_bounds__(kGgmlTileThreads, 1)
     const std::uint8_t* record = job_records[tl.job];
     if (record == nullptr) { return; }
     const int row0 = static_cast<int>(blockIdx.x) * ggml::tile::kTileRows;
-    const std::uint8_t* down = record + 2 * static_cast<std::size_t>(Dm::kIntermediate) * source.ggml.gate_row_bytes;
-    const auto row_of = [&](int r) { return down + static_cast<std::size_t>(row0 + r) * source.ggml.down_row_bytes; };
+    const std::uint8_t* down = record + 2 * static_cast<std::size_t>(Dm::kIntermediate) * source.bank.gate_row_bytes;
+    const auto row_of = [&](int r) { return down + static_cast<std::size_t>(row0 + r) * source.bank.down_row_bytes; };
     const auto entry  = [&](int c) { return tl.first + min(tl.column0 + c, tl.count - 1); };
     const auto limbs  = [&](int c) {
         return reinterpret_cast<const std::int32_t*>(h_plane + static_cast<std::size_t>(entry(c)) * Dm::kHRowElements);
@@ -729,16 +560,6 @@ __global__ void __launch_bounds__(kGgmlTileThreads, 1)
     }
 }
 
-// CTAs of the persistent h encoder: four per SM.
-int ggml_encode_h_ctas() {
-    static const int ctas = [] {
-        int device = 0, sms = 0;
-        CUDA_CHECK(cudaGetDevice(&device));
-        CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device));
-        return 4 * sms;
-    }();
-    return ctas;
-}
 
 // Plans the call's wide tiles (once per moe_experts call of more than kMaxColumns columns).
 void launch_plan_ggml(const MoeDispatch& dispatch, int max_jobs, const moe::wide::ExpertsWorkspace& layout,
@@ -750,7 +571,7 @@ void launch_plan_ggml(const MoeDispatch& dispatch, int max_jobs, const moe::wide
 // Encodes the call's x for the gate/up kernels (once per moe_experts call, before its passes).
 void launch_encode_x_ggml(const Tensor& x, const MoeExpertSource& source, const moe::wide::ExpertsWorkspace& layout,
                           cudaStream_t stream) {
-    const QType gu         = source.ggml.gate_up_format;
+    const QType gu         = source.bank.gate_up_format;
     const bool sums        = gu == QType::GGML_Q4_K || gu == QType::GGML_Q2_K;
     const bool fast_kquant = gu == QType::GGML_Q3_K || gu == QType::GGML_Q2_K || gu == QType::GGML_Q4_K;
     const bool coalesced   = fast_kquant && x.ne[1] <= moe::kMaxColumns;
@@ -760,7 +581,7 @@ void launch_encode_x_ggml(const Tensor& x, const MoeExpertSource& source, const 
                 static_cast<const bf16*>(x.data), layout.x_limbs, layout.x_emax,
                 reinterpret_cast<std::int32_t*>(layout.x_acts));
     };
-    with_geometry(source.geometry, [&](auto geometry) {
+    with_nvfp4_geometry(source.geometry, [&](auto geometry) {
         if constexpr (decltype(geometry)::kHidden != 4096) {
             if (sums) { throw std::invalid_argument("offloaded_sparse_moe: no ggml min-term bank at this geometry"); }
             launch(geometry, std::false_type{}, std::false_type{});
@@ -790,7 +611,6 @@ void launch_encode_x_ggml(const Tensor& x, const MoeExpertSource& source, const 
 // Jobs of at most kMaxColumns columns keep the narrow kernels.
 
 constexpr int kBf16PlanThreads           = 512;
-constexpr int kGgmlBf16AllJobsMinColumns = 64; // non-default ggml BF16 tiles beat narrow dp4a for all jobs from 64 columns up
 constexpr int kBf16GateUpPairs = moe::kIntermediate / ggml::tile::kTileRows; // row-tile pairs (gate, up)
 constexpr int kBf16DownTiles   = moe::kHidden / ggml::bf16::kRows;
 constexpr int kBf16XStages     = moe::kHidden / (ggml::tile::kStageSlices * 32);
@@ -853,9 +673,9 @@ __global__ void __launch_bounds__(ggml::tile::kThreads)
     const int job = sub + static_cast<int>(blockIdx.z);
     if (!bf16_job(dispatch, cpu_flags, job_records, job, moe::kMaxColumns)) { return; }
     const int tile = static_cast<int>(blockIdx.x), st = static_cast<int>(blockIdx.y), stages = static_cast<int>(gridDim.y);
-    const std::size_t row_bytes = down != 0 ? source.ggml.down_row_bytes : source.ggml.gate_row_bytes;
+    const std::size_t row_bytes = down != 0 ? source.bank.down_row_bytes : source.bank.gate_row_bytes;
     const std::uint8_t* rows    = job_records[job] + (down != 0 ? 2 * static_cast<std::size_t>(moe::kIntermediate) *
-                                                                       source.ggml.gate_row_bytes
+                                                                       source.bank.gate_row_bytes
                                                                  : 0);
     const int count = down != 0 ? moe::kHidden : 2 * moe::kIntermediate;
     const auto row_of = [&](int r) {
@@ -1019,7 +839,7 @@ __global__ void __launch_bounds__(ggml::bf16::kDecodeThreads, 1)
     auto* up_s     = gate_s + b::kColumns * kGateStr;
     const int tid  = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5, lane = tid & 31;
-    const std::size_t row_bytes = source.ggml.gate_row_bytes;
+    const std::size_t row_bytes = source.bank.gate_row_bytes;
     const int t0 = first_tile[0], items = (first_tile[jobs] - t0) * kPairs;
     for (int item = static_cast<int>(blockIdx.x); item < items; item += static_cast<int>(gridDim.x)) {
         const int tile = t0 + item / kPairs, pair = item % kPairs;
@@ -1099,9 +919,9 @@ __global__ void __launch_bounds__(ggml::bf16::kDecodeThreads, 1)
         const int expert = dispatch.jobs[job];
         const int first = dispatch.offsets[expert], count = dispatch.offsets[expert + 1] - first;
         const int live_cols = min(b::kColumns, count - col0);
-        const std::uint8_t* down = job_records[job] + 2 * static_cast<std::size_t>(Dm::kIntermediate) * source.ggml.gate_row_bytes;
+        const std::uint8_t* down = job_records[job] + 2 * static_cast<std::size_t>(Dm::kIntermediate) * source.bank.gate_row_bytes;
         const auto row_of = [&](int h, int r) {
-            return down + static_cast<std::size_t>(q * b::kRows + h * ggml::tile::kTileRows + r) * source.ggml.down_row_bytes;
+            return down + static_cast<std::size_t>(q * b::kRows + h * ggml::tile::kTileRows + r) * source.bank.down_row_bytes;
         };
         const GatherColumns cols{h_plane, static_cast<std::size_t>(Dm::kHRowElements), dispatch.entries, first, col0, count, 0};
         b::DecodeAccumulators acc;
@@ -1339,7 +1159,7 @@ void launch_pass_ggml(const bf16* x, const MoeDispatch& dispatch, const MoeExper
                       const std::uint8_t* const* job_records, const std::int32_t* flags, int base, int jobs,
                       const moe::wide::ExpertsWorkspace& layout, bf16* outputs, cudaStream_t stream, PassPhase phase,
                       int entries, int columns) {
-    const QType gu = source.ggml.gate_up_format, d = source.ggml.down_format;
+    const QType gu = source.bank.gate_up_format, d = source.bank.down_format;
     // The wide tiles run every job of the pass: a forked call (Staged/Resident phases) must not have
     // wide entries, which forked()'s column bound guarantees today.
     if (entries > 0 && phase != PassPhase::All) {
@@ -1392,3 +1212,25 @@ void launch_pass_ggml(const bf16* x, const MoeDispatch& dispatch, const MoeExper
 #undef INFERNIX_GGML_PAIR
     throw std::invalid_argument("offloaded_sparse_moe: unsupported ggml expert format pair");
 }
+
+
+} // namespace
+
+void ggml_prepare_x(const Tensor& x, const MoeExpertSource& source,
+                    const wide::ExpertsWorkspace& layout, cudaStream_t stream) {
+    launch_encode_x_ggml(x, source, layout, stream);
+}
+
+void ggml_plan_wide(const MoeDispatch& dispatch, int max_jobs,
+                    const wide::ExpertsWorkspace& layout, cudaStream_t stream) {
+    launch_plan_ggml(dispatch, max_jobs, layout, stream);
+}
+
+void ggml_launch_pass(const PassArgs& a) {
+    const int columns = a.columns_out / a.top_k;
+    const bool wide   = columns > moe::kMaxColumns;
+    launch_pass_ggml(a.x, a.dispatch, a.source, a.top_k, a.job_records, a.flags, a.base, a.jobs,
+                     a.layout, a.outputs, a.stream, a.phase, wide ? a.columns_out : 0, columns);
+}
+
+} // namespace infernix::ops::offloaded_moe::backend

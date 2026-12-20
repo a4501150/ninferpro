@@ -115,7 +115,10 @@ public:
 
     // Changes the capacity (the frame pool grew or shrank). Shrinking evicts the lowest-score
     // residents, wherever their frames are, into `victims`; uses keep their counts.
-    void set_capacity(std::uint32_t capacity, std::vector<std::uint32_t>& victims);
+    // When `layer_stride > 1`, score ties break round-robin across layers (higher layers first) so
+    // lending frames does not strip a few cold layers of all resident experts.
+    void set_capacity(std::uint32_t capacity, std::vector<std::uint32_t>& victims,
+                      std::uint32_t layer_stride = 0);
     // Makes a resident key non-resident (its frame is lent); its count is kept.
     void evict(std::uint32_t key);
 
@@ -299,7 +302,8 @@ public:
     // capacity by `count`, which evicts its lowest-score residents (ABSENT writes), relocates the
     // run's remaining experts into free frames outside it, and lends the run. Returns the number
     // of evicted experts.
-    std::uint32_t lend(std::uint32_t first, std::uint32_t count, std::vector<Command>& out);
+    std::uint32_t lend(std::uint32_t first, std::uint32_t count, std::vector<Command>& out,
+                       std::uint32_t layer_stride = 0);
     // Returns the run: capacity grows back and queued experts load into it. With `refill`, the
     // experts the loans evicted then load into it too, best first, while the policy has room (a
     // prefill's loans would otherwise leave decode a cache short of them until misses re-admit them);

@@ -171,12 +171,14 @@ struct Offsets {
     std::size_t job_ctas;                               // W4A16 tensor-core narrow route
     std::size_t x_terms_plane, x_token_terms, x_row_scale, h_terms_plane, h_row_scale; // W4A16 residual A4
     std::size_t ggml_planes;                            // GGUF banks' kGgmlBf16
+    std::size_t exl3_xh, exl3_gu, exl3_partials;        // EXL3 banks (ExpertBankKind::kExl3)
     bool has_ggml_planes;
     std::size_t end;
 };
 
 Offsets offsets(std::int32_t max_jobs, std::int32_t entries, std::int32_t columns,
-                ExpertActivation activation, WideA16 wide_a16, const Geometry& geometry) {
+                ExpertActivation activation, WideA16 wide_a16, const Geometry& geometry,
+                ExpertBankKind bank) {
     const int a16_x_row_bytes   = geometry.hidden / kA16KTile * kA16LimbTileBytes;
     const int a16_h_row_bytes   = geometry.intermediate / kA16KTile * kA16LimbTileBytes;
     const int terms_x_row_bytes = kResidualTerms * (geometry.hidden / 2 + (geometry.hidden / 16 + 15) / 16 * 16);
@@ -186,7 +188,8 @@ Offsets offsets(std::int32_t max_jobs, std::int32_t entries, std::int32_t column
     const int terms_h_row_bytes = kResidualTerms * terms_h_stride;
     const int terms_h_inplace_bytes =
         (std::max(geometry.intermediate * 2, terms_h_row_bytes) + 15) / 16 * 16;
-    const bool a4_all = a4_residual_all_jobs(columns, activation, wide_a16, geometry);
+    const bool a4_all =
+        bank == ExpertBankKind::kNvfp4 && a4_residual_all_jobs(columns, activation, wide_a16, geometry);
     if (max_jobs <= 0 || entries <= 0 || columns <= 0) {
         throw std::invalid_argument("offloaded_sparse_moe experts workspace: empty call");
     }
@@ -202,22 +205,53 @@ Offsets offsets(std::int32_t max_jobs, std::int32_t entries, std::int32_t column
     o.job_records = take(j * sizeof(void*));
     o.cpu_flags   = take(j * sizeof(std::int32_t));
     o.cpu_call    = take(kCpuCallBytes);
-    o.tiles       = take(static_cast<std::size_t>(max_tiles(max_jobs, entries)) * 2 * sizeof(std::int32_t));
-    o.pass_tiles  = take((j + 2) * sizeof(std::int32_t));
-    // The dp4a narrow route's x of calls of at most kA16RowsMaxColumns columns: every token's
-    // A16Act rows (a GGUF or block-FP8 bank carves them too and runs its own kernels). Non-default
-    // all-jobs residual A4 calls skip the narrow pass entirely.
+    const std::size_t tiles_cap =
+        bank == ExpertBankKind::kExl3
+            ? static_cast<std::size_t>(max_jobs + (entries + kExl3WideTileColumns - 1) / kExl3WideTileColumns)
+            : static_cast<std::size_t>(max_tiles(max_jobs, entries));
+    o.tiles      = take(tiles_cap * 2 * sizeof(std::int32_t));
+    o.pass_tiles = take((j + 2) * sizeof(std::int32_t));
+
+    switch (bank) {
+    case ExpertBankKind::kExl3: {
+        const std::size_t xh_mult   = columns <= kMaxColumns ? 2ULL : 1ULL;
+        const std::size_t xh_stride = static_cast<std::size_t>(std::max(geometry.hidden, geometry.intermediate));
+        o.exl3_xh = take(xh_mult * e * xh_stride * sizeof(std::uint16_t));
+        o.exl3_gu = take(e * 2ULL * static_cast<std::size_t>(geometry.intermediate) * sizeof(std::uint16_t));
+        if (columns <= kMaxColumns) {
+            const std::size_t max_out =
+                static_cast<std::size_t>(std::max(2 * geometry.intermediate, geometry.hidden));
+            o.exl3_partials = take(8ULL * e * max_out * sizeof(float));
+        }
+        o.end = p;
+        return o;
+    }
+    case ExpertBankKind::kGgml:
+    case ExpertBankKind::kFp8Block:
+        o.x_acts      = take(t * a16_x_row_bytes);
+        o.x_acts_emax = take(t * sizeof(std::int32_t));
+        o.x_limbs     = take(t * a16_x_row_bytes);
+        o.h_rows      = take(e * a16_h_row_bytes);
+        o.x_emax      = take(t * sizeof(std::int32_t));
+        o.h_emax      = take(e * sizeof(std::int32_t));
+        o.job_ctas    = take(j * sizeof(std::uint32_t));
+        if (bank == ExpertBankKind::kGgml && wide_a16 == WideA16::kGgmlBf16 &&
+            columns >= kGgmlBf16MinColumns && geometry.hidden == kDefaultGeometry.hidden) {
+            o.ggml_planes     = take(kGgmlBf16PlaneBytes);
+            o.has_ggml_planes = true;
+        }
+        o.end = p;
+        return o;
+    case ExpertBankKind::kNvfp4:
+        break;
+    }
+    // NVFP4 bank (W4A4 or W4A16 exact / residual A4).
     if (activation == ExpertActivation::kA16 && !a4_all) {
         o.x_acts      = take(t * a16_x_row_bytes);
         o.x_acts_emax = take(t * sizeof(std::int32_t));
     }
-    // The tensor-core narrow kernels of wider calls read the call's x limbs and exponents and its
-    // jobs' gate/up CTA counts.
     if (activation == ExpertActivation::kA16 && wide_a16 == WideA16::kA4Residual) {
         if (a4_all) {
-            // Every active non-CPU job runs the residual A4 route: x_token_terms completes before
-            // pass 0 writes h_rows, and quantize_h_terms rewrites BF16 h_rows into residual terms
-            // in place, so all three share one region.
             o.h_rows        = take(std::max(e * terms_h_inplace_bytes, t * terms_x_row_bytes));
             o.x_token_terms = o.h_rows;
             o.h_terms_plane = o.h_rows;
@@ -225,7 +259,6 @@ Offsets offsets(std::int32_t max_jobs, std::int32_t entries, std::int32_t column
             o.x_row_scale   = take(t * sizeof(float));
             o.h_row_scale   = take(e * sizeof(float));
         } else {
-            // The narrow route still needs its h rows (BF16 h of every entry) and exponents.
             o.h_rows        = take(e * a16_h_row_bytes);
             o.h_emax        = take(e * sizeof(std::int32_t));
             o.x_emax        = take(t * sizeof(std::int32_t));
@@ -243,11 +276,6 @@ Offsets offsets(std::int32_t max_jobs, std::int32_t entries, std::int32_t column
         o.x_emax   = take(t * sizeof(std::int32_t));
         o.h_emax   = take(e * sizeof(std::int32_t));
         o.job_ctas = take(j * sizeof(std::uint32_t));
-        // Only the default geometry's BF16 route decodes planes; the others decode in their K loops.
-        if (wide_a16 == WideA16::kGgmlBf16 && columns >= kGgmlBf16MinColumns && geometry.hidden == kDefaultGeometry.hidden) {
-            o.ggml_planes     = take(kGgmlBf16PlaneBytes);
-            o.has_ggml_planes = true;
-        }
     } else {
         o.h_blocks = take(e * kHBlocks * sizeof(canon::A4Block));
         o.x_plane  = take(e * kXRowBytes);
@@ -556,14 +584,16 @@ Descriptors make_descriptors_terms(const std::uint8_t* x_terms_plane,
 
 std::size_t experts_workspace_bytes(std::int32_t max_jobs, std::int32_t entries,
                                     std::int32_t columns, ExpertActivation activation,
-                                    WideA16 wide_a16, const Geometry& geometry) {
-    return offsets(max_jobs, entries, columns, activation, wide_a16, geometry).end;
+                                    WideA16 wide_a16, const Geometry& geometry,
+                                    ExpertBankKind bank) {
+    return offsets(max_jobs, entries, columns, activation, wide_a16, geometry, bank).end;
 }
 
 ExpertsWorkspace carve_experts_workspace(void* base, std::int32_t max_jobs, std::int32_t entries,
                                          std::int32_t columns, ExpertActivation activation,
-                                         WideA16 wide_a16, const Geometry& geometry) {
-    const Offsets o = offsets(max_jobs, entries, columns, activation, wide_a16, geometry);
+                                         WideA16 wide_a16, const Geometry& geometry,
+                                         ExpertBankKind bank) {
+    const Offsets o = offsets(max_jobs, entries, columns, activation, wide_a16, geometry, bank);
     auto* p         = static_cast<std::byte*>(base);
     ExpertsWorkspace w{};
     w.job_records = reinterpret_cast<const std::uint8_t**>(p + o.job_records);
@@ -571,13 +601,33 @@ ExpertsWorkspace carve_experts_workspace(void* base, std::int32_t max_jobs, std:
     w.cpu_call    = p + o.cpu_call;
     w.tiles       = reinterpret_cast<std::int32_t*>(p + o.tiles);
     w.pass_tiles  = reinterpret_cast<std::int32_t*>(p + o.pass_tiles);
+    switch (bank) {
+    case ExpertBankKind::kExl3:
+        w.exl3_xh       = reinterpret_cast<std::uint16_t*>(p + o.exl3_xh);
+        w.exl3_gu       = reinterpret_cast<std::uint16_t*>(p + o.exl3_gu);
+        w.exl3_partials = columns <= kMaxColumns ? reinterpret_cast<float*>(p + o.exl3_partials) : nullptr;
+        return w;
+    case ExpertBankKind::kGgml:
+    case ExpertBankKind::kFp8Block:
+        w.x_acts      = reinterpret_cast<std::uint8_t*>(p + o.x_acts);
+        w.x_acts_emax = reinterpret_cast<std::int32_t*>(p + o.x_acts_emax);
+        w.x_limbs     = reinterpret_cast<std::uint8_t*>(p + o.x_limbs);
+        w.h_rows      = reinterpret_cast<std::uint8_t*>(p + o.h_rows);
+        w.x_emax      = reinterpret_cast<std::int32_t*>(p + o.x_emax);
+        w.h_emax      = reinterpret_cast<std::int32_t*>(p + o.h_emax);
+        w.job_ctas    = reinterpret_cast<std::uint32_t*>(p + o.job_ctas);
+        w.ggml_planes = o.has_ggml_planes ? reinterpret_cast<std::uint8_t*>(p + o.ggml_planes) : nullptr;
+        return w;
+    case ExpertBankKind::kNvfp4:
+        break;
+    }
     const bool a4_all = a4_residual_all_jobs(columns, activation, wide_a16, geometry);
     if (activation == ExpertActivation::kA16 && !a4_all) {
         w.x_acts      = reinterpret_cast<std::uint8_t*>(p + o.x_acts);
         w.x_acts_emax = reinterpret_cast<std::int32_t*>(p + o.x_acts_emax);
     }
     if (activation == ExpertActivation::kA16 && wide_a16 == WideA16::kA4Residual) {
-        w.h_rows        = reinterpret_cast<std::uint8_t*>(p + o.h_rows);
+        w.h_rows = reinterpret_cast<std::uint8_t*>(p + o.h_rows);
         if (!a4_all) {
             w.h_emax   = reinterpret_cast<std::int32_t*>(p + o.h_emax);
             w.x_emax   = reinterpret_cast<std::int32_t*>(p + o.x_emax);
@@ -595,7 +645,6 @@ ExpertsWorkspace carve_experts_workspace(void* base, std::int32_t max_jobs, std:
         w.x_emax   = reinterpret_cast<std::int32_t*>(p + o.x_emax);
         w.h_emax   = reinterpret_cast<std::int32_t*>(p + o.h_emax);
         w.job_ctas = reinterpret_cast<std::uint32_t*>(p + o.job_ctas);
-        w.ggml_planes = o.has_ggml_planes ? reinterpret_cast<std::uint8_t*>(p + o.ggml_planes) : nullptr;
     } else {
         w.h_blocks = reinterpret_cast<canon::A4Block*>(p + o.h_blocks);
         w.x_plane  = reinterpret_cast<std::uint8_t*>(p + o.x_plane);

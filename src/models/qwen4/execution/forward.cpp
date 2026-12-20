@@ -258,11 +258,13 @@ std::size_t Forward::workspace_bytes(const TextConfig& c, std::int32_t columns, 
     // walk's un-fused call; a fused inject keeps none).
     const auto moe = [&](std::size_t n) {
         const std::size_t e = k * n, jobs = std::min<std::size_t>(c.moe.experts, e);
+        const auto bank_kind = c.ggml_experts ? ops::offloaded_moe::ExpertBankKind::kGgml
+                                              : ops::offloaded_moe::ExpertBankKind::kNvfp4;
         std::size_t bytes = plane(c.moe.experts + 1, n, 4) +          // the router logits
                             align((2 * k + 1) * n * 4) +              // the routing ids, weights, shared gate
                             ops::moe_dispatch_bytes(dim(c.moe.experts), dim(e)) + plane(h, e, bf) + // outputs
                             ops::moe_experts_workspace_bytes(dim(jobs), dim(e), dim(n), expert_activation(c),
-                                                             wide, expert_geometry(c)) +
+                                                             wide, expert_geometry(c), bank_kind) +
                             plane(c.moe.shared_intermediate, n, bf) + // the shared expert's product
                             plane(h, n, bf) +                          // and output
                             2 * plane(c.moe.shared_intermediate, n, bf) + // its gate/up scope
@@ -539,8 +541,11 @@ std::size_t Forward::moe_workspace_bytes(const TextConfig& c, std::int32_t colum
     const std::size_t h = c.hidden_size, k = c.moe.top_k;
     std::size_t bytes = (c.moe.experts + 1) * t * 4 + k * t * 8 + t * 4; // router logits, routing
     bytes += ops::moe_dispatch_bytes(dim(c.moe.experts), dim(k * t));
+    const auto bank_kind = c.ggml_experts ? ops::offloaded_moe::ExpertBankKind::kGgml
+                                          : ops::offloaded_moe::ExpertBankKind::kNvfp4;
     bytes += h * k * t * 2 + ops::moe_experts_workspace_bytes(dim(c.moe.experts), dim(k * t), std::max(columns, 1),
-                                                             expert_activation(c), wide_a16(c), expert_geometry(c));
+                                                             expert_activation(c), wide_a16(c), expert_geometry(c),
+                                                             bank_kind);
     bytes += 2 * std::size_t(c.moe.shared_intermediate) * t * 2 * 3 + h * t * 2 * 2; // shared expert, y
     if (c.ggml_weights) { // the shared expert's projections encode their inputs
         bytes += ops::ggml_linear_workspace_bytes(dim(h), std::max(columns, 1)) +
@@ -1085,8 +1090,9 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
                           : ggml_bank && ops::has_route(dense_routes(), ops::LinearRoutes::GgmlBf16Wide)
                               ? ops::offloaded_moe::WideA16::kGgmlBf16
                               : ops::offloaded_moe::WideA16::kExact;
+    const auto bank_kind       = ops::offloaded_moe::expert_bank_kind(p.bank->planes.gate_up_format);
     const DeviceSpan expert_ws = work_.alloc_bytes(ops::moe_experts_workspace_bytes(
-        max_jobs, K * T, T, p.bank->activation, wide_a16, expert_geometry(config_)));
+        max_jobs, K * T, T, p.bank->activation, wide_a16, expert_geometry(config_), bank_kind));
     const std::int32_t I = dim(m.shared_intermediate);
     Tensor product = work_.alloc(DType::BF16, {I, T});
     Tensor shared  = work_.alloc(DType::BF16, {H, T});
@@ -1232,11 +1238,11 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
         // exact A16 kernels on every column count, and CPU-served misses through the exact CPU
         // route; the SSD tier's fetch channel hands over its records like any other. Stages copy the
         // record rounded up to 16 bytes (the stride's zero padding).
-        source.ggml = ops::MoeGgmlBank{.gate_up_format = planes.gate_up_format,
-                                       .down_format    = planes.down_format,
-                                       .gate_row_bytes = static_cast<std::uint32_t>(planes.gate_row_bytes),
-                                       .down_row_bytes = static_cast<std::uint32_t>(planes.down_row_bytes),
-                                       .record_bytes   = (planes.record_bytes + 15) / 16 * 16};
+        source.bank = ops::MoeWeightBank{.gate_up_format = planes.gate_up_format,
+                                         .down_format    = planes.down_format,
+                                         .gate_row_bytes = static_cast<std::uint32_t>(planes.gate_row_bytes),
+                                         .down_row_bytes = static_cast<std::uint32_t>(planes.down_row_bytes),
+                                         .record_bytes   = (planes.record_bytes + 15) / 16 * 16};
     }
     source.frame_stride = pitch;
     if (pitch != 0 && pitch != source.record_stride) {

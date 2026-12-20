@@ -451,7 +451,7 @@ void test_cpu_service() {
             .records       = host_bank,
             .record_stride = stride,
             .scales        = reinterpret_cast<const moe::ExpertScales*>(scales_host.data()),
-            .ggml          = {}}},
+            .format        = {}}},
         moe::CpuMissService::Options{.workers     = 4,
                                      .max_jobs    = 4,
                                      .max_columns = 16,

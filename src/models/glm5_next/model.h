@@ -35,8 +35,8 @@ struct ExpertBank {
     std::vector<ops::offloaded_moe::ExpertScales> scales; // [experts]
 };
 
-// A GGUF import's bank: its records' ggml formats (invalid for an NVFP4 bank).
-[[nodiscard]] inline ops::offloaded_moe::GgmlExpertFormat ggml_format(const ExpertBank& bank) noexcept {
+// Host-side record format description for the CPU miss service (default NVFP4 for NVFP4 banks).
+[[nodiscard]] inline ops::offloaded_moe::ExpertFormat expert_format(const ExpertBank& bank) noexcept {
     if (bank.planes.gate_up_format == QType::NVFP4_MUL) { return {}; }
     return {.gate_up        = bank.planes.gate_up_format,
             .down           = bank.planes.down_format,

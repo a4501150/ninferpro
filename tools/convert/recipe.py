@@ -11,6 +11,7 @@ from typing import Sequence
 from tools.artifact.layouts import encoded_size
 from tools.artifact.formats import (
     DirectFormat,
+    Exl3Mul1Format,
     Fp8BlockFormat,
     Fp8RowFormat,
     GgmlFormat,
@@ -84,6 +85,8 @@ def default_layout(format: str) -> str:
         return "ggml_rows_v1"
     if isinstance(kind, Fp8BlockFormat):
         return "fp8_expert_b128_v1"
+    if isinstance(kind, Exl3Mul1Format):
+        return "exl3_mul1_v1"
     raise ValueError(f"no default layout for format {format!r}")
 
 

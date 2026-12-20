@@ -7,6 +7,7 @@ add_library(infernix_offloaded_moe_cpu ${INFERNIX_LIB_TYPE}
   "${CMAKE_CURRENT_LIST_DIR}/cpu/w4a16_expert.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/cpu/ggml_expert.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/cpu/fp8_expert.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/cpu/exl3_expert.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/cpu/expert_team.cpp")
 infernix_internal_includes(infernix_offloaded_moe_cpu)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
@@ -17,11 +18,16 @@ endif()
 target_link_libraries(infernix_offloaded_moe_cpu PUBLIC Threads::Threads)
 target_link_libraries(infernix_ops PUBLIC infernix_offloaded_moe_cpu)
 
-# GPU narrow route: the same canonical arithmetic, compiled for the device.
+# GPU narrow route (standalone test helper): canonical W4A4 arithmetic on device.
 target_sources(infernix_ops PRIVATE "${CMAKE_CURRENT_LIST_DIR}/cuda/narrow_expert.cu")
-# A whole MoE layer: routing, device-side dispatch, the exact expert kernels and the combine.
+# Format-agnostic MoE layer core: routing, dispatch, staging, CPU/fetch transport, combine.
 target_sources(infernix_ops PRIVATE "${CMAKE_CURRENT_LIST_DIR}/cuda/moe_layer.cu")
-# The wide route: experts with more than eight columns on block-scaled tensor cores.
+# Per-format CUDA backends (self-contained TUs compiled in parallel; dispatched via ExpertBankKind).
+target_sources(infernix_ops PRIVATE "${CMAKE_CURRENT_LIST_DIR}/cuda/nvfp4_expert.cu")
+target_sources(infernix_ops PRIVATE "${CMAKE_CURRENT_LIST_DIR}/cuda/ggml_expert.cu")
+target_sources(infernix_ops PRIVATE "${CMAKE_CURRENT_LIST_DIR}/cuda/fp8_expert.cu")
+target_sources(infernix_ops PRIVATE "${CMAKE_CURRENT_LIST_DIR}/cuda/exl3_expert.cu")
+# Workspace layout + NVFP4 wide route (block-scaled FP4 / exact A16 Tensor Cores).
 target_sources(infernix_ops PRIVATE "${CMAKE_CURRENT_LIST_DIR}/cuda/wide_expert.cu")
 # The host side of CPU-served misses: mapped channel buffers and the service thread.
 target_sources(infernix_ops PRIVATE "${CMAKE_CURRENT_LIST_DIR}/cpu/miss_service.cpp")

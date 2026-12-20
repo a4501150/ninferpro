@@ -763,7 +763,7 @@ void require(bool condition, const char* message) {
 
 } // namespace
 
-bool ggml_cpu_supported(const GgmlExpertFormat& format, const Geometry& geometry) noexcept {
+bool ggml_cpu_supported(const ExpertFormat& format, const Geometry& geometry) noexcept {
     const bool default_geometry = geometry.hidden == kDefaultGeometry.hidden &&
                                   geometry.intermediate == kDefaultGeometry.intermediate &&
                                   geometry.swiglu_limit == kDefaultGeometry.swiglu_limit;
@@ -846,7 +846,7 @@ void ggml_row_sums(CpuIsa isa, QType format, const std::uint8_t* matrix, int row
 #undef INFERNIX_GGML_FORMAT
 }
 
-void ggml_gate_up(CpuIsa isa, const std::uint8_t* record, const GgmlExpertFormat& format,
+void ggml_gate_up(CpuIsa isa, const std::uint8_t* record, const ExpertFormat& format,
                   const CpuLimbSlice* const* x, const int* x_emax, int ncols, int i_begin, int i_end,
                   std::uint16_t* const* h, const Geometry& geometry, int prefetch_bytes) {
     if (format.gate_up == QType::FP8_E4M3FN_B128) {
@@ -879,7 +879,7 @@ void ggml_gate_up(CpuIsa isa, const std::uint8_t* record, const GgmlExpertFormat
     }
 }
 
-void ggml_down(CpuIsa isa, const std::uint8_t* record, const GgmlExpertFormat& format, const CpuLimbSlice* const* h,
+void ggml_down(CpuIsa isa, const std::uint8_t* record, const ExpertFormat& format, const CpuLimbSlice* const* h,
                const int* h_emax, int ncols, int row_begin, int row_end, std::uint16_t* const* y,
                const Geometry& geometry, int prefetch_bytes) {
     if (format.down == QType::FP8_E4M3FN_B128) {
@@ -901,7 +901,7 @@ void ggml_down(CpuIsa isa, const std::uint8_t* record, const GgmlExpertFormat& f
     }
 }
 
-void ggml_expert_forward(CpuIsa isa, const std::uint8_t* record, const GgmlExpertFormat& format, int ncols,
+void ggml_expert_forward(CpuIsa isa, const std::uint8_t* record, const ExpertFormat& format, int ncols,
                          const std::uint16_t* const* x, std::uint16_t* const* y, const Geometry& geometry,
                          int prefetch_bytes) {
     require(ncols >= 1 && ncols <= kMaxColumns && ggml_cpu_supported(format, geometry), "unsupported expert or width");
